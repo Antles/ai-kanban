@@ -28,7 +28,9 @@ export class GitReader {
 
   async run(subcommand, ...args) {
     if (!READ_ONLY.has(subcommand)) throw new GitError(`git ${subcommand} is not allowed (read-only reader)`);
-    if (subcommand === 'diff' && !args.includes('--name-only')) throw new GitError('git diff is only allowed with --name-only');
+    if (subcommand === 'diff' && !args.some((a) => a === '--name-only' || a === '--stat' || a === '--patch' || a === '--no-color')) {
+      throw new GitError('git diff is only allowed with --name-only, --stat, or --patch');
+    }
     const bad = args.find((a) => UNSAFE_ARG.test(a));
     if (bad) throw new GitError(`git option ${bad} is not allowed`);
     const key = [subcommand, ...args].join('\0');
@@ -128,6 +130,16 @@ export class GitReader {
   async changedFiles(from, to) {
     const out = await this.tryRun('diff', '--name-only', '--no-renames', `${from}..${to}`);
     return out === null ? null : out.split('\n').filter(Boolean);
+  }
+
+  async diffStat(from, to) {
+    return this.tryRun('diff', '--stat', '--no-color', `${from}..${to}`);
+  }
+
+  async diffPatch(from, to, maxBytes = 65536) {
+    const out = await this.tryRun('diff', '--patch', '--no-color', `${from}..${to}`);
+    if (out === null) return null;
+    return out.length > maxBytes ? `${out.slice(0, maxBytes)}\n... (diff truncated at ${maxBytes} bytes)` : out;
   }
 
   async head(rev = 'HEAD') {

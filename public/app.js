@@ -13,7 +13,7 @@ const STATUSES = Object.keys(STATUS_NAMES);
 const PRIORITIES = ['urgent', 'high', 'medium', 'low'];
 const TYPES = ['task', 'feature', 'bug', 'chore', 'spike'];
 const TASK_KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/;
-const VIEWS = ['inbox', 'board', 'plan', 'review'];
+const VIEWS = ['inbox', 'board', 'plan', 'review', 'loop'];
 
 const store = {
   get(key, fallback) {
@@ -49,6 +49,7 @@ const state = {
   view: VIEWS.includes(store.get('kanban.view', 'board')) ? store.get('kanban.view', 'board') : 'board',
   plan: null,
   review: null, // tasks waiting in review, with handoffs
+  loop: null, // autonomous project loop state
   inbox: null, // everything waiting on the human
   reviewing: null, // key of the task whose "request changes" box is open
   reviewDrafts: {}, // unsent feedback per task key
@@ -96,6 +97,8 @@ const els = {
   plan: $('#plan'),
   review: $('#review'),
   reviewCount: $('#review-count'),
+  loop: $('#loop'),
+  loopBadge: $('#loop-badge'),
   inbox: $('#inbox'),
   inboxCount: $('#inbox-count'),
   viewSwitch: $('#sidebar'),
@@ -285,7 +288,7 @@ async function loadProjects() {
 // A project's mark in the sidebar: its first letter on its own hue.
 const projectMark = (p) => `<span class="project-mark" style="--hue:${hue(p.key)}" aria-hidden="true">${esc(p.key[0])}</span>`;
 
-const VIEW_NAMES = { inbox: 'Inbox', board: 'Board', plan: 'Plan', review: 'Review' };
+const VIEW_NAMES = { inbox: 'Inbox', board: 'Board', plan: 'Plan', review: 'Review', loop: 'Loop' };
 
 // The sidebar's project list; the current project carries its views (Board, Plan, Review) under it.
 function renderProjectPicker() {
@@ -391,6 +394,7 @@ async function selectProject(key) {
   state.flag = '';
   state.plan = null;
   state.review = null;
+  state.loop = null;
   state.inbox = null;
   state.reviewing = null;
   if (key) store.set('kanban.project', key);
@@ -536,6 +540,23 @@ function fieldRulesHtml(project) {
   </details>`;
 }
 
+function reviewRulesHtml(project) {
+  return `<details class="settings-group" ${project.hands_off || project.claim_ttl_minutes || project.max_review_rounds ? 'open' : ''}>
+    <summary>Hands-off &amp; autonomy</summary>
+    <p class="muted small">Nothing waits for you. Agents submit their work instead of closing it, and a different agent checks it and
+      accepts it or sends it back (<code>review_task</code>), flagged handoffs and <code>[director]</code> criteria included. Questions
+      don't park tasks, agents tick setup steps and record decisions themselves. Only a task you set to
+      “I review it” still waits for you.</p>
+    <div class="setting-row">
+      <label class="field check"><input type="checkbox" name="hands_off" ${project.hands_off ? 'checked' : ''}><span>Agents run this project without me</span></label>
+    </div>
+    <div class="setting-row">
+      <label class="field"><span>Claim TTL (minutes, 0 = off)</span><input name="claim_ttl_minutes" type="number" min="0" step="1" value="${esc(project.claim_ttl_minutes ?? 0)}"></label>
+      <label class="field"><span>Max review rounds (0 = unlimited)</span><input name="max_review_rounds" type="number" min="0" max="50" step="1" value="${esc(project.max_review_rounds ?? 0)}"></label>
+    </div>
+  </details>`;
+}
+
 function repoSettingsHtml(project) {
   return `<details class="settings-group" ${project.repo_path ? 'open' : ''}>
     <summary>Repository</summary>
@@ -618,7 +639,7 @@ function openProjectModal(project) {
                 (read-only; sync tasks back in with <code>POST /api/projects/${esc(project.key)}/import</code> or the MCP <code>import_tasks</code> tool, keyed on External ID).</p>`
             : ''
         }
-        ${editing ? `<h3 class="settings-title">Rules for agents</h3>${fieldRulesHtml(project)}${repoSettingsHtml(project)}${settingsEditorsHtml(project)}` : ''}
+        ${editing ? `<h3 class="settings-title">Rules for agents</h3>${fieldRulesHtml(project)}${reviewRulesHtml(project)}${repoSettingsHtml(project)}${settingsEditorsHtml(project)}` : ''}
         <div class="actions">
           ${editing ? '<button type="button" class="btn btn-danger left" data-action="delete-project">Delete project</button>' : ''}
           <button type="button" class="btn" data-close>Cancel</button>
@@ -642,7 +663,10 @@ function openProjectModal(project) {
               required_fields: $$('[name="required_fields"]:checked', form).map((el) => el.value),
               allowed_estimates: splitList(data.allowed_estimates).map(Number),
               stale_claim_hours: data.stale_claim_hours === '' ? 24 : Number(data.stale_claim_hours),
+              claim_ttl_minutes: data.claim_ttl_minutes === '' ? 0 : Number(data.claim_ttl_minutes),
+              max_review_rounds: data.max_review_rounds === '' ? 0 : Number(data.max_review_rounds),
               capture_label: data.capture_label.trim() || null,
+              hands_off: form.elements.hands_off.checked,
               // Only re-validate the repo when it changed, so an unreachable path doesn't block other edits.
               ...((data.repo_path.trim() || null) !== project.repo_path && { repo_path: data.repo_path.trim() || null }),
               ...((data.base_branch.trim() || null) !== project.base_branch && { base_branch: data.base_branch.trim() || null }),
@@ -700,6 +724,7 @@ async function loadBoard() {
   renderReviewCount();
   renderBoard();
   await loadInbox();
+  await loadLoop();
   if (state.view === 'plan') await loadPlan();
   if (state.view === 'review') await loadReview();
 }
@@ -819,6 +844,7 @@ function renderView() {
   renderFilterState();
   if (state.view === 'plan') renderPlan();
   else if (state.view === 'review') renderReview();
+  else if (state.view === 'loop') renderLoop();
   else if (state.view === 'inbox') renderInbox();
   else renderBoard();
 }
@@ -831,11 +857,13 @@ function setView(view) {
   els.board.hidden = view !== 'board';
   els.plan.hidden = view !== 'plan';
   els.review.hidden = view !== 'review';
+  els.loop.hidden = view !== 'loop';
   els.inbox.hidden = view !== 'inbox';
   renderFilters();
   updateFilterVisibility();
   if (view === 'plan') loadPlan();
   else if (view === 'review') loadReview();
+  else if (view === 'loop') loadLoop();
   else if (view === 'inbox') loadInbox();
   else renderBoard();
 }
@@ -1452,6 +1480,10 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `deleted <span class="task-link">${esc(a.task)}</span> “${esc(a.detail.title)}”`;
     case 'project_created':
       return `created project “${esc(a.detail.name)}”`;
+    case 'loop_agent_swapped':
+      return `swapped <b>${esc(a.detail.from)}</b> for <b>${esc(a.detail.to)}</b> in the loop${a.detail.reason ? ` (${esc(a.detail.reason)})` : ''}${
+        a.detail.released?.length ? ` · ${a.detail.released.length} claim${a.detail.released.length === 1 ? '' : 's'} handed back` : ''
+      }`;
     case 'sprint_created':
       return `created sprint <b>${esc(a.detail.name)}</b>`;
     case 'sprint_started':
@@ -2218,6 +2250,7 @@ const propInput = (field, value, label) =>
 
 function propertiesHtml(t) {
   const isEpic = t.type === 'epic';
+  const peerReview = Boolean(state.projects.find((p) => p.key === t.project)?.hands_off);
   const ghost = { variant: 'ghost' };
   const status = propRow(
     'status',
@@ -2314,13 +2347,13 @@ function propertiesHtml(t) {
             'needs_review',
             'Review',
             [
-              { value: 'false', label: 'Agent closes it', icon: icon('check', { size: 14 }) },
+              { value: 'false', label: peerReview ? 'Another agent reviews it' : 'Agent closes it', icon: icon('check', { size: 14 }) },
               { value: 'true', label: 'I review it', icon: icon('eye', { size: 14 }) },
             ],
             String(Boolean(t.needs_review)),
             { ...ghost, toValue: (v) => v === 'true' },
           ),
-          { hint: t.needs_review ? 'The agent must submit it for your review.' : '' },
+          { hint: t.needs_review ? 'The agent must submit it for your review.' : peerReview ? 'The agent submits it; a different agent accepts it or sends it back.' : '' },
         )}
       </div>
     </details>`;
@@ -2370,7 +2403,7 @@ function paletteCommands() {
       group: 'Go to',
       label: `Go to ${VIEW_NAMES[view]}`,
       shortcut: `G ${GO_KEYS[view].toUpperCase()}`,
-      icon: icon({ inbox: 'inbox', board: 'square-kanban', plan: 'calendar-range', review: 'eye' }[view], { size: 14 }),
+      icon: icon({ inbox: 'inbox', board: 'square-kanban', plan: 'calendar-range', review: 'eye', loop: 'bot' }[view], { size: 14 }),
       run: () => {
         closeModal();
         setView(view);
@@ -2437,7 +2470,7 @@ function openCommandPalette() {
 // ------------------------------------------------------------- shortcuts
 
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
-const GO_KEYS = { inbox: 'i', board: 'b', plan: 'p', review: 'r' };
+const GO_KEYS = { inbox: 'i', board: 'b', plan: 'p', review: 'r', loop: 'l' };
 const FIELD_KEYS = { s: 'status', p: 'priority', a: 'assignee' };
 
 // Every shortcut, for the ? sheet. Keys in one entry are pressed together (⌘ K) or in turn (G then B).
@@ -3460,6 +3493,15 @@ function reviewCardHtml(t, index = 0) {
       <h3 class="review-title"><a href="#/${esc(t.key)}">${esc(t.title)}</a></h3>
       ${reviewFactsHtml(t, agentItems, done)}
       ${
+        t.reviewer === 'agent'
+          ? `<p class="muted small">${
+              t.review_assignee
+                ? `Currently being reviewed by <strong>${esc(t.review_assignee)}</strong>. You can accept it or send it back too.`
+                : 'Waiting for another agent to review it. You can accept it or send it back too.'
+            }</p>`
+          : ''
+      }
+      ${
         human.length
           ? `<div class="review-block for-director"><h4>For you to check · ${human.filter((c) => c.done).length}/${human.length}</h4>
               ${criteriaHtml(t, { checkable: true, only: 'human' })}</div>`
@@ -3484,7 +3526,7 @@ function reviewCardHtml(t, index = 0) {
       })()}
       ${
         lastChanges
-          ? `<details class="prev-feedback"><summary>Your feedback in round ${lastChanges.round}</summary><div class="markdown">${markdown(lastChanges.feedback)}</div></details>`
+          ? `<details class="prev-feedback"><summary>Round ${lastChanges.round} feedback${lastChanges.by ? ` from ${esc(lastChanges.by)}` : ''}</summary><div class="markdown">${markdown(lastChanges.feedback)}</div></details>`
           : ''
       }
       </div>
@@ -3704,6 +3746,289 @@ function bindInbox() {
     if (action === 'open-review') setView('review');
   });
   els.inbox.addEventListener('focusout', () => setTimeout(() => !els.inbox.contains(document.activeElement) && renderInbox(), 300));
+}
+
+// --------------------------------------------------------------------- loop
+
+function formatParticipantsInput(participants = []) {
+  if (!participants.length) return 'claude, antigravity';
+  return participants
+    .map((p) => (p.roles?.length === 3 ? p.agent : `${p.agent}:${(p.roles ?? []).join('+')}`))
+    .join(', ');
+}
+
+function parseParticipantsInput(raw) {
+  const parts = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return parts.map((entry) => {
+    const [agent, rolesPart] = entry.split(':').map((s) => s.trim());
+    if (!rolesPart) return { agent, roles: ['plan', 'implement', 'review'] };
+    return {
+      agent,
+      roles: rolesPart
+        .split(/[+\s/|]+/)
+        .map((r) => r.trim())
+        .filter(Boolean),
+    };
+  });
+}
+
+function openSessionPrompt(projectKey, agentName) {
+  return [
+    `Join the autonomous AI Kanban loop for project ${projectKey} as agent "${agentName}".`,
+    `Repeatedly call the kanban MCP tool loop_next_turn with {"project": "${projectKey}", "agent": "${agentName}", "wait_seconds": 25}.`,
+    'Follow the returned action and instructions each turn:',
+    '- "implement": read the full briefing, implement/rework the task, tick criteria with check_criteria + evidence, run checks, commit, and call submit_for_review.',
+    '- "review": inspect the handoff, diff, criteria and verify steps, run checks, and call review_task (accept or changes).',
+    '- "plan": triage backlog tasks to todo and/or create next tasks toward the project goal; if everything in the goal is genuinely built and verified, call loop_complete (mode: "propose").',
+    '- "verify_completion": independently audit the project goal and checks, then call loop_complete (mode: "verify", verdict: "accept" or "reject").',
+    '- "wait": call loop_next_turn again with wait_seconds: 25.',
+    '- "stop": summarize the final state and stop.',
+  ].join('\n');
+}
+
+async function loadLoop() {
+  if (!state.projectKey) {
+    state.loop = null;
+    renderLoopBadge();
+    if (state.view === 'loop') renderLoop();
+    return;
+  }
+  if (!state.loop && state.view === 'loop') renderLoop();
+  const loop = await api(`/api/projects/${state.projectKey}/loop`).catch(() => null);
+  if (!loop) return;
+  state.loop = loop;
+  renderLoopBadge();
+  const typing = els.loop.contains(document.activeElement) && document.activeElement.matches('input, textarea');
+  if (state.view === 'loop' && !typing) renderLoop();
+}
+
+function renderLoopBadge() {
+  const status = state.loop?.status;
+  const show = status === 'running' || status === 'paused';
+  els.loopBadge.hidden = !show;
+  if (show) els.loopBadge.textContent = status === 'running' ? 'ON' : 'II';
+}
+
+function renderLoop() {
+  if (state.view !== 'loop') return;
+  if (!state.projectKey) {
+    els.loop.innerHTML = emptyState({ icon: 'bot', title: 'No project selected', text: 'Create or pick a project to configure its autonomous loop.' });
+    return;
+  }
+  if (!state.loop) {
+    els.loop.innerHTML = skeleton('review');
+    return;
+  }
+  const l = state.loop;
+  const s = l.board_summary;
+  const running = l.status === 'running';
+  const paused = l.status === 'paused';
+  const claudeName = l.participants[0]?.agent || 'claude';
+  const agName = l.participants[1]?.agent || 'antigravity';
+  const claudeSlashCmd = `/kanban-loop ${l.project} ${l.goal ? l.goal.replace(/\s+/g, ' ').trim() : '<describe the complete goal>'}`;
+  const geminiLaunchCmd = `npm run loop:gemini -- ${l.project} --url ${location.origin} --claude-agent ${claudeName} --ag-agent ${agName}`;
+  const claudePrompt = openSessionPrompt(l.project, claudeName);
+  const agPrompt = openSessionPrompt(l.project, agName);
+  const bridgeCmd = `npm run loop -- ${l.project} --url ${location.origin} --claude-agent ${claudeName} --ag-agent ${agName}`;
+
+  els.loop.innerHTML = `
+    <div class="review-main">
+      <div class="review-card">
+        <div class="loop-head-row">
+          <h2>Autonomous Loop</h2>
+          <span class="loop-status loop-status-${esc(l.status)}">${esc(l.status)}</span>
+          <span class="muted small">Iteration ${l.iteration} / ${l.config.max_iterations}</span>
+          <span class="spacer"></span>
+          ${
+            running
+              ? '<button type="button" class="btn" data-loop-action="pause">Pause</button><button type="button" class="btn btn-danger" data-loop-action="stop">Stop</button>'
+              : paused
+                ? '<button type="button" class="btn btn-primary" data-loop-action="resume">Resume</button><button type="button" class="btn btn-danger" data-loop-action="stop">Stop</button>'
+                : '<button type="button" class="btn btn-primary" data-loop-action="start">Start loop</button>'
+          }
+        </div>
+        ${l.stop_reason ? `<p class="muted small">${esc(l.stop_reason)}</p>` : ''}
+        ${
+          l.active_plan_agent
+            ? `<div class="loop-banner"><span class="small"><strong>${esc(l.active_plan_agent)}</strong> is currently planning or triaging backlog tasks (since ${ago(l.active_plan_at)}).</span></div>`
+            : ''
+        }
+        ${
+          l.completion_proposal && l.status === 'running'
+            ? `<div class="loop-banner">
+                <strong>Completion proposed by ${esc(l.completion_proposal.proposed_by)}</strong>
+                <div class="markdown">${markdown(l.completion_proposal.summary)}</div>
+                <div class="actions">
+                  <button type="button" class="btn btn-primary" data-loop-action="verify-accept">Accept &amp; Complete</button>
+                  <button type="button" class="btn" data-loop-action="verify-reject">Reject &amp; Keep Looping</button>
+                </div>
+              </div>`
+            : ''
+        }
+        <div class="loop-stats">
+          <div class="loop-stat"><span class="loop-stat-label">Backlog</span><span class="loop-stat-value">${s.backlog}</span></div>
+          <div class="loop-stat"><span class="loop-stat-label">To Do</span><span class="loop-stat-value">${s.todo}</span></div>
+          <div class="loop-stat"><span class="loop-stat-label">In Progress</span><span class="loop-stat-value">${s.in_progress}</span></div>
+          <div class="loop-stat"><span class="loop-stat-label">Review</span><span class="loop-stat-value">${s.review}</span></div>
+          <div class="loop-stat"><span class="loop-stat-label">Done</span><span class="loop-stat-value">${s.done}</span></div>
+        </div>
+      </div>
+
+      <form class="review-card" id="loop-form">
+        <h3>Loop Configuration</h3>
+        <label class="field">
+          <span>Project goal (what "everything is done" means)</span>
+          <textarea name="goal" rows="4" placeholder="Describe the complete end state. Agents will triage backlog, create remaining tasks, implement, cross-review, and peer-verify completion against this goal.">${esc(l.goal)}</textarea>
+        </label>
+        <div class="loop-grid">
+          <label class="field">
+            <span>Participants</span>
+            <input name="participants" value="${esc(formatParticipantsInput(l.participants))}" placeholder="claude, antigravity" spellcheck="false" />
+            <small>Comma-separated agent names (optional :roles, e.g. claude:plan+implement+review)</small>
+          </label>
+          <label class="field">
+            <span>Max iterations</span>
+            <input name="max_iterations" type="number" min="1" max="10000" value="${l.config.max_iterations}" />
+          </label>
+          <label class="field">
+            <span>Max review rounds</span>
+            <input name="max_review_rounds" type="number" min="0" max="50" value="${l.config.max_review_rounds}" />
+          </label>
+          <label class="field">
+            <span>Claim TTL (minutes)</span>
+            <input name="claim_ttl_minutes" type="number" min="0" value="${l.config.claim_ttl_minutes}" />
+          </label>
+        </div>
+        <div class="loop-checks">
+          <label class="field check"><input type="checkbox" name="auto_triage_backlog" ${l.config.auto_triage_backlog ? 'checked' : ''} /><span>Auto-triage backlog</span></label>
+          <label class="field check"><input type="checkbox" name="allow_task_generation" ${l.config.allow_task_generation ? 'checked' : ''} /><span>Generate new tasks toward goal</span></label>
+          <label class="field check"><input type="checkbox" name="require_completion_signoff" ${l.config.require_completion_signoff ? 'checked' : ''} /><span>Require peer sign-off to complete</span></label>
+        </div>
+        <div class="actions">
+          <button type="submit" class="btn">Save config</button>
+          ${!running ? '<button type="button" class="btn btn-primary" data-loop-action="save-and-start">Save &amp; Start loop</button>' : ''}
+        </div>
+      </form>
+
+      <div class="review-card">
+        <h3>Connect Claude &amp; Gemini (Antigravity)</h3>
+        <p class="muted small">Fastest: run <code>npm run install:claude-loop</code> once, then type <code>/kanban-loop</code> in your Claude Code terminal. Claude starts the loop, pops open a visible side-by-side Gemini (<code>agy</code>) Apple Terminal window, and immediately joins the loop. If Gemini runs out of usage, Codex takes over its seat in the same window.</p>
+        <div class="loop-prompts">
+          <div class="loop-prompt-box">
+            <div class="loop-prompt-head">
+              <strong>Option 1: One-prompt from Claude Code (opens visible Gemini terminal side-by-side)</strong>
+              <span class="spacer"></span>
+              <button type="button" class="btn btn-ghost" data-copy-prompt="slash">${icon('copy', { size: 14 })}Copy command</button>
+            </div>
+            <pre class="loop-code" data-prompt-text="slash">${esc(claudeSlashCmd)}</pre>
+            <p class="muted small">Or launch just the visible Gemini (<code>agy --mode auto -i</code>) Apple Terminal directly: <code>${esc(geminiLaunchCmd)}</code></p>
+          </div>
+          <div class="loop-prompt-box">
+            <div class="loop-prompt-head">
+              <strong>Option 2a: Open Claude session (${esc(claudeName)})</strong>
+              <span class="spacer"></span>
+              <button type="button" class="btn btn-ghost" data-copy-prompt="claude">${icon('copy', { size: 14 })}Copy prompt</button>
+            </div>
+            <pre class="loop-code" data-prompt-text="claude">${esc(claudePrompt)}</pre>
+          </div>
+          <div class="loop-prompt-box">
+            <div class="loop-prompt-head">
+              <strong>Option 2b: Open Gemini / Antigravity session (${esc(agName)})</strong>
+              <span class="spacer"></span>
+              <button type="button" class="btn btn-ghost" data-copy-prompt="ag">${icon('copy', { size: 14 })}Copy prompt</button>
+            </div>
+            <pre class="loop-code" data-prompt-text="ag">${esc(agPrompt)}</pre>
+          </div>
+          <div class="loop-prompt-box">
+            <div class="loop-prompt-head">
+              <strong>Option 3: Unattended Host CLI Bridge</strong>
+              <span class="spacer"></span>
+              <button type="button" class="btn btn-ghost" data-copy-prompt="bridge">${icon('copy', { size: 14 })}Copy command</button>
+            </div>
+            <pre class="loop-code" data-prompt-text="bridge">${esc(bridgeCmd)}</pre>
+            <p class="muted small">Runs locally on your Mac, listens to live board events, and dispatches turns to Claude CLI (or tmux) and Antigravity ConversationService.</p>
+          </div>
+        </div>
+      </div>
+    </div>`;
+}
+
+function collectLoopForm(form) {
+  return {
+    goal: form.elements.goal.value,
+    participants: parseParticipantsInput(form.elements.participants.value),
+    max_iterations: Number(form.elements.max_iterations.value || 100),
+    max_review_rounds: Number(form.elements.max_review_rounds.value || 3),
+    claim_ttl_minutes: Number(form.elements.claim_ttl_minutes.value || 0),
+    auto_triage_backlog: form.elements.auto_triage_backlog.checked,
+    allow_task_generation: form.elements.allow_task_generation.checked,
+    require_completion_signoff: form.elements.require_completion_signoff.checked,
+  };
+}
+
+function bindLoop() {
+  els.loop.addEventListener('submit', async (e) => {
+    const form = e.target.closest('#loop-form');
+    if (!form) return;
+    e.preventDefault();
+    const updated = await attempt(api(`/api/projects/${state.projectKey}/loop`, { method: 'PATCH', body: collectLoopForm(form) }));
+    if (updated) {
+      state.loop = updated;
+      renderLoopBadge();
+      renderLoop();
+      toast('Saved loop configuration');
+    }
+  });
+
+  els.loop.addEventListener('click', async (e) => {
+    const copyBtn = e.target.closest('[data-copy-prompt]');
+    if (copyBtn) {
+      const target = copyBtn.dataset.copyPrompt;
+      const text = $(`[data-prompt-text="${target}"]`, els.loop)?.textContent ?? '';
+      if (text) navigator.clipboard?.writeText(text).then(() => toast('Copied to clipboard'));
+      return;
+    }
+    const btn = e.target.closest('[data-loop-action]');
+    if (!btn || !state.projectKey) return;
+    const action = btn.dataset.loopAction;
+    const form = $('#loop-form', els.loop);
+    let updated = null;
+    if (action === 'start' || action === 'save-and-start') {
+      const body = form ? collectLoopForm(form) : {};
+      updated = await attempt(api(`/api/projects/${state.projectKey}/loop/start`, { method: 'POST', body }));
+      if (updated) toast(`Started loop for ${state.projectKey}`);
+    } else if (action === 'pause') {
+      updated = await attempt(api(`/api/projects/${state.projectKey}/loop`, { method: 'PATCH', body: { status: 'paused', stop_reason: 'Paused from board' } }));
+      if (updated) toast('Loop paused');
+    } else if (action === 'resume') {
+      updated = await attempt(api(`/api/projects/${state.projectKey}/loop`, { method: 'PATCH', body: { status: 'running' } }));
+      if (updated) toast('Loop resumed');
+    } else if (action === 'stop') {
+      updated = await attempt(api(`/api/projects/${state.projectKey}/loop`, { method: 'PATCH', body: { status: 'stopped', stop_reason: 'Stopped from board' } }));
+      if (updated) toast('Loop stopped');
+    } else if (action === 'verify-accept') {
+      const res = await attempt(api(`/api/projects/${state.projectKey}/loop/verify`, { method: 'POST', body: { verdict: 'accept', feedback: 'Approved from board' } }));
+      if (res) {
+        updated = res.loop;
+        toast('Loop marked completed');
+      }
+    } else if (action === 'verify-reject') {
+      const res = await attempt(api(`/api/projects/${state.projectKey}/loop/verify`, { method: 'POST', body: { verdict: 'reject', feedback: 'Rejected from board — continue working.' } }));
+      if (res) {
+        updated = res.loop;
+        toast('Completion rejected; loop continues');
+      }
+    }
+    if (updated) {
+      state.loop = updated;
+      renderLoopBadge();
+      renderLoop();
+      await loadProjects();
+    }
+  });
 }
 
 // ----------------------------------------------------------------- activity
@@ -3991,6 +4316,7 @@ async function init() {
   bindReview();
   bindQuestionForms();
   bindInbox();
+  bindLoop();
   bindImageFallback();
   bindDisclosures();
   setView(state.view);

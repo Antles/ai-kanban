@@ -33,7 +33,7 @@ const taskInputProps = {
     type: 'string',
     enum: STATUSES,
     description:
-      'Agents change status only through its door: in_progress by claiming (409), review by submit (409), done by its holder once the criteria are ticked (403 when needs_review or Director criteria are open). ' +
+      'Agents change status only through its door: in_progress by claiming (409), review by submit (409), done by its holder once the criteria are ticked (403 when needs_review or Director criteria are open, or the project has hands_off: submit instead). ' +
       'Never on a task another agent holds (403). Backlog and todo are open; agents create (or import) tasks only there.',
   },
   priority: { type: 'string', enum: [...PRIORITIES].reverse(), description: 'Columns sort by priority, highest first' },
@@ -91,7 +91,16 @@ const projectSettingsProps = {
     description: 'Fields a task needs before it is ready: agents get a 400 naming them when creating in todo or moving to todo; backlog tasks may lack them (missing_fields plus a warning). The board UI is exempt',
   },
   allowed_estimates: { type: 'array', items: { type: 'integer' }, description: 'Allowed story points on create and update, e.g. [1, 2, 3, 5, 8]' },
+  hands_off: {
+    type: 'boolean',
+    default: false,
+    description:
+      'The project runs without the Director: holders get 403 moving their own task to done (they submit), any agent that did not submit a task may post its review verdict, ' +
+      'questions never park a task, and agents may tick prerequisites. Unset, it follows the server HANDS_OFF environment variable',
+  },
   stale_claim_hours: { type: 'number', default: 24, description: 'Flag in_progress tasks idle this long (0 = off); the claim is kept' },
+  claim_ttl_minutes: { type: 'number', default: 0, description: 'Auto-release inactive claims, review locks, and pinned rework after this many minutes (0 = off)' },
+  max_review_rounds: { type: 'integer', default: 0, description: 'Max review rejections before unassigning and flagging review_limit_reached (0 = unlimited)' },
   capture_label: { type: 'string', default: 'capture', description: 'Label quick captures from /capture get, and that triage looks for' },
   repo_path: { type: 'string', nullable: true, description: 'Absolute path of the top of the git checkout (read-only). 400 unless it is the top of a git repo inside the folder the server can see (KANBAN_REPOS in Docker)' },
   base_branch: { type: 'string', nullable: true, description: 'Branch work merges into; default main, then master' },
@@ -221,6 +230,8 @@ export function buildOpenApi(baseUrl) {
             project: { type: 'string' },
             number: { type: 'integer' },
             ...taskInputProps,
+            review_assignee: { type: 'string', nullable: true, description: 'Agent currently holding the review lock while reviewing this task' },
+            review_claimed_at: { type: 'string', format: 'date-time', nullable: true },
             blocked: { type: 'boolean', description: 'True while any depends_on task is not done or any prerequisite is unticked' },
             blocked_by: { type: 'array', items: { type: 'string' }, description: 'Unfinished dependencies' },
             pending_prerequisites: { type: 'array', items: { type: 'string' }, description: 'Unticked prerequisites' },
@@ -631,6 +642,43 @@ export function buildOpenApi(baseUrl) {
         parameters: [projectKey],
         get: { summary: 'Board: all tasks grouped by status column', responses: { 200: json(ref('Board')), ...errors } },
       },
+      '/api/projects/{key}/loop': {
+        parameters: [projectKey],
+        get: { summary: 'Get project autonomous loop state and board summary', responses: { 200: json({ type: 'object' }), ...errors } },
+        patch: { summary: 'Update, pause, resume, or stop a project loop', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/projects/{key}/loop/start': {
+        parameters: [projectKey],
+        post: { summary: 'Configure and start a continuous autonomous project loop', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/projects/{key}/loop/next': {
+        parameters: [projectKey],
+        post: { summary: 'Claim next loop turn (implement, review, plan, verify_completion, wait, or stop); supports wait_seconds long-poll', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/projects/{key}/loop/swap': {
+        parameters: [projectKey],
+        post: { summary: 'Swap a loop participant for another agent (e.g. one that ran out of usage) and hand its claims back to the board', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/projects/{key}/loop/complete': {
+        parameters: [projectKey],
+        post: { summary: 'Propose project loop completion once no open tasks remain', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/projects/{key}/loop/verify': {
+        parameters: [projectKey],
+        post: { summary: 'Peer-verify (accept or reject) a pending project loop completion proposal', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/projects/{key}/claim-review': {
+        parameters: [projectKey],
+        post: { summary: 'Atomically claim the next unclaimed peer review and return a full review briefing', responses: { 200: json({ type: 'object', nullable: true }), ...errors } },
+      },
+      '/api/tasks/{ref}/claim-review': {
+        parameters: [taskRef],
+        post: { summary: 'Atomically claim a review lock on a task in review and return a full review briefing', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/tasks/{ref}/diff': {
+        parameters: [taskRef],
+        get: { summary: 'Read-only git diff stat and patch for a task handoff (needs repo_path)', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
       '/api/projects/{key}/claim-next': {
         parameters: [projectKey],
         post: {
@@ -854,7 +902,7 @@ export function buildOpenApi(baseUrl) {
           description:
             'For agents each status has one door: in_progress through claim (409 here), review through submit (409), done through the ' +
             'holder\'s move once every agent criterion is ticked (409 if not). Done is 403 when the Director must check it: the task is in review ' +
-            'with a handoff that flagged a problem (a failed check, a protected path or out-of-scope file: "Only the Director can accept or send back work"), marked needs_review, or has open Director criteria. A status change on a task another agent holds is 403. Backlog <-> todo is open. ' +
+            'with a handoff that flagged a problem (a failed check, a protected path or out-of-scope file: "Only the Director can accept or send back work"), marked needs_review, or has open Director criteria. With hands_off on, done is always 403 for the holder (submit; another agent or the Director gives the verdict), and 409 for another agent on a task in review (post the verdict to /review instead). A status change on a task another agent holds is 403. Backlog <-> todo is open. ' +
             'The Director (the board) may move anything.',
           parameters: [{ $ref: '#/components/parameters/agent' }, { $ref: '#/components/parameters/role' }],
           requestBody: body({
@@ -965,15 +1013,22 @@ export function buildOpenApi(baseUrl) {
       '/api/tasks/{ref}/review': {
         parameters: [taskRef],
         post: {
-          summary: 'Review verdict: accept (→ done) or changes (→ todo, back to its agent as rework). Director only',
-          description: 'Agents get 403: "Only the Director can accept or send back work (from the board). Tell the human it\'s ready."',
-          parameters: [{ $ref: '#/components/parameters/role' }],
+          summary: 'Review verdict: accept (→ done) or changes (→ todo, back to its agent as rework). The Director, or in a hands-off project another agent',
+          description:
+            'Without the project\'s hands_off, agents get 403: "Only the Director can accept or send back work (from the board). Tell the human it\'s ready." ' +
+            'With it, any agent that never submitted the task may give the verdict; a task marked needs_review stays 403. Accepting a handoff that flagged a problem ' +
+            '(failed check, protected path, out-of-scope file), open Director criteria or criteria left unticked needs feedback saying why: without it, 400 with open_issues.',
+          parameters: [{ $ref: '#/components/parameters/agent' }, { $ref: '#/components/parameters/role' }],
           requestBody: body({
             type: 'object',
             required: ['verdict'],
-            properties: { verdict: { type: 'string', enum: REVIEW_VERDICTS }, feedback: { type: 'string', description: 'Required for changes' } },
+            properties: {
+              verdict: { type: 'string', enum: REVIEW_VERDICTS },
+              feedback: { type: 'string', description: 'Required for changes, and for an agent accepting past open issues; posted as a comment' },
+              ...actingAgent,
+            },
           }),
-          responses: { 200: json(ref('Task')), ...errors, 403: json(ref('Error'), 'Not the Director') },
+          responses: { 200: json(ref('Task')), ...errors, 403: json(ref('Error'), 'Not yours to review') },
         },
       },
       '/api/projects/{key}/inbox': {
@@ -981,7 +1036,7 @@ export function buildOpenApi(baseUrl) {
         get: {
           summary: 'Everything waiting on the human, oldest first (the Director inbox)',
           description:
-            'Items: question (open questions), review (tasks in review, with the Director\'s unticked criteria), prerequisite ' +
+            'Items: question (open questions), review (tasks in review, with the Director\'s unticked criteria; with hands_off, only those marked needs_review), prerequisite ' +
             '(unticked prerequisites blocking work), gate (tasks assigned to the Director that nothing blocks), stale (claims with no recent activity).',
           parameters: [queryParam('me', 'The board user\'s name: tasks assigned to it also count as gates')],
           responses: {
@@ -1009,7 +1064,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/review': {
         parameters: [projectKey],
-        get: { summary: 'Review queue: tasks in review with handoff, attachments and review history', responses: { 200: json({ type: 'array', items: ref('TaskDetail') }), ...errors } },
+        get: { summary: 'Review queue: tasks in review with handoff, attachments, review history and reviewer ("agent" in a hands-off project unless the task is needs_review, else "director")', responses: { 200: json({ type: 'array', items: ref('TaskDetail') }), ...errors } },
       },
       '/api/tasks/{ref}/questions': {
         parameters: [taskRef],

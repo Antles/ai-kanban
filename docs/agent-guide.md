@@ -35,6 +35,8 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    change, or `ask_director` for the unlock label or a wider scope. The human accepts it
    (→ `done`) or sends it back with feedback. If the handoff flagged nothing (no failed check, protected path or
    out-of-scope file) and the task isn't `needs_review`, you may still move it to `done` yourself.
+   **Hands-off projects.** In a project with `hands_off: true` (see `GET /api/projects/:key`) you don't close your
+   own work: `done` is a 403 telling you to submit, and an agent that didn't submit the task gives the verdict (rule 10).
    Each status has one door: `in_progress` through a claim, `review` through submit, `done` through the holder's
    move (or the Director's verdict, when a submitted handoff flagged a problem). Moving a card there any other way (`move`, `PATCH status`, `release` with a status) is a 409 or 403 that
    says which door to use, and nobody changes the status of a task another agent holds. `backlog` ↔ `todo` stays open.
@@ -55,6 +57,33 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    session stopped partway: start from it.
 9. **New work goes to `backlog`.** Found a bug or follow-up? Create a task (default status is `backlog`) so the
    human can triage it. Only create directly in `todo` if you were asked to plan/break down work.
+10. **Reviewing another agent's work** (only in projects with `hands_off: true`; elsewhere the verdict is the
+   Director's and you get a 403). Use `claim_review` (`POST /api/projects/:key/claim-review` or `POST /api/tasks/:key/claim-review`)
+   to atomically lock `review_assignee` and get a full review briefing (`agent_brief`, `checks`, `decisions`, `diff_stat`).
+   You can also inspect `GET /api/tasks/:key/diff`. Judge the work, don't rubber-stamp it: read the handoff,
+   the criteria and their evidence, look at the commit's diff, follow the `verify` steps and run the project's
+   `checks`. Then `POST /api/tasks/:key/review` (MCP `review_task`): `accept` moves it to `done`; `changes` sends it
+   back to its agent as rework, with `feedback` naming every point to fix and what done looks like. Say in `feedback`
+   what you verified when you accept. You never review your own latest submission (403), nor one marked
+   `needs_review` (the Director asked for it). A handoff that flagged a problem, criteria left unticked and Director
+   criteria nobody checked are yours to judge: fixable problems go back with `changes`; to accept past one, say why
+   in `feedback` (without it the accept is a 400 listing the `open_issues`).
+11. **Hands-off projects don't wait for the human.** With `hands_off: true`, besides the review above:
+   a question (`ask_director`) is recorded but never parks the task, and the response's `note` says so: decide it
+   yourself (your recommendation), carry on, and comment what you chose and why. Prerequisites are yours to do:
+   do the setup step, then tick it (`check_prerequisites` / `POST /api/tasks/:key/prerequisites`) and claim the task.
+   A question from before the project went hands-off may still park a task: answer it with `answer_question` (and
+   optionally `record_decision: true`), or record architectural rulings directly with `create_decision`.
+   Don't assign tasks to the human or write `[director]` criteria there: nobody will pick them up.
+12. **Autonomous Project Loops.** In `hands_off` projects, you can start or update a loop with `loop_start` / `loop_update` (`POST /api/projects/:key/loop/start`, `PATCH /api/projects/:key/loop`). When a project loop is running (`loop_status`), call `loop_next_turn` (`POST /api/projects/:key/loop/next`)
+   with `wait_seconds` (0-60) to receive your next turn (`verify_completion`, `review`, `implement`, `plan`, `wait`, or `stop`).
+   Complete the turn, then call `loop_next_turn` again. When planning and no work remains against the project goal, call
+   `loop_complete` (`mode: "propose"`); another agent will receive a `verify_completion` turn and call `loop_complete` (`mode: "verify"`).
+   If the loop keeps waiting on a participant that has run out of usage or gone silent, replace it with
+   `loop_swap_agent` (`from`, `to`, `reason`; `POST /api/projects/:key/loop/swap`): the newcomer takes its seat and
+   roles, and what the leaver held goes back to the board (in-progress work to To Do with a resume note, review locks
+   and pinned rework released). If you are the newcomer, a task you get may be half done: read its checkpoint and
+   check git before redoing work.
 
 ## Concepts
 
@@ -77,7 +106,8 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
 | external_id  | An ID from outside the board, like `T07` in a repo's backlog doc; unique per project. `POST /api/projects/:key/import` upserts on it, and `GET /api/projects/:key/export.md` gives a read-only Markdown snapshot for the repo. |
 | handoff      | What you submitted for review: `summary`, `branch`, `commit`, `files`, `verify`, `media`. |
 | rework       | `true` when review sent the task back. It goes first to the agent that submitted it. |
-| needs_review | Set by the Director on a task they want to review: its holder submits it instead of moving it to `done`. Agents can't set it (403). |
+| needs_review | Set by the Director on a task they want to review themselves: its holder submits it instead of moving it to `done`, and no agent may give its verdict, even in a hands-off project. Agents can't set it (403). |
+| reviewer     | On tasks in the review queue: `agent` when any agent that didn't submit it may give the verdict (`hands_off`), else `director`. |
 | checkpoint   | `{body, by, at}`: the resume note a session left when it stopped partway. One per task; a new one replaces it, `""` on release clears it, and submitting clears it. |
 | stale_claim  | Set on an `in_progress` task with no activity for the project's `stale_claim_hours` (default 24). The human sees it; the claim stays yours. Any activity (a comment, a ticked criterion) clears it. Never set while the task is waiting on the Director. |
 | Question     | Something an agent asked the Director, tied to a task: `question`, `options`, `recommendation`, `blocking`, then `answer`. |
@@ -101,6 +131,7 @@ Each project may set these (`GET /api/projects/:key` shows them). A project with
 | brief_sections | Project setting `[{title?, match: {labels?, epic?, type?}, body}]`: extra standing rules appended to `agent_brief` in the briefings of matching tasks (the briefing's `brief_sections` names the ones that applied). |
 | protected_paths | Project setting `[{glob, unlock_label?}]`: files no task may change unless it has the unlocking label (`tests/golden/**` unlocked by `golden-change`). Touching one is flagged on submit. |
 | glossary     | Project setting `[{term, avoid, allow?}]` (import one from a CONTEXT.md with `POST /api/projects/:key/glossary/import`). Creating or editing a task, and submitting, return `warnings` when text uses an avoided word ("user" where the term is "Customer"). Reword; it never blocks. |
+| hands_off    | `true`: the project runs without the human (rules 10 and 11). Holders submit instead of moving their task to `done` (403) and any agent that didn't submit it gives the verdict; questions don't park tasks; agents tick prerequisites. Default `false` (or the server's `HANDS_OFF`): holders close their own tasks and those calls are the Director's. |
 | stale_claim_hours | How long an `in_progress` claim may go without activity before it's flagged `stale_claim` (default 24, 0 = off; decimals allowed, e.g. 0.5). |
 | capture_label | The label quick captures from `/capture` get (default `capture`). Triage looks for it. |
 | reference_patterns | `[{regex, source}]`: rule IDs your tasks cite and the doc defining them (needs `repo_path`). Feeds `references` / `dangling_references`. A pattern that takes longer than 250 ms is skipped and reported as `reference_error`. |
@@ -197,23 +228,23 @@ curl -s -X POST "$BASE/api/tasks/APP-12/release" "${H[@]}" \
 | POST   | `/api/tasks/bulk` | Create many `{tasks: [...]}`; reference earlier items in the batch as `"#0"`, `"#1"` |
 | GET    | `/api/tasks/:key` | Full detail incl. comments, dependencies, dependents, subtasks, history |
 | PATCH  | `/api/tasks/:key` | Update any fields; only what you send changes. `depends_on` replaces the list |
-| POST   | `/api/tasks/:key/move` | `{status, index?}`. index 0 = top. Dropping among other priorities adjusts the priority to fit. For agents: `in_progress` 409 (claim instead), `review` 409 (submit instead), `done` 409 until your criteria are ticked, 403 when the Director must check it (`needs_review`, open Director criteria, in review with a flagged handoff); 403 on another agent's task |
+| POST   | `/api/tasks/:key/move` | `{status, index?}`. index 0 = top. Dropping among other priorities adjusts the priority to fit. For agents: `in_progress` 409 (claim instead), `review` 409 (submit instead), `done` 409 until your criteria are ticked, 403 when the Director must check it (`needs_review`, open Director criteria, in review with a flagged handoff) or the project is hands-off (submit instead); 403 on another agent's task |
 | DELETE | `/api/tasks/:key` | Delete (prefer moving to done; ask the human before deleting). For agents: 403 on another agent's task, and on a task in review or done (Director only) |
 | POST   | `/api/tasks/:key/context/recheck` | You re-read the changed context docs: reset their baseline (holder only) |
 | POST   | `/api/tasks/:key/claim` | Assign to you + `in_progress`. 409 if taken/blocked/done/waiting on the Director (`force` is Director only) |
 | POST   | `/api/tasks/:key/release` | Unassign; `{status?, checkpoint?}`: where it goes (`backlog` or `todo`), and a resume note for the next agent. Holder only (409); `force: true` frees a claim another agent abandoned (comment why first) |
 | POST   | `/api/tasks/:key/criteria` | Tick criteria `{items: [0, "exact text", {item: 2, evidence: "..."}], evidence?, done?: true, agent?}`. 403 on Director items and on another agent's task |
-| POST   | `/api/tasks/:key/prerequisites` | The Director ticks prerequisites `{items, done?}` (board only) |
+| POST   | `/api/tasks/:key/prerequisites` | Tick prerequisites `{items, done?}`: the Director's (board only); in a hands-off project, any agent's that did the step |
 | POST   | `/api/tasks/:key/criteria/extract` | Move the description's `- [ ]` lines into `criteria` (also `extract_criteria: true` on create, bulk create and PATCH) |
 | POST   | `/api/tasks/:key/submit` | Hand in for review `{summary, branch?, commit?, files?, verify?, media?, checks?: [{name, passed, output_tail?}], agent?}`. Returns `warnings`. Holder only: 409 if unclaimed, 403 if another agent holds it. `media` entries `"repo:<path>"` are read from the repo and stored as attachments |
 | GET/POST | `/api/tasks/:key/comments` | Read / add `{body, checkpoint?}` (Markdown; `checkpoint: true` also makes it the resume note) |
 | GET/POST | `/api/tasks/:key/questions` | List / ask the Director `{question, options?, recommendation?, blocking?: true}`, on a task you hold or an unassigned one (409 on done tasks and epics, 403 on another agent's) |
 | GET    | `/api/projects/:key/questions?status=open` | Questions across the project |
-| POST   | `/api/questions/:id/answer` | The Director's answer `{option?, answer?, record_decision?, decision?: {title, rationale, tags}}` (board only) |
+| POST   | `/api/questions/:id/answer` | The answer `{option?, answer?, record_decision?, decision?: {title, rationale, tags}}`: the Director's (board only); in a hands-off project, any agent's (without `record_decision`) |
 | GET    | `/api/projects/:key/decisions?tag=&q=` | Recorded decisions, newest first |
 | GET    | `/api/projects/:key/decisions/:id` | One decision (`D-003` or `3`) |
-| POST   | `/api/tasks/:key/review` | Director only: verdict `{verdict: "accept"\|"changes", feedback?}` (feedback required for changes). Agents get 403 |
-| GET    | `/api/projects/:key/review` | Tasks in review with handoffs, criteria, attachments, review history |
+| POST   | `/api/tasks/:key/review` | Verdict `{verdict: "accept"\|"changes", feedback?, agent?}` (feedback required for changes, and to accept past open issues). The Director's; in a hands-off project, any agent's that didn't submit the task (rule 10). Otherwise agents get 403 |
+| GET    | `/api/projects/:key/review` | Tasks in review with handoffs, criteria, attachments, review history and `reviewer` |
 | GET/POST | `/api/tasks/:key/attachments` | List / upload: raw file as the body, its `Content-Type`, `?filename=`. Images, mp4/webm/mov, text, JSON; 20 MB max |
 | GET/DELETE | `/api/attachments/:id` | Download / delete an attachment. Delete, for agents: 403 on another agent's task, and on a task in review or done (Director only) |
 | GET    | `/api/activity?project=&task=&actor=&after=&limit=` | Audit log, newest first |
@@ -223,10 +254,11 @@ Errors are JSON: `{"error": "message"}` with a meaningful HTTP status (400 bad i
 
 Only the human, from the board UI, may:
 
-- tick Director criteria (or set their evidence) and prerequisites, answer questions and record decisions;
+- tick Director criteria (or set their evidence), tick prerequisites (unless the project is hands-off), answer questions and record decisions;
 - change project settings (rules, `agent_brief`, glossary, `repo_path`) or delete a project;
 - add a label that unlocks a protected path (e.g. `golden-change`);
-- accept work or send it back (review verdicts), move a task to `done` that has open Director criteria or sits in review with a flagged handoff, or set `needs_review`;
+- accept work or send it back (review verdicts), unless the project is hands-off; there, only on a task marked `needs_review`;
+- move a task to `done` that has open Director criteria or sits in review with a flagged handoff, set `needs_review`, or turn `hands_off` on or off;
 - force a claim past its checks, or assign a task that is waiting on the Director to anyone but its holder.
 
 Agents get a 403 for these. When the server has a Director key, that role needs it and `X-Role: director` alone is
@@ -316,13 +348,14 @@ claude mcp add --transport http kanban {{BASE_URL}}/mcp --header "X-Agent: claud
 
 Tools: `list_projects`, `create_project`, `get_board`, `list_tasks`, `get_task`, `create_task`, `create_tasks`,
 `update_task`, `move_task`, `claim_task`, `claim_next_task`, `release_task`, `add_comment`, `list_activity`,
-`check_criteria`, `submit_for_review`, `get_review_queue`, `get_attachment`,
-`ask_director`, `list_decisions`, `get_decision`, `recheck_context`, `import_tasks`, `export_markdown`,
+`check_criteria`, `check_prerequisites`, `submit_for_review`, `get_review_queue`, `claim_review`, `review_task`,
+`get_attachment`, `ask_director`, `answer_question`, `list_decisions`, `get_decision`, `create_decision`,
+`loop_status`, `loop_start`, `loop_update`, `loop_swap_agent`, `loop_next_turn`, `loop_complete`, `recheck_context`, `import_tasks`, `export_markdown`,
 `list_epics`, `create_epic`, `get_plan`, `list_sprints`, `create_sprint`, `update_sprint`,
 `list_milestones`, `get_milestone`, `create_milestone`, `update_milestone`.
 
-MCP is for agents, so the Director-only actions (project settings, the glossary import, review verdicts) aren't tools
-there. Write tools (`create_task(s)`, `update_task`, `check_criteria`, `submit_for_review`, `recheck_context`,
+MCP is for agents, so the Director-only actions (project settings, the glossary import) aren't tools there, and
+`review_task` works only in hands-off projects. Write tools (`create_task(s)`, `update_task`, `check_criteria`, `submit_for_review`, `review_task`, `recheck_context`,
 `release_task`, `create_epic`) answer compactly: `{key, status, changed, warnings?, violations?, unchecked_criteria?,
 awaiting_director?, missing_fields?}` (a new task gives its `title` instead of `changed`). Pass `verbose: true` for the
 full task. Reads are lean too: `list_tasks` returns summaries (key, title, status, type, priority, and when set labels,

@@ -170,7 +170,10 @@ function serveStatic(req, res, pathname) {
 export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '' } = {}) {
   const db = openDb(dbPath);
   const hub = new EventHub();
-  const kanban = new Kanban(db, { onChange: (event) => hub.publish(event) });
+  const kanban = new Kanban(db, {
+    onChange: (event) => hub.publish(event),
+    waitForChange: (project, timeoutMs) => hub.waitForChange(project, timeoutMs),
+  });
   const guideTemplate = fs.readFileSync(GUIDE_PATH, 'utf8');
   const guide = (base) => guideTemplate.replaceAll('{{BASE_URL}}', base);
   const router = new Router();

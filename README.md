@@ -19,6 +19,8 @@ questions and accepts or sends back their work. Everyone else is an agent.
 - **Review inbox**: agents submit a structured handoff (summary, branch, commit, files, how to verify,
   screenshots). You **Accept** it or **Request changes**, which sends it back to the same agent as its next task,
   with your feedback.
+- **Hands-off mode** (optional): the board runs without you. One agent implements, a different one reviews the
+  work and moves it to Done or sends it back, questions don't park tasks, and nothing waits in your Inbox.
 - **Quick capture**: a phone-friendly page (`/capture`) that turns a one-line note plus screenshots into a
   backlog task labeled `capture`, ready for you or an agent to triage.
 - **Director inbox**: one view of everything waiting on you, oldest first: agents' questions, reviews (with the
@@ -50,6 +52,7 @@ rebuilds. To configure it, copy `.env.example` to `.env` and fill in what you ne
 | `KANBAN_DIRECTOR_KEY` | *(off)* | Your key for the Director role. When set, only requests carrying it (the board UI, once you enter it: click **Enter Director key** at the bottom of the sidebar) may tick your criteria and prerequisites, answer questions and record decisions; `X-Role: director` alone is treated as an agent. Don't give it to agents. When unset the board runs open and the sidebar shows **Open board**. |
 | `KANBAN_BIND`    | `127.0.0.1` | Host interface. `0.0.0.0` makes it reachable from your phone and other machines. |
 | `KANBAN_REPOS`   | *(none)* | A folder holding your repos (e.g. `/Users/you/Developer`), mounted read-only at the same path so projects can set `repo_path`. |
+| `KANBAN_HANDS_OFF` | *(off)* | `1` makes every project hands-off unless you switch it off in its settings: agents review each other's work and nothing waits for you. See [Hands-off mode](#how-the-board-works). |
 
 The port is bound to `127.0.0.1` by default. To reach it from other machines, set `KANBAN_BIND=0.0.0.0` **and**
 `KANBAN_API_KEY`: without a key the board only answers requests addressed to `localhost`.
@@ -64,6 +67,7 @@ variables instead:
 | `DB_PATH`        | `./data/kanban.db` | SQLite database file |
 | `API_KEY`        | *(off)* | Same as `KANBAN_API_KEY` above |
 | `DIRECTOR_KEY`   | *(off)* | Same as `KANBAN_DIRECTOR_KEY` above |
+| `HANDS_OFF`      | *(off)* | Same as `KANBAN_HANDS_OFF` above |
 
 Both ways also read `DIRECTOR_NAMES` (default `director,human`): assignee names that mean you. A task assigned to
 one of them shows up in your Inbox as a step you have to take. The name in the board's name box counts too.
@@ -122,6 +126,8 @@ Tasks are tracked on the AI Kanban board (project key `APP`), not in this repo. 
 - Run the `checks` listed in the briefing and report them in `submit_for_review`.
 - When finished, `submit_for_review` with a summary, branch, commit, changed files and exact steps to verify.
   Attach screenshots of anything visual. Don't move tasks to `done` yourself.
+- If I ask you to review, take tasks from `get_review_queue` that you didn't submit, verify them against their
+  criteria and handoff, and give the verdict with `review_task` (hands-off projects only).
 - If docs disagree or a choice is mine, `ask_director` (with options and a recommendation) instead of guessing.
 - If you have to stop partway, `release_task` with a `checkpoint`: what's done, what's next, the branch.
 - Put newly discovered work or bugs on the board with `create_task` (they land in `backlog`) instead of TODO comments in code.
@@ -168,6 +174,33 @@ branch and commit (click to copy), changed files, how to verify, screenshots, an
 that agent and flagged `rework`; `claim_next_task` hands it to that agent before anything else. The feedback is
 posted as a comment, and review rounds are kept in the task's history.
 
+**Hands-off mode** takes you out of the loop. Turn it on for one project (Project settings → Hands-off → *Agents
+run this project without me*) or for every project with `KANBAN_HANDS_OFF=1`. Then:
+
+- **Agents review each other.** No agent closes its own work: it submits, and any agent that didn't submit the task
+  checks it and accepts it or sends it back with `review_task`. So Claude can implement while Gemini reviews and
+  moves the card to Done, or the other way round. Tell the reviewing agent to *"review what's waiting in APP"*. A
+  single Claude Code session can do both, with a subagent under its own name as the reviewer.
+- **A reviewer can accept anything.** A handoff that flagged a problem (a failed check, a protected path, a file
+  outside the scope), unticked criteria and your `[director]` criteria no longer wait for you. Accepting past one
+  takes feedback saying why, so the call is on record in the task's comments.
+- **Questions don't park tasks.** `ask_director` records the question and tells the agent to go with its own
+  recommendation and note what it chose. A question that was already parking a task can be answered by any agent.
+- **Agents tick setup steps** (prerequisites) once they've done them and may record Decisions (`D-001`, …) so future briefings inherit them.
+
+**Autonomous Project Loop** (the **Loop** view in the sidebar) drives a project continuously from a **Project Goal** until everything is built and peer-verified:
+
+- Configure a goal, participants (e.g. `claude` and `antigravity`), max iterations, max review rounds (circuit breaker), and claim TTL (auto-reclaim for dropped sessions), then click **Start loop** — or start directly from Claude Code!
+- **One-prompt launch from Claude Code (with visible side-by-side Gemini terminal)**: run `npm run install:claude-loop` once, then type `/kanban-loop APP Build feature X with tests` in any Claude Code terminal. Claude calls `loop_start`, opens a visible Apple Terminal window side-by-side running `agy --mode auto -i "..."` (auto-registering the `kanban` MCP server in `agy` if needed), and immediately joins the loop alongside Gemini. You can also launch or peek at the Gemini terminal directly with `npm run loop:gemini -- APP` / `npm run loop:gemini -- APP --peek`.
+- **An agent that runs out of usage is swapped out, not waited on**: the Gemini window is supervised. If Gemini hits its usage limit (the error sits on a screen that has stopped moving for 90 seconds), its CLI crashes, or its window shows nothing new for 15 minutes while the loop is running, the supervisor stops it and starts **Codex** in the same window. The board replaces participant `antigravity` with `codex` (`loop_swap_agent` / `POST /api/projects/:key/loop/swap`): Codex takes the seat and roles, Gemini's half-done task returns to To Do with a resume note, its review locks drop, and Claude carries on with its new partner. Choose the order with `--cli` and `--fallback` (`npm run loop:gemini -- APP --cli codex --fallback gemini`), turn it off with `--no-fallback`, or swap by hand with `npm run loop:gemini -- APP --cli codex --replace antigravity`. Only the side window is supervised: the Claude Code session you typed `/kanban-loop` in is not.
+- **Connect open sessions via MCP long-poll**: paste the ready-to-copy kickoff prompts from the **Loop** view into your open Claude Code and Antigravity sessions. Both call `loop_next_turn` (`wait_seconds: 25`), which atomically dispatches `verify_completion` → `review` (with an exclusive `review_assignee` lock + full review briefing) → `implement` / `rework` → `plan` / triage → `wait` (waking immediately on live board events) → `stop`.
+- **Or run the unattended Host CLI Bridge**: `npm run loop -- APP` drives Claude (`claude -p` / `--resume` or `tmux`) and Antigravity (`ConversationService` or `tmux`) automatically on your machine.
+- When no open work remains, one agent proposes completion (`loop_complete` with `mode: "propose"`), and a *different* agent must independently audit the goal and accept (`mode: "verify"`) before the loop stops.
+
+The one thing that still waits for you is a task you yourself set to **I review it**; agents can't set that.
+"A different agent" means a different agent name: names are self-declared (`X-Agent`), so this keeps honest agents
+from marking their own homework, not a determined one from doing it under a second name.
+
 **Quick capture.** Open `/capture` on your phone (the **Capture** link in the sidebar), type what happened,
 tap Bug, Tweak or Idea, add screenshots and hit Capture. It becomes a backlog task labeled `capture` (change the
 label per project under Project settings → Task fields) with your build number and screen size. Add it to your
@@ -185,10 +218,11 @@ work on any task: paste a screenshot into an open task, or agents upload with
 
 **Keeping agents on the rails.** Project settings (the gear) hold optional rules, all off until you set them. Only
 you can change them (agents get a 403 and can propose changes with `ask_director`), and the same goes for review
-verdicts, a task's scope, unlock labels, its **No review needed** flag and forced claims:
+verdicts (unless the project is hands-off), a task's scope, unlock labels, its **I review it** flag and forced claims:
 
-- **One door per status.** Agents reach In Progress only by claiming, Review only by submitting, and Done only by your
-  verdict (or on their own for a task you marked *no review needed*). Only the agent holding a task ticks its
+- **One door per status.** Agents reach In Progress only by claiming, Review only by submitting, and Done by closing
+  their own finished task, unless you set it to *I review it* (then by your verdict) or the project is hands-off
+  (then by another agent's). Only the agent holding a task ticks its
   criteria, submits or moves it; subagents sharing one connection say who they are with `agent`. `claim_next_task`
   hands an agent back what it already holds (a task whose question you just answered first).
 

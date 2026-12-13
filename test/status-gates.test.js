@@ -21,24 +21,22 @@ const inReview = async (holder = 'agent-a', handoff = {}) => {
   return key;
 };
 
-test('review verdicts are the Director\'s: agents get 403 over HTTP, and MCP has no review_task', async () => {
+test('review verdicts are the Director\'s unless the project is hands-off: agents get 403 over HTTP and MCP', async () => {
   const key = await inReview();
   for (const verdict of ['accept', 'changes']) {
-    const res = await agent('POST', `/api/tasks/${key}/review`, { verdict, feedback: 'lgtm' });
-    assert.equal(res.status, 403, verdict);
-    assert.equal(res.body.error, "Only the Director can accept or send back work (from the board). Tell the human it's ready.");
+    for (const name of ['agent-a', 'agent-b']) {
+      const res = await agent('POST', `/api/tasks/${key}/review`, { verdict, feedback: 'lgtm' }, name);
+      assert.equal(res.status, 403, `${verdict} by ${name}`);
+      assert.equal(res.body.error, "Only the Director can accept or send back work (from the board). Tell the human it's ready.");
+    }
   }
   assert.equal(await status(key), 'review', 'an agent accepting its own submission no longer lands it in done');
 
   const tools = (await s.mcp('tools/list')).tools.map((t) => t.name);
-  assert.ok(!tools.includes('review_task'));
+  assert.ok(tools.includes('review_task'));
   assert.ok(tools.includes('get_review_queue'));
-  const call = await fetch(`${s.base}/mcp`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-agent': 'agent-a' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'review_task', arguments: { task: key, verdict: 'accept' } } }),
-  });
-  assert.match((await call.json()).error.message, /Unknown tool: review_task/);
+  assert.match((await s.rpc('review_task', { task: key, verdict: 'accept', agent: 'agent-b' })).error, /Only the Director can accept or send back work/);
+  assert.equal(await status(key), 'review');
 
   const sent = await s.director('POST', `/api/tasks/${key}/review`, { verdict: 'changes', feedback: 'One more thing' });
   assert.equal(sent.body.status, 'todo');

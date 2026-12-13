@@ -12,6 +12,9 @@ app.server.listen(port, host, () => {
   console.log(`  database: ${dbPath}`);
   console.log(`  auth:     ${process.env.API_KEY ? 'API key required' : 'open (set API_KEY to require a key)'}`);
   console.log(`  director: ${process.env.DIRECTOR_KEY ? 'Director key required' : 'open: any client may act as the Director (set DIRECTOR_KEY)'}`);
+  if (['1', 'true', 'yes', 'on'].includes(String(process.env.HANDS_OFF ?? '').trim().toLowerCase())) {
+    console.log('  hands-off: on by default. Agents review each other and nothing waits for the Director (HANDS_OFF)');
+  }
 });
 
 let closing = false;

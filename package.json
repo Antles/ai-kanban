@@ -12,6 +12,9 @@
   "scripts": {
     "start": "node --disable-warning=ExperimentalWarning src/index.js",
     "dev": "node --disable-warning=ExperimentalWarning --watch src/index.js",
+    "loop": "node scripts/loop-bridge.js",
+    "loop:gemini": "node scripts/launch-gemini-loop.js",
+    "install:claude-loop": "node scripts/install-claude-loop.js",
     "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js"
   }
 }

@@ -185,6 +185,27 @@ export const MIGRATIONS = [
   ALTER TABLE tasks RENAME COLUMN no_review TO needs_review;
   UPDATE tasks SET needs_review = 0;
   `,
+  // Atomic review claiming and autonomous project loops.
+  `
+  ALTER TABLE tasks ADD COLUMN review_assignee TEXT;
+  ALTER TABLE tasks ADD COLUMN review_claimed_at TEXT;
+
+  CREATE TABLE project_loops (
+    project_id          INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    status              TEXT NOT NULL DEFAULT 'idle',
+    goal                TEXT NOT NULL DEFAULT '',
+    participants        TEXT NOT NULL DEFAULT '[]',
+    config              TEXT NOT NULL DEFAULT '{}',
+    iteration           INTEGER NOT NULL DEFAULT 0,
+    active_plan_agent   TEXT,
+    active_plan_at      TEXT,
+    completion_proposal TEXT,
+    stop_reason         TEXT,
+    started_at          TEXT,
+    updated_at          TEXT NOT NULL,
+    completed_at        TEXT
+  );
+  `,
 ];
 
 export function openDb(file) {

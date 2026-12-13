@@ -2,6 +2,7 @@
 export class EventHub {
   constructor() {
     this.clients = new Set();
+    this.waiters = new Set();
   }
 
   subscribe(req, res, project) {
@@ -21,15 +22,38 @@ export class EventHub {
     });
   }
 
+  // Resolves with the matching event as soon as one publishes, or null on timeout/close.
+  waitForChange(project, timeoutMs) {
+    const target = project ? project.toUpperCase() : null;
+    if (!timeoutMs || timeoutMs <= 0) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const waiter = {
+        project: target,
+        done: (event) => {
+          clearTimeout(waiter.timer);
+          this.waiters.delete(waiter);
+          resolve(event);
+        },
+      };
+      waiter.timer = setTimeout(() => waiter.done(null), timeoutMs);
+      this.waiters.add(waiter);
+    });
+  }
+
   publish(event) {
-    const payload = `event: change\ndata: ${JSON.stringify({ ...event, at: new Date().toISOString() })}\n\n`;
+    const stamped = { ...event, at: new Date().toISOString() };
+    const payload = `event: change\ndata: ${JSON.stringify(stamped)}\n\n`;
     for (const client of this.clients) {
-      if (!client.project || client.project === event.project) client.res.write(payload);
+      if (!client.project || !event.project || client.project === event.project) client.res.write(payload);
+    }
+    for (const waiter of [...this.waiters]) {
+      if (!waiter.project || !event.project || waiter.project === event.project) waiter.done(stamped);
     }
   }
 
   closeAll() {
     for (const client of this.clients) client.res.end();
     this.clients.clear();
+    for (const waiter of [...this.waiters]) waiter.done(null);
   }
 }

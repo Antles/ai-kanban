@@ -1,6 +1,6 @@
 // Minimal stateless MCP server over Streamable HTTP (JSON responses only).
 // Every tool maps 1:1 onto a Kanban service method, same as the REST API.
-import { STATUSES, PRIORITIES, TYPES, MILESTONE_STATUSES, SPRINT_STATUSES, ApiError } from './service.js';
+import { STATUSES, PRIORITIES, TYPES, MILESTONE_STATUSES, SPRINT_STATUSES, LOOP_STATUSES, ApiError } from './service.js';
 
 const SUPPORTED_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 // A tool returning { [CONTENT]: [...] } supplies raw MCP content blocks (e.g. an image) instead of JSON text.
@@ -59,7 +59,7 @@ const taskFields = {
   ),
   external_id: { type: ['string', 'null'], description: 'An ID from outside the board, e.g. "T07" from docs/backlog.md; unique per project' },
   prerequisites: strList(
-    'Things the human must do before an agent can start ("Install the .NET 8 SDK", "Add the API key to .env"). Unticked ones block the task like depends_on. You can add them; only the human ticks them.',
+    'Setup steps before an agent can start ("Install the .NET 8 SDK"). Unticked ones block claiming. In hands_off projects, agents tick them with check_prerequisites.',
   ),
 };
 
@@ -259,6 +259,7 @@ const TOOLS = [
     inputSchema: schema(
       {
         project,
+        agent,
         tasks: {
           type: 'array',
           items: schema({ external_id: str('Required: the stable outside ID'), ...seeCreateTask, type: { type: 'string', enum: TYPES } }, ['external_id']),
@@ -267,7 +268,7 @@ const TOOLS = [
       },
       ['project', 'tasks'],
     ),
-    run: (k, a, actor) => k.importTasks(a.project, a.tasks, actor, { role: 'agent' }),
+    run: (k, a, actor) => k.importTasks(a.project, a.tasks, a.agent ?? actor, { role: 'agent' }),
   },
   {
     name: 'export_markdown',
@@ -324,9 +325,9 @@ const TOOLS = [
       'Create a task (defaults: backlog, medium, task; status "todo" makes it ready for agents). A project\'s required_fields and allowed_estimates (see get_board\'s project) gate todo: ' +
       'a backlog task may lack them (missing_fields plus a warning; don\'t invent placeholders), creating in todo without them is a 400. ' +
       'With repo_path, warnings also flag a rule ID its source doc lacks, a context path missing on the base branch, and a scope reaching a protected path.',
-    inputSchema: schema({ project, ...taskFields, extract_criteria: extractFlag, verbose }, ['project', 'title']),
+    inputSchema: schema({ project, agent, ...taskFields, extract_criteria: extractFlag, verbose }, ['project', 'title']),
     run: async (k, a, actor) => {
-      const task = await k.createTask(a, actor);
+      const task = await k.createTask(a, a.agent ?? actor);
       return a.verbose ? task : compact(task);
     },
   },
@@ -337,6 +338,7 @@ const TOOLS = [
       'Every item is checked: if any are invalid nothing is created and one error names them all, grouped by message ("tasks[1], tasks[2]: ...").',
     inputSchema: schema(
       {
+        agent,
         tasks: {
           type: 'array',
           items: schema({ project: str('Project key, e.g. "APP". Required unless parent is given.'), ...seeCreateTask, extract_criteria: { type: 'boolean' } }, ['title']),
@@ -347,7 +349,7 @@ const TOOLS = [
       ['tasks'],
     ),
     run: async (k, a, actor) => {
-      const tasks = await k.createTasks(a.tasks, actor);
+      const tasks = await k.createTasks(a.tasks, a.agent ?? actor);
       return a.verbose ? tasks : tasks.map((t) => compact(t));
     },
   },
@@ -463,7 +465,7 @@ const TOOLS = [
   {
     name: 'submit_for_review',
     description:
-      'Moves it to review for the Director, with a handoff. Only when move_task to done is refused or a criterion can\'t be met. Tick criteria with check_criteria (with evidence) first. ' +
+      'Moves it to review, with a handoff. Only when move_task to done is refused or a criterion can\'t be met. Tick criteria with check_criteria (with evidence) first. ' +
       'The result lists unchecked_criteria (yours), awaiting_director (the human\'s) and warnings: a required check missing or failed, files that don\'t match the diff, a protected path touched, a file outside the scope; each says what to do. ' +
       'Only the holder may submit (409 unclaimed, 403 another agent\'s). With repo_path, a commit the repo lacks (or, with no commit, a missing branch) is a 409 and nothing is saved.',
     inputSchema: schema(
@@ -532,9 +534,182 @@ const TOOLS = [
   },
   {
     name: 'get_review_queue',
-    description: 'Tasks waiting in review, each with its handoff, criteria, attachments and review history.',
+    description: 'Tasks waiting in review, each with its handoff, criteria, attachments, review history and reviewer ("agent": open to review_task).',
     inputSchema: schema({ project }, ['project']),
     run: (k, a) => k.getReviewQueue(a.project),
+  },
+  {
+    name: 'review_task',
+    description:
+      'Your verdict on work another agent submitted (hands_off projects; otherwise 403). Check it first: handoff, criteria evidence, the diff, verify steps, checks. ' +
+      'accept moves it to done; changes returns it to its agent as rework. 403 on work you submitted or a needs_review task. Accepting past a flagged handoff or unticked criteria needs feedback saying why (400).',
+    inputSchema: schema(
+      {
+        task,
+        agent,
+        verdict: { type: 'string', enum: ['accept', 'changes'] },
+        feedback: str('Posted as a comment. Required for changes: what to fix. On accept: what you verified.'),
+      },
+      ['task', 'verdict'],
+    ),
+    run: write((k, a, actor) => k.reviewTask(a.task, a, a.agent ?? actor)),
+  },
+  {
+    name: 'claim_review',
+    description:
+      'Atomically claim a review lock (for a task or next available in project) and get its full review briefing (agent_brief, checks, decisions, diff_stat). Hands-off projects.',
+    inputSchema: schema({ project, task, agent }),
+    run: (k, a, actor) => {
+      const who = a.agent ?? actor;
+      if (a.task) return k.claimReview(a.task, who);
+      if (a.project) return k.claimNextReview(a.project, who);
+      throw new ApiError(400, 'Pass task or project');
+    },
+  },
+  {
+    name: 'check_prerequisites',
+    description: 'Tick prerequisites you completed (hands_off projects; otherwise 403).',
+    inputSchema: schema(
+      {
+        task,
+        agent,
+        items: { type: 'array', items: { type: ['integer', 'string'] }, description: '0-based indexes or exact texts' },
+        done: { type: 'boolean', description: 'Default true' },
+        verbose,
+      },
+      ['task', 'items'],
+    ),
+    run: write((k, a, actor) => k.checkPrerequisites(a.task, a, a.agent ?? actor, { role: 'agent' })),
+  },
+  {
+    name: 'answer_question',
+    description: 'Answer a parked question (hands_off projects; otherwise 403). May also record_decision: true.',
+    inputSchema: schema(
+      {
+        question_id: { type: ['integer', 'string'], description: 'Question id' },
+        agent,
+        option: { type: ['integer', 'string'], description: 'Option index or text' },
+        answer: str('Answer text'),
+        record_decision: { type: 'boolean', description: 'Record as a project Decision (D-001...)' },
+        decision: { type: 'object', properties: { title: str(''), rationale: str(''), tags: strList('') } },
+      },
+      ['question_id'],
+    ),
+    run: (k, a, actor) => k.answerQuestion(a.question_id, a, a.agent ?? actor, { role: 'agent' }),
+  },
+  {
+    name: 'create_decision',
+    description: 'Record a project Decision (D-001...) that future briefings inherit (hands_off projects; otherwise 403).',
+    inputSchema: schema(
+      {
+        project,
+        agent,
+        title: str('Short ruling title'),
+        decision: str('The decision'),
+        rationale: str('Why'),
+        tags: strList('Labels or epic keys that trigger inclusion in briefings'),
+        source_task: task,
+      },
+      ['project', 'title', 'decision'],
+    ),
+    run: (k, a, actor) => k.createDecision(a.project, a, a.agent ?? actor, { role: 'agent' }),
+  },
+  {
+    name: 'loop_status',
+    description: 'Get a project\'s loop state, goal, iteration, participants and board counts.',
+    inputSchema: schema({ project }, ['project']),
+    run: (k, a) => k.getLoop(a.project),
+  },
+  {
+    name: 'loop_start',
+    description: 'Start/restart a project loop (hands_off).',
+    inputSchema: schema(
+      {
+        project,
+        agent: str('Agent name'),
+        goal: str('Project goal'),
+        participants: { type: 'array', items: {}, description: 'Agent names or {agent,roles}' },
+        max_iterations: { type: 'integer' },
+        max_review_rounds: { type: 'integer' },
+        claim_ttl_minutes: { type: 'number' },
+        reset_iterations: { type: 'boolean' },
+        config: { type: 'object', description: 'Optional loop flags' },
+      },
+      ['project'],
+    ),
+    run: (k, a, actor) => k.startLoop(a.project, a, a.agent ?? actor, { role: 'agent' }),
+  },
+  {
+    name: 'loop_update',
+    description: 'Pause, resume, stop, or update a project loop (hands_off).',
+    inputSchema: schema(
+      {
+        project,
+        agent: str('Agent name'),
+        status: { type: 'string', enum: LOOP_STATUSES },
+        goal: str('Goal'),
+        participants: { type: 'array', items: {} },
+        stop_reason: str('Reason'),
+        clear_plan_lock: { type: 'boolean' },
+        reset_iterations: { type: 'boolean' },
+      },
+      ['project'],
+    ),
+    run: (k, a, actor) => k.updateLoop(a.project, a, a.agent ?? actor, { role: 'agent' }),
+  },
+  {
+    name: 'loop_swap_agent',
+    description: 'Replace loop participant "from" (out of usage) with "to"; its claims return to the board (hands_off).',
+    inputSchema: schema(
+      {
+        project,
+        agent: str('Agent name'),
+        from: str('Leaving agent'),
+        to: str('Replacement'),
+        reason: { type: 'string' },
+      },
+      ['project', 'from', 'to'],
+    ),
+    run: (k, a, actor) => k.swapLoopParticipant(a.project, a, a.agent ?? actor, { role: 'agent' }),
+  },
+  {
+    name: 'loop_next_turn',
+    description:
+      'Get next loop turn: verify_completion, review, implement, plan, wait, or stop. Pass wait_seconds (0-60) to long-poll.',
+    inputSchema: schema(
+      {
+        project,
+        agent: str('Agent name'),
+        wait_seconds: { type: 'number', minimum: 0, maximum: 60 },
+        milestone: str('Milestone'),
+        epic: str('Epic'),
+        sprint: str('Sprint'),
+        labels: strList('Labels'),
+        types: strList('Types'),
+      },
+      ['project'],
+    ),
+    run: (k, a, actor) => k.nextLoopTurn(a.project, a.agent ?? actor, a),
+  },
+  {
+    name: 'loop_complete',
+    description: 'Propose (mode "propose") or peer-verify (mode "verify") loop completion.',
+    inputSchema: schema(
+      {
+        project,
+        agent: str('Agent name'),
+        mode: { type: 'string', enum: ['propose', 'verify'] },
+        summary: str('For propose: what was built/verified'),
+        verified_checks: strList('Checks run'),
+        verdict: { type: 'string', enum: ['accept', 'reject'] },
+        feedback: str('Verification notes / reject reason'),
+      },
+      ['project', 'mode'],
+    ),
+    run: (k, a, actor) => {
+      const who = a.agent ?? actor;
+      return a.mode === 'verify' ? k.verifyLoopCompletion(a.project, a, who) : k.proposeLoopCompletion(a.project, a, who);
+    },
   },
   {
     name: 'get_attachment',
@@ -556,6 +731,7 @@ const TOOLS = [
     inputSchema: schema(
       {
         project,
+        agent,
         title: str('Short name of the theme, e.g. "Checkout"'),
         description: str('Markdown: the outcome and scope of the epic'),
         priority: taskFields.priority,
@@ -566,7 +742,7 @@ const TOOLS = [
       ['project', 'title'],
     ),
     run: async (k, a, actor) => {
-      const epic = await k.createEpic(a.project, a, actor, { role: 'agent' });
+      const epic = await k.createEpic(a.project, a, a.agent ?? actor, { role: 'agent' });
       return a.verbose ? epic : { key: epic.key, status: epic.status, title: epic.title, ...(epic.warnings?.length && { warnings: epic.warnings }) };
     },
   },
@@ -590,6 +766,7 @@ const TOOLS = [
     inputSchema: schema(
       {
         project,
+        agent,
         name: str('Optional; defaults to "Sprint N"'),
         goal: str('Markdown: what this sprint delivers and why these tasks are grouped'),
         start_date: str('YYYY-MM-DD'),
@@ -598,7 +775,7 @@ const TOOLS = [
       },
       ['project'],
     ),
-    run: (k, a, actor) => k.createSprint(a.project, a, actor),
+    run: (k, a, actor) => k.createSprint(a.project, a, a.agent ?? actor),
   },
   {
     name: 'update_sprint',
@@ -608,6 +785,7 @@ const TOOLS = [
       {
         sprint: str('Sprint name or id, or "active"'),
         project,
+        agent,
         name: str('New name'),
         goal: str('Markdown'),
         start_date: { type: ['string', 'null'], description: 'YYYY-MM-DD' },
@@ -619,7 +797,7 @@ const TOOLS = [
       },
       ['sprint'],
     ),
-    run: (k, a, actor) => k.updateSprint(a.sprint, a, actor),
+    run: (k, a, actor) => k.updateSprint(a.sprint, a, a.agent ?? actor),
   },
   {
     name: 'list_milestones',
@@ -640,6 +818,7 @@ const TOOLS = [
     inputSchema: schema(
       {
         project,
+        agent,
         name: str('Unique within the project, e.g. "Vertical slice"'),
         description: str('Markdown: the goal and what "done" means for this milestone'),
         due_date: str('YYYY-MM-DD'),
@@ -647,7 +826,7 @@ const TOOLS = [
       },
       ['project', 'name'],
     ),
-    run: (k, a, actor) => k.createMilestone(a.project, a, actor),
+    run: (k, a, actor) => k.createMilestone(a.project, a, a.agent ?? actor),
   },
   {
     name: 'update_milestone',
@@ -656,6 +835,7 @@ const TOOLS = [
       {
         milestone: str('Milestone name or id'),
         project,
+        agent,
         name: str('New name'),
         description: str('Markdown'),
         due_date: { type: ['string', 'null'], description: 'YYYY-MM-DD, or null to clear' },
@@ -664,7 +844,7 @@ const TOOLS = [
       },
       ['milestone'],
     ),
-    run: (k, a, actor) => k.updateMilestone(a.milestone, a, actor),
+    run: (k, a, actor) => k.updateMilestone(a.milestone, a, a.agent ?? actor),
   },
   {
     name: 'add_comment',
@@ -710,16 +890,18 @@ function attachmentContent(file) {
 // Claude Code shows about 2,000 characters of these; a test holds them to that. Rules that change what an agent does
 // come first; the catalogue lives in the tool descriptions and the guide.
 const INSTRUCTIONS = `AI Kanban: a task board shared by AI agents and their human, the Director.
-Loop: claim_next_task (an answered task you hold comes back first; held lists the rest) -> read the whole briefing: agent_brief, checkpoint, description, criteria, context files, comments (review feedback), upstream -> work, with add_comment on progress -> check_criteria with evidence (test, command output, file:line) -> run the briefing's checks -> add_comment a wrap-up, then move_task to done. Needs the Director (needs_review, Director criteria, an unmeetable criterion)? submit_for_review (summary, commit, files, verify steps, checks). Rework (sent back by review) comes first: address every point.
-Each status has one door: in_progress by claiming, review by submit_for_review, done by your move_task. Only a task's holder ticks, submits or moves it; subagents on this connection pass agent: "<name>".
+Loop: claim_next_task (answered tasks first; held lists the rest) -> read briefing (agent_brief, checkpoint, criteria, context, comments, upstream) -> work + add_comment -> check_criteria with evidence -> run checks -> wrap-up comment, then move_task to done. Needs the Director (needs_review, Director criteria, unmeetable criterion)? submit_for_review. Rework comes first.
+Project loops: start/configure with loop_start/loop_update (hands_off), then call loop_next_turn (wait_seconds: 25) continuously until loop_complete is peer-verified.
+Only a task's holder ticks, submits or moves it; subagents pass agent: "<name>".
+hands_off projects: done is refused; submit, and another agent calls claim_review + review_task. Questions don't park; use check_prerequisites, answer_question, create_decision.
 You run sprints: start the next planned one if none is active; complete it when done.
-Director only (403; propose changes with ask_director): review verdicts, "human" criteria, prerequisites, project settings, unlock labels, needs_review, forced claims.
-Stay inside the task's scope and never touch protected_paths unless the briefing says unlocked: true.
-stale_context lists context docs changed since the task was written: read those commits, then recheck_context. dangling_references (a rule ID its doc lacks) or missing_context that no dependency creates: ask_director.
-When docs disagree or a choice is the Director's, ask_director with options and a recommendation. A blocking question parks the task, but you keep the claim: do other work, and claim_next_task hands it back once answered. Follow recorded decisions (list_decisions).
-Can't finish? add_comment why, then release_task with a checkpoint (what's done, what's next, branch). Follow-up work: create_task (lands in backlog).
-Warnings (glossary, required fields, planning) never block: fix them and move on.
-Details: GET /api/guide (HTTP, planning).`;
+Director only (403; propose with ask_director): review verdicts (unless hands_off), "human" criteria, prerequisites, project settings, unlock labels, needs_review, forced claims.
+Stay inside the task's scope and never touch protected_paths unless unlocked: true.
+stale_context: read those commits, then recheck_context. dangling_references or missing_context no dependency creates: ask_director.
+When docs disagree or a choice is the Director's, ask_director with options and a recommendation. A blocking question parks the task, but you keep the claim: do other work; claim_next_task hands it back once answered. Follow list_decisions.
+Can't finish? add_comment why, then release_task with a checkpoint. Follow-ups: create_task (lands in backlog).
+Warnings never block: fix them.
+Details: GET /api/guide.`;
 
 const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message } });
 
@@ -752,7 +934,8 @@ async function handleMessage(msg, kanban, actor) {
         return reply({ content: result?.[CONTENT] ?? [{ type: 'text', text: JSON.stringify(result) }] });
       } catch (err) {
         if (!(err instanceof ApiError)) throw err;
-        return reply({ content: [{ type: 'text', text: `Error (${err.status}): ${err.message}` }], isError: true });
+        const extra = err.extra && Object.keys(err.extra).length ? `\n${JSON.stringify(err.extra)}` : '';
+        return reply({ content: [{ type: 'text', text: `Error (${err.status}): ${err.message}${extra}` }], isError: true });
       }
     }
     default:

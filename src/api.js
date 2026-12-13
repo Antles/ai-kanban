@@ -6,6 +6,8 @@ import {
   MILESTONE_STATUSES,
   SPRINT_STATUSES,
   REVIEW_VERDICTS,
+  LOOP_STATUSES,
+  LOOP_ROLES,
   CRITERION_OWNERS,
   REQUIRABLE_FIELDS,
   ATTACHMENT_TYPES,
@@ -41,6 +43,8 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
     milestone_statuses: MILESTONE_STATUSES,
     sprint_statuses: SPRINT_STATUSES,
     review_verdicts: REVIEW_VERDICTS,
+    loop_statuses: LOOP_STATUSES,
+    loop_roles: LOOP_ROLES,
     criterion_owners: CRITERION_OWNERS,
     requirable_fields: REQUIRABLE_FIELDS,
     attachment_types: ATTACHMENT_TYPES,
@@ -63,47 +67,65 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
     return content;
   });
   router.post('/api/projects/:key/claim-next', (ctx) => kanban.claimNextResponse(ctx.params.key, ctx.body.agent ?? ctx.actor, ctx.body));
+  router.post('/api/projects/:key/claim-review', (ctx) =>
+    kanban.claimNextReview(ctx.params.key, ctx.body.agent ?? ctx.actor, { role: ctx.role }),
+  );
   router.get('/api/projects/:key/review', (ctx) => kanban.getReviewQueue(ctx.params.key));
   router.get('/api/projects/:key/inbox', (ctx) => kanban.getInbox(ctx.params.key, ctx.query));
-  router.post('/api/projects/:key/import', (ctx) => kanban.importTasks(ctx.params.key, ctx.body.tasks, ctx.actor, { role: ctx.role }));
+  router.post('/api/projects/:key/import', (ctx) => kanban.importTasks(ctx.params.key, ctx.body.tasks, as(ctx), { role: ctx.role }));
   router.get('/api/projects/:key/export.md', (ctx) => {
     ctx.type = 'text/markdown; charset=utf-8';
     ctx.responseHeaders = { 'content-disposition': `inline; filename="${ctx.params.key.toUpperCase()}-board.md"` };
     return kanban.exportMarkdown(ctx.params.key);
   });
 
+  // Autonomous project loop
+  router.get('/api/projects/:key/loop', (ctx) => kanban.getLoop(ctx.params.key));
+  router.post('/api/projects/:key/loop/start', (ctx) => kanban.startLoop(ctx.params.key, ctx.body, as(ctx), { role: ctx.role }));
+  router.patch('/api/projects/:key/loop', (ctx) => kanban.updateLoop(ctx.params.key, ctx.body, as(ctx), { role: ctx.role }));
+  router.post('/api/projects/:key/loop/next', (ctx) => kanban.nextLoopTurn(ctx.params.key, ctx.body.agent ?? ctx.actor, ctx.body));
+  router.post('/api/projects/:key/loop/swap', (ctx) => kanban.swapLoopParticipant(ctx.params.key, ctx.body, as(ctx), { role: ctx.role }));
+  router.post('/api/projects/:key/loop/complete', (ctx) => kanban.proposeLoopCompletion(ctx.params.key, ctx.body, as(ctx)));
+  router.post('/api/projects/:key/loop/verify', (ctx) =>
+    kanban.verifyLoopCompletion(ctx.params.key, ctx.body, as(ctx), { role: ctx.role }),
+  );
+
   // Milestones
   router.get('/api/projects/:key/milestones', (ctx) => kanban.listMilestones(ctx.params.key, ctx.query));
   router.post('/api/projects/:key/milestones', (ctx) =>
-    created(ctx, kanban.createMilestone(ctx.params.key, ctx.body, ctx.actor)),
+    created(ctx, kanban.createMilestone(ctx.params.key, ctx.body, as(ctx))),
   );
   router.get('/api/milestones/:id', (ctx) => kanban.getMilestone(ctx.params.id));
-  router.patch('/api/milestones/:id', (ctx) => kanban.updateMilestone(ctx.params.id, ctx.body, ctx.actor));
-  router.delete('/api/milestones/:id', (ctx) => kanban.deleteMilestone(ctx.params.id, ctx.actor));
+  router.patch('/api/milestones/:id', (ctx) => kanban.updateMilestone(ctx.params.id, ctx.body, as(ctx)));
+  router.delete('/api/milestones/:id', (ctx) => kanban.deleteMilestone(ctx.params.id, as(ctx)));
 
   // Epics (tasks of type "epic") and sprints
   router.get('/api/projects/:key/epics', (ctx) => kanban.listEpics(ctx.params.key));
-  router.post('/api/projects/:key/epics', (ctx) => created(ctx, kanban.createEpic(ctx.params.key, ctx.body, ctx.actor, { role: ctx.role })));
+  router.post('/api/projects/:key/epics', (ctx) => created(ctx, kanban.createEpic(ctx.params.key, ctx.body, as(ctx), { role: ctx.role })));
   router.get('/api/projects/:key/plan', (ctx) => kanban.getPlan(ctx.params.key));
   router.get('/api/projects/:key/sprints', (ctx) => kanban.listSprints(ctx.params.key, ctx.query));
-  router.post('/api/projects/:key/sprints', (ctx) => created(ctx, kanban.createSprint(ctx.params.key, ctx.body, ctx.actor)));
+  router.post('/api/projects/:key/sprints', (ctx) => created(ctx, kanban.createSprint(ctx.params.key, ctx.body, as(ctx))));
   router.get('/api/sprints/:id', (ctx) => kanban.getSprint(ctx.params.id));
-  router.patch('/api/sprints/:id', (ctx) => kanban.updateSprint(ctx.params.id, ctx.body, ctx.actor));
-  router.delete('/api/sprints/:id', (ctx) => kanban.deleteSprint(ctx.params.id, ctx.actor));
+  router.patch('/api/sprints/:id', (ctx) => kanban.updateSprint(ctx.params.id, ctx.body, as(ctx)));
+  router.delete('/api/sprints/:id', (ctx) => kanban.deleteSprint(ctx.params.id, as(ctx)));
 
   // Tasks
   router.get('/api/tasks', (ctx) => kanban.listTasks(ctx.query));
-  router.post('/api/tasks', (ctx) => created(ctx, kanban.createTask(ctx.body, ctx.actor, { role: ctx.role })));
+  router.post('/api/tasks', (ctx) => created(ctx, kanban.createTask(ctx.body, as(ctx), { role: ctx.role })));
   router.post('/api/tasks/bulk', (ctx) => {
     if (!Array.isArray(ctx.body.tasks)) throw new ApiError(400, 'Body must be {"tasks": [...]}');
-    return created(ctx, kanban.createTasks(ctx.body.tasks, ctx.actor, { role: ctx.role }));
+    return created(ctx, kanban.createTasks(ctx.body.tasks, as(ctx), { role: ctx.role }));
   });
   router.get('/api/tasks/:ref', (ctx) => kanban.getTask(ctx.params.ref));
+  router.get('/api/tasks/:ref/diff', (ctx) => kanban.taskDiff(ctx.params.ref));
   router.patch('/api/tasks/:ref', (ctx) => kanban.updateTask(ctx.params.ref, ctx.body, as(ctx), { role: ctx.role }));
   router.delete('/api/tasks/:ref', (ctx) => kanban.deleteTask(ctx.params.ref, as(ctx), { role: ctx.role }));
   router.post('/api/tasks/:ref/move', (ctx) => kanban.moveTask(ctx.params.ref, ctx.body, as(ctx), { role: ctx.role }));
   router.post('/api/tasks/:ref/claim', (ctx) =>
     kanban.claimTask(ctx.params.ref, ctx.body.agent ?? ctx.actor, { force: ctx.body.force === true, role: ctx.role }),
+  );
+  router.post('/api/tasks/:ref/claim-review', (ctx) =>
+    kanban.claimReview(ctx.params.ref, ctx.body.agent ?? ctx.actor, { force: ctx.body.force === true, role: ctx.role }),
   );
   router.post('/api/tasks/:ref/release', (ctx) =>
     kanban.releaseTask(ctx.params.ref, ctx.body.agent ?? ctx.actor, {
@@ -114,13 +136,13 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
     }),
   );
   router.post('/api/tasks/:ref/criteria', (ctx) => kanban.checkCriteria(ctx.params.ref, ctx.body, as(ctx), { role: ctx.role }));
-  router.post('/api/tasks/:ref/criteria/extract', (ctx) => kanban.extractCriteria(ctx.params.ref, ctx.actor, { role: ctx.role }));
+  router.post('/api/tasks/:ref/criteria/extract', (ctx) => kanban.extractCriteria(ctx.params.ref, as(ctx), { role: ctx.role }));
   router.post('/api/tasks/:ref/context/recheck', (ctx) => kanban.recheckContext(ctx.params.ref, as(ctx), { role: ctx.role }));
   router.post('/api/tasks/:ref/prerequisites', (ctx) =>
-    kanban.checkPrerequisites(ctx.params.ref, ctx.body, ctx.actor, { role: ctx.role }),
+    kanban.checkPrerequisites(ctx.params.ref, ctx.body, as(ctx), { role: ctx.role }),
   );
   router.post('/api/tasks/:ref/submit', (ctx) => kanban.submitForReview(ctx.params.ref, ctx.body, as(ctx), { role: ctx.role }));
-  router.post('/api/tasks/:ref/review', (ctx) => kanban.reviewTask(ctx.params.ref, ctx.body, ctx.actor, { role: ctx.role }));
+  router.post('/api/tasks/:ref/review', (ctx) => kanban.reviewTask(ctx.params.ref, ctx.body, as(ctx), { role: ctx.role }));
   router.get('/api/tasks/:ref/comments', (ctx) => kanban.listComments(ctx.params.ref));
   router.post('/api/tasks/:ref/comments', (ctx) => created(ctx, kanban.addComment(ctx.params.ref, ctx.body, as(ctx))));
 
@@ -128,10 +150,10 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   router.get('/api/tasks/:ref/questions', (ctx) => kanban.questionsFor(kanban.taskRow(ctx.params.ref).id));
   router.post('/api/tasks/:ref/questions', (ctx) => created(ctx, kanban.askDirector(ctx.params.ref, ctx.body, as(ctx))));
   router.get('/api/projects/:key/questions', (ctx) => kanban.listQuestions(ctx.params.key, ctx.query));
-  router.post('/api/questions/:id/answer', (ctx) => kanban.answerQuestion(ctx.params.id, ctx.body, ctx.actor, { role: ctx.role }));
+  router.post('/api/questions/:id/answer', (ctx) => kanban.answerQuestion(ctx.params.id, ctx.body, as(ctx), { role: ctx.role }));
   router.get('/api/projects/:key/decisions', (ctx) => kanban.listDecisions(ctx.params.key, ctx.query));
   router.post('/api/projects/:key/decisions', (ctx) =>
-    created(ctx, kanban.createDecision(ctx.params.key, ctx.body, ctx.actor, { role: ctx.role })),
+    created(ctx, kanban.createDecision(ctx.params.key, ctx.body, as(ctx), { role: ctx.role })),
   );
   router.get('/api/projects/:key/decisions/:id', (ctx) => kanban.getDecision(ctx.params.key, ctx.params.id));
 

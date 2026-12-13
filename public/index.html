@@ -44,6 +44,8 @@
               <svg class="icon" width="16" height="16" aria-hidden="true" focusable="false"><use href="/icons.svg#i-calendar-range"/></svg><span class="nav-label">Plan</span></button></li>
             <li><button class="nav-item" type="button" data-view="review" title="Review (G then R)">
               <svg class="icon" width="16" height="16" aria-hidden="true" focusable="false"><use href="/icons.svg#i-eye"/></svg><span class="nav-label">Review</span><span class="nav-count" id="review-count" hidden></span></button></li>
+            <li><button class="nav-item" type="button" data-view="loop" title="Loop: continuous autonomous agents (G then L)">
+              <svg class="icon" width="16" height="16" aria-hidden="true" focusable="false"><use href="/icons.svg#i-bot"/></svg><span class="nav-label">Loop</span><span class="nav-count loop-badge" id="loop-badge" hidden></span></button></li>
           </ul>
         </nav>
 
@@ -100,6 +102,7 @@
           <div id="board" class="board"></div>
           <div id="plan" class="plan" hidden></div>
           <div id="review" class="review" hidden></div>
+          <div id="loop" class="review loop-view" hidden></div>
           <div id="inbox" class="review inbox" hidden></div>
           <aside id="activity" class="activity-panel" hidden>
             <div class="panel-head">

@@ -12,6 +12,9 @@ services:
       API_KEY: ${KANBAN_API_KEY:-}
       # The human's key for the Director role. Without it the board runs open (any client may act as the Director).
       DIRECTOR_KEY: ${KANBAN_DIRECTOR_KEY:-}
+      # 1 makes every project hands-off unless its settings say otherwise: agents review each other's work
+      # and nothing waits for the human.
+      HANDS_OFF: ${KANBAN_HANDS_OFF:-}
       # The folder mounted below, so a repo_path outside it gets an error that says where the server can look.
       KANBAN_REPOS: ${KANBAN_REPOS:-}
     volumes:
