@@ -86,10 +86,10 @@ export function renderClaudeLoopCommand({
   const nextLabel = next ? AGENT_KINDS[next].label : '';
   const nextAgent = next ? fallbackAgent(next) : '';
   const fallbackNote = next
-    ? `\n   - The window is supervised: if Gemini runs out of usage (or its CLI crashes or goes silent) while the loop is running, the supervisor swaps ${nextLabel} in by itself. The board replaces participant \`"${agAgent}"\` with \`"${nextAgent}"\`, hands Gemini's unfinished claims back, and \`${next}\` starts in the same window. You don't need to do anything: your partner's name simply changes.`
+    ? `\n   - The window is supervised: if Gemini runs out of usage (or its CLI crashes or goes silent) while the loop is running, the supervisor swaps ${nextLabel} in by itself. The board replaces participant \`"${agAgent}"\` with \`"${nextAgent}"\`, hands Gemini's unfinished claims back, and \`${next}\` starts in the same window. When ${nextLabel} runs out in turn, Gemini gets the seat back the same way, and so on until the loop is over; if both are out, the window waits for usage to come back. You don't need to do anything: your partner's name simply changes.`
     : '';
   const waitNote = next
-    ? ` If the loop sits waiting on your partner for several turns, peek: if its window shows a usage-limit error and no swap has happened yet (\`loop_status\` still lists \`"${agAgent}"\`), swap it yourself with \`node ${launcherPath} <PROJECT> --cli ${next} --replace ${agAgent} --cwd "$(pwd)"${flagSuffix}\` and carry on.`
+    ? ` If the loop sits waiting on your partner for several turns, peek. A window that says it is waiting for usage to come back is handled: carry on. If it shows a usage-limit error that has sat there for minutes and no swap has happened (\`loop_status\` still lists the same partner), swap it yourself: \`node ${launcherPath} <PROJECT> --cli ${next} --replace ${agAgent} --cwd "$(pwd)"${flagSuffix}\` when \`"${agAgent}"\` is the one out, or \`--cli gemini --replace ${nextAgent}\` when it is \`"${nextAgent}"\`, then carry on.`
     : '';
 
   return `---

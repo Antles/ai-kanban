@@ -2,7 +2,8 @@
 // Launches a visible Apple Terminal window side-by-side with Claude Code running
 // Antigravity CLI (`agy`) in interactive auto mode, pre-connected to the AI Kanban loop.
 // The window is supervised (scripts/loop-agent-runner.js): when the agent runs out of usage or goes
-// silent, the next agent in the fallback chain (Codex by default) takes its seat in the loop.
+// silent, the next agent in the rotation (Codex by default) takes its seat in the loop, and hands it
+// back to Gemini when it runs out in turn, round and round until the loop is over.
 //
 // Usage:
 //   node scripts/launch-gemini-loop.js APP
@@ -73,12 +74,13 @@ export function parseLaunchArgs(argv = process.argv.slice(2), env = process.env)
     cwdExplicit: false,
     agyBin: env.AGY_BIN || 'agy',
     cli: 'gemini', // which agent CLI opens first: gemini (agy) | codex
-    fallback: null, // agent CLIs that take over, in order; null = the default (codex)
+    fallback: null, // agent CLIs that take turns with the first one, in order; null = the default (codex)
     codexAgent: 'codex',
     codexBin: env.CODEX_BIN || 'codex',
     replace: '', // board agent this launch takes over from (swaps the loop participant first)
     stallMinutes: 15, // silent this long while the loop runs = swapped out; 0 turns it off
     quietSeconds: 90, // how long a usage-limit message must sit on a still screen before the swap
+    retryMinutes: 30, // how long an agent that ran out of usage rests before its turn comes back
     mode: 'auto', // auto | accept-edits | plan | default
     skipPermissions: false,
     model: '',
@@ -125,6 +127,7 @@ export function parseLaunchArgs(argv = process.argv.slice(2), env = process.env)
     else if (arg === '--replace') opts.replace = next();
     else if (arg === '--stall-minutes') opts.stallMinutes = Math.max(0, Number(next()) || 0);
     else if (arg === '--quiet-seconds') opts.quietSeconds = Math.max(5, Number(next()) || 90);
+    else if (arg === '--retry-minutes') opts.retryMinutes = Math.max(1, Number(next()) || 30);
     else if (arg === '--mode') opts.mode = next();
     else if (arg === '--model') opts.model = next();
     else if (arg === '--effort') opts.effort = next();
@@ -224,7 +227,7 @@ export function buildRunnerScript({
 }) {
   const [first, ...fallbacks] = chain;
   const goalSummary = goal ? (goal.length > 160 ? `${goal.slice(0, 157)}...` : goal) : '';
-  const fallbackSummary = fallbacks.map((f) => `${f.label} (${f.agent})`).join(', then ');
+  const rotationSummary = chain.map((f) => `${f.label} (${f.agent})`).join(' → ');
 
   return [
     '#!/bin/zsh',
@@ -238,7 +241,7 @@ export function buildRunnerScript({
     `printf 'Board:    %s\\n' ${shellQuote(boardUrl)}`,
     `printf 'Repo:     %s\\n' ${shellQuote(cwd)}`,
     goalSummary ? `printf 'Goal:     %s\\n' ${shellQuote(goalSummary)}` : '',
-    fallbackSummary ? `printf 'Fallback: %s\\n' ${shellQuote(`${fallbackSummary} takes over if ${first.label} runs out of usage`)}` : '',
+    fallbacks.length ? `printf 'Rotation: %s\\n' ${shellQuote(`${rotationSummary} → ${first.label} ...: each takes over when the one before it runs out of usage`)}` : '',
     `printf '\\033[2mInteractive session — watch live or type anytime to steer.\\033[0m\\n\\n'`,
     `${shellQuote(nodeBin)} ${shellQuote(runnerPath)} ${shellQuote(configPath)}`,
     'STATUS=$?',
@@ -509,6 +512,7 @@ export async function launchGeminiLoop(opts, { exec = execChild, fetchApi = apiJ
     chain,
     stallMinutes: opts.stallMinutes,
     quietSeconds: opts.quietSeconds,
+    retryMinutes: opts.retryMinutes,
   };
   const runnerScript = buildRunnerScript({
     scriptPath,
@@ -582,7 +586,8 @@ export async function launchGeminiLoop(opts, { exec = execChild, fetchApi = apiJ
 
 function usage() {
   console.log(`AI Kanban Gemini Terminal Launcher — opens a visible Apple Terminal side-by-side running Antigravity CLI (agy).
-The window is supervised: if the agent runs out of usage or goes silent, the next agent CLI (Codex by default) takes its place in the loop.
+The window is supervised: if the agent runs out of usage or goes silent, the next agent CLI (Codex by default) takes its place in the loop,
+and hands it back when it runs out in turn, round and round until the loop is over.
 
 Usage:
   node scripts/launch-gemini-loop.js <PROJECT> [options]
@@ -602,7 +607,8 @@ Options:
   --layout <mode>            side-by-side | window (default: side-by-side)
   --agy-bin <path>           Path to agy binary (default: $AGY_BIN or agy)
   --cli <gemini|codex>       Agent CLI that opens first (default: gemini)
-  --fallback <list>          Agent CLIs that take over, in order, when the one running hits its usage limit
+  --fallback <list>          Agent CLIs that take turns with the first one: each takes over, in order, when the
+                             one running hits its usage limit, and the last hands back to the first
                              (default: codex; "none" or --no-fallback turns it off)
   --codex-agent <name>       Codex agent name on the board (default: codex)
   --codex-bin <path>         Path to codex binary (default: $CODEX_BIN or codex)
@@ -611,6 +617,8 @@ Options:
   --stall-minutes <n>        Also swap an agent whose window shows no activity for n minutes while the loop runs
                              (default: 15; 0 turns it off)
   --quiet-seconds <n>        How long a usage-limit message must sit on a still screen before the swap (default: 90)
+  --retry-minutes <n>        How long an agent that ran out of usage rests before its turn comes back; if it is still
+                             out then, it rests twice as long next time, up to 4 hours (default: 30)
   --skip-mcp-setup           Skip checking/adding the kanban MCP server in agy
   --reconfigure-mcp          Force-update the kanban MCP server URL/headers in agy
   --peek                     Read the last lines of the live Gemini Apple Terminal window
@@ -648,7 +656,7 @@ async function main() {
   }
   for (const f of result.fallback) {
     console.log(
-      `Fallback: ${f.label} joins as "${f.agent}" if ${result.label} runs out of usage (mcp: ${f.status}${f.message ? ` — ${f.message}` : ''}).`,
+      `Rotation: ${f.label} takes over as "${f.agent}" when ${result.label} runs out of usage, and hands back when it runs out too (mcp: ${f.status}${f.message ? ` — ${f.message}` : ''}).`,
     );
   }
   if (result.loopStatus && result.loopStatus !== 'running') {

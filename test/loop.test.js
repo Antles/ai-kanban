@@ -27,6 +27,7 @@ import {
   boardClient,
   runAgent,
   superviseChain,
+  restAfter,
 } from '../scripts/loop-agent-runner.js';
 import { renderClaudeLoopCommand, installClaudeLoopCommand, parseInstallArgs } from '../scripts/install-claude-loop.js';
 
@@ -435,9 +436,11 @@ test('Gemini terminal launcher: args, safe runner script, side-by-side JXA, MCP 
   assert.equal(dry.cwd, path.resolve(repo.dir));
   assert.match(dry.prompt, /loop_next_turn/);
   assert.match(dry.prompt, /agent": "antigravity"/);
-  // The window runs the supervisor, which gets the chain: Gemini first, Codex as its fallback.
+  // The window runs the supervisor, which gets the rotation: Gemini first, then Codex, then back to Gemini.
   assert.match(dry.runnerScript, /scripts\/loop-agent-runner\.js' '[^']+\.json'\n/);
-  assert.match(dry.runnerScript, /'Codex \(codex\) takes over if Gemini runs out of usage'/);
+  assert.match(dry.runnerScript, /'Gemini \(antigravity\) → Codex \(codex\) → Gemini \.\.\.: each takes over when the one before it runs out of usage'/);
+  assert.equal(dry.runnerConfig.retryMinutes, 30);
+  assert.equal(parseLaunchArgs(['MLOOP', '--retry-minutes', '45'], {}).retryMinutes, 45);
   assert.deepEqual(dry.runnerConfig.chain, [
     { kind: 'gemini', label: 'Gemini', agent: 'antigravity', bin: 'agy', args: ['--mode', 'auto'] },
     { kind: 'codex', label: 'Codex', agent: 'codex', bin: 'codex', args: ['--approve-for-me'] },
@@ -600,7 +603,7 @@ test('loop supervisor: Gemini runs out of usage mid-task and Codex takes its sea
     screen: {
       read: async () => {
         // The launcher's header mentions running out of usage; it sits above Gemini's marker and must not count.
-        const header = 'Fallback: Codex (codex) takes over if Gemini runs out of usage\n── Gemini (antigravity) session ──\n';
+        const header = 'Rotation: Gemini (antigravity) → Codex (codex) → Gemini ...: each takes over when the one before it runs out of usage\n── Gemini (antigravity) session ──\n';
         if (running.bin === 'agy') {
           geminiPolls.push(clock);
           return header + (clock < 60_000 ? `gemini working ${clock}` : 'Error: You have exhausted your capacity on this model.');
@@ -657,6 +660,154 @@ test('loop supervisor: Gemini runs out of usage mid-task and Codex takes its sea
 
   // A second supervisor making the same swap is told it already happened, not an error.
   assert.equal((await boardClient(cfg).swap('antigravity', 'codex', 'again')).already, true);
+});
+
+// A fake supervised window for rotation tests. Each step of the plan is one agent session, in order:
+// worksFor = how long it works before its usage-limit error sits on screen; quitAfterPolls = the human
+// closes it after that many polls; missing = its CLI can't be started.
+function fakeRotationWindow(plan, { onSleep = async () => {} } = {}) {
+  const MESSAGES = { agy: 'Error: You have exhausted your capacity on this model.', codex: "You've hit your usage limit. Try again at 3:15 PM." };
+  const w = { clock: 0, spawned: [], logs: [], titles: [] };
+  let running = null;
+  w.deps = {
+    now: () => w.clock,
+    sleep: async (ms) => {
+      w.clock += ms;
+      await onSleep(w);
+    },
+    reset: () => {},
+    log: (line) => w.logs.push(line),
+    screen: {
+      read: async () => {
+        const step = plan[w.spawned.length - 1];
+        if (step.quitAfterPolls && ++running.polls === step.quitAfterPolls) queueMicrotask(() => running.emit('exit', 0, null));
+        return w.clock - running.at < (step.worksFor ?? Infinity) ? `${running.bin} working ${w.clock}` : MESSAGES[running.bin];
+      },
+      setTitle: async (title) => w.titles.push(title),
+    },
+    spawnAgent: (bin, args) => {
+      const child = new EventEmitter();
+      Object.assign(child, { bin, args, at: w.clock, polls: 0 });
+      child.kill = (sig) => {
+        child.killedAt ??= w.clock;
+        queueMicrotask(() => child.emit('exit', null, sig));
+      };
+      w.spawned.push(child);
+      running = child;
+      if (plan[w.spawned.length - 1].missing) {
+        queueMicrotask(() => child.emit('error', Object.assign(new Error(`spawn ${bin} ENOENT`), { code: 'ENOENT' })));
+      }
+      return child;
+    },
+  };
+  return w;
+}
+
+const MIN = 60_000;
+const swapsOn = async (key) =>
+  (await s.call('GET', `/api/activity?project=${key}&limit=100`)).body
+    .filter((a) => a.action === 'loop_agent_swapped')
+    .reverse()
+    .map((a) => `${a.detail.from}→${a.detail.to}`);
+
+test('rest after a drop-out: a usage limit rests 30 min, doubling while the agent is still out; quick crashes rest too', () => {
+  const limit = { why: 'limit' };
+  assert.deepEqual(restAfter(null, limit, 120 * MIN, 1000), { until: 1000 + 30 * MIN, delayMs: 30 * MIN });
+  // Its turn came back and it was still out within minutes: twice as long, up to 4 hours.
+  let rest = restAfter(null, limit, 120 * MIN, 0);
+  const delays = [];
+  for (let i = 0; i < 5; i++) delays.push((rest = restAfter(rest, limit, 2 * MIN, 0)).delayMs / MIN);
+  assert.deepEqual(delays, [60, 120, 240, 240, 240]);
+  // Once it has done real work again, the next limit starts over at 30 minutes.
+  assert.equal(restAfter(rest, limit, 45 * MIN, 0).delayMs, 30 * MIN);
+  assert.equal(restAfter(null, limit, MIN, 0, { retryMinutes: 5 }).delayMs, 5 * MIN);
+
+  // A CLI that crashes on start rests a minute, then longer; one that crashed after real work, or went silent, doesn't.
+  const crash = { why: 'crashed' };
+  const quick = restAfter(null, crash, 10_000, 0);
+  assert.equal(quick.delayMs, MIN);
+  assert.equal(restAfter(quick, crash, 10_000, 0).delayMs, 2 * MIN);
+  assert.equal(restAfter(null, crash, 5 * MIN, 0), null);
+  assert.equal(restAfter(null, { why: 'stalled' }, 15 * MIN, 0), null);
+  // A limit right after a quick crash still rests the full 30 minutes.
+  assert.equal(restAfter(quick, limit, 30_000, 0).delayMs, 30 * MIN);
+});
+
+test('loop supervisor: the seat goes round, Gemini → Codex → Gemini → Codex, waiting when both are out', async () => {
+  await s.director('POST', '/api/projects', { key: 'ROTA', name: 'Rotation App' });
+  await s.director('POST', '/api/projects/ROTA/loop/start', { goal: 'Ship it.', participants: ['claude', 'antigravity'] });
+  const cfg = { project: 'ROTA', boardUrl: s.base, apiKey: '', cwd: repo.dir, goal: 'Ship it.', chain: agentChain(parseLaunchArgs(['ROTA'], {})), stallMinutes: 15 };
+  const w = fakeRotationWindow([
+    { worksFor: MIN }, // Gemini runs out after a minute
+    { worksFor: 40 * MIN }, // Codex works for 40 minutes, then runs out: Gemini has rested by then
+    { worksFor: 0 }, // Gemini gets the seat back, but is still out
+    { quitAfterPolls: 3 }, // so Codex gets it back once its 30 minutes are up, and works until the human closes it
+  ]);
+
+  const history = await superviseChain(cfg, w.deps);
+
+  assert.deepEqual(w.spawned.map((c) => c.bin), ['agy', 'codex', 'agy', 'codex']);
+  assert.deepEqual(
+    history.map((h) => [h.agent, h.failover]),
+    [
+      ['antigravity', true],
+      ['codex', true],
+      ['antigravity', true],
+      ['codex', false],
+    ],
+  );
+  assert.match(history[1].reason, /usage limit reached: "You've hit your usage limit/);
+  // Each newcomer is told whose seat it is taking.
+  assert.match(w.spawned[1].args.at(-1), /taking over from agent "antigravity"/);
+  assert.match(w.spawned[2].args.at(-1), /as agent "antigravity"/);
+  assert.match(w.spawned[2].args.at(-1), /taking over from agent "codex", which left mid-loop \(it has no usage left for now\)/);
+  assert.match(w.spawned[3].args.at(-1), /taking over from agent "antigravity"/);
+  assert.deepEqual(w.titles, ['Codex Loop · ROTA (codex)', 'Gemini Loop · ROTA (antigravity)', 'Codex Loop · ROTA (codex)']);
+
+  // Gemini had rested 30 minutes by the time Codex ran out, so it got the seat straight away...
+  const [, codex1, gemini2, codex2] = w.spawned;
+  assert.ok(gemini2.at - codex1.killedAt < MIN, 'no wait for a rested agent');
+  // ...but Codex had only just run out when Gemini turned out to be still out: the window waited 30 minutes for it.
+  assert.ok(codex2.at - codex1.killedAt >= 30 * MIN && codex2.at - codex1.killedAt < 31 * MIN, `waited ${(codex2.at - codex1.killedAt) / MIN} min`);
+  assert.ok(w.logs.some((l) => /Codex \(codex\) ran out of usage too recently: it gets another try in 2\d min/.test(l)));
+  assert.ok(!w.logs.some((l) => l.includes('No other agent is left')));
+
+  // On the board the seat went round with them, and Codex holds it now.
+  assert.deepEqual(await swapsOn('ROTA'), ['antigravity→codex', 'codex→antigravity', 'antigravity→codex']);
+  const loop = (await s.call('GET', '/api/projects/ROTA/loop')).body;
+  assert.deepEqual(loop.participants.map((p) => p.agent), ['claude', 'codex']);
+});
+
+test('loop supervisor: an agent that cannot start leaves the rotation, and a loop that ends stops the wait', async () => {
+  await s.director('POST', '/api/projects', { key: 'GONE', name: 'Gone App' });
+  await s.director('POST', '/api/projects/GONE/loop/start', { goal: 'Ship it.', participants: ['claude', 'antigravity'] });
+  const cfg = { project: 'GONE', boardUrl: s.base, apiKey: '', cwd: repo.dir, goal: '', chain: agentChain(parseLaunchArgs(['GONE'], {})), stallMinutes: 15 };
+  // Gemini runs out, Codex isn't installed: the seat goes back to Gemini once it has rested. When Gemini runs
+  // out again nobody else is left, so the supervisor stops instead of bouncing Codex.
+  const w = fakeRotationWindow([{ worksFor: MIN }, { missing: true }, { worksFor: 20 * MIN }]);
+  const history = await superviseChain(cfg, w.deps);
+  assert.deepEqual(w.spawned.map((c) => c.bin), ['agy', 'codex', 'agy']);
+  assert.deepEqual(history.map((h) => h.why), ['limit', 'missing', 'limit']);
+  assert.ok(w.spawned[2].at - w.spawned[0].killedAt >= 30 * MIN, 'Gemini rested before getting its seat back');
+  assert.ok(w.logs.some((l) => l.includes('No other agent is left to take over')));
+  assert.deepEqual(await swapsOn('GONE'), ['antigravity→codex', 'codex→antigravity']);
+
+  // Both out, and the loop is stopped while the window waits: the next agent is never started.
+  await s.director('POST', '/api/projects', { key: 'OVER', name: 'Over App' });
+  await s.director('POST', '/api/projects/OVER/loop/start', { goal: 'Ship it.', participants: ['claude', 'antigravity'] });
+  let stopped = false;
+  const over = fakeRotationWindow([{ worksFor: MIN }, { worksFor: 2 * MIN }, { quitAfterPolls: 1 }], {
+    onSleep: async (win) => {
+      if (!stopped && win.spawned.length === 2 && win.spawned[1].killedAt !== undefined && win.clock > win.spawned[1].killedAt + 10 * MIN) {
+        stopped = true;
+        await s.director('PATCH', '/api/projects/OVER/loop', { status: 'stopped' });
+      }
+    },
+  });
+  const overHistory = await superviseChain({ ...cfg, project: 'OVER' }, over.deps);
+  assert.deepEqual(over.spawned.map((c) => c.bin), ['agy', 'codex']);
+  assert.equal(overHistory.length, 2);
+  assert.ok(over.logs.some((l) => l.includes("The OVER loop is over: Gemini won't be started.")));
 });
 
 test('loop supervisor: leaves a quit or an idle agent alone, and replaces one that crashes', async () => {

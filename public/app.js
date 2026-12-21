@@ -3915,7 +3915,7 @@ function renderLoop() {
 
       <div class="review-card">
         <h3>Connect Claude &amp; Gemini (Antigravity)</h3>
-        <p class="muted small">Fastest: run <code>npm run install:claude-loop</code> once, then type <code>/kanban-loop</code> in your Claude Code terminal. Claude starts the loop, pops open a visible side-by-side Gemini (<code>agy</code>) Apple Terminal window, and immediately joins the loop. If Gemini runs out of usage, Codex takes over its seat in the same window.</p>
+        <p class="muted small">Fastest: run <code>npm run install:claude-loop</code> once, then type <code>/kanban-loop</code> in your Claude Code terminal. Claude starts the loop, pops open a visible side-by-side Gemini (<code>agy</code>) Apple Terminal window, and immediately joins the loop. If Gemini runs out of usage, Codex takes over its seat in the same window, and the two trade the seat each time one runs out until the loop is over.</p>
         <div class="loop-prompts">
           <div class="loop-prompt-box">
             <div class="loop-prompt-head">

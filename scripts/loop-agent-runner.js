@@ -2,8 +2,9 @@
 // Runs inside the loop's side terminal window (scripts/launch-gemini-loop.js opens it). It starts the
 // partner agent's CLI on the window's own TTY, watches what the window shows, and when that agent has
 // run out of usage, crashed or gone silent while the loop is still running, swaps the next agent in the
-// chain into its seat: the board hands the leaver's claims back (POST /loop/swap) and the next CLI
-// starts here with a prompt that says what it is taking over.
+// rotation into its seat: the board hands the leaver's claims back (POST /loop/swap) and the next CLI
+// starts here with a prompt that says what it is taking over. The rotation goes round (Gemini, Codex,
+// Gemini, ...) until the loop is over, waiting for usage to come back when every agent is out.
 //
 // Usage: node scripts/loop-agent-runner.js <config.json>   (the launcher writes the config)
 //
@@ -272,24 +273,62 @@ export async function runAgent(cfg, entry, prompt, deps = {}) {
   }
 }
 
-// Runs the chain: the first agent, then each fallback as the one before it drops out.
-export async function superviseChain(cfg, deps = {}) {
-  const { board = boardClient(cfg), screen = terminalScreen(), log = (line) => console.log(line), sleep = realSleep } = deps;
-  const shared = { ...deps, board, screen, sleep, log };
-  const history = [];
-  let replaced = cfg.replaced ?? null;
+// A session shorter than this that ends in a usage limit means the agent was still out when its turn came back.
+const SHORT_SESSION_MS = 10 * 60_000;
 
-  for (let i = 0; i < cfg.chain.length; i++) {
-    const entry = cfg.chain[i];
+// When an agent that just dropped out may have the seat again: {until, delayMs}, or null for right away.
+// One out of usage rests retryMinutes; one still out when its turn comes back rests twice as long as last
+// time, up to maxRetryMinutes. A CLI that crashes within a minute of starting rests too, from a minute, so
+// two broken CLIs can't hand the seat back and forth forever.
+export function restAfter(prev, outcome, ranMs, at, cfg = {}) {
+  const base =
+    outcome.why === 'limit' ? (cfg.retryMinutes ?? 30) * 60_000 : outcome.why === 'crashed' && ranMs < 60_000 ? 60_000 : 0;
+  if (!base) return null;
+  const max = Math.max(base, (cfg.maxRetryMinutes ?? 240) * 60_000);
+  const delayMs = prev && ranMs < SHORT_SESSION_MS ? Math.max(base, Math.min(prev.delayMs * 2, max)) : base;
+  return { until: at + delayMs, delayMs };
+}
+
+// Loop statuses that mean nobody needs the seat any more: a rotation stops on them.
+const LOOP_OVER = new Set(['completed', 'stopped', 'idle']);
+
+const clockTime = (ms) => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
+// Runs the rotation: the first agent, then whoever is next whenever the one running drops out, round and
+// round (Gemini, Codex, Gemini, ...) until the loop is over. An agent whose CLI can't be started leaves the
+// rotation; one that ran out of usage gets its seat back once it has rested (see restAfter).
+export async function superviseChain(cfg, deps = {}) {
+  const {
+    board = boardClient(cfg),
+    screen = terminalScreen(),
+    log = (line) => console.log(line),
+    sleep = realSleep,
+    now = Date.now,
+  } = deps;
+  const shared = { ...deps, board, screen, sleep, log, now };
+  const pollMs = (cfg.pollSeconds ?? 15) * 1000;
+  const history = [];
+  const rotation = [...cfg.chain];
+  const rests = new Map();
+  let replaced = cfg.replaced ?? null;
+  let entry = rotation[0];
+
+  while (entry) {
     const prompt = buildKickoffPrompt(cfg.project, entry.agent, { boardUrl: cfg.boardUrl, goal: cfg.goal, replaced });
+    const startedAt = now();
     const outcome = await runAgent(cfg, entry, prompt, shared);
     history.push({ agent: entry.agent, ...outcome });
     if (!outcome.failover) break;
 
-    const next = cfg.chain[i + 1];
     log(`\n\x1b[1;33m=== ${entry.label} (${entry.agent}) dropped out: ${outcome.reason} ===\x1b[0m`);
+    const rest = restAfter(rests.get(entry.agent), outcome, now() - startedAt, now(), cfg);
+    if (rest) rests.set(entry.agent, rest);
+    else rests.delete(entry.agent);
+    const at = rotation.indexOf(entry);
+    const next = rotation.length > 1 ? rotation[(at + 1) % rotation.length] : null;
+    if (outcome.why === 'missing') rotation.splice(at, 1);
     if (!next) {
-      log('No fallback agent is left to take over. Relaunch one with: npm run loop:gemini -- ' + `${cfg.project} --cli <gemini|codex> --replace ${entry.agent}`);
+      log('No other agent is left to take over. Relaunch one with: npm run loop:gemini -- ' + `${cfg.project} --cli <gemini|codex> --replace ${entry.agent}`);
       break;
     }
     let swap = null;
@@ -312,6 +351,19 @@ export async function superviseChain(cfg, deps = {}) {
     );
     await screen.setTitle(loopWindowTitle(cfg.project, next));
     replaced = { agent: entry.agent, reason: TAKEOVER_REASONS[outcome.why] };
+    entry = next;
+
+    // Everyone is out of usage: hold the seat until the next agent has rested, unless the loop ends first.
+    const until = rests.get(next.agent)?.until ?? 0;
+    if (until > now()) {
+      const minutes = Math.ceil((until - now()) / 60_000);
+      log(`\x1b[1;35m=== ${next.label} (${next.agent}) ran out of usage too recently: it gets another try in ${minutes} min (${clockTime(until)}) ===\x1b[0m\n`);
+      while (now() < until && !LOOP_OVER.has(await board.status())) await sleep(Math.min(pollMs, until - now()));
+      if (now() < until) {
+        log(`The ${cfg.project} loop is over: ${next.label} won't be started.`);
+        break;
+      }
+    }
   }
   return history;
 }
