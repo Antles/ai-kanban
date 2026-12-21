@@ -32,7 +32,7 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    stays in progress, since a handoff pointing at nothing can't be reviewed. It takes `files` from the git diff if
    you leave them out (or compares them if you don't), and flags protected paths and files outside the task's `scope`
    in red for the reviewer (every changed file counts, listed or not). Each flag says what you can do: revert the
-   change, or `ask_director` for the unlock label or a wider scope. The human accepts it
+   change, `ask_director` for the unlock label, or widen the scope with `update_task`. The human accepts it
    (→ `done`) or sends it back with feedback. If the handoff flagged nothing (no failed check, protected path or
    out-of-scope file) and the task isn't `needs_review`, you may still move it to `done` yourself.
    **Hands-off projects.** In a project with `hands_off: true` (see `GET /api/projects/:key`) you don't close your
@@ -75,6 +75,9 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    A question from before the project went hands-off may still park a task: answer it with `answer_question` (and
    optionally `record_decision: true`), or record architectural rulings directly with `create_decision`.
    Don't assign tasks to the human or write `[director]` criteria there: nobody will pick them up.
+   No file is locked either: every `protected_paths` entry says `unlocked: true`, so change what the work needs,
+   without asking for a label. Protected files you change are listed in the handoff (`protected_changes`) for the
+   reviewer, so say in your summary why. As a reviewer, check those changes were needed and are right.
 12. **Autonomous Project Loops.** In `hands_off` projects, you can start or update a loop with `loop_start` / `loop_update` (`POST /api/projects/:key/loop/start`, `PATCH /api/projects/:key/loop`). When a project loop is running (`loop_status`), call `loop_next_turn` (`POST /api/projects/:key/loop/next`)
    with `wait_seconds` (0-60) to receive your next turn (`verify_completion`, `review`, `implement`, `plan`, `wait`, or `stop`).
    Complete the turn, then call `loop_next_turn` again. When planning and no work remains against the project goal, call
@@ -114,9 +117,10 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
 | Decision     | A recorded ruling `{id: "D-003", title, decision, rationale, date, source_task, tags}`. |
 | agent_brief  | Project-level Markdown instructions (conventions, resolution, how to test), included in every claim. |
 | repo         | In a briefing and task detail (with `repo_path`): `{path, base_branch, head}`, the checkout to work in, the branch work merges into, and its head commit. |
-| protected_paths | In a briefing and task detail: `[{glob, unlock_label?, unlocked}]`, the project's protected files. Don't change them unless `unlocked` is true (this task has the label); if the work needs to, `ask_director` for the label before you start. |
-| stale_context | In a briefing (with `repo_path`): context files that changed after the task was written, with the commits. Read what changed before trusting the task text; if it contradicts the task, ask the Director. `baseline_missing` means the commit the task was checked against is gone (rewritten history), so the list runs from when the task was created. Then `POST /api/tasks/:key/context/recheck` (MCP `recheck_context`). |
-| missing_context | In a briefing (with `repo_path`): context paths that don't exist on the base branch. Fine when an earlier task creates them (it should be in `depends_on`); otherwise the task points at the wrong file, so ask the Director. |
+| protected_paths | In a briefing and task detail: `[{glob, unlock_label?, unlocked}]`, the project's protected files. Don't change them unless `unlocked` is true (this task has the label, or the project is hands-off); if the work needs to, `ask_director` for the label before you start. |
+| context_drift | In a briefing you claimed, only when something below is flagged: what drifted and what to do about it before you build. See [Context drift](#context-drift). |
+| stale_context | In a briefing (with `repo_path`): context files that changed after the task was written, with the commits. Read what changed before trusting the task text, then acknowledge it and correct the task ([Context drift](#context-drift)). `baseline_missing` means the commit the task was checked against is gone (rewritten history), so the list runs from when the task was created. |
+| missing_context | In a briefing (with `repo_path`): context paths that don't exist on the base branch. Fine when an earlier task creates them (it should be in `depends_on`); otherwise the task points at the wrong file, so correct its `context`. |
 | references / dangling_references | With the project setting `reference_patterns: [{regex, source}]`: rule IDs the task cites (`R-AUTH-2`) with the line that defines them, and IDs the source doc no longer contains. |
 
 ### Project rules (optional)
@@ -129,14 +133,41 @@ Each project may set these (`GET /api/projects/:key` shows them). A project with
 | required_fields / allowed_estimates | Fields a task needs before it's ready (e.g. `priority`, `estimate`, `epic`) and the story points allowed. A backlog task may lack them (the response carries `missing_fields` and a warning); creating a task in `todo`, moving or releasing one there, or claiming one out of `backlog`, without them is a 400 naming the fields. |
 | checks       | Project setting `[{name, command, required?, required_when_paths?}]`: commands to run before submitting, listed in the briefing. `required_when_paths` globs are matched against your handoff `files`. |
 | brief_sections | Project setting `[{title?, match: {labels?, epic?, type?}, body}]`: extra standing rules appended to `agent_brief` in the briefings of matching tasks (the briefing's `brief_sections` names the ones that applied). |
-| protected_paths | Project setting `[{glob, unlock_label?}]`: files no task may change unless it has the unlocking label (`tests/golden/**` unlocked by `golden-change`). Touching one is flagged on submit. |
+| protected_paths | Project setting `[{glob, unlock_label?}]`: files no task may change unless it has the unlocking label (`tests/golden/**` unlocked by `golden-change`). Touching one is flagged on submit. In a hands-off project they are open: a change is listed in the handoff's `protected_changes`, not flagged. |
 | glossary     | Project setting `[{term, avoid, allow?}]` (import one from a CONTEXT.md with `POST /api/projects/:key/glossary/import`). Creating or editing a task, and submitting, return `warnings` when text uses an avoided word ("user" where the term is "Customer"). Reword; it never blocks. |
-| hands_off    | `true`: the project runs without the human (rules 10 and 11). Holders submit instead of moving their task to `done` (403) and any agent that didn't submit it gives the verdict; questions don't park tasks; agents tick prerequisites. Default `false` (or the server's `HANDS_OFF`): holders close their own tasks and those calls are the Director's. |
+| hands_off    | `true`: the project runs without the human (rules 10 and 11). Holders submit instead of moving their task to `done` (403) and any agent that didn't submit it gives the verdict; questions don't park tasks; agents tick prerequisites; protected paths are open to agents. Default `false` (or the server's `HANDS_OFF`): holders close their own tasks and those calls are the Director's. |
 | stale_claim_hours | How long an `in_progress` claim may go without activity before it's flagged `stale_claim` (default 24, 0 = off; decimals allowed, e.g. 0.5). |
 | capture_label | The label quick captures from `/capture` get (default `capture`). Triage looks for it. |
 | reference_patterns | `[{regex, source}]`: rule IDs your tasks cite and the doc defining them (needs `repo_path`). Feeds `references` / `dangling_references`. A pattern that takes longer than 250 ms is skipped and reported as `reference_error`. |
 
 `todo` means "ready to be picked up". `backlog` means "not ready / not yet approved".
+
+### Context drift
+
+A task is written against the repo as it was that day. When the docs or code it cites move on, its briefing says so
+(`context_drift`, with the details in `stale_context`, `missing_context` and `dangling_references`). Fixing the task is
+part of your work on it:
+
+1. Read what changed: `git log -p <since>..HEAD -- <path>` for each `stale_context` entry (`since` is a commit, or the
+   task's creation time when there is no baseline).
+2. Compare it with the description, criteria, context and scope.
+3. Acknowledge it and correct the task in one call:
+
+```bash
+curl -X POST {{BASE_URL}}/api/tasks/APP-12/context/recheck -H "X-Agent: claude-code" -H "Content-Type: application/json" -d '{
+  "note": "Sparks per beat went from 3 to 2 in a1b2c3d, so criterion 1 now says 2.",
+  "update": {"criteria": ["A beat yields 2 Sparks"], "context": ["docs/combat.md"]}
+}'
+```
+
+MCP: `recheck_context` with the same `note` and `update`. `update` takes `title`, `description`, `criteria`, `context`,
+`scope`, `depends_on`, `labels` and `estimate`, each as in `update_task` (a list replaces the old one; ticks on unchanged
+criteria are kept). If it is refused, nothing is acknowledged. The call clears `stale_context` and leaves a comment with
+the drift, your note and the fields you updated; whatever is still off comes back in `warnings`. Nothing contradicts the
+task? Send just a `note` (or nothing at all). It also works for drift you spotted yourself, with or without a `repo_path`.
+
+If the drift changes what the Director asked for, `ask_director` instead of rewriting the task. In a hands-off project,
+decide it yourself and say why in the `note`.
 
 **What you get next is always what matters most.** `claim-next` first hands back a task you hold whose blocking
 question was answered since you last acted on it (`resumed: true`; `new_only: true` skips this). Then any of your
@@ -230,7 +261,7 @@ curl -s -X POST "$BASE/api/tasks/APP-12/release" "${H[@]}" \
 | PATCH  | `/api/tasks/:key` | Update any fields; only what you send changes. `depends_on` replaces the list |
 | POST   | `/api/tasks/:key/move` | `{status, index?}`. index 0 = top. Dropping among other priorities adjusts the priority to fit. For agents: `in_progress` 409 (claim instead), `review` 409 (submit instead), `done` 409 until your criteria are ticked, 403 when the Director must check it (`needs_review`, open Director criteria, in review with a flagged handoff) or the project is hands-off (submit instead); 403 on another agent's task |
 | DELETE | `/api/tasks/:key` | Delete (prefer moving to done; ask the human before deleting). For agents: 403 on another agent's task, and on a task in review or done (Director only) |
-| POST   | `/api/tasks/:key/context/recheck` | You re-read the changed context docs: reset their baseline (holder only) |
+| POST   | `/api/tasks/:key/context/recheck` | Acknowledge [context drift](#context-drift): `{note?, update?}` resets the docs' baseline and corrects the task (holder only) |
 | POST   | `/api/tasks/:key/claim` | Assign to you + `in_progress`. 409 if taken/blocked/done/waiting on the Director (`force` is Director only) |
 | POST   | `/api/tasks/:key/release` | Unassign; `{status?, checkpoint?}`: where it goes (`backlog` or `todo`), and a resume note for the next agent. Holder only (409); `force: true` frees a claim another agent abandoned (comment why first) |
 | POST   | `/api/tasks/:key/criteria` | Tick criteria `{items: [0, "exact text", {item: 2, evidence: "..."}], evidence?, done?: true, agent?}`. 403 on Director items and on another agent's task |
@@ -256,7 +287,7 @@ Only the human, from the board UI, may:
 
 - tick Director criteria (or set their evidence), tick prerequisites (unless the project is hands-off), answer questions and record decisions;
 - change project settings (rules, `agent_brief`, glossary, `repo_path`) or delete a project;
-- add a label that unlocks a protected path (e.g. `golden-change`);
+- add a label that unlocks a protected path (e.g. `golden-change`), unless the project is hands-off (nothing is locked there);
 - accept work or send it back (review verdicts), unless the project is hands-off; there, only on a task marked `needs_review`;
 - move a task to `done` that has open Director criteria or sits in review with a flagged handoff, set `needs_review`, or turn `hands_off` on or off;
 - force a claim past its checks, or assign a task that is waiting on the Director to anyone but its holder.
@@ -303,7 +334,7 @@ listing each), and creates nothing.
 With a `repo_path`, creating or updating a task also warns about what a worker would trip on later: a cited rule ID
 its `reference_patterns` source doesn't contain, a `context` path missing on the base branch (fine if an earlier task
 creates it: put that task in `depends_on`), and a `scope` reaching into a protected path the task can't unlock
-("only the Director can add \"golden-change\". Ask when you start."). They never block; fix them while it's cheap.
+("only the Director can add \"golden-change\". Ask when you start."; never in a hands-off project). They never block; fix them while it's cheap.
 
 - **Title**: short and imperative — "Add coupon codes", "Fix double charge on retry".
 - **Description** (Markdown): the goal and background. Why it matters, constraints, open questions.

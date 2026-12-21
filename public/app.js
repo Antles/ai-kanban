@@ -436,7 +436,7 @@ const SETTING_EDITORS = {
   },
   protected_paths: {
     title: 'Protected paths',
-    hint: 'Files agents must not change. A submit touching one is flagged in red, unless the task has the unlocking label.',
+    hint: 'Files agents must not change. A submit touching one is flagged in red, unless the task has the unlocking label. In a hands-off project they are open to agents: a change is noted for the reviewer, not flagged.',
     columns: [
       { key: 'glob', label: 'Glob', placeholder: 'tests/golden/**', grow: true },
       { key: 'unlock_label', label: 'Unlocked by label', placeholder: 'golden-change' },
@@ -545,7 +545,8 @@ function reviewRulesHtml(project) {
     <summary>Hands-off &amp; autonomy</summary>
     <p class="muted small">Nothing waits for you. Agents submit their work instead of closing it, and a different agent checks it and
       accepts it or sends it back (<code>review_task</code>), flagged handoffs and <code>[director]</code> criteria included. Questions
-      don't park tasks, agents tick setup steps and record decisions themselves. Only a task you set to
+      don't park tasks, agents tick setup steps and record decisions themselves, and protected paths are open to them (the
+      reviewer sees which ones changed). Only a task you set to
       “I review it” still waits for you.</p>
     <div class="setting-row">
       <label class="field check"><input type="checkbox" name="hands_off" ${project.hands_off ? 'checked' : ''}><span>Agents run this project without me</span></label>
@@ -1519,7 +1520,9 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
     case 'imported':
       return `imported tasks: ${a.detail.created} created, ${a.detail.updated} updated, ${a.detail.unchanged} unchanged`;
     case 'context_rechecked':
-      return `re-checked the context docs${task ? ` of${task}` : ''}`;
+      return `re-checked the context docs${task ? ` of${task}` : ''}${a.detail.updated?.length ? ` and updated ${esc(a.detail.updated.join(', ').replaceAll('_', ' '))}` : ''}${
+        a.detail.note ? `: “${esc(a.detail.note.slice(0, 160))}”` : ''
+      }`;
     case 'prerequisites_checked':
       return `${a.detail.done ? 'ticked' : 'unticked'} prerequisite ${a.detail.items.map((i) => `“${esc(i)}”`).join(', ')}${task ? ` on${task}` : ''} · ${esc(a.detail.progress)}`;
     case 'asked':
@@ -1647,7 +1650,7 @@ function refHtml(ref) {
 
 // A context path that doesn't exist on the base branch (the server sends missing_context with a repo).
 function missingContextChip(t, ref) {
-  const path = ref.split(/[\s#]/)[0].replace(/^\.\//, '');
+  const path = ref.split(/[\s#]/)[0].replace(/^\.\//, '').replace(/[,;:]+$/, '');
   if (!t.missing_context?.includes(path)) return '';
   const base = t.repo?.base_branch ?? 'main';
   return `<span class="ref-id dangling" title="${esc(path)} doesn't exist on ${esc(base)} yet; fine if an earlier task creates it">not on ${esc(base)}</span>`;
@@ -1665,7 +1668,9 @@ function repoInfoHtml(t) {
     rows.push(`<dt>Protected</dt><dd><ul class="protected-list">${t.protected_paths
       .map(
         (p) => `<li>${p.unlocked ? icon('lock-open', { size: 12 }) : icon('lock', { size: 12 })}${copyCode(p.glob)}${
-          p.unlocked ? ` <span class="muted">unlocked by ${esc(p.unlock_label)}</span>` : p.unlock_label ? ` <span class="muted">needs ${esc(p.unlock_label)}</span>` : ''
+          p.unlocked
+            ? ` <span class="muted">${p.unlock_label && t.labels.includes(p.unlock_label) ? `unlocked by ${esc(p.unlock_label)}` : 'open to agents (hands-off)'}</span>`
+            : p.unlock_label ? ` <span class="muted">needs ${esc(p.unlock_label)}</span>` : ''
         }</li>`,
       )
       .join('')}</ul></dd>`);
@@ -1764,6 +1769,9 @@ function checkPillsHtml(h) {
     .join('');
   return (
     (violations ? `<ul class="handoff-violations">${violations}</ul>` : '') +
+    (h.protected_changes?.length
+      ? `<p class="muted small">Protected files changed (open to agents here): ${h.protected_changes.flatMap((c) => c.files).map((f) => copyCode(f)).join(' ')}</p>`
+      : '') +
     (pills ? `<div class="check-pills">${pills}</div>` : '') +
     (warnings ? `<ul class="handoff-warnings">${warnings}</ul>` : '')
   );

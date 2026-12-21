@@ -137,7 +137,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   );
   router.post('/api/tasks/:ref/criteria', (ctx) => kanban.checkCriteria(ctx.params.ref, ctx.body, as(ctx), { role: ctx.role }));
   router.post('/api/tasks/:ref/criteria/extract', (ctx) => kanban.extractCriteria(ctx.params.ref, as(ctx), { role: ctx.role }));
-  router.post('/api/tasks/:ref/context/recheck', (ctx) => kanban.recheckContext(ctx.params.ref, as(ctx), { role: ctx.role }));
+  router.post('/api/tasks/:ref/context/recheck', (ctx) => kanban.recheckContext(ctx.params.ref, ctx.body, as(ctx), { role: ctx.role }));
   router.post('/api/tasks/:ref/prerequisites', (ctx) =>
     kanban.checkPrerequisites(ctx.params.ref, ctx.body, as(ctx), { role: ctx.role }),
   );

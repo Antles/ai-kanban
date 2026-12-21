@@ -12,7 +12,7 @@ const str = (description) => ({ type: 'string', description });
 const strList = (description) => ({ type: 'array', items: { type: 'string' }, description });
 const task = str('Task key, e.g. "APP-12"');
 const project = str('Project key, e.g. "APP"');
-const agent = str('Act as this agent (default: this connection\'s X-Agent). Subagents pass the name they claimed with.');
+const agent = str('Act as this agent (default: your X-Agent). Subagents pass the name they claimed with.');
 
 const taskFields = {
   title: str('Short, imperative summary'),
@@ -30,7 +30,7 @@ const taskFields = {
   },
   type: { type: 'string', enum: TYPES.filter((t) => t !== 'epic'), description: 'Use create_epic for epics' },
   assignee: { type: ['string', 'null'], description: 'Agent or person name; null to unassign. Only on your own or unassigned tasks (403 otherwise).' },
-  labels: strList('Free-form labels, e.g. ["gameplay", "ui"]. A protected_paths unlock label (e.g. golden-change) is Director-only; ask_director for it.'),
+  labels: strList('Free-form labels, e.g. ["gameplay", "ui"]. A protected_paths unlock label (e.g. golden-change) is Director-only; ask_director for it (not needed if hands_off).'),
   parent: { type: ['string', 'null'], description: 'Parent task key (for subtasks)' },
   milestone: { type: ['string', 'null'], description: 'Milestone name or id in the same project; null to detach' },
   epic: { type: ['string', 'null'], description: 'Epic key (e.g. "AS-21") or exact epic title; null to detach' },
@@ -118,7 +118,7 @@ const projectSettings = {
       },
       required: ['glob'],
     },
-    description: 'Files agents must not change unless the task has the unlocking label. Touching one is flagged on submit.',
+    description: 'Files agents must not change unless the task has the unlocking label. Touching one is flagged on submit. Open in hands_off projects.',
   },
   reference_patterns: {
     type: ['array', 'null'],
@@ -164,7 +164,7 @@ const projectSettings = {
   },
 };
 
-const verbose = { type: 'boolean', description: 'Return the full task, not the compact result' };
+const verbose = { type: 'boolean', description: 'Return the full task' };
 
 // Write tools answer with what changed and what needs attention, not an echo of the task (verbose: true
 // returns the full task). Each message appears once.
@@ -357,7 +357,7 @@ const TOOLS = [
     name: 'update_task',
     description:
       'Update task fields; only those you pass change (depends_on replaces the list). extract_criteria: true moves a "- [ ]" description checklist into criteria. ' +
-      'Director only (403): Director criteria and their evidence, unlock labels, needs_review, and assigning a task waiting on the Director to anyone but its holder.',
+      'Director only (403): Director criteria and their evidence, unlock labels (unless hands_off), needs_review, and assigning a task waiting on the Director to anyone but its holder.',
     inputSchema: schema({ task, agent, ...seeCreateTask, extract_criteria: extractFlag, verbose }, ['task']),
     run: write((k, a, actor) => k.updateTask(a.task, pick(a, [...TASK_KEYS, 'extract_criteria']), a.agent ?? actor, { role: 'agent' })),
   },
@@ -385,7 +385,7 @@ const TOOLS = [
       'Nothing available: {task: null, reasons: [{key, title, why}]}, your parked tasks first, then why each of the top 5 To Do cards isn\'t yours; report that to the human instead of guessing. ' +
       'held: your other in_progress tasks; claim_task one to resume it. ' +
       'The task is a full briefing: description, criteria, context, comments (review feedback), questions and answers, attachments, upstream (what its dependencies handed over), ' +
-      'repo {path, base_branch, head}, protected_paths (don\'t touch unless unlocked), stale_context, missing_context and dangling_references (these need the project\'s repo_path), decisions and agent_brief. Read all of it before starting.',
+      'repo {path, base_branch, head}, protected_paths (don\'t touch unless unlocked), stale_context, missing_context and dangling_references (these need the project\'s repo_path), decisions and agent_brief. Read all of it (context_drift first) before starting.',
     inputSchema: schema(
       {
         project,
@@ -423,9 +423,23 @@ const TOOLS = [
   {
     name: 'recheck_context',
     description:
-      'After re-reading the context docs flagged in stale_context (changed since the task was written), clear the warning. If a change contradicts the task, ask_director instead. Holder only.',
-    inputSchema: schema({ task, agent, verbose }, ['task']),
-    run: write((k, a, actor) => k.recheckContext(a.task, a.agent ?? actor)),
+      'Acknowledge context drift (flagged in the briefing, or found yourself) after reading what changed, and correct the task in the same call. ' +
+      'Clears stale_context, comments your note, and warns about what is still off. ' +
+      'If it changes what the Director asked for, ask_director instead (hands_off: decide yourself). Holder only.',
+    inputSchema: schema(
+      {
+        task,
+        agent,
+        note: str('What drifted and what it means for the task'),
+        update: {
+          type: 'object',
+          description: 'The fields the task now gets wrong, as in update_task: title, description, criteria, context, scope, depends_on, labels, estimate',
+        },
+        verbose,
+      },
+      ['task'],
+    ),
+    run: write((k, a, actor) => k.recheckContext(a.task, pick(a, ['note', 'update']), a.agent ?? actor)),
   },
   {
     name: 'check_criteria',
@@ -895,9 +909,9 @@ Project loops: start/configure with loop_start/loop_update (hands_off), then cal
 Only a task's holder ticks, submits or moves it; subagents pass agent: "<name>".
 hands_off projects: done is refused; submit, and another agent calls claim_review + review_task. Questions don't park; use check_prerequisites, answer_question, create_decision.
 You run sprints: start the next planned one if none is active; complete it when done.
-Director only (403; propose with ask_director): review verdicts (unless hands_off), "human" criteria, prerequisites, project settings, unlock labels, needs_review, forced claims.
-Stay inside the task's scope and never touch protected_paths unless unlocked: true.
-stale_context: read those commits, then recheck_context. dangling_references or missing_context no dependency creates: ask_director.
+Director only (403; propose with ask_director): review verdicts (unless hands_off), "human" criteria, prerequisites, project settings, unlock labels (unless hands_off), needs_review, forced claims.
+Stay inside the task's scope and never touch protected_paths unless unlocked: true (always, in hands_off). update_task widens the scope.
+Drift (context_drift, stale_context, missing_context, dangling_references): read what changed, then recheck_context with a note and update: {...} to fix the task. ask_director only if it changes what they asked for.
 When docs disagree or a choice is the Director's, ask_director with options and a recommendation. A blocking question parks the task, but you keep the claim: do other work; claim_next_task hands it back once answered. Follow list_decisions.
 Can't finish? add_comment why, then release_task with a checkpoint. Follow-ups: create_task (lands in backlog).
 Warnings never block: fix them.

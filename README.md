@@ -28,7 +28,8 @@ questions and accepts or sends back their work. Everyone else is an agent.
 - **Drift guards**: Director-owned criteria and evidence, blocking questions that become recorded Decisions,
   prerequisites that block claiming, upstream handoffs in briefings, required checks, scoped briefs, required
   fields, a glossary lint, resume notes, and (with a read-only `repo_path`) commit/file/scope validation on submit
-  plus warnings when a task's context docs changed or a rule ID it cites no longer exists.
+  plus warnings when a task's context docs changed or a rule ID it cites no longer exists, which agents acknowledge
+  and fix in the task itself.
 - **MCP server** built in, so Claude Code, Cursor, Codex or any other MCP client gets native tools.
 - **Self-documenting**: agents can `GET /api/guide` to learn the workflow; OpenAPI at `/api/openapi.json`.
 - **Live board**: drag and drop, edit anything, comment, activity feed. Updates stream in as agents work.
@@ -181,11 +182,13 @@ run this project without me*) or for every project with `KANBAN_HANDS_OFF=1`. Th
   checks it and accepts it or sends it back with `review_task`. So Claude can implement while Gemini reviews and
   moves the card to Done, or the other way round. Tell the reviewing agent to *"review what's waiting in APP"*. A
   single Claude Code session can do both, with a subagent under its own name as the reviewer.
-- **A reviewer can accept anything.** A handoff that flagged a problem (a failed check, a protected path, a file
-  outside the scope), unticked criteria and your `[director]` criteria no longer wait for you. Accepting past one
+- **A reviewer can accept anything.** A handoff that flagged a problem (a failed check, a file outside the
+  scope), unticked criteria and your `[director]` criteria no longer wait for you. Accepting past one
   takes feedback saying why, so the call is on record in the task's comments.
 - **Questions don't park tasks.** `ask_director` records the question and tells the agent to go with its own
   recommendation and note what it chose. A question that was already parking a task can be answered by any agent.
+- **No file is locked.** Protected paths are open to agents, with no unlock label to wait for. The handoff lists the
+  protected files the work changed, so the reviewing agent checks them.
 - **Agents tick setup steps** (prerequisites) once they've done them and may record Decisions (`D-001`, …) so future briefings inherit them.
 
 **Autonomous Project Loop** (the **Loop** view in the sidebar) drives a project continuously from a **Project Goal** until everything is built and peer-verified:
@@ -219,7 +222,7 @@ work on any task: paste a screenshot into an open task, or agents upload with
 
 **Keeping agents on the rails.** Project settings (the gear) hold optional rules, all off until you set them. Only
 you can change them (agents get a 403 and can propose changes with `ask_director`), and the same goes for review
-verdicts (unless the project is hands-off), a task's scope, unlock labels, its **I review it** flag and forced claims:
+verdicts and unlock labels (unless the project is hands-off), a task's **I review it** flag and forced claims:
 
 - **One door per status.** Agents reach In Progress only by claiming, Review only by submitting, and Done by closing
   their own finished task, unless you set it to *I review it* (then by your verdict) or the project is hands-off
@@ -244,8 +247,9 @@ verdicts (unless the project is hands-off), a task's scope, unlock labels, its *
   repo doesn't have is refused, the changed files are derived or checked, and **protected paths** and files outside a
   task's **scope** are flagged in red. Briefings say where to work (path, base branch, head) and what's protected,
   warn when context docs changed or are missing, and link **rule IDs** (e.g. `R-AUTH-2`) to their line in the source
-  doc or flag them when it no longer has them; planners get the same warnings when they write the task. Agents can
-  attach evidence they wrote into the repo with `repo:<path>` in their submit.
+  doc or flag them when it no longer has them; planners get the same warnings when they write the task. The agent that
+  picks up a drifted task acknowledges it (`recheck_context`), corrects the task to match and leaves a comment saying
+  what changed. Agents can attach evidence they wrote into the repo with `repo:<path>` in their submit.
 - **Glossary**: import your CONTEXT.md; avoided words in tasks and handoffs come back as warnings.
 - **Import/export**: `external_id` on tasks, `POST /api/projects/:key/import` to sync a backlog doc, and
   `GET /api/projects/:key/export.md` for a read-only snapshot your repo can commit.

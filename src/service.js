@@ -286,7 +286,8 @@ function normCriteria(value, existing = []) {
 // or null for URLs and task keys.
 function contextPath(ref) {
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(ref) || /^[A-Z][A-Z0-9]*-\d+$/.test(ref)) return null;
-  const p = ref.split(/[\s#]/)[0].replace(/^\.\//, '');
+  // "src/a.js, src/b.js" is one entry naming two files: the first is the path, without its comma.
+  const p = ref.split(/[\s#]/)[0].replace(/^\.\//, '').replace(/[,;:]+$/, '');
   return p && !p.startsWith('-') && !p.startsWith('/') ? p : null;
 }
 
@@ -668,7 +669,34 @@ function assertAgentCriteriaChange(key, before, after) {
 const directorOnly = (what) => new ApiError(403, `Only the Director can ${what} (from the board). To propose it, ask_director on your task.`);
 
 // Labels that unlock a protected path ("golden-change"): adding one lifts a guard, so only the Director may.
-const unlockLabels = (settings) => new Set(settings.protected_paths.map((r) => r.unlock_label).filter(Boolean));
+// A hands-off project has no such guard (its protected paths are open to agents), so there they are plain labels.
+const unlockLabels = (settings) => new Set(settings.hands_off ? [] : settings.protected_paths.map((r) => r.unlock_label).filter(Boolean));
+
+const hasUnlockLabel = (rule, labels) => Boolean(rule.unlock_label && labels.includes(rule.unlock_label));
+
+// Whether a task with these labels may change the files a protected_paths rule covers. In a hands-off project
+// it always may, since nobody is there to hand out the label; the handoff names the files for the reviewer.
+const pathUnlocked = (rule, labels, settings) => settings.hands_off || hasUnlockLabel(rule, labels);
+
+// The task fields recheck_context may correct along with acknowledging drift: the ones that say what the work is.
+const DRIFT_FIELDS = ['title', 'description', 'criteria', 'context', 'scope', 'depends_on', 'labels', 'estimate'];
+
+// What a briefing tells the holder of a task whose context moved on since it was written, or null.
+function driftStep(task, handsOff) {
+  const found = [
+    task.stale_context && `changed since the task was written: ${task.stale_context.map((c) => c.path).join(', ')}`,
+    task.missing_context && `not on ${task.repo?.base_branch ?? 'the base branch'}, which is fine only if this task or an earlier one creates it: ${task.missing_context.join(', ')}`,
+    task.dangling_references && `rule IDs their doc no longer has: ${task.dangling_references.map((r) => r.id).join(', ')}`,
+  ].filter(Boolean);
+  if (!found.length) return null;
+  return (
+    `This task's context has drifted (${found.join('; ')}). Before you build, read what changed and compare it with the task. ` +
+    'Then call recheck_context with a note saying what drifted, and update: {description, criteria, context, scope, ...} for anything the task now gets wrong. ' +
+    (handsOff
+      ? 'This is a hands-off project: decide it yourself, nothing here waits for the Director.'
+      : 'If the drift changes what the Director asked for, ask_director instead of rewriting it.')
+  );
+}
 
 function assertAgentNewChecklists(criteria, prerequisites) {
   const ticked = criteria.find((c) => c.owner === 'human' && (c.done || c.evidence));
@@ -1264,7 +1292,7 @@ export class Kanban {
 
   // Problems a worker would hit later, reported to whoever writes the task (warnings, never errors):
   // cited rule IDs their source doc lacks, context paths missing on the base branch, and a scope that
-  // reaches into a protected path without the unlock label. Only for projects with repo_path.
+  // reaches into a protected path that is locked for it. Only for projects with repo_path.
   async planningWarnings(taskId) {
     const row = this.taskRow(taskId);
     const settings = this.settingsFor(row.project_id);
@@ -1282,7 +1310,7 @@ export class Kanban {
     const labels = JSON.parse(row.labels);
     for (const glob of JSON.parse(row.scope)) {
       for (const rule of settings.protected_paths) {
-        if ((rule.unlock_label && labels.includes(rule.unlock_label)) || !globsOverlap(glob, rule.glob)) continue;
+        if (pathUnlocked(rule, labels, settings) || !globsOverlap(glob, rule.glob)) continue;
         out.push(
           rule.unlock_label
             ? `Scope ${glob} is protected (${rule.glob}); only the Director can add "${rule.unlock_label}". Ask when you start.`
@@ -1294,7 +1322,7 @@ export class Kanban {
   }
 
   // Where to work and what not to touch: the checkout with its base branch and head, and the protected
-  // paths (unlocked when this task carries the label). Each is omitted when its setting is empty.
+  // paths (see pathUnlocked). Each is omitted when its setting is empty.
   async workspaceFor(row, git = this.repoFor(row.project_id)) {
     const settings = this.settingsFor(row.project_id);
     const out = {};
@@ -1305,24 +1333,56 @@ export class Kanban {
     }
     if (settings.protected_paths.length) {
       const labels = JSON.parse(row.labels);
-      out.protected_paths = settings.protected_paths.map((r) => ({ ...r, unlocked: Boolean(r.unlock_label && labels.includes(r.unlock_label)) }));
+      out.protected_paths = settings.protected_paths.map((r) => ({ ...r, unlocked: pathUnlocked(r, labels, settings) }));
     }
     return out;
   }
 
-  // "I re-read the context docs": moves every baseline to the docs' latest commit.
-  async recheckContext(ref, actor, { role = 'agent' } = {}) {
+  // "I re-read the context docs": moves every baseline to the docs' latest commit. With a note and/or an
+  // update (DRIFT_FIELDS) it also corrects the task to match the repo and leaves a comment saying what
+  // drifted, so whoever picks the task up next can see why it reads differently.
+  async recheckContext(ref, input = {}, actor, { role = 'agent' } = {}) {
     const row = this.taskRow(ref);
     assertHolder(row, actor, role);
-    if (!this.settingsFor(row.project_id).repo_path) throw new ApiError(400, `${row.project_key} has no repo_path, so there is nothing to re-check`);
+    const note = text(input.note, 'note', { max: 20000 }) || '';
+    const update = input.update === undefined || input.update === null ? {} : obj(input.update, 'update');
+    const other = Object.keys(update).filter((f) => !DRIFT_FIELDS.includes(f));
+    if (other.length) throw new ApiError(400, `update can't set ${other.join(', ')} here; it takes ${DRIFT_FIELDS.join(', ')}. Use update_task for the rest.`);
+    const updating = Object.keys(update).length > 0;
+    const hasRepo = Boolean(this.settingsFor(row.project_id).repo_path);
+    if (!hasRepo && !note && !updating) {
+      throw new ApiError(400, `${row.project_key} has no repo_path, so there is nothing to re-check. To record drift you found yourself, pass note and/or update`);
+    }
+    const { stale_context: stale = [] } = await this.repoInsights(row);
+
+    // Git ran in between, so the claim may have moved. The update comes first: if it is refused, nothing is acknowledged.
+    const before = this.taskRow(row.id);
+    assertHolder(before, actor, role);
+    const was = this.formatTask(before);
+    const updated = updating ? await this.updateTask(row.id, update, actor, { role }) : null;
+    const changed = updated ? DRIFT_FIELDS.filter((f) => JSON.stringify(was[f]) !== JSON.stringify(updated[f])) : [];
     const baseline = await this.recordBaselines(row.id, { reset: true });
+
     this.tx(() => {
-      this.q('UPDATE tasks SET updated_at = ? WHERE id = ?').run(now(), row.id);
-      this.log(row.project_id, row.id, taskKey(row), actor, 'context_rechecked', { paths: Object.keys(baseline) });
+      const ts = now();
+      this.q('UPDATE tasks SET updated_at = ? WHERE id = ?').run(ts, row.id);
+      this.log(row.project_id, row.id, taskKey(row), actor, 'context_rechecked', {
+        paths: Object.keys(baseline),
+        ...(changed.length && { updated: changed }),
+        ...(note && { note: note.slice(0, 300) }),
+      });
+      if (!note && !changed.length) return;
+      const lines = stale.map((c) => {
+        const n = c.commits_since.length;
+        return `- \`${c.path}\`: ${n >= 20 ? '20 or more' : n} commit${n === 1 ? '' : 's'}${baseline[c.path] ? `, up to ${baseline[c.path].slice(0, 7)}` : ', no longer in this task\'s context'}`;
+      });
+      const parts = ['**Context drift acknowledged**', note, lines.join('\n'), changed.length ? `Updated: ${changed.join(', ')}.` : 'The task itself is unchanged.'];
+      this.insertComment(row, parts.filter(Boolean).join('\n\n'), actor, ts);
     });
     const task = await this.getTask(row.id);
     this.emit('task.updated', task.project, task.key);
-    return task;
+    // What is still off (a missing file, a rule ID its doc lacks) comes back as warnings.
+    return withWarnings(task, updated ? (updated.warnings ?? []) : await this.planningWarnings(row.id));
   }
 
   // Reads one file from the project repo at the base branch (for rule-ID links in the UI).
@@ -2317,7 +2377,9 @@ export class Kanban {
     const { activity, ...task } = await this.getTask(ref);
     const decisions = this.decisionsFor(this.taskRow(task.key));
     const project = this.projectRow(task.project);
-    const { checks, brief_sections: sections } = readSettings(project);
+    const { checks, brief_sections: sections, hands_off: handsOff } = readSettings(project);
+    // Only for whoever is working on it: a reviewer can't correct the task, and its own commits show up as drift.
+    const drift = task.status === 'in_progress' ? driftStep(task, handsOff) : null;
     const epicTitle = task.epic ? this.taskRow(task.epic).title : null;
     const matched = sections.filter((sec) => sectionMatches(sec, task, epicTitle));
     const brief = [project.agent_brief, ...matched.map((sec) => `## ${sectionTitle(sec)}\n\n${sec.body}`)].filter(Boolean).join('\n\n');
@@ -2331,6 +2393,7 @@ export class Kanban {
       external_id: externalId,
       title,
       checkpoint,
+      ...(drift && { context_drift: drift }),
       ...rest,
       agent_brief: brief,
       ...(matched.length && { brief_sections: matched.map(sectionTitle) }),
@@ -2731,8 +2794,9 @@ export class Kanban {
   }
 
   // Checks a handoff against the repo and the path rules, filling in what git can tell. Adds
-  // files (from the diff) when the agent left them out, diff_base, and violations (protected
-  // paths touched without the unlocking label, files outside the task's scope). Returns warnings.
+  // files (from the diff) when the agent left them out, diff_base, violations (locked protected
+  // paths touched, files outside the task's scope) and protected_changes (protected paths a hands-off
+  // project leaves open). Returns warnings.
   async validateHandoff(row, handoff) {
     const settings = this.settingsFor(row.project_id);
     const git = settings.repo_path ? new GitReader(settings.repo_path) : null;
@@ -2785,9 +2849,14 @@ export class Kanban {
     const touched = [...handoff.files, ...unlistedChanges];
     const labels = JSON.parse(row.labels);
     const violations = [];
+    const opened = [];
     for (const rule of settings.protected_paths) {
       const hits = touched.filter((f) => matchesGlob(f, rule.glob));
-      if (!hits.length || (rule.unlock_label && labels.includes(rule.unlock_label))) continue;
+      if (!hits.length || hasUnlockLabel(rule, labels)) continue;
+      if (pathUnlocked(rule, labels, settings)) {
+        opened.push({ rule: rule.glob, files: hits });
+        continue;
+      }
       violations.push({
         kind: 'protected_path',
         rule: rule.glob,
@@ -2805,6 +2874,8 @@ export class Kanban {
       violations.push({ kind: 'out_of_scope', rule: scope.join(', '), files: outside, message: `Outside the task's scope (${scope.join(', ')}): ${fileList(outside)}. Revert it, or widen the scope with update_task and say why.` });
     }
     if (violations.length) handoff.violations = violations;
+    // Allowed, so not a violation, but the reviewer should know these files were touched.
+    if (opened.length) handoff.protected_changes = opened;
     return warnings;
   }
 
@@ -4626,6 +4697,9 @@ export class Kanban {
           instructions:
             `Review ${task.key} (submitted by ${task.handoff?.submitted_by ?? task.assignee}). ` +
             'Inspect the handoff, diff, criteria evidence, verify steps, and run the project checks. ' +
+            (task.handoff?.protected_changes
+              ? `It changed protected files (${task.handoff.protected_changes.flatMap((c) => c.files).join(', ')}). This project allows that: check each change was needed and is right. `
+              : '') +
             `Then call review_task (task: "${task.key}", verdict: "accept" or "changes", feedback: "..."). ` +
             'Then call loop_next_turn again.',
         };
@@ -4644,6 +4718,7 @@ export class Kanban {
           instructions:
             `${step.isRework ? `Address review feedback (latest comment) on ${task.key}` : `Implement ${task.key}`}. ` +
             'Read the briefing, context files, upstream handoffs, and decisions. ' +
+            (task.context_drift ? 'Its context has drifted: do what context_drift says first. ' : '') +
             'Tick each criterion with check_criteria (with evidence), run the briefing checks, commit your changes, and call submit_for_review. ' +
             'Then call loop_next_turn again.',
         };

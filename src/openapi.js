@@ -96,7 +96,7 @@ const projectSettingsProps = {
     default: false,
     description:
       'The project runs without the Director: holders get 403 moving their own task to done (they submit), any agent that did not submit a task may post its review verdict, ' +
-      'questions never park a task, and agents may tick prerequisites. Unset, it follows the server HANDS_OFF environment variable',
+      'questions never park a task, agents may tick prerequisites, and protected_paths are open to agents (changes are noted in handoff.protected_changes). Unset, it follows the server HANDS_OFF environment variable',
   },
   stale_claim_hours: { type: 'number', default: 24, description: 'Flag in_progress tasks idle this long (0 = off); the claim is kept' },
   claim_ttl_minutes: { type: 'number', default: 0, description: 'Auto-release inactive claims, review locks, and pinned rework after this many minutes (0 = off)' },
@@ -111,7 +111,7 @@ const projectSettingsProps = {
       required: ['glob'],
       properties: { glob: { type: 'string' }, unlock_label: { type: 'string', description: 'Tasks with this label may change it' } },
     },
-    description: 'Files agents must not change; flagged as violations on submit',
+    description: 'Files agents must not change; flagged as violations on submit. With hands_off they are open to agents, and a change is listed in handoff.protected_changes instead',
   },
   reference_patterns: {
     type: 'array',
@@ -260,6 +260,11 @@ export function buildOpenApi(baseUrl) {
                     properties: { kind: { type: 'string', enum: ['protected_path', 'out_of_scope'] }, rule: { type: 'string' }, files: { type: 'array', items: { type: 'string' } }, message: { type: 'string' } },
                   },
                 },
+                protected_changes: {
+                  type: 'array',
+                  description: 'hands_off projects: protected files the work changed, which is allowed there; listed so the reviewer checks them',
+                  items: { type: 'object', properties: { rule: { type: 'string' }, files: { type: 'array', items: { type: 'string' } } } },
+                },
               },
             },
             rework: { type: 'boolean', description: 'Review sent it back; claim-next gives it to its agent first' },
@@ -315,7 +320,7 @@ export function buildOpenApi(baseUrl) {
                 },
                 protected_paths: {
                   type: 'array',
-                  description: "The project's protected files; unlocked when this task has the unlock label",
+                  description: "The project's protected files; unlocked when this task has the unlock label or the project is hands_off",
                   items: { type: 'object', properties: { glob: { type: 'string' }, unlock_label: { type: 'string' }, unlocked: { type: 'boolean' } } },
                 },
                 stale_context: {
@@ -632,9 +637,31 @@ export function buildOpenApi(baseUrl) {
       '/api/tasks/{ref}/context/recheck': {
         parameters: [taskRef],
         post: {
-          summary: 'Mark the context docs re-checked: resets their baseline to the latest commit (clears stale_context)',
-          description: 'Holder only: 403 on a task another agent holds.',
-          requestBody: { required: false, content: { 'application/json': { schema: { type: 'object', properties: actingAgent } } } },
+          summary: 'Acknowledge context drift: resets the context docs\' baseline to the latest commit (clears stale_context), and corrects the task in the same call',
+          description:
+            'With note and/or update it also leaves a comment saying what drifted and what was updated. What is still off (a missing file, a rule ID its doc lacks) comes back in warnings. ' +
+            '400 for a field update does not take, or with neither note nor update in a project without repo_path. Holder only: 403 on a task another agent holds.',
+          requestBody: {
+            required: false,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    ...actingAgent,
+                    note: { type: 'string', description: 'What drifted and what it means for this task' },
+                    update: {
+                      type: 'object',
+                      description: 'Task fields to correct, as in PATCH /api/tasks/{ref}',
+                      properties: Object.fromEntries(
+                        ['title', 'description', 'criteria', 'context', 'scope', 'depends_on', 'labels', 'estimate'].map((f) => [f, taskInputProps[f]]),
+                      ),
+                    },
+                  },
+                },
+              },
+            },
+          },
           responses: { 200: json(ref('TaskDetail')), ...errors, ...holderOnly },
         },
       },
@@ -688,7 +715,7 @@ export function buildOpenApi(baseUrl) {
             'Your other in_progress tasks are not handed out; they are listed in held [{key, title, last_activity_at, waiting_on_director?}], with or without a task. ' +
             'Then your rework (tasks review sent back to you), then the top To Do task in board order (highest priority first, then position) ' +
             'that is unblocked, not waiting on the Director, and unassigned or pre-assigned to you. Assigns it to you and moves it to in_progress. ' +
-            'The task is a full briefing (TaskDetail without activity, plus agent_brief and matching decisions). Returns {"task": null, "reasons": [...]} when nothing is available.',
+            'The task is a full briefing (TaskDetail without activity, plus agent_brief, matching decisions, and context_drift: what to do first when the context changed since the task was written). Returns {"task": null, "reasons": [...]} when nothing is available.',
           parameters: [{ $ref: '#/components/parameters/agent' }],
           requestBody: body({
             type: 'object',
