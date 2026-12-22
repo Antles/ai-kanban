@@ -1,0 +1,25 @@
+{
+  "_about": "Copy to agents.json and keep what you use, then: npm run loop -- APP --agents claude,qwen,cheap. Built in already: claude, gemini, codex, gemini-cli, opencode, aider. Keys starting with _ are ignored.",
+  "agents": {
+    "qwen": {
+      "_about": "A local model: Aider on Ollama. Start Ollama first, and use a model you have pulled.",
+      "extends": "aider",
+      "provider": "local",
+      "model": "ollama_chat/qwen3-coder",
+      "env": { "OLLAMA_API_BASE": "http://127.0.0.1:11434" }
+    },
+    "cheap": {
+      "_about": "A second Claude on a smaller model, under its own name so the two can review each other.",
+      "extends": "claude",
+      "model": "haiku",
+      "roles": ["implement"]
+    },
+    "my-cli": {
+      "_about": "Any command that takes a prompt, edits files in the folder it is started in, and prints an answer. {prompt}, {model}, {repo}, {project} and {agent} are filled in. usage_limit: what it prints when it is out of usage (regular expressions).",
+      "bin": "my-agent",
+      "headless": ["--yes", "--prompt", "{prompt}"],
+      "provider": "my-provider",
+      "usage_limit": ["come back tomorrow"]
+    }
+  }
+}

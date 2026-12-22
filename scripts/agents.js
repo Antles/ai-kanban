@@ -1,0 +1,378 @@
+// The agent CLIs a loop can run, as data: how each is started, how it takes a prompt, what it prints when
+// it's done, and how it says it's out of usage. Add your own (or change these) in agents.json; see
+// agents.example.json.
+//
+// protocol says who talks to the board:
+//   mcp    the agent does, through the kanban MCP server
+//   text   the bridge does. The agent only gets a prompt and answers in text, so any CLI that can edit
+//          files works, with nothing to set up (see scripts/text-protocol.js)
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const ROLES = ['plan', 'implement', 'review'];
+
+// In args, {prompt} {model} {repo} {project} {agent} {board} and {mcp_config} are filled in, and
+// {model_args} becomes the model_args when a model is set, or nothing. {codex_mcp} points Codex at the board
+// for this run, whatever its own config says. interactive is for the side window,
+// and only for "mcp" agents: a "text" agent runs there through the bridge.
+export const BUILTIN_AGENTS = {
+  claude: {
+    label: 'Claude Code',
+    agent: 'claude',
+    provider: 'anthropic',
+    bin: 'claude',
+    protocol: 'mcp',
+    headless: ['-p', '{prompt}', '{model_args}', '--output-format', 'json', '--permission-mode', 'auto', '--mcp-config', '{mcp_config}', '--allowedTools', 'mcp__kanban'],
+    interactive: ['{model_args}', '--permission-mode', 'auto', '--mcp-config', '{mcp_config}', '--allowedTools', 'mcp__kanban', '--', '{prompt}'],
+    model_args: ['--model', '{model}'],
+    output: 'claude-json',
+  },
+  gemini: {
+    label: 'Gemini (Antigravity)',
+    agent: 'antigravity',
+    provider: 'google',
+    bin: 'agy',
+    protocol: 'mcp',
+    headless: ['--print', '{prompt}', '{model_args}', '--output-format', 'json', '--mode', 'auto', '--add-dir', '{repo}'],
+    interactive: ['--mode', 'auto', '{model_args}', '-i', '{prompt}'],
+    model_args: ['--model', '{model}'],
+    mcp_list: ['mcp', 'list'],
+    mcp_add: ['mcp', 'add', '--header', 'X-Agent: {agent}', '{auth_header}', 'kanban', '{board}/mcp'],
+    output: 'agy-json',
+  },
+  codex: {
+    label: 'Codex',
+    agent: 'codex',
+    provider: 'openai',
+    bin: 'codex',
+    protocol: 'mcp',
+    headless: ['exec', '{codex_mcp}', '{model_args}', '{prompt}', '--json', '--approve-for-me', '--add-dir', '{repo}'],
+    interactive: ['--approve-for-me', '{codex_mcp}', '{model_args}', '{prompt}'],
+    model_args: ['--model', '{model}'],
+    output: 'codex-jsonl',
+  },
+  'gemini-cli': {
+    label: 'Gemini CLI',
+    agent: 'gemini-cli',
+    provider: 'google',
+    bin: 'gemini',
+    protocol: 'text',
+    headless: ['-p', '{prompt}', '{model_args}', '--approval-mode', 'yolo', '--skip-trust', '--output-format', 'json'],
+    interactive: ['--approval-mode', 'yolo', '{model_args}', '-i', '{prompt}'],
+    model_args: ['--model', '{model}'],
+    output: 'gemini-json',
+  },
+  opencode: {
+    label: 'OpenCode',
+    agent: 'opencode',
+    provider: null,
+    bin: 'opencode',
+    protocol: 'text',
+    headless: ['run', '--auto', '--format', 'json', '{model_args}', '{prompt}'],
+    interactive: ['--auto', '{model_args}', '--prompt', '{prompt}'],
+    model_args: ['--model', '{model}'],
+    output: 'opencode-jsonl',
+  },
+  aider: {
+    label: 'Aider',
+    agent: 'aider',
+    provider: null,
+    bin: 'aider',
+    protocol: 'text',
+    // Aider answers one message and exits. It commits what it changes by itself.
+    headless: ['{model_args}', '--yes-always', '--no-check-update', '--no-show-release-notes', '--no-detect-urls', '--no-pretty', '--message', '{prompt}'],
+    interactive: null,
+    model_args: ['--model', '{model}'],
+    output: 'text',
+  },
+};
+const ALIASES = { agy: 'gemini', antigravity: 'gemini', 'claude-code': 'claude' };
+
+// What the agent CLIs print when the account or model is out of usage. The words alone never count as a
+// limit: the turn must also have failed, or the window must have stopped moving.
+export const USAGE_LIMIT_PATTERNS = [
+  /usage limit/i,
+  /\b(rate|quota|usage|session|weekly|daily|hourly|5-hour) limit (has been |was |is )?(reached|exceeded|hit)/i,
+  /\blimit (reached|exceeded)\b/i,
+  /(hit|reached|exceeded) (your|the) [\w\s-]{0,40}(limit|quota)/i,
+  /quota[\w\s]{0,30}(exceeded|exhausted|reached|limit)/i,
+  /exhausted your [\w\s-]{0,30}(capacity|quota|credits)/i,
+  /resource[ _](has been )?exhausted/i,
+  /out of (credits|quota|usage)/i,
+  /insufficient (credits|quota)/i,
+  /credit balance is too low/i,
+  /429[\s:]*too many requests/i,
+];
+
+// The latest line that says the agent is out of usage, or null.
+export function findUsageLimit(screen, patterns = USAGE_LIMIT_PATTERNS) {
+  const lines = String(screen ?? '').split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (patterns.some((re) => re.test(lines[i]))) return lines[i].trim().slice(0, 160);
+  }
+  return null;
+}
+
+const strings = (value, field, name) => {
+  if (!Array.isArray(value) || value.some((v) => typeof v !== 'string')) throw new Error(`agents.${name}.${field} must be a list of strings`);
+  return value;
+};
+
+// Checks one entry of agents.json, on top of the built-in it extends (or shares its name with).
+function normAgent(name, raw, base = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`agents.${name} must be an object`);
+  const known = ['label', 'agent', 'provider', 'bin', 'protocol', 'headless', 'interactive', 'model', 'model_args', 'mcp_list', 'mcp_add', 'output', 'usage_limit', 'roles', 'env', 'extends'];
+  const unknown = Object.keys(raw).filter((k) => !known.includes(k) && !k.startsWith('_'));
+  if (unknown.length) throw new Error(`agents.${name} has unknown fields: ${unknown.join(', ')} (known: ${known.join(', ')})`);
+  const spec = { protocol: 'text', output: 'text', model_args: [], ...base, label: raw.label ?? (base.label && raw.extends ? `${base.label} (${name})` : (base.label ?? name)), ...(raw.extends && { agent: name }) };
+  for (const [key, value] of Object.entries(raw)) if (key !== 'extends' && !key.startsWith('_')) spec[key] = value;
+  spec.agent = String(spec.agent ?? name);
+  if (!spec.bin || typeof spec.bin !== 'string') throw new Error(`agents.${name}.bin is required: the command that starts it`);
+  if (!['mcp', 'text'].includes(spec.protocol)) throw new Error(`agents.${name}.protocol must be "mcp" or "text"`);
+  if (!OUTPUT_PARSERS[spec.output]) throw new Error(`agents.${name}.output must be one of: ${Object.keys(OUTPUT_PARSERS).join(', ')}`);
+  if (!spec.headless && !spec.interactive) throw new Error(`agents.${name} needs headless or interactive args`);
+  for (const field of ['headless', 'interactive']) {
+    if (!spec[field]) continue;
+    strings(spec[field], field, name);
+    if (!spec[field].some((a) => a.includes('{prompt}'))) throw new Error(`agents.${name}.${field} must contain {prompt}`);
+    if (spec.model && !spec[field].some((a) => /\{model(_args)?\}/.test(a))) throw new Error(`agents.${name}.${field} must contain {model} or {model_args}, or "model" has no effect`);
+  }
+  strings(spec.model_args, 'model_args', name);
+  if (spec.roles) {
+    strings(spec.roles, 'roles', name);
+    const bad = spec.roles.filter((r) => !ROLES.includes(r));
+    if (bad.length) throw new Error(`agents.${name}.roles: unknown ${bad.join(', ')} (known: ${ROLES.join(', ')})`);
+  }
+  // Your own patterns come on top of the shared ones.
+  if (spec.usage_limit) strings(spec.usage_limit, 'usage_limit', name).forEach((p) => new RegExp(p, 'i'));
+  return { kind: name, ...spec };
+}
+
+// Every agent available here: the built-ins, then agents.json over them. The file decides what runs on this
+// machine, so it's only read from a path you give, $KANBAN_AGENTS, or this repo: never from a project's repo,
+// which the agents themselves can edit.
+export function loadAgents({ file, env = process.env } = {}) {
+  const out = Object.fromEntries(Object.entries(BUILTIN_AGENTS).map(([name, spec]) => [name, normAgent(name, spec)]));
+  const given = file || env.KANBAN_AGENTS;
+  const source = given ? path.resolve(given) : path.join(REPO_ROOT, 'agents.json');
+  if (!fs.existsSync(source)) {
+    if (given) throw new Error(`Agents file not found: ${source}`);
+    return out;
+  }
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(source, 'utf8'));
+  } catch (err) {
+    throw new Error(`${source} isn't valid JSON: ${err.message}`);
+  }
+  for (const [name, raw] of Object.entries(data.agents ?? data)) {
+    if (name.startsWith('_') || name.startsWith('$')) continue;
+    const parent = raw?.extends ?? (out[name] ? name : null);
+    if (raw?.extends && !out[raw.extends]) throw new Error(`agents.${name} extends unknown agent "${raw.extends}"`);
+    const { kind: _, ...base } = parent ? out[parent] : {};
+    out[name] = normAgent(name, raw, base);
+  }
+  return out;
+}
+
+export function agentSpec(name, agents) {
+  const wanted = String(name).trim();
+  const spec = agents[wanted] ?? agents[ALIASES[wanted.toLowerCase()] ?? wanted.toLowerCase()];
+  if (!spec) throw new Error(`Unknown agent CLI "${name}". Expected one of: ${Object.keys(agents).join(', ')} (add your own in agents.json)`);
+  return spec;
+}
+
+// "claude,codex" or "ann=claude,bob=codex": the board name before "=", so one CLI can hold two seats.
+export function parseAgentList(value, agents) {
+  const out = String(value ?? '')
+    .split(',')
+    .map((v) => v.trim())
+    .filter(Boolean)
+    .map((item) => {
+      const at = item.indexOf('=');
+      const spec = agentSpec(at < 0 ? item : item.slice(at + 1), agents);
+      return at < 0 ? spec : { ...spec, agent: item.slice(0, at).trim() };
+    });
+  const names = out.map((a) => a.agent.toLowerCase());
+  const twice = names.find((n, i) => names.indexOf(n) !== i);
+  if (twice) throw new Error(`Agent names must differ so reviews stay independent: "${twice}" is there twice. Name them, like ann=claude,bob=claude`);
+  return out;
+}
+
+// The board's MCP server for CLIs that take it on the command line. The key stays in the environment.
+export const mcpConfig = ({ board, agent, apiKey }) =>
+  JSON.stringify({
+    mcpServers: { kanban: { type: 'http', url: `${board}/mcp`, headers: { 'X-Agent': agent, ...(apiKey && { Authorization: 'Bearer ${KANBAN_API_KEY}' }) } } },
+  });
+
+const codexMcp = (apiKey) =>
+  [
+    'mcp_servers.kanban.url="{board}/mcp"',
+    'mcp_servers.kanban.http_headers={"X-Agent"="{agent}"}',
+    ...(apiKey ? ['mcp_servers.kanban.bearer_token_env_var="KANBAN_API_KEY"'] : []),
+  ].flatMap((setting) => ['-c', setting]);
+
+// The board a CLI's own kanban server points at, when `mcp list` shows it's a different one than ours.
+export function otherBoard(listed, board) {
+  const url = /^\W*kanban\b.*?(https?:\/\/[^\s"']+?)\/mcp\b/im.exec(listed)?.[1];
+  const plain = (u) => u.replace(/\/+$/, '').replace(/\/\/(127\.0\.0\.1|\[::1\])(?=[:/]|$)/, '//localhost').toLowerCase();
+  return url && plain(url) !== plain(board) ? url : null;
+}
+
+// The command that starts an agent, with everything filled in. mode is "headless" or "interactive".
+export function agentCommand(spec, mode, vars = {}) {
+  const template = spec[mode];
+  if (!template) throw new Error(`${spec.label} has no ${mode} mode`);
+  const model = vars.model || spec.model || '';
+  const values = {
+    prompt: '',
+    repo: '',
+    project: '',
+    ...vars,
+    model,
+    agent: spec.agent,
+    board: vars.board ?? '',
+    mcp_config: mcpConfig({ board: vars.board ?? '', agent: spec.agent, apiKey: vars.apiKey }),
+  };
+  const fill = (arg) => arg.replace(/\{(prompt|model|repo|project|agent|board|mcp_config)\}/g, (_, key) => values[key]);
+  const slots = { '{model_args}': model ? spec.model_args : [], '{codex_mcp}': codexMcp(vars.apiKey) };
+  const args = template.flatMap((arg) => slots[arg] ?? [arg]);
+  return { bin: spec.bin, args: args.map(fill), env: { ...(vars.apiKey && { KANBAN_API_KEY: vars.apiKey }), ...spec.env } };
+}
+
+// Registers the kanban MCP server in the agent's own config, for CLIs that need that (mcp_add) and don't
+// have it yet.
+export async function ensureMcp(spec, { board, apiKey = '' }, exec) {
+  if (spec.protocol !== 'mcp' || !spec.mcp_add) return { status: 'not_needed' };
+  let listed = '';
+  try {
+    listed = spec.mcp_list ? (await exec(spec.bin, spec.mcp_list)).stdout : '';
+  } catch (err) {
+    return { status: 'warning', message: `Could not inspect ${spec.label}'s MCP config (${err.message}); continuing.` };
+  }
+  const other = otherBoard(listed, board);
+  if (other) return { status: 'other_board', url: other };
+  if (/^\W*kanban\b|"kanban"\s*:|\bkanban\b.*\/mcp/im.test(listed)) return { status: 'already_configured' };
+  const args = spec.mcp_add.flatMap((a) => {
+    if (a === '{auth_header}') return apiKey ? ['--header', `Authorization: Bearer ${apiKey}`] : [];
+    return [a.replaceAll('{agent}', spec.agent).replaceAll('{board}', board)];
+  });
+  await exec(spec.bin, args);
+  return { status: 'configured' };
+}
+
+// ------------------------------------------------------------------ output
+
+const tryJson = (line) => {
+  try {
+    return JSON.parse(line);
+  } catch {
+    return null;
+  }
+};
+const jsonLines = (out) => out.split('\n').map((l) => (l.trim().startsWith('{') ? tryJson(l) : null)).filter(Boolean);
+// The one JSON object a CLI prints, which may come after warnings.
+const lastJson = (out) => {
+  const whole = tryJson(out.trim());
+  if (whole) return whole;
+  const lines = jsonLines(out);
+  if (lines.length) return lines.at(-1);
+  const at = out.indexOf('{');
+  return at < 0 ? null : tryJson(out.slice(at, out.lastIndexOf('}') + 1));
+};
+const n = (v) => (Number.isFinite(v) && v > 0 ? Math.round(v) : 0);
+
+// Each turns a CLI's output into {text, usage, error}. usage counts fresh tokens in input_tokens and cache
+// reads in cached_tokens, whichever way the CLI adds them up.
+export const OUTPUT_PARSERS = {
+  text: (out) => ({ text: out }),
+  'claude-json': (out) => {
+    const r = lastJson(out);
+    if (!r || r.type !== 'result') return { text: out };
+    const u = r.usage ?? {};
+    const models = Object.entries(r.modelUsage ?? {}).sort((a, b) => (b[1].costUSD ?? 0) - (a[1].costUSD ?? 0));
+    return {
+      text: String(r.result ?? ''),
+      error: r.is_error === true,
+      usage: {
+        input_tokens: n(u.input_tokens) + n(u.cache_creation_input_tokens),
+        output_tokens: n(u.output_tokens),
+        cached_tokens: n(u.cache_read_input_tokens),
+        cost_usd: Number(r.total_cost_usd) || 0,
+        ...(models[0] && { model: models[0][0] }),
+      },
+    };
+  },
+  'codex-jsonl': (out) => {
+    const events = jsonLines(out);
+    if (!events.length) return { text: out };
+    const usage = { input_tokens: 0, output_tokens: 0, cached_tokens: 0 };
+    const said = [];
+    const errors = [];
+    for (const e of events) {
+      if (e.type === 'item.completed' && e.item?.type === 'agent_message') said.push(e.item.text);
+      if (e.type === 'turn.completed' && e.usage) {
+        usage.input_tokens += Math.max(0, n(e.usage.input_tokens) - n(e.usage.cached_input_tokens));
+        usage.cached_tokens += n(e.usage.cached_input_tokens);
+        usage.output_tokens += n(e.usage.output_tokens);
+      }
+      if (e.type === 'turn.failed' || e.type === 'error') errors.push(e.error?.message ?? e.message ?? 'failed');
+    }
+    return { text: [...said, ...errors].join('\n\n'), error: events.some((e) => e.type === 'turn.failed'), usage };
+  },
+  'agy-json': (out) => {
+    const r = lastJson(out);
+    if (!r || !('response' in r || 'usage' in r)) return { text: out };
+    const u = r.usage ?? {};
+    return {
+      text: String(r.response ?? r.error ?? ''),
+      error: Boolean(r.status) && r.status !== 'SUCCESS',
+      usage: { input_tokens: Math.max(0, n(u.input_tokens) - n(u.cache_read_tokens)), output_tokens: n(u.output_tokens), cached_tokens: n(u.cache_read_tokens) },
+    };
+  },
+  'gemini-json': (out) => {
+    const r = lastJson(out);
+    if (!r || !('response' in r || 'error' in r)) return { text: out };
+    const usage = { input_tokens: 0, output_tokens: 0, cached_tokens: 0 };
+    for (const [model, m] of Object.entries(r.stats?.models ?? {})) {
+      const t = m.tokens ?? {};
+      usage.input_tokens += Math.max(0, n(t.prompt) - n(t.cached));
+      usage.cached_tokens += n(t.cached);
+      usage.output_tokens += n(t.candidates) + n(t.thoughts);
+      usage.model ??= model;
+    }
+    return { text: String(r.response ?? r.error?.message ?? ''), error: Boolean(r.error), usage };
+  },
+  'opencode-jsonl': (out) => {
+    const events = jsonLines(out);
+    if (!events.length) return { text: out };
+    const usage = { input_tokens: 0, output_tokens: 0, cached_tokens: 0, cost_usd: 0 };
+    const said = [];
+    let error = false;
+    for (const e of events) {
+      const part = e.part ?? {};
+      if (e.type === 'text' && part.text) said.push(part.text);
+      if (part.tokens) {
+        usage.input_tokens += n(part.tokens.input) + n(part.tokens.cache?.write);
+        usage.output_tokens += n(part.tokens.output) + n(part.tokens.reasoning);
+        usage.cached_tokens += n(part.tokens.cache?.read);
+        usage.cost_usd += Number(part.cost) || 0;
+      }
+      if (e.type === 'error') {
+        error = true;
+        said.push(e.error?.data?.message ?? e.error?.message ?? 'error');
+      }
+    }
+    return { text: said.join('\n\n'), error, usage };
+  },
+};
+
+export function parseOutput(spec, out) {
+  const parsed = OUTPUT_PARSERS[spec.output](out);
+  const used = parsed.usage && (parsed.usage.input_tokens || parsed.usage.output_tokens || parsed.usage.cost_usd);
+  return { text: parsed.text, error: parsed.error === true, usage: used ? parsed.usage : null };
+}
+
+export const limitPatterns = (spec) => [...USAGE_LIMIT_PATTERNS, ...(spec.usage_limit ?? []).map((p) => new RegExp(p, 'i'))];

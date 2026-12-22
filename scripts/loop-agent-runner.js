@@ -12,32 +12,10 @@
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { AGENT_KINDS, buildKickoffPrompt, loopWindowTitle } from './launch-gemini-loop.js';
+import { USAGE_LIMIT_PATTERNS, findUsageLimit } from './agents.js';
+import { buildKickoffPrompt, entryArgs, loopWindowTitle } from './launch-gemini-loop.js';
 
-// What the agent CLIs print when the account or model is out of usage. Matching text alone never
-// swaps an agent: the window must also have stopped moving (see createScreenWatch).
-export const USAGE_LIMIT_PATTERNS = [
-  /usage limit/i,
-  /\b(rate|quota|usage|session|weekly|daily|hourly|5-hour) limit (has been |was |is )?(reached|exceeded|hit)/i,
-  /\blimit (reached|exceeded)\b/i,
-  /(hit|reached|exceeded) (your|the) [\w\s-]{0,40}(limit|quota)/i,
-  /quota[\w\s]{0,30}(exceeded|exhausted|reached|limit)/i,
-  /exhausted your [\w\s-]{0,30}(capacity|quota|credits)/i,
-  /resource[ _](has been )?exhausted/i,
-  /out of (credits|quota|usage)/i,
-  /insufficient (credits|quota)/i,
-  /credit balance is too low/i,
-  /429[\s:]*too many requests/i,
-];
-
-// The latest line that says the agent is out of usage, or null.
-export function findUsageLimit(screen, patterns = USAGE_LIMIT_PATTERNS) {
-  const lines = String(screen ?? '').split('\n');
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (patterns.some((re) => re.test(lines[i]))) return lines[i].trim().slice(0, 160);
-  }
-  return null;
-}
+export { USAGE_LIMIT_PATTERNS, findUsageLimit };
 
 // What the supervisor prints before it starts an agent. Only what the window shows below the latest
 // marker belongs to that agent: the header and the last agent's dying words above it are not its own.
@@ -99,9 +77,22 @@ function osascript(script) {
   });
 }
 
+// The same for a tmux pane: what it shows, and its title.
+export function tmuxScreen(pane, run = execFile) {
+  const tmux = (...args) =>
+    new Promise((resolve) => {
+      run('tmux', args, { timeout: 15_000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => resolve(err ? null : stdout));
+    });
+  return {
+    read: () => tmux('capture-pane', '-p', '-t', pane),
+    setTitle: (title) => tmux('select-pane', '-t', pane, '-T', title).then(() => {}),
+  };
+}
+
 // Reads this process's own Terminal tab. Resolves null when the window can't be read (not a TTY, not
 // Apple Terminal, Automation not allowed): the supervisor then only reacts to the CLI exiting.
 export function terminalScreen() {
+  if (process.env.TMUX_PANE) return tmuxScreen(process.env.TMUX_PANE);
   let tty = '';
   try {
     tty = execFileSync('tty', { stdio: ['inherit', 'pipe', 'ignore'], encoding: 'utf8' }).trim();
@@ -201,6 +192,9 @@ const TAKEOVER_REASONS = {
   missing: 'its CLI could not be started',
 };
 
+// scripts/loop-bridge.js --exit-on-limit
+const BRIDGE_LIMIT_EXIT = 3;
+
 // Runs one agent CLI until it exits or has to be replaced. Resolves {failover, why, reason, code}.
 export async function runAgent(cfg, entry, prompt, deps = {}) {
   const {
@@ -213,12 +207,14 @@ export async function runAgent(cfg, entry, prompt, deps = {}) {
     log = (line) => console.log(line),
   } = deps;
   const pollMs = (cfg.pollSeconds ?? 15) * 1000;
+  const patterns = [...USAGE_LIMIT_PATTERNS, ...(entry.usageLimit ?? []).map((p) => new RegExp(p, 'i'))];
   const watch = createScreenWatch({
     quietMs: (cfg.quietSeconds ?? 90) * 1000,
     stallMs: (cfg.stallMinutes ?? 15) * 60_000,
+    patterns,
   });
-  const args = [...entry.args, ...AGENT_KINDS[entry.kind].promptArgs(prompt)];
-  const env = cfg.apiKey ? { KANBAN_API_KEY: cfg.apiKey } : {};
+  const args = entryArgs(entry, prompt);
+  const env = { ...(cfg.apiKey && { KANBAN_API_KEY: cfg.apiKey }), ...entry.env };
   const marker = sessionMarker(entry);
   const read = async () => {
     const shown = await screen.read();
@@ -247,7 +243,8 @@ export async function runAgent(cfg, entry, prompt, deps = {}) {
       // A closed window or a deliberate quit is the human's call; a crash or a usage limit is not.
       if ((await board.status()) !== 'running') return { failover: false, code: exit.code };
       // The CLI's last screen counts too: leaving its full-screen view wipes the message from the window.
-      const evidence = findUsageLimit(await read()) ?? findUsageLimit(lastScreen);
+      // The bridge says it with its exit status: on its screen the words may be a task's title.
+      const evidence = entry.unwatched && exit.code !== BRIDGE_LIMIT_EXIT ? null : (findUsageLimit(await read(), patterns) ?? findUsageLimit(lastScreen, patterns));
       if (evidence) return { failover: true, why: 'limit', reason: `usage limit reached: "${evidence}"`, code: exit.code };
       const quit = exit.code === 0 || exit.code === 130 || ['SIGINT', 'SIGTERM', 'SIGHUP'].includes(exit.signal);
       if (quit) return { failover: false, code: exit.code };
@@ -257,6 +254,8 @@ export async function runAgent(cfg, entry, prompt, deps = {}) {
     const shown = await read();
     if (shown === null) continue;
     lastScreen = shown;
+    // The bridge watches its own agent, and is rightly silent for as long as a turn takes.
+    if (entry.unwatched) continue;
     const verdict = watch(shown, now());
     // An agent sitting idle after the loop paused, stopped or completed is where it should be.
     if (!verdict || (await board.status()) !== 'running') continue;
@@ -328,7 +327,7 @@ export async function superviseChain(cfg, deps = {}) {
     const next = rotation.length > 1 ? rotation[(at + 1) % rotation.length] : null;
     if (outcome.why === 'missing') rotation.splice(at, 1);
     if (!next) {
-      log('No other agent is left to take over. Relaunch one with: npm run loop:gemini -- ' + `${cfg.project} --cli <gemini|codex> --replace ${entry.agent}`);
+      log('No other agent is left to take over. Relaunch one with: npm run loop:gemini -- ' + `${cfg.project} --cli <agent> --replace ${entry.agent}`);
       break;
     }
     let swap = null;

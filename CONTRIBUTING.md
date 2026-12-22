@@ -1,0 +1,48 @@
+# Contributing
+
+Thanks for helping. You need Node 22.13 or newer and git. There is nothing to install and no build step.
+
+```bash
+npm test                 # everything, about half a minute
+npm run demo             # a whole loop with pretend agents, no API keys; watch it on the board
+npm run demo -- --exit   # the same at full speed, checked, as CI runs it
+DB_PATH=/tmp/dev.db PORT=8081 npm run dev   # a board of your own, restarted when you save
+```
+
+## Ground rules
+
+- **No dependencies.** Node built-ins on the server, plain ES modules in the browser. That is what makes the board
+  safe to clone and run, so a pull request that adds a package needs a very good reason.
+- **The board never runs anything.** It reads git, and that's all. Commands (checks, merges, agents) belong to the
+  scripts on the user's machine: `scripts/runner.js` and `scripts/loop-bridge.js`.
+- **Nothing in a loop waits for a person.** When agents get stuck, the board replans, reroutes, shelves or pauses with
+  a reason. Don't add a step that needs someone to click.
+- **Logic goes in `src/service.js`** or a module it owns. `src/api.js` and `src/mcp.js` only translate, so REST and MCP
+  can't drift apart. A public method that writes opens exactly one `this.tx(...)`; helpers never open one.
+- **Tool descriptions are paid for on every agent turn.** `test/tool-descriptions.test.js` caps their size.
+- **The UI uses the tokens** in [docs/design-system.md](docs/design-system.md); tests fail on raw colors and sizes.
+- **Every behavior has a test.** Bug fixes start with a test that fails.
+
+## Adding an agent CLI
+
+If it can take a prompt on the command line and edit files, it needs no code: try it in `agents.json`
+([example](agents.example.json)). To make it built in, add an entry to `BUILTIN_AGENTS` in `scripts/agents.js`:
+
+1. Start with `protocol: 'text'`: the bridge talks to the board and the agent only answers. Use `mcp` when the CLI
+   can load an MCP server from its command line or add one with a command.
+2. If it can print token counts, add a parser to `OUTPUT_PARSERS`, so budgets and the scoreboard see it.
+3. Add its usage-limit message to a test if the shared patterns miss it.
+4. Say in the pull request which version you ran it with, and what one real turn printed.
+
+## Where things are
+
+| Path | What |
+|---|---|
+| `src/service.js` | Board rules, the loop's turns |
+| `src/runner-jobs.js`, `scripts/runner.js` | Proof and merges: the queue on the board, the work on the host |
+| `src/scores.js`, `src/lessons.js`, `src/loop-runs.js` | Scoreboard and routing, lessons, run reports |
+| `scripts/loop-bridge.js`, `scripts/loop-worker.js` | Runs agent CLIs one turn at a time |
+| `scripts/agents.js`, `scripts/text-protocol.js` | Which CLIs, and how the ones without MCP take part |
+| `scripts/launch-gemini-loop.js`, `scripts/loop-agent-runner.js` | The visible side window (tmux or Terminal) |
+
+Report security problems privately through the repository's Security tab, not in an issue.

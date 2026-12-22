@@ -12,6 +12,8 @@ services:
       API_KEY: ${KANBAN_API_KEY:-}
       # The human's key for the Director role. Without it the board runs open (any client may act as the Director).
       DIRECTOR_KEY: ${KANBAN_DIRECTOR_KEY:-}
+      # The host runner's key (npm run runner). With it, only results signed with the key count as proof.
+      RUNNER_KEY: ${KANBAN_RUNNER_KEY:-}
       # 1 makes every project hands-off unless its settings say otherwise: agents review each other's work
       # and nothing waits for the human.
       HANDS_OFF: ${KANBAN_HANDS_OFF:-}

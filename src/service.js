@@ -6,6 +6,13 @@ import { matchesAny, matchesGlob, globsOverlap } from './glob.js';
 import { GitReader, GitError } from './git.js';
 import { parseGlossary, lintGlossary, glossaryWarning } from './glossary.js';
 import { matchAllSafe, REGEX_BUDGET_MS } from './safe-regex.js';
+import { ApiError, agentName, csv, flag, list, now, num, obj, oneOf, requireAgent, same, text } from './validate.js';
+import { RunnerJobs } from './runner-jobs.js';
+import { Scores, normProvider } from './scores.js';
+import { Lessons } from './lessons.js';
+import { LoopRuns } from './loop-runs.js';
+
+export { ApiError };
 
 export const STATUSES = ['backlog', 'todo', 'in_progress', 'review', 'done'];
 export const STATUS_NAMES = {
@@ -81,14 +88,6 @@ const VERDICT_ALIASES = {
   changes_requested: 'changes',
 };
 
-export class ApiError extends Error {
-  constructor(status, message, extra = {}) {
-    super(message);
-    this.status = status;
-    this.extra = extra;
-  }
-}
-
 const TASK_SELECT = `
   SELECT t.*, p.key AS project_key,
     (SELECT COUNT(*) FROM comments c WHERE c.task_id = t.id) AS comment_count,
@@ -100,6 +99,7 @@ const TASK_SELECT = `
     CASE WHEN pt.id IS NULL THEN NULL ELSE pp.key || '-' || pt.number END AS parent_key,
     m.name AS milestone_name,
     CASE WHEN et.id IS NULL THEN NULL ELSE p.key || '-' || et.number END AS epic_key,
+    (SELECT p.key || '-' || ct.number FROM tasks ct WHERE ct.id = t.caused_by_id) AS caused_by_key,
     s.name AS sprint_name
   FROM tasks t
   JOIN projects p ON p.id = t.project_id
@@ -147,39 +147,13 @@ const WAITING_SQL = `EXISTS (
 // Upstream handoff summaries in briefings are trimmed to about this many characters.
 const UPSTREAM_SUMMARY_CHARS = 1500;
 
-const now = () => new Date().toISOString();
 const taskKey = (row) => `${row.project_key}-${row.number}`;
-
-function text(value, field, { max = 10000, required = false } = {}) {
-  if (value === undefined || value === null) {
-    if (required) throw new ApiError(400, `${field} is required`);
-    return value;
-  }
-  if (typeof value !== 'string') throw new ApiError(400, `${field} must be a string`);
-  const v = value.trim();
-  if (required && !v) throw new ApiError(400, `${field} is required`);
-  if (v.length > max) throw new ApiError(400, `${field} must be at most ${max} characters`);
-  return v;
-}
-
-function oneOf(value, allowed, field) {
-  const v = String(value).trim().toLowerCase().replace(/[\s-]+/g, '_');
-  if (!allowed.includes(v)) {
-    throw new ApiError(400, `Invalid ${field} "${value}". Expected one of: ${allowed.join(', ')}`);
-  }
-  return v;
-}
+const readEscalation = (row) => (row.escalation ? JSON.parse(row.escalation) : null);
+const shellQuote = (s) => `'${String(s).replaceAll("'", "'\\''")}'`;
 
 function normStatus(value) {
   const v = String(value).trim().toLowerCase().replace(/[\s-]+/g, '_');
   return oneOf(STATUS_ALIASES[v] ?? v, STATUSES, 'status');
-}
-
-// Accepts an array or a comma-separated string.
-function csv(value) {
-  if (value === undefined || value === null || value === '') return [];
-  const list = Array.isArray(value) ? value : String(value).split(',');
-  return list.map((v) => String(v).trim()).filter(Boolean);
 }
 
 function normLabels(value) {
@@ -187,14 +161,6 @@ function normLabels(value) {
   if (labels.some((l) => l.length > 50)) throw new ApiError(400, 'labels must be at most 50 characters each');
   if (labels.length > 30) throw new ApiError(400, 'at most 30 labels per task');
   return labels;
-}
-
-function agentName(value) {
-  if (value === undefined) return undefined;
-  if (value === null) return null;
-  const v = String(value).trim();
-  if (v.length > 64) throw new ApiError(400, 'agent/assignee names must be at most 64 characters');
-  return v || null;
 }
 
 function normEstimate(value) {
@@ -347,16 +313,6 @@ function assertAgentPrerequisiteChange(key, before, after) {
 // project fields. Each entry validates a value and supplies the default (a project without
 // settings behaves exactly as before).
 
-const obj = (value, field) => {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new ApiError(400, `${field} must be an object`);
-  return value;
-};
-const list = (value, field, max) => {
-  if (value === null || value === undefined || value === '') return [];
-  if (!Array.isArray(value)) throw new ApiError(400, `${field} must be an array`);
-  if (value.length > max) throw new ApiError(400, `${field}: at most ${max} entries`);
-  return value;
-};
 const globList = (value, field) => {
   const globs = lines(Array.isArray(value) ? value : csv(value));
   if (globs.length > 50 || globs.some((g) => g.length > 300)) throw new ApiError(400, `${field}: at most 50 globs of 300 characters`);
@@ -540,6 +496,26 @@ SETTINGS.capture_label = {
   },
 };
 
+SETTINGS.verification = {
+  // The host runner (npm run runner) runs the required checks on each submission's exact commit, and only
+  // work it saw pass can be accepted. Off: checks are what the agent says they are.
+  default: false,
+  norm: (value) => flag(value, 'verification', false),
+};
+
+SETTINGS.merge_queue = {
+  // Each task gets its own branch and worktree, and accepted work is done once the runner has merged it
+  // into the base branch and seen the checks pass on the result.
+  default: false,
+  norm: (value) => flag(value, 'merge_queue', false),
+};
+
+SETTINGS.setup_command = {
+  // Run by the runner in each clean checkout before the checks ("npm ci").
+  default: null,
+  norm: (value) => text(value, 'setup_command', { max: 2000 }) || null,
+};
+
 // Hands-off: the project runs without the Director. Finished work is signed off by an agent that didn't
 // submit it (not by its holder, and not by the human), questions don't park tasks, and agents tick
 // prerequisites. The HANDS_OFF environment variable makes it the default for projects that haven't chosen.
@@ -597,6 +573,17 @@ const sectionTitle = (sec) =>
   ]
     .filter(Boolean)
     .join(', ')}`;
+
+// The runner works on commits, so it needs to know the repo they're in.
+function assertRunnerSettings(settings) {
+  if ((settings.verification || settings.merge_queue) && !settings.repo_path) {
+    throw new ApiError(400, `${settings.merge_queue ? 'merge_queue' : 'verification'} needs repo_path: the runner checks out commits from the project's repo`);
+  }
+  // Without one the runner would have nothing to run, and "verified" would mean nothing.
+  if (settings.verification && !settings.checks.some((c) => c.required || c.required_when_paths?.length)) {
+    throw new ApiError(400, 'verification needs at least one check that is required (required: true, or required_when_paths): those are what the runner runs');
+  }
+}
 
 function readSettings(row) {
   const stored = JSON.parse(row.settings ?? '{}');
@@ -677,6 +664,27 @@ const hasUnlockLabel = (rule, labels) => Boolean(rule.unlock_label && labels.inc
 // Whether a task with these labels may change the files a protected_paths rule covers. In a hands-off project
 // it always may, since nobody is there to hand out the label; the handoff names the files for the reviewer.
 const pathUnlocked = (rule, labels, settings) => settings.hands_off || hasUnlockLabel(rule, labels);
+
+// Where a task is worked on when accepted work goes through the merge queue: its own branch, checked out in
+// its own folder, so agents working at the same time never touch each other's files. The folder is inside
+// the repo (some agents may only write there) and ignored through .git/info/exclude, not a commit.
+function taskWorkspace(repo, base, key) {
+  const branch = `kanban/${key.toLowerCase()}`;
+  const dir = `${repo}/.kanban/worktrees/${key}`;
+  const git = `git -C ${shellQuote(repo)}`;
+  const exclude = `"$(${git} rev-parse --path-format=absolute --git-common-dir)/info/exclude"`;
+  return {
+    branch,
+    path: dir,
+    create: [
+      `mkdir -p "$(dirname ${exclude})"`,
+      `{ grep -qxF .kanban/ ${exclude} 2>/dev/null || echo .kanban/ >> ${exclude}; }`,
+      `${git} worktree prune`,
+      `{ [ -e ${shellQuote(`${dir}/.git`)} ] || ${git} worktree add ${shellQuote(dir)} ${shellQuote(branch)} 2>/dev/null || ${git} worktree add -b ${shellQuote(branch)} ${shellQuote(dir)} ${shellQuote(base)}; }`,
+    ].join(' && '),
+    rule: `Work only in ${dir}, on ${branch}: run create (safe to repeat; then setup, if there is one), edit and commit there, and submit that branch and commit. Never commit to ${base} or merge into it; the runner merges your work once it is accepted.`,
+  };
+}
 
 // The task fields recheck_context may correct along with acknowledging drift: the ones that say what the work is.
 const DRIFT_FIELDS = ['title', 'description', 'criteria', 'context', 'scope', 'depends_on', 'labels', 'estimate'];
@@ -794,7 +802,11 @@ const VERDICT_DIRECTOR_ONLY = "Only the Director can accept or send back work (f
 function handoffFlags(row) {
   const handoff = row.handoff ? JSON.parse(row.handoff) : {};
   const failed = (handoff.checks ?? []).filter((c) => !c.passed).map((c) => c.name);
-  return [...(handoff.violations ?? []).map((v) => v.message), ...failed.map((name) => `Check "${name}" failed.`)];
+  return [
+    ...(handoff.violations ?? []).map((v) => v.message),
+    ...failed.map((name) => `Check "${name}" failed.`),
+    ...(handoff.no_code ? ['It says it changed no files, so nothing was verified or merged.'] : []),
+  ];
 }
 
 const openDirectorCriteria = (row) => readCriteria(row.criteria).filter((c) => c.owner === 'human' && !c.done).map((c) => c.text);
@@ -880,14 +892,6 @@ function checkAttachment({ filename, mime, data }, label = null) {
   return { name, type, data };
 }
 
-function requireAgent(value) {
-  const name = agentName(value);
-  if (!name || name === 'anonymous') {
-    throw new ApiError(400, 'Identify yourself: send an X-Agent header or pass "agent" in the request body');
-  }
-  return name;
-}
-
 function clampInt(value, min, max, fallback) {
   const n = Number.parseInt(value, 10);
   if (Number.isNaN(n)) return fallback;
@@ -921,7 +925,38 @@ const DEFAULT_LOOP_CONFIG = {
   allow_task_generation: true,
   claim_ttl_minutes: 30,
   require_completion_signoff: true,
+  // Budgets for the whole run and for each task; 0 means no limit. Tokens and cost only count what's
+  // reported (the bridge reports every turn; interactive sessions can't).
+  max_tokens: 0,
+  max_cost_usd: 0,
+  max_minutes: 0,
+  task_max_tokens: 0,
+  task_max_cost_usd: 0,
+  // Pause after this long with nothing anyone in the loop could do. 0 waits forever.
+  stuck_minutes: 30,
+  // Give tasks to the agent with the best record on that kind of work, once there is a record.
+  routing: true,
 };
+const LOOP_LIMITS = {
+  max_iterations: { min: 1, max: 10000, integer: true },
+  max_review_rounds: { max: 50, integer: true },
+  claim_ttl_minutes: { max: 60 * 24 * 30 },
+  max_tokens: { max: 1e12, integer: true },
+  max_cost_usd: { max: 1e6 },
+  max_minutes: { max: 60 * 24 * 90 },
+  task_max_tokens: { max: 1e12, integer: true },
+  task_max_cost_usd: { max: 1e6 },
+  stuck_minutes: { max: 60 * 24 * 7 },
+};
+
+// A task that keeps failing goes back to a planner this many times before it's shelved.
+const MAX_REPLANS = 2;
+// Times a task may be claimed and handed back unsubmitted before a planner looks at it.
+const MAX_HANDED_BACK = 3;
+// Planning turns in a row that change nothing before the loop pauses instead of planning again.
+const MAX_IDLE_PLANS = 3;
+// How long work is held for a better-placed agent (a fresh pair of eyes, another provider) before anyone gets it.
+const PREFERENCE_MS = 10 * 60_000;
 
 function normParticipants(value) {
   if (value === undefined) return undefined;
@@ -938,33 +973,18 @@ function normParticipants(value) {
     const rolesRaw = item.roles === undefined ? LOOP_ROLES : csv(item.roles);
     const roles = [...new Set(rolesRaw.map((r) => oneOf(r, LOOP_ROLES, `participants[${i}].roles`)))];
     if (!roles.length) throw new ApiError(400, `participants[${i}].roles must include at least one of: ${LOOP_ROLES.join(', ')}`);
-    out.push({ agent: name, roles });
+    const provider = normProvider(item.provider, `participants[${i}].provider`);
+    out.push({ agent: name, roles, ...(provider && { provider }) });
   }
   return out;
 }
 
 function normLoopConfig(input = {}, current = DEFAULT_LOOP_CONFIG) {
-  const base = { ...DEFAULT_LOOP_CONFIG, ...current };
-  const bool = (v, fallback) => (v === undefined ? fallback : v === true || v === 'true');
-  const next = { ...base };
-  if (input.max_iterations !== undefined && input.max_iterations !== null) {
-    const n = Number(input.max_iterations);
-    if (!Number.isInteger(n) || n < 1 || n > 10000) throw new ApiError(400, 'max_iterations must be a whole number (1-10000)');
-    next.max_iterations = n;
+  const next = { ...DEFAULT_LOOP_CONFIG, ...current };
+  for (const [field, limits] of Object.entries(LOOP_LIMITS)) next[field] = num(input[field], field, { ...limits, fallback: next[field] });
+  for (const field of ['auto_triage_backlog', 'allow_task_generation', 'require_completion_signoff', 'routing']) {
+    if (input[field] !== undefined) next[field] = input[field] === true || input[field] === 'true';
   }
-  if (input.max_review_rounds !== undefined && input.max_review_rounds !== null) {
-    const n = Number(input.max_review_rounds);
-    if (!Number.isInteger(n) || n < 0 || n > 50) throw new ApiError(400, 'max_review_rounds must be a whole number (0-50)');
-    next.max_review_rounds = n;
-  }
-  if (input.claim_ttl_minutes !== undefined && input.claim_ttl_minutes !== null) {
-    const n = Number(input.claim_ttl_minutes);
-    if (!Number.isFinite(n) || n < 0 || n > 60 * 24 * 30) throw new ApiError(400, 'claim_ttl_minutes must be a number of minutes (0 turns it off)');
-    next.claim_ttl_minutes = n;
-  }
-  next.auto_triage_backlog = bool(input.auto_triage_backlog, base.auto_triage_backlog);
-  next.allow_task_generation = bool(input.allow_task_generation, base.allow_task_generation);
-  next.require_completion_signoff = bool(input.require_completion_signoff, base.require_completion_signoff);
   return next;
 }
 
@@ -979,6 +999,26 @@ const LOOP_VERIFY_VERDICTS = {
   changes_requested: 'reject',
 };
 
+// What a reviewer is asked to do, given what the runner has already settled.
+function reviewInstructions(task) {
+  const h = task.handoff ?? {};
+  const ran = h.proof?.checks?.map((c) => c.name) ?? [];
+  const thinner = (h.test_changes ?? []).filter((t) => t.deleted || t.removed > t.added).map((t) => t.file);
+  return (
+    `Review ${task.key} (submitted by ${h.submitted_by ?? task.assignee}). ` +
+    (ran.length
+      ? `The runner already passed ${ran.join(', ')} on ${h.proof.commit.slice(0, 10)} in a clean checkout, so don't rerun the checks. Judge what they can't: does the diff meet every criterion, is it the right change, and would the tests fail if it broke? `
+      : h.proof
+        ? 'No required check covers the files it changed, so the runner ran nothing. Inspect the diff, criteria evidence and verify steps, and run whatever applies yourself. '
+        : 'Inspect the handoff, diff, criteria evidence, verify steps, and run the project checks. ') +
+    (h.no_code ? 'It says no files changed, so nothing was checked: make sure that is right for this task. ' : '') +
+    (thinner.length ? `It removes more test code than it adds (${thinner.slice(0, 5).join(', ')}): make sure no check was weakened to pass. ` : '') +
+    (h.protected_changes ? `It changed protected files (${h.protected_changes.flatMap((c) => c.files).join(', ')}). This project allows that: check each change was needed and is right. ` : '') +
+    `Then call review_task (task: "${task.key}", verdict: "accept" or "changes", feedback: "..."). ` +
+    'If the feedback holds for other tasks too, add it as a one-sentence rule in lesson.'
+  );
+}
+
 const plain = (row) => ({ ...row });
 const decisionId = (n) => `D-${String(n).padStart(3, '0')}`;
 
@@ -988,6 +1028,12 @@ export class Kanban {
     this.onChange = onChange;
     this.waitForChange = waitForChange;
     this.stmts = new Map();
+    // Last sign of life for claims whose agent works for a long time without touching the board, by task id.
+    this.beats = new Map();
+    this.jobs = new RunnerJobs(this);
+    this.scores = new Scores(this);
+    this.lessons = new Lessons(this);
+    this.runs = new LoopRuns(this);
   }
 
   // ---------------------------------------------------------------- helpers
@@ -1084,6 +1130,7 @@ export class Kanban {
     const description = text(input.description, 'description', { max: 20000 }) ?? '';
     const brief = text(input.agent_brief, 'agent_brief', { max: 20000 }) ?? '';
     const settings = this.settingsPatch({}, input);
+    assertRunnerSettings(settings);
     const project = this.tx(() => {
       if (this.q('SELECT 1 FROM projects WHERE key = ?').get(key)) {
         throw new ApiError(409, `Project ${key} already exists`);
@@ -1111,6 +1158,7 @@ export class Kanban {
         patch.agent_brief === undefined ? row.agent_brief : (text(patch.agent_brief, 'agent_brief', { max: 20000 }) ?? '');
       const before = JSON.parse(row.settings);
       const settings = this.settingsPatch(before, patch, row);
+      assertRunnerSettings(settings);
       const changed = Object.keys(SETTINGS).filter((k) => JSON.stringify(settings[k]) !== JSON.stringify(before[k]));
       this.q('UPDATE projects SET name = ?, description = ?, agent_brief = ?, settings = ?, updated_at = ? WHERE id = ?').run(
         name,
@@ -1330,6 +1378,7 @@ export class Kanban {
       const base = await git.baseRef(settings.base_branch);
       const head = await git.head(base);
       out.repo = { path: settings.repo_path, base_branch: base, head: head ? head.sha.slice(0, 10) : null };
+      if (settings.merge_queue && row.type !== 'epic') out.workspace = { ...taskWorkspace(settings.repo_path, base, taskKey(row)), ...(settings.setup_command && { setup: settings.setup_command }) };
     }
     if (settings.protected_paths.length) {
       const labels = JSON.parse(row.labels);
@@ -1445,7 +1494,8 @@ export class Kanban {
 
   formatTask(row) {
     const task = this.formatTaskBase(row);
-    const { required_fields: required, allowed_estimates: allowed, stale_claim_hours: staleHours } = this.settingsFor(row.project_id);
+    const rules = this.settingsFor(row.project_id);
+    const { required_fields: required, allowed_estimates: allowed, stale_claim_hours: staleHours } = rules;
     const missing = required.length ? missingFields(task, required) : [];
     // An estimate the project no longer allows (the list changed after the task was sized) needs redoing too.
     if (task.type !== 'epic' && task.estimate !== null && allowed.length && !allowed.includes(task.estimate) && !missing.includes('estimate')) {
@@ -1462,8 +1512,16 @@ export class Kanban {
       !task.waiting_on_director &&
       staleHours > 0 &&
       idle > staleHours * 3600000;
+    const proof = this.jobs.proofOf(row, rules);
+    const merge = this.jobs.mergeOf(row);
+    const escalation = readEscalation(row);
     return {
       ...task,
+      ...(proof && { verification: proof }),
+      ...(merge && { merge }),
+      ...(row.caused_by_key && { caused_by: row.caused_by_key }),
+      ...(row.shelved && { shelved: true }),
+      ...(escalation && { escalation: { state: escalation.state, reason: escalation.reason, plans: escalation.plans, failed_by: escalation.failed_by } }),
       last_activity_at: lastActivity,
       ...(stale && { stale_claim: { idle: idleFor(idle), since: lastActivity } }),
       ...(missing.length && { missing_fields: missing }),
@@ -1854,6 +1912,7 @@ export class Kanban {
     const id = Number(lastInsertRowid);
     if (externalId) this.q('UPDATE tasks SET external_id = ? WHERE id = ?').run(externalId, id);
     if (needsReview) this.q('UPDATE tasks SET needs_review = 1 WHERE id = ?').run(id);
+    if (input.caused_by) this.q('UPDATE tasks SET caused_by_id = ? WHERE id = ?').run(this.causeRow(input.caused_by, project.id).id, id);
     if (input.depends_on !== undefined) this.setDependencies(id, csv(input.depends_on).map(resolve));
     this.log(project.id, id, `${project.key}-${project.next_number}`, actor, 'created', { title, status });
     return id;
@@ -1893,6 +1952,14 @@ export class Kanban {
       }). Set ${task.missing_fields.length > 1 ? 'them' : 'it'} with update_task first.`,
       { field: task.missing_fields[0], missing: task.missing_fields },
     );
+  }
+
+  // The finished task a bug came from (caused_by), which is how the scoreboard counts bugs that got past review.
+  causeRow(ref, projectId) {
+    if (ref === null || ref === '') return null;
+    const cause = this.taskRow(ref);
+    if (cause.project_id !== projectId) throw new ApiError(400, `caused_by must be a task in the same project (${taskKey(cause)} isn't)`);
+    return cause;
   }
 
   // The body of updateTask, for callers already inside a transaction. Returns the formatted task.
@@ -1988,6 +2055,13 @@ export class Kanban {
       if (externalId && externalId !== row.external_id) this.assertExternalIdFree(row.project_id, externalId, row.id);
       set('external_id', externalId);
     }
+    if (patch.caused_by !== undefined) {
+      const cause = this.causeRow(patch.caused_by, row.project_id);
+      if ((cause?.id ?? null) !== row.caused_by_id) {
+        sets.caused_by_id = cause?.id ?? null;
+        changes.caused_by = [row.caused_by_key, cause ? taskKey(cause) : null];
+      }
+    }
     if (patch.scope !== undefined) {
       const scope = normScope(patch.scope);
       if (JSON.stringify(scope) !== row.scope) {
@@ -2052,6 +2126,7 @@ export class Kanban {
     if (patch.status !== undefined) {
       const status = normStatus(patch.status);
       assertAgentStatusChange(row, status, actor, role, this.settingsFor(row.project_id).hands_off);
+      if (status === 'done' && row.status !== 'done' && role !== 'director') this.assertClosable(row);
       if (status !== row.status) {
         Object.assign(
           sets,
@@ -2076,6 +2151,7 @@ export class Kanban {
       .prepare(`UPDATE tasks SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`)
       .run(...cols.map((c) => sets[c]), row.id);
     this.log(row.project_id, row.id, taskKey(row), actor, 'updated', { changes });
+    if (changes.status) this.unshelve(row, sets.status, role);
     const updated = this.taskRow(row.id);
     if (changes.status) this.assertReady(updated, role);
     return this.formatTask(updated);
@@ -2083,11 +2159,30 @@ export class Kanban {
 
   // With an index, the task's priority is adjusted to fit its new neighbours
   // (dragging above an "urgent" card makes it urgent), since columns sort by priority.
+  // Outside hands-off an agent closes its own work, but not past the runner: it submits first, and can
+  // close it once it's verified. With a merge queue, done is the runner's to give.
+  assertClosable(row) {
+    const key = taskKey(row);
+    const settings = this.settingsFor(row.project_id);
+    if (row.status !== 'review' && (settings.verification || settings.merge_queue)) {
+      throw new ApiError(409, `Submit ${key} with submit_for_review (with its commit): the runner checks it before it can be done.`);
+    }
+    if (settings.merge_queue) throw new ApiError(409, `${key} is done once it's accepted and the runner has merged it.`);
+    this.assertProven(row);
+  }
+
+  // Putting a shelved task back in To Do gives it another go; the Director's go starts from scratch.
+  unshelve(row, status, role) {
+    if (!row.shelved || status !== 'todo') return;
+    this.q(`UPDATE tasks SET shelved = 0${role === 'director' ? ', escalation = NULL' : ''} WHERE id = ?`).run(row.id);
+  }
+
   moveTask(ref, input, actor, { role = 'agent' } = {}) {
     const task = this.tx(() => {
       const row = this.taskRow(ref);
       const status = input.status === undefined ? row.status : normStatus(input.status);
       assertAgentStatusChange(row, status, actor, role, this.settingsFor(row.project_id).hands_off);
+      if (status === 'done' && row.status !== 'done' && role !== 'director') this.assertClosable(row);
       if (status !== row.status) this.assertReady({ ...row, status }, role);
       const changes = {};
       let priority = row.priority;
@@ -2119,6 +2214,7 @@ export class Kanban {
           row.id,
         );
         this.log(row.project_id, row.id, taskKey(row), actor, 'updated', { changes });
+        this.unshelve(row, status, role);
       }
       this.placeInColumn(row.project_id, status, row.id, input.index);
       return this.formatTask(this.taskRow(row.id));
@@ -2180,7 +2276,7 @@ export class Kanban {
     ).all(projectId);
     for (const row of inProg) {
       if (row.waiting_question !== null) continue;
-      const lastAt = Date.parse(row.last_activity_at ?? row.updated_at);
+      const lastAt = Math.max(Date.parse(row.last_activity_at ?? row.updated_at), this.beats.get(row.id) ?? 0);
       if (Number.isNaN(lastAt) || lastAt > cutoff) continue;
       const next = this.missingFields(row).length ? 'backlog' : 'todo';
       const note =
@@ -2205,7 +2301,7 @@ export class Kanban {
       `${TASK_SELECT} WHERE t.project_id = ? AND t.status = 'review' AND t.review_assignee IS NOT NULL AND ${NOT_EPIC_SQL}`,
     ).all(projectId);
     for (const row of reviews) {
-      const claimedAt = Date.parse(row.review_claimed_at ?? row.updated_at);
+      const claimedAt = Math.max(Date.parse(row.review_claimed_at ?? row.updated_at), this.beats.get(row.id) ?? 0);
       if (Number.isNaN(claimedAt) || claimedAt > cutoff) continue;
       this.q('UPDATE tasks SET review_assignee = NULL, review_claimed_at = NULL, updated_at = ? WHERE id = ?').run(ts, row.id);
       this.log(projectId, row.id, taskKey(row), 'system', 'review_claim_expired', {
@@ -2287,7 +2383,7 @@ export class Kanban {
         const submitter = this.latestSubmitter(row);
         if (role !== 'director' && submitter && submitter.toLowerCase() === name.toLowerCase()) return false;
         if (row.review_assignee && row.review_assignee.toLowerCase() !== name.toLowerCase()) return false;
-        return true;
+        return role === 'director' || this.jobs.reviewable(row, settings);
       });
       return pick ? this.claimReviewRow(pick, name, false, role) : null;
     });
@@ -2307,6 +2403,9 @@ export class Kanban {
       const submitter = this.latestSubmitter(row);
       if (submitter && submitter.toLowerCase() === agent.toLowerCase()) {
         throw new ApiError(403, `${key} is your own work: its review is another agent's.`);
+      }
+      if (!this.jobs.reviewable(row, settings)) {
+        throw new ApiError(409, this.jobs.mergeOf(row) ? `${key} is already accepted: the runner is merging it.` : `The runner is still verifying ${key}: it comes up for review once it passes.`);
       }
     }
     if (!force && row.review_assignee && row.review_assignee.toLowerCase() !== agent.toLowerCase()) {
@@ -2380,6 +2479,7 @@ export class Kanban {
     const { checks, brief_sections: sections, hands_off: handsOff } = readSettings(project);
     // Only for whoever is working on it: a reviewer can't correct the task, and its own commits show up as drift.
     const drift = task.status === 'in_progress' ? driftStep(task, handsOff) : null;
+    const lessons = this.lessons.forTask(this.taskRow(task.key));
     const epicTitle = task.epic ? this.taskRow(task.epic).title : null;
     const matched = sections.filter((sec) => sectionMatches(sec, task, epicTitle));
     const brief = [project.agent_brief, ...matched.map((sec) => `## ${sectionTitle(sec)}\n\n${sec.body}`)].filter(Boolean).join('\n\n');
@@ -2397,6 +2497,7 @@ export class Kanban {
       ...rest,
       agent_brief: brief,
       ...(matched.length && { brief_sections: matched.map(sectionTitle) }),
+      ...(lessons.length && { lessons }),
       ...(checks.length && { checks }),
       ...(decisions.length && { decisions }),
     };
@@ -2435,9 +2536,10 @@ export class Kanban {
     const ts = now();
     const stamps = statusTimestamps(row, status, ts);
     this.q(
-      'UPDATE tasks SET assignee = ?, status = ?, started_at = ?, completed_at = ?, updated_at = ? WHERE id = ?',
+      'UPDATE tasks SET shelved = 0, assignee = ?, status = ?, started_at = ?, completed_at = ?, updated_at = ? WHERE id = ?',
     ).run(agent, status, stamps.started_at, stamps.completed_at, ts, row.id);
     if (status !== row.status) this.placeInColumn(row.project_id, status, row.id);
+    this.lessons.forTask(row, { claim: true });
     this.log(row.project_id, row.id, key, agent, 'claimed', {
       changes: { status: [row.status, status], assignee: [row.assignee, agent] },
     });
@@ -2581,7 +2683,17 @@ export class Kanban {
   }
 
   // force releases another agent's claim (say, one it abandoned); anyone may.
-  releaseTask(ref, agent, { status, force = false, checkpoint, role = 'agent' } = {}) {
+  // Keeps a claim (work or review) from expiring while its agent is busy. The bridge sends one a minute.
+  heartbeat(ref, agent) {
+    const name = requireAgent(agent);
+    const row = this.taskRow(ref);
+    const holder = row.status === 'review' ? row.review_assignee : row.status === 'in_progress' ? row.assignee : null;
+    if (!same(holder, name)) throw new ApiError(409, `${taskKey(row)} isn't claimed by ${name}`, { assignee: holder });
+    this.beats.set(row.id, Date.now());
+    return { key: taskKey(row), claimed_by: holder };
+  }
+
+  releaseTask(ref, agent, { status, force = false, checkpoint, out_of_usage: outOfUsage = false, role = 'agent' } = {}) {
     const name = agentName(agent);
     const note = checkpoint === undefined ? undefined : makeCheckpoint(checkpoint, name ?? 'anonymous');
     const task = this.tx(() => {
@@ -2616,6 +2728,8 @@ export class Kanban {
       this.log(row.project_id, row.id, key, name ?? 'anonymous', 'released', {
         changes: { status: [row.status, next], assignee: [row.assignee, null] },
         ...(note && { checkpoint: JSON.parse(note).body.slice(0, 300) }),
+        // Not the task's fault, so it doesn't count towards replanning it (see handedBack).
+        ...(outOfUsage && { out_of_usage: true }),
       });
       const released = this.formatTask(this.taskRow(row.id));
       return !status && next === 'backlog' && row.status === 'in_progress'
@@ -2750,6 +2864,10 @@ export class Kanban {
     const before = this.taskRow(ref);
     submittable(before);
     const handoff = normHandoff(input, actor);
+    if (input.no_code === true || input.no_code === 'true') {
+      if (handoff.commit || handoff.branch) throw new ApiError(400, 'no_code is for work that changed no files; leave it out when you pass a commit or branch');
+      handoff.no_code = true;
+    }
     const results = normCheckResults(input.checks);
     if (results.length) handoff.checks = results;
     const repoMedia = this.readRepoMedia(before, handoff.media);
@@ -2763,9 +2881,10 @@ export class Kanban {
         const { url } = this.insertAttachment(row, file, actor);
         handoff.media = handoff.media.map((m) => (m === file.entry ? url : m));
       }
-      const { checks } = this.settingsFor(row.project_id);
+      const { checks, verification } = this.settingsFor(row.project_id);
       const wording = this.glossaryFindings(row.project_id, { handoff }).map(glossaryWarning);
-      const warnings = [...repoWarnings, ...checkWarnings(checks, results, handoff.files), ...wording];
+      // With a runner on the job, what the agent reported about the checks doesn't matter.
+      const warnings = [...repoWarnings, ...(verification ? [] : checkWarnings(checks, results, handoff.files)), ...wording];
       if (warnings.length) handoff.warnings = warnings;
       const stamps = statusTimestamps(row, 'review', handoff.submitted_at);
       this.q(
@@ -2773,6 +2892,15 @@ export class Kanban {
         `UPDATE tasks SET status = 'review', handoff = ?, rework = 0, checkpoint = NULL, review_assignee = NULL, review_claimed_at = NULL, started_at = ?, completed_at = ?, updated_at = ? WHERE id = ?`,
       ).run(JSON.stringify(handoff), stamps.started_at, stamps.completed_at, handoff.submitted_at, row.id);
       if (row.status !== 'review') this.placeInColumn(row.project_id, 'review', row.id);
+      if (verification && handoff.commit_sha) {
+        const jobId = this.jobs.requestVerify(row, handoff, actor);
+        const known = this.q("SELECT * FROM runner_jobs WHERE id = ? AND status = 'passed'").get(jobId);
+        if (known) {
+          const { checks: ran, signed } = JSON.parse(known.result);
+          handoff.proof = { job_id: known.id, commit: known.commit_sha, at: known.finished_at, signed: signed === true, checks: ran.map(({ name, passed, duration_ms }) => ({ name, passed, duration_ms })) };
+          this.q('UPDATE tasks SET handoff = ? WHERE id = ?').run(JSON.stringify(handoff), row.id);
+        }
+      } else this.jobs.cancel(row.id);
       this.log(row.project_id, row.id, key, actor, 'submitted', {
         round: this.reviewRound(row.id) + 1,
         summary: handoff.summary.slice(0, 300),
@@ -2804,6 +2932,7 @@ export class Kanban {
     // Path rules run over every file the work touched: the listed files plus the diff, so an
     // agent can't pass them by leaving a file out of its list.
     let unlistedChanges = [];
+    if (!git) delete handoff.no_code;
     if (git) {
       // A handoff pointing at work the repo doesn't have can't be reviewed: it never reaches the Director.
       const stays = `${taskKey(row)} stays ${row.status === 'in_progress' ? 'in progress' : `in ${row.status}`}.`;
@@ -2820,8 +2949,17 @@ export class Kanban {
           });
         } else warnings.push(`Branch "${handoff.branch}" doesn't exist in the project repo.`);
       }
+      if (settings.verification || settings.merge_queue) {
+        if (!head && !handoff.no_code) {
+          throw new ApiError(409, `The runner checks a commit, and this handoff names none. Commit your work and pass commit (or no_code: true if the task changed no files). ${stays}`);
+        }
+        if (head) handoff.commit_sha = head;
+      } else delete handoff.no_code;
       if (head) {
         let baseRef = await git.baseRef(settings.base_branch);
+        if (settings.merge_queue && (await git.mergeBase(baseRef, head)) === head) {
+          warnings.push(`${head.slice(0, 10)} is already on ${baseRef}. Work on the task's own branch (see workspace in the briefing), so it only lands once it's accepted.`);
+        }
         let base = await git.mergeBase(baseRef, head);
         // Already merged into the base: fall back to the commit's own changes.
         if (base === head && (await git.resolve(`${head}^`))) {
@@ -2886,6 +3024,8 @@ export class Kanban {
   reviewTask(ref, input = {}, actor, { role = 'agent' } = {}) {
     let limitReached = false;
     let maxRounds = 0;
+    let merging = false;
+    let learned = null;
     const task = this.tx(() => {
       const row = this.taskRow(ref);
       this.reclaimExpiredClaims(row.project_id);
@@ -2897,60 +3037,137 @@ export class Kanban {
       const v = String(input.verdict ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_');
       const verdict = oneOf(VERDICT_ALIASES[v] ?? v, REVIEW_VERDICTS, 'verdict');
       const feedback = text(input.feedback, 'feedback', { max: 50000, required: verdict === 'changes' }) || '';
+      const lesson = text(input.lesson, 'lesson', { max: 400 }) || '';
       if (fresh.status !== 'review') throw new ApiError(409, `${key} is not in review (it's ${fresh.status})`);
       if (peer) this.assertPeerVerdict(fresh, verdict, feedback, actor);
       const ts = now();
       const round = Math.max(1, this.reviewRound(fresh.id));
-      const loopRow = this.q('SELECT status, config, participants FROM project_loops WHERE project_id = ?').get(fresh.project_id);
-      const loopMax = loopRow && loopRow.status === 'running' ? Number(JSON.parse(loopRow.config || '{}').max_review_rounds) || 0 : 0;
-      const loopAgents = loopRow?.status === 'running' ? JSON.parse(loopRow.participants || '[]').map((p) => p.agent.toLowerCase()) : [];
-      maxRounds = settings.max_review_rounds || loopMax || 0;
-      const status = verdict === 'accept' ? 'done' : 'todo';
-      const stamps = statusTimestamps(fresh, status, ts);
-      const changes = { status: [fresh.status, status] };
-      if (verdict === 'accept') {
-        this.q('UPDATE tasks SET status = ?, rework = 0, review_assignee = NULL, review_claimed_at = NULL, started_at = ?, completed_at = ?, updated_at = ? WHERE id = ?').run(
-          status,
-          stamps.started_at,
-          stamps.completed_at,
-          ts,
-          fresh.id,
-        );
-        this.placeInColumn(fresh.project_id, status, fresh.id);
-      } else {
-        limitReached = maxRounds > 0 && round >= maxRounds;
-        // If review_limit_reached, unassign so a fresh agent or planner can take over or split the task.
-        // Likewise when the submitter has since left the running loop (swapped out): nobody else could claim its rework.
-        const submitter = (fresh.handoff && JSON.parse(fresh.handoff).submitted_by) || fresh.assignee;
-        const leftLoop = Boolean(submitter) && loopAgents.length > 0 && !loopAgents.includes(submitter.toLowerCase());
-        const assignee = limitReached || leftLoop ? null : submitter;
-        if (assignee !== fresh.assignee) changes.assignee = [fresh.assignee, assignee];
+      const handoff = fresh.handoff ? JSON.parse(fresh.handoff) : {};
+      let changes = {};
+      if (verdict === 'accept' && settings.merge_queue && handoff.commit_sha) {
+        // Accepted, but not done: the runner still has to land it (see finishMerged).
+        merging = true;
+        this.jobs.requestMerge(fresh, handoff, actor);
+        this.q('UPDATE tasks SET rework = 0, review_assignee = NULL, review_claimed_at = NULL, updated_at = ? WHERE id = ?').run(ts, fresh.id);
+      } else if (verdict === 'accept') {
+        const stamps = statusTimestamps(fresh, 'done', ts);
+        changes = { status: [fresh.status, 'done'] };
+        this.jobs.cancel(fresh.id);
         this.q(
-          'UPDATE tasks SET status = ?, assignee = ?, rework = 1, review_assignee = NULL, review_claimed_at = NULL, started_at = ?, completed_at = ?, updated_at = ? WHERE id = ?',
-        ).run(status, assignee, stamps.started_at, stamps.completed_at, ts, fresh.id);
-        const higher = this.columnRows(fresh.project_id, status, fresh.id).filter((o) => priorityRank(o.priority) > priorityRank(fresh.priority));
-        this.placeInColumn(fresh.project_id, status, fresh.id, higher.length);
+          'UPDATE tasks SET status = ?, rework = 0, escalation = NULL, review_assignee = NULL, review_claimed_at = NULL, started_at = ?, completed_at = ?, updated_at = ? WHERE id = ?',
+        ).run('done', stamps.started_at, stamps.completed_at, ts, fresh.id);
+        this.placeInColumn(fresh.project_id, 'done', fresh.id);
       }
-      if (feedback) {
-        const heading = verdict === 'accept' ? 'Accepted' : 'Changes requested';
-        const limitNote = limitReached
-          ? `\n\n> **Review limit reached (${round}/${maxRounds} rounds):** unassigned so another agent can take a fresh look, re-scope, or split this task.`
-          : '';
-        this.insertComment(fresh, `**${heading}** (review round ${round})\n\n${feedback}${limitNote}`, actor, ts);
-      }
+      if (verdict === 'accept' && feedback) this.insertComment(fresh, `**Accepted** (review round ${round})\n\n${feedback}`, actor, ts);
+      if (verdict === 'changes') ({ changes, limitReached, maxRounds } = this.sendBack(fresh, { actor, heading: 'Changes requested', feedback, ts }));
       this.log(fresh.project_id, fresh.id, key, actor, 'reviewed', {
         verdict: verdict === 'accept' ? 'accepted' : 'changes_requested',
         round,
         ...(limitReached && { review_limit_reached: true, max_review_rounds: maxRounds }),
+        ...(merging && { merging: true }),
         feedback: feedback.slice(0, 5000),
         changes,
       });
+      if (lesson) learned = this.lessons.saw(fresh.project_id, lesson, { taskId: fresh.id, by: actor });
       return this.formatTask(this.taskRow(fresh.id));
     });
     this.emit('task.moved', task.project, task.key, { status: task.status, actor });
+    const out = learned ? { ...task, lesson: learned } : task;
     return limitReached
-      ? withWarnings({ ...task, review_limit_reached: true }, [`${task.key} reached the review round limit (${maxRounds}); unassigned for a fresh approach or split.`])
-      : task;
+      ? withWarnings({ ...out, review_limit_reached: true }, [`${task.key} reached the review round limit (${maxRounds}); unassigned for a fresh approach or split.`])
+      : out;
+  }
+
+  // Sends work in review back to To Do as rework, at the top of its priority level, with the feedback as a
+  // comment. It stays with the agent that submitted it, unless that agent left the running loop or the
+  // round limit is reached: then it's unassigned and, in a loop, a planner rethinks it first (escalate).
+  // Used by reviewTask and by the runner's failures. In a tx.
+  sendBack(row, { actor, heading, feedback, ts = now() }) {
+    const settings = this.settingsFor(row.project_id);
+    const loop = this.loopRow(row.project_id);
+    const running = loop?.status === 'running';
+    const maxRounds = settings.max_review_rounds || (running ? Number(JSON.parse(loop.config || '{}').max_review_rounds) || 0 : 0);
+    const round = Math.max(1, this.reviewRound(row.id));
+    // Rounds spent before a planner last rethought the task don't count against the new plan.
+    const used = round - (readEscalation(row)?.rounds_at ?? 0);
+    const limitReached = maxRounds > 0 && used >= maxRounds;
+    const submitter = this.latestSubmitter(row);
+    const agents = running ? JSON.parse(loop.participants || '[]').map((p) => p.agent.toLowerCase()) : [];
+    const leftLoop = Boolean(submitter) && agents.length > 0 && !agents.includes(submitter.toLowerCase());
+    const assignee = limitReached || leftLoop ? null : submitter;
+    const changes = { status: [row.status, 'todo'], ...(assignee !== row.assignee && { assignee: [row.assignee, assignee] }) };
+    const stamps = statusTimestamps(row, 'todo', ts);
+    this.jobs.cancel(row.id);
+    this.q(
+      "UPDATE tasks SET status = 'todo', assignee = ?, rework = 1, review_assignee = NULL, review_claimed_at = NULL, started_at = ?, completed_at = ?, updated_at = ? WHERE id = ?",
+    ).run(assignee, stamps.started_at, stamps.completed_at, ts, row.id);
+    const higher = this.columnRows(row.project_id, 'todo', row.id).filter((o) => priorityRank(o.priority) > priorityRank(row.priority));
+    this.placeInColumn(row.project_id, 'todo', row.id, higher.length);
+    const limitNote = limitReached
+      ? `\n\n> **Review limit reached (${used}/${maxRounds} rounds):** unassigned so another agent can take a fresh look, re-scope, or split this task.`
+      : '';
+    this.insertComment(row, `**${heading}** (review round ${round})\n\n${feedback}${limitNote}`, actor, ts);
+    if (limitReached && running) this.escalate(this.taskRow(row.id), `sent back ${used} time${used === 1 ? '' : 's'}`, submitter);
+    return { changes, limitReached, maxRounds, round };
+  }
+
+  // Takes a task that keeps failing out of the implementers' hands: a planner rewrites or splits it, and
+  // then an agent that hasn't failed it goes first. After MAX_REPLANS plans it's shelved, so one
+  // impossible task can't eat the whole run. Only while a loop runs. In a tx.
+  escalate(row, reason, failedBy = null) {
+    const loop = this.loopRow(row.project_id);
+    const prev = readEscalation(row);
+    const failed = [...new Set([...(prev?.failed_by ?? []), ...(failedBy ? [failedBy] : [])])];
+    const plans = (prev?.plans ?? 0) + 1;
+    const ts = now();
+    const participants = JSON.parse(loop?.participants || '[]');
+    const planner = !participants.length || participants.some((p) => p.roles.includes('plan'));
+    const next = { state: planner ? 'open' : 'cleared', reason, plans, failed_by: failed, rounds_at: this.reviewRound(row.id), at: ts };
+    const key = taskKey(row);
+    if (plans > MAX_REPLANS) {
+      this.q("UPDATE tasks SET status = 'backlog', shelved = 1, assignee = NULL, escalation = ?, updated_at = ? WHERE id = ?").run(JSON.stringify({ ...next, state: 'cleared' }), ts, row.id);
+      this.placeInColumn(row.project_id, 'backlog', row.id);
+      this.insertComment(
+        row,
+        `**Shelved.** It was ${reason} after ${MAX_REPLANS} new plans (tried by ${failed.join(', ') || 'nobody'}). The loop carries on without it; move it to To Do to try again.`,
+        'system',
+        ts,
+      );
+      this.log(row.project_id, row.id, key, 'system', 'shelved', { reason, changes: { status: [row.status, 'backlog'] } });
+      return;
+    }
+    this.q('UPDATE tasks SET assignee = NULL, escalation = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(next), ts, row.id);
+    this.log(row.project_id, row.id, key, 'system', 'escalated', { reason, plans, failed_by: failed });
+  }
+
+  // Accepted work that the runner has landed on the base branch. In a tx.
+  finishMerged(row, handoff, ts) {
+    const stamps = statusTimestamps(row, 'done', ts);
+    this.q(
+      "UPDATE tasks SET status = 'done', handoff = ?, rework = 0, escalation = NULL, review_assignee = NULL, review_claimed_at = NULL, started_at = ?, completed_at = ?, updated_at = ? WHERE id = ?",
+    ).run(JSON.stringify(handoff), stamps.started_at, stamps.completed_at, ts, row.id);
+    this.placeInColumn(row.project_id, 'done', row.id);
+    this.log(row.project_id, row.id, taskKey(row), 'runner', 'merged', { sha: handoff.merged.sha, accepted_by: handoff.merged.accepted_by, changes: { status: [row.status, 'done'] } });
+  }
+
+  // Agents can't finish work the runner hasn't proven, whatever the feedback says. The Director can.
+  assertProven(row) {
+    const key = taskKey(row);
+    const settings = this.settingsFor(row.project_id);
+    const proof = this.jobs.proofOf(row, settings);
+    if (proof && !['passed', 'not_needed'].includes(proof.state)) {
+      const pending = ['queued', 'running'].includes(proof.state);
+      throw new ApiError(
+        409,
+        pending
+          ? `The runner hasn't verified ${key} yet (${proof.waits_for ? `waiting for ${proof.waits_for}` : proof.state}). Take other work; it comes up for review once it passes.`
+          : `${key} names no commit the runner verified. Send it back (verdict "changes") and ask for one.`,
+        { verification: proof },
+      );
+    }
+    if (settings.merge_queue && row.handoff && !JSON.parse(row.handoff).commit_sha && !JSON.parse(row.handoff).no_code) {
+      throw new ApiError(409, `${key} names no commit to merge. Send it back (verdict "changes") and ask for one.`);
+    }
   }
 
   // An agent's verdict (hands-off projects) is never on its own latest submission. Checking the latest
@@ -2968,6 +3185,8 @@ export class Kanban {
       throw new ApiError(409, `${key} is already being reviewed by ${row.review_assignee}`, { review_assignee: row.review_assignee });
     }
     if (row.needs_review) throw new ApiError(403, `The Director asked to review ${key} themselves. Leave it for them.`);
+    if (this.jobs.mergeOf(row)) throw new ApiError(409, `${key} is already accepted: the runner is merging it.`);
+    if (verdict === 'accept') this.assertProven(row);
     if (verdict !== 'accept' || feedback) return;
     const unticked = readCriteria(row.criteria).filter((c) => c.owner !== 'human' && !c.done).map((c) => c.text);
     const forDirector = openDirectorCriteria(row);
@@ -4103,7 +4322,7 @@ export class Kanban {
 
   boardSummary(projectId) {
     const rows = this.q(`${TASK_SELECT} WHERE t.project_id = ? AND ${NOT_EPIC_SQL}`).all(projectId);
-    const counts = { backlog: 0, todo: 0, in_progress: 0, review: 0, done: 0, claimable: 0, blocked_todo: 0, reviewable: 0 };
+    const counts = { backlog: 0, todo: 0, in_progress: 0, review: 0, done: 0, claimable: 0, blocked_todo: 0, reviewable: 0, shelved: 0 };
     for (const r of rows) {
       counts[r.status] = (counts[r.status] ?? 0) + 1;
       const t = this.formatTaskBase(r);
@@ -4112,6 +4331,7 @@ export class Kanban {
         else counts.blocked_todo++;
       }
       if (r.status === 'review' && !r.needs_review) counts.reviewable++;
+      if (r.shelved) counts.shelved++;
     }
     return counts;
   }
@@ -4134,6 +4354,11 @@ export class Kanban {
       updated_at: row?.updated_at ?? null,
       completed_at: row?.completed_at ?? null,
       hands_off: settings.hands_off,
+      active_ms: row ? this.runs.activeMs(row) : 0,
+      run_id: row?.run_id ?? null,
+      spent: row?.started_at ? this.scores.spentOnLoop(project.id, row.started_at) : { tokens: 0, cached_tokens: 0, cost_usd: 0, turns: 0 },
+      seen: row ? JSON.parse(row.seen) : {},
+      ...((settings.verification || settings.merge_queue) && { runner: { online: Boolean(this.jobs.online(project.key)), pending: this.jobs.pending(project.id) } }),
       board_summary: this.boardSummary(project.id),
     };
   }
@@ -4194,6 +4419,8 @@ export class Kanban {
            VALUES (?, 'running', ?, ?, ?, ?, ?, ?)`,
         ).run(project.id, goal, JSON.stringify(participants), JSON.stringify(config), iteration, startedAt, ts);
       }
+      this.runs.sync(project.id, { restart: resetIterations });
+      this.q("UPDATE project_loops SET plan_state = NULL, seen = '{}' WHERE project_id = ?").run(project.id);
       this.log(project.id, null, null, actor, 'loop_started', {
         goal: goal.slice(0, 300),
         participants: participants.map((p) => p.agent),
@@ -4281,11 +4508,31 @@ export class Kanban {
           completedAt,
         );
       }
+      this.runs.sync(project.id);
+      if (nextStatus === 'running' && existing?.status !== 'running') this.q('UPDATE project_loops SET plan_state = NULL WHERE project_id = ?').run(project.id);
       this.log(project.id, null, null, actor, 'loop_updated', { status: nextStatus, ...(stopReason && { stop_reason: stopReason }) });
       return this.formatLoop(this.projectRow(project.key), this.loopRow(project.id));
     });
     this.emit('loop.updated', loop.project, null, { loop_status: loop.status, actor });
     return loop;
+  }
+
+  // Ends a loop as completed. In a tx.
+  completeLoop(project, proposal, by, reason) {
+    const ts = now();
+    this.q(
+      `UPDATE project_loops
+       SET status = 'completed', active_plan_agent = NULL, active_plan_at = NULL,
+           completion_proposal = ?, stop_reason = ?, completed_at = ?, updated_at = ?
+       WHERE project_id = ?`,
+    ).run(JSON.stringify(proposal), reason.slice(0, 500), ts, ts, project.id);
+    this.log(project.id, null, null, by, 'loop_completed', {
+      proposed_by: proposal.proposed_by,
+      ...(proposal.verified_by && { verified_by: proposal.verified_by }),
+      summary: proposal.summary.slice(0, 300),
+      ...(proposal.feedback && { feedback: proposal.feedback.slice(0, 300) }),
+    });
+    this.runs.sync(project.id);
   }
 
   proposeLoopCompletion(projectKey, input = {}, actor) {
@@ -4301,7 +4548,7 @@ export class Kanban {
       const config = normLoopConfig({}, JSON.parse(row.config || '{}'));
       const openStatuses = config.auto_triage_backlog ? ['backlog', 'todo', 'in_progress', 'review'] : ['todo', 'in_progress', 'review'];
       const remaining = this.q(
-        `${TASK_SELECT} WHERE t.project_id = ? AND ${NOT_EPIC_SQL} AND t.status IN (${openStatuses.map(() => '?').join(', ')}) ORDER BY ${BOARD_ORDER_SQL}`,
+        `${TASK_SELECT} WHERE t.project_id = ? AND ${NOT_EPIC_SQL} AND t.shelved = 0 AND t.status IN (${openStatuses.map(() => '?').join(', ')}) ORDER BY ${BOARD_ORDER_SQL}`,
       ).all(project.id, ...openStatuses);
       if (remaining.length) {
         const listKeys = remaining.slice(0, 10).map((r) => `${taskKey(r)} (${r.status})`);
@@ -4313,14 +4560,10 @@ export class Kanban {
       }
       const ts = now();
       const proposal = { proposed_by: name, summary, ...(verifiedChecks.length && { verified_checks: verifiedChecks }), at: ts };
-      if (!config.require_completion_signoff) {
-        this.q(
-          `UPDATE project_loops
-           SET status = 'completed', active_plan_agent = NULL, active_plan_at = NULL,
-               completion_proposal = ?, stop_reason = ?, completed_at = ?, updated_at = ?
-           WHERE project_id = ?`,
-        ).run(JSON.stringify(proposal), summary.slice(0, 500), ts, ts, project.id);
-        this.log(project.id, null, null, name, 'loop_completed', { summary: summary.slice(0, 300) });
+      // With a runner, nobody signs off on a base branch that hasn't passed: the audit starts when it has.
+      if (readSettings(project).verification) proposal.proof = { state: 'queued', job_id: this.jobs.requestBase(project.id, name) };
+      if (!config.require_completion_signoff && !proposal.proof) {
+        this.completeLoop(project, proposal, name, summary);
         return { status: 'completed', loop: this.formatLoop(project, this.loopRow(project.id)) };
       }
       this.q(
@@ -4329,7 +4572,7 @@ export class Kanban {
          WHERE project_id = ?`,
       ).run(JSON.stringify(proposal), ts, project.id);
       this.log(project.id, null, null, name, 'loop_completion_proposed', { summary: summary.slice(0, 300) });
-      return { status: 'awaiting_signoff', loop: this.formatLoop(project, this.loopRow(project.id)) };
+      return { status: proposal.proof ? 'awaiting_runner' : 'awaiting_signoff', loop: this.formatLoop(project, this.loopRow(project.id)) };
     });
     this.emit(out.status === 'completed' ? 'loop.completed' : 'loop.updated', out.loop.project, null, {
       loop_status: out.loop.status,
@@ -4357,17 +4600,10 @@ export class Kanban {
       }
       const ts = now();
       if (verdict === 'accept') {
-        const verified = { ...proposal, verified_by: name, verified_at: ts, ...(feedback && { feedback }) };
-        this.q(
-          `UPDATE project_loops
-           SET status = 'completed', completion_proposal = ?, stop_reason = ?, completed_at = ?, updated_at = ?
-           WHERE project_id = ?`,
-        ).run(JSON.stringify(verified), (feedback || proposal.summary).slice(0, 500), ts, ts, project.id);
-        this.log(project.id, null, null, name, 'loop_completed', {
-          proposed_by: proposal.proposed_by,
-          verified_by: name,
-          feedback: feedback.slice(0, 300),
-        });
+        if (role !== 'director' && proposal.proof && proposal.proof.state !== 'passed') {
+          throw new ApiError(409, `The runner is still checking the base branch of ${project.key}. Call loop_next_turn: the audit comes to you once it passes.`);
+        }
+        this.completeLoop(project, { ...proposal, verified_by: name, verified_at: ts, ...(feedback && { feedback }) }, name, feedback || proposal.summary);
         return { status: 'completed', loop: this.formatLoop(project, this.loopRow(project.id)) };
       }
       this.q(
@@ -4487,8 +4723,130 @@ export class Kanban {
     return out;
   }
 
+  // Pauses the loop with the reason on record. In a tx.
+  pauseLoop(project, reason) {
+    this.q("UPDATE project_loops SET status = 'paused', stop_reason = ?, updated_at = ? WHERE project_id = ?").run(reason, now(), project.id);
+    this.log(project.id, null, null, 'system', 'loop_paused', { reason });
+    this.runs.sync(project.id);
+  }
+
+  // Which budget of the whole run is used up, as the reason to pause, or null.
+  overBudget(project, loop, config) {
+    if (config.max_minutes > 0 && this.runs.activeMs(loop) >= config.max_minutes * 60_000) {
+      return `Used its ${config.max_minutes} minutes (max_minutes). Raise it and resume to carry on.`;
+    }
+    if (!config.max_tokens && !config.max_cost_usd) return null;
+    const spent = this.scores.spentOnLoop(project.id, loop.started_at);
+    if (config.max_tokens > 0 && spent.tokens >= config.max_tokens) return `Used ${spent.tokens} of ${config.max_tokens} tokens (max_tokens). Raise it and resume to carry on.`;
+    if (config.max_cost_usd > 0 && spent.cost_usd >= config.max_cost_usd) return `Spent $${spent.cost_usd} of $${config.max_cost_usd} (max_cost_usd). Raise it and resume to carry on.`;
+    return null;
+  }
+
+  // Which of its own budgets a task has used up since it was last replanned, or null.
+  taskOverBudget(row, config) {
+    if (!config.task_max_tokens && !config.task_max_cost_usd) return null;
+    const spent = this.scores.spentOnTask(row.id, readEscalation(row)?.at);
+    if (config.task_max_tokens > 0 && spent.tokens >= config.task_max_tokens) return `over its budget of ${config.task_max_tokens} tokens (${spent.tokens} used)`;
+    if (config.task_max_cost_usd > 0 && spent.cost_usd >= config.task_max_cost_usd) return `over its budget of $${config.task_max_cost_usd} ($${spent.cost_usd} spent)`;
+    return null;
+  }
+
+  // How often agents handed a task back (or let its claim run out) since anything was submitted for it.
+  // Seats the supervisor swapped ("system") and agents out of usage say nothing about the task.
+  handedBack(row, since) {
+    return this.q(
+      `SELECT COUNT(*) AS n FROM activity WHERE task_id = ? AND created_at > ?
+         AND (action = 'claim_expired' OR (action = 'released' AND actor <> 'system' AND detail NOT LIKE '%"out_of_usage":true%'))
+         AND id > COALESCE((SELECT MAX(id) FROM activity WHERE task_id = ? AND action = 'submitted'), 0)`,
+    ).get(row.id, readEscalation(row)?.at ?? since ?? '', row.id).n;
+  }
+
+  // The last change to the board that wasn't talk or the loop's own bookkeeping.
+  lastProgress(projectId) {
+    return this.q(
+      `SELECT id, created_at FROM activity WHERE project_id = ? AND action NOT LIKE 'loop_%' AND action NOT IN ('commented', 'checkpoint_set', 'review_claimed', 'review_released', 'escalated')
+       ORDER BY id DESC LIMIT 1`,
+    ).get(projectId);
+  }
+
+  // Why nobody in the loop can do anything, or null while somebody can (or is). Each reason says whether
+  // planning could clear it: a blocker in the backlog, say, but not a runner that isn't running.
+  stallReasons(project, participants, proposal) {
+    const has = (role, except) => !participants.length || participants.some((p) => p.roles.includes(role) && !same(p.agent, except));
+    const member = (agent) => !participants.length || participants.some((p) => same(p.agent, agent) && p.roles.includes('implement'));
+    const offline = !this.jobs.online(project.key);
+    const noRunner = `needs the runner, and none is running (npm run runner -- ${project.key})`;
+    const reasons = [];
+    const add = (key, why, fixable = false) => reasons.push({ key, why, fixable });
+    if (proposal) {
+      if (proposal.proof && proposal.proof.state !== 'passed') {
+        if (!offline) return null;
+        add(null, `Completion ${noRunner}`);
+      } else if (has('review', proposal.proposed_by)) return null;
+      else add(null, `nobody but ${proposal.proposed_by} can verify the completion it proposed`);
+      return reasons;
+    }
+    const rows = this.q(`${TASK_SELECT} WHERE t.project_id = ? AND ${NOT_EPIC_SQL} AND t.status IN ('todo', 'in_progress', 'review') ORDER BY ${BOARD_ORDER_SQL}`).all(project.id);
+    for (const row of rows) {
+      const key = taskKey(row);
+      if (row.status === 'in_progress') {
+        if (row.waiting_question === null) return null;
+        add(key, 'is waiting for the Director to answer a question');
+      } else if (row.status === 'review') {
+        const settings = readSettings(project);
+        const job = this.jobs.mergeOf(row) ?? this.jobs.proofOf(row, settings);
+        if (['queued', 'running'].includes(job?.state)) {
+          if (job.waits_for) continue; // The task it waits for speaks for itself.
+          if (!offline) return null;
+          add(key, noRunner);
+        } else if (row.needs_review) add(key, 'is waiting for the Director to review it');
+        else if (has('review', this.latestSubmitter(row))) return null;
+        else add(key, `can only be reviewed by an agent other than ${this.latestSubmitter(row)}, and the loop has none`);
+      } else {
+        const open = this.q(DEPENDENCIES_SQL).all(row.id).filter((d) => d.status !== 'done');
+        const setup = JSON.parse(row.prerequisites).filter((p) => !p.done).map((p) => `"${p.text}"`);
+        if (open.length) add(key, `is blocked by ${open.map((d) => `${d.key} (${STATUS_NAMES[d.status]})`).join(', ')}`, open.some((d) => d.status === 'backlog'));
+        else if (setup.length) add(key, `needs setup first: ${setup.join(', ')}`, true);
+        else if (row.waiting_question !== null) add(key, 'is waiting for the Director to answer a question');
+        else if (row.assignee && !member(row.assignee)) add(key, `is assigned to ${row.assignee}, who can't implement in this loop`, true);
+        else if (!has('implement')) add(key, 'has nobody to implement it: no participant has that role');
+        else return null;
+      }
+    }
+    return reasons.length ? reasons : null;
+  }
+
+  // Whether to leave a review to a reviewer from another provider, who won't share the author's blind spots.
+  // Only for a while, and only when one has been around lately.
+  leaveReview(row, name, projectId, participants, seen) {
+    const submitter = this.latestSubmitter(row);
+    if (!submitter || participants.length < 3) return false;
+    const provider = this.scores.providerOf(projectId, submitter);
+    if (!provider || this.scores.providerOf(projectId, name) !== provider) return false;
+    const since = Date.parse((row.handoff && JSON.parse(row.handoff).submitted_at) ?? row.updated_at);
+    if (Date.now() - since > PREFERENCE_MS) return false;
+    return participants.some(
+      (p) =>
+        p.roles.includes('review') &&
+        !same(p.agent, submitter) &&
+        ![null, provider].includes(this.scores.providerOf(projectId, p.agent)) &&
+        Date.now() - Date.parse(seen[p.agent.toLowerCase()] ?? 0) < PREFERENCE_MS,
+    );
+  }
+
+  // Whether to leave a replanned task to an agent that hasn't failed it. Same limits.
+  leaveTask(row, name, participants, seen) {
+    const escalation = readEscalation(row);
+    if (!escalation?.failed_by?.some((a) => same(a, name))) return false;
+    if (Date.now() - Date.parse(row.updated_at) > PREFERENCE_MS) return false;
+    return participants.some(
+      (p) => p.roles.includes('implement') && !escalation.failed_by.some((a) => same(a, p.agent)) && Date.now() - Date.parse(seen[p.agent.toLowerCase()] ?? 0) < PREFERENCE_MS,
+    );
+  }
+
   // Deterministic turn dispatcher for autonomous loops. Supports SSE-backed long-polling via wait_seconds.
-  async nextLoopTurn(projectKey, agent, options = {}) {
+  // In order: audit a proposed completion, review, rethink failing tasks, implement, plan, wait.
+  async nextLoopTurn(projectKey, agent, options = {}, signal) {
     const name = requireAgent(agent);
     const waitSeconds = Math.min(60, Math.max(0, Number(options.wait_seconds) || 0));
     const deadline = Date.now() + waitSeconds * 1000;
@@ -4496,6 +4854,7 @@ export class Kanban {
     const wantTypes = csv(options.types).map((t) => oneOf(t, TYPES, 'type'));
 
     while (true) {
+      if (signal?.aborted) return { action: 'wait', reason: 'The request was cancelled.', retry_after_seconds: 2 };
       let autoPaused = false;
       const step = this.tx(() => {
         const project = this.projectRow(projectKey);
@@ -4511,54 +4870,47 @@ export class Kanban {
           };
         }
         const config = normLoopConfig({}, JSON.parse(row.config || '{}'));
+        // A loop started before runs were recorded gets its record now.
+        if (!row.run_id) this.runs.sync(project.id);
         this.reclaimExpiredClaims(project.id, config.claim_ttl_minutes);
         const fresh = this.loopRow(project.id);
         const ts = now();
-
-        // If this agent held the planning lock on its previous turn and is now asking for the next turn,
-        // release the planning lock so work can proceed cleanly.
-        if (fresh.active_plan_agent && fresh.active_plan_agent.toLowerCase() === name.toLowerCase()) {
-          this.q('UPDATE project_loops SET active_plan_agent = NULL, active_plan_at = NULL, updated_at = ? WHERE project_id = ?').run(
-            ts,
-            project.id,
-          );
-          fresh.active_plan_agent = null;
-          fresh.active_plan_at = null;
-        }
-
-        if (fresh.iteration >= config.max_iterations) {
-          const reason = `Reached max_iterations (${config.max_iterations}). Review progress and resume or increase max_iterations.`;
-          this.q("UPDATE project_loops SET status = 'paused', stop_reason = ?, updated_at = ? WHERE project_id = ?").run(
-            reason,
-            ts,
-            project.id,
-          );
-          this.log(project.id, null, null, 'system', 'loop_paused', { reason });
+        const pause = (reason) => {
+          this.pauseLoop(project, reason);
           autoPaused = true;
+          return { _kind: 'stop', action: 'stop', loop_status: 'paused', reason, loop: this.formatLoop(project, this.loopRow(project.id)) };
+        };
+
+        const participants = JSON.parse(fresh.participants || '[]');
+        const mine = participants.find((p) => same(p.agent, name));
+        if (participants.length && !mine) {
           return {
             _kind: 'stop',
             action: 'stop',
-            loop_status: 'paused',
-            reason,
-            loop: this.formatLoop(project, this.loopRow(project.id)),
+            loop_status: fresh.status,
+            reason: `Agent "${name}" is not listed in this loop's participants (${participants.map((p) => p.agent).join(', ')}).`,
+            loop: this.formatLoop(project, fresh),
           };
         }
+        const roles = mine?.roles ?? LOOP_ROLES;
+        const seen = { ...JSON.parse(fresh.seen), [name.toLowerCase()]: ts };
+        this.q('UPDATE project_loops SET seen = ? WHERE project_id = ?').run(JSON.stringify(seen), project.id);
 
-        const participants = JSON.parse(fresh.participants || '[]');
-        let roles = LOOP_ROLES;
-        if (participants.length) {
-          const mine = participants.find((p) => p.agent.toLowerCase() === name.toLowerCase());
-          if (!mine) {
-            return {
-              _kind: 'stop',
-              action: 'stop',
-              loop_status: fresh.status,
-              reason: `Agent "${name}" is not listed in this loop's participants (${participants.map((p) => p.agent).join(', ')}).`,
-              loop: this.formatLoop(project, fresh),
-            };
-          }
-          roles = mine.roles;
+        // If this agent held the planning lock on its previous turn and is now asking for the next turn,
+        // release the planning lock so work can proceed cleanly. The failing tasks it was given to rethink
+        // go back to the implementers; ones left by a planner that never came back are open again.
+        if (fresh.active_plan_agent && same(fresh.active_plan_agent, name)) {
+          this.q('UPDATE project_loops SET active_plan_agent = NULL, active_plan_at = NULL, updated_at = ? WHERE project_id = ?').run(ts, project.id);
+          fresh.active_plan_agent = null;
+          fresh.active_plan_at = null;
+          this.setEscalations(project.id, 'planning', 'cleared');
+        } else if (!fresh.active_plan_agent) this.setEscalations(project.id, 'planning', 'open');
+
+        if (fresh.iteration >= config.max_iterations) {
+          return pause(`Reached max_iterations (${config.max_iterations}). Review progress and resume or increase max_iterations.`);
         }
+        const over = this.overBudget(project, fresh, config);
+        if (over) return pause(over);
 
         const milestoneId = options.milestone ? this.milestoneRow(options.milestone, project.id).id : null;
         const epicId = options.epic ? this.epicRow(options.epic, project.id).id : null;
@@ -4579,9 +4931,10 @@ export class Kanban {
           return nextIter;
         };
 
-        // 1. Verify pending completion proposal from another agent
+        // 1. Verify pending completion proposal from another agent (once the runner has passed the base branch)
         const proposal = fresh.completion_proposal ? JSON.parse(fresh.completion_proposal) : null;
-        if (proposal && roles.includes('review') && proposal.proposed_by.toLowerCase() !== name.toLowerCase()) {
+        const auditable = proposal && (!proposal.proof || proposal.proof.state === 'passed');
+        if (auditable && roles.includes('review') && !same(proposal.proposed_by, name)) {
           const iteration = bump();
           return {
             _kind: 'verify_completion',
@@ -4600,9 +4953,9 @@ export class Kanban {
           const pick = reviewRows.find((r) => {
             if (r.needs_review || !matchesFilter(r)) return false;
             const submitter = this.latestSubmitter(r);
-            if (submitter && submitter.toLowerCase() === name.toLowerCase()) return false;
-            if (r.review_assignee && r.review_assignee.toLowerCase() !== name.toLowerCase()) return false;
-            return true;
+            if (submitter && same(submitter, name)) return false;
+            if (r.review_assignee && !same(r.review_assignee, name)) return false;
+            return this.jobs.reviewable(r, settings) && !this.leaveReview(r, name, project.id, participants, seen);
           });
           if (pick) {
             this.claimReviewRow(pick, name, false, 'agent');
@@ -4611,7 +4964,39 @@ export class Kanban {
           }
         }
 
-        // 3. Implement: resumed answered task -> own rework -> next unblocked todo
+        const plan = (why, extra = {}) => {
+          // Planning turns that leave the board as it was are a loop going nowhere, at full price.
+          const at = this.lastProgress(project.id)?.id ?? 0;
+          const state = JSON.parse(fresh.plan_state ?? 'null');
+          const repeats = state?.at === at && state.why === why ? state.repeats + 1 : 1;
+          if (repeats > MAX_IDLE_PLANS) {
+            const stuck = extra.stuck?.length ? ` Stuck: ${extra.stuck.map((r) => `${r.key ?? ''} ${r.why}`.trim()).slice(0, 5).join('; ')}.` : '';
+            return pause(`Planned ${MAX_IDLE_PLANS} times in a row without changing the board, so more turns would only cost money.${stuck}`);
+          }
+          this.q('UPDATE project_loops SET active_plan_agent = ?, active_plan_at = ?, plan_state = ?, updated_at = ? WHERE project_id = ?').run(
+            name,
+            ts,
+            JSON.stringify({ at, why, repeats }),
+            ts,
+            project.id,
+          );
+          return { _kind: 'plan', why, projectId: project.id, projectKey: project.key, iteration: bump(), goal: fresh.goal, config, ...extra };
+        };
+        const canPlan = roles.includes('plan') && !proposal && !fresh.active_plan_agent;
+
+        // 3. Rethink tasks that keep failing, before anyone spends more on them
+        if (canPlan) {
+          const failing = this.q(`${TASK_SELECT} WHERE t.project_id = ? AND t.status = 'todo' AND t.escalation IS NOT NULL ORDER BY ${BOARD_ORDER_SQL}`)
+            .all(project.id)
+            .filter((r) => readEscalation(r).state === 'open');
+          if (failing.length) {
+            const step = plan('replan', { failing: failing.map(taskKey) });
+            if (step._kind === 'plan') this.setEscalations(project.id, 'open', 'planning');
+            return step;
+          }
+        }
+
+        // 4. Implement: resumed answered task -> own rework -> next unblocked todo
         if (roles.includes('implement')) {
           const freshAnswered = (r) => r.answered_seq !== null && (r.own_seq === null || r.answered_seq > r.own_seq);
           const [answered] = this.heldRows(project.id, name)
@@ -4627,8 +5012,17 @@ export class Kanban {
              WHERE t.project_id = ? AND t.status = 'todo' AND (t.assignee IS NULL OR t.assignee = ?)
                AND ${NOT_EPIC_SQL} AND NOT ${BLOCKED_SQL} AND (NOT ${WAITING_SQL} OR t.assignee = ?)
              ORDER BY ${BOARD_ORDER_SQL}`,
-          ).all(project.id, name, name);
-          const pick = candidates.find((r) => r.rework && r.assignee === name && matchesFilter(r)) ?? candidates.find(matchesFilter);
+          )
+            .all(project.id, name, name)
+            .filter((r) => {
+              if (['open', 'planning'].includes(readEscalation(r)?.state)) return false;
+              const back = this.handedBack(r, fresh.started_at);
+              const spent = this.taskOverBudget(r, config) ?? (back >= MAX_HANDED_BACK ? `handed back ${back} times without being submitted` : null);
+              if (spent) this.escalate(r, spent, this.latestSubmitter(r) ?? r.assignee);
+              return !spent && matchesFilter(r) && !this.leaveTask(r, name, participants, seen);
+            });
+          const partners = participants.filter((p) => p.roles.includes('implement') && !same(p.agent, name)).map((p) => p.agent);
+          const pick = candidates.find((r) => r.rework && r.assignee === name) ?? (config.routing ? this.scores.pick(project.id, name, candidates, partners) : candidates[0]);
           if (pick) {
             this.claimRow(pick, name, false, 'agent');
             const iteration = bump();
@@ -4636,42 +5030,30 @@ export class Kanban {
           }
         }
 
-        // 4. Plan / Triage: when To Do is empty (either backlog needs triage, or all active work is drained)
+        // 5. Plan / Triage: when To Do is empty (either backlog needs triage, or all active work is drained),
+        // or when it isn't but nothing in it can start
         const summary = this.boardSummary(project.id);
-        const needTriage = summary.todo === 0 && summary.backlog > 0 && config.auto_triage_backlog;
+        const needTriage = summary.todo === 0 && summary.backlog > summary.shelved && config.auto_triage_backlog;
         const allActiveDrained = summary.todo === 0 && summary.in_progress === 0 && summary.review === 0;
-        const canPlanNow =
-          roles.includes('plan') &&
-          !proposal &&
-          !fresh.active_plan_agent &&
-          (needTriage || allActiveDrained);
-        if (canPlanNow) {
-          this.q('UPDATE project_loops SET active_plan_agent = ?, active_plan_at = ?, updated_at = ? WHERE project_id = ?').run(
-            name,
-            ts,
-            ts,
-            project.id,
-          );
-          const iteration = bump();
-          return {
-            _kind: 'plan',
-            projectId: project.id,
-            projectKey: project.key,
-            iteration,
-            goal: fresh.goal,
-            config,
-            needTriage,
-          };
-        }
+        if (canPlan && (needTriage || allActiveDrained)) return plan(needTriage ? 'triage' : 'next');
+        const stuck = fresh.active_plan_agent ? null : this.stallReasons(project, participants, proposal);
+        if (canPlan && stuck?.some((r) => r.fixable)) return plan('unblock', { stuck });
 
-        // 5. Wait: explain what we are waiting on
+        // 6. Wait: explain what we are waiting on. If nothing here can move, don't wait forever.
         let reason = 'Waiting for other agents to finish or produce new work.';
-        if (proposal) {
-          reason = `Waiting for another agent to verify ${proposal.proposed_by}'s completion proposal.`;
+        if (stuck) {
+          reason = `Nothing can move: ${stuck.slice(0, 5).map((r) => `${r.key ?? ''} ${r.why}`.trim()).join('; ')}.`;
+          const since = Math.max(Date.parse(this.lastProgress(project.id)?.created_at ?? 0), Date.parse(fresh.resumed_at ?? 0));
+          if (config.stuck_minutes > 0 && Date.now() - since >= config.stuck_minutes * 60_000) {
+            return pause(`Stuck for ${config.stuck_minutes} minutes. ${reason}`);
+          }
+        } else if (proposal) {
+          reason = auditable ? `Waiting for another agent to verify ${proposal.proposed_by}'s completion proposal.` : 'Waiting for the runner to check the base branch before the completion is audited.';
         } else if (fresh.active_plan_agent) {
           reason = `Waiting for ${fresh.active_plan_agent} to finish planning/triaging.`;
         } else if (summary.review > 0) {
-          reason = `Waiting for another agent to review ${summary.review} task(s) in Review.`;
+          const checking = this.jobs.pending(project.id);
+          reason = checking ? `Waiting for the runner to check ${checking} submission(s) or merge(s).` : `Waiting for another agent to review ${summary.review} task(s) in Review.`;
         } else if (summary.in_progress > 0) {
           reason = `Waiting for ${summary.in_progress} in-progress task(s) to be submitted.`;
         } else if (summary.blocked_todo > 0) {
@@ -4690,19 +5072,7 @@ export class Kanban {
         this.emit('task.review_claimed', step.projectKey, step.taskKey, { actor: name });
         this.emit('loop.turn', step.projectKey, step.taskKey, { action: 'review', actor: name });
         const task = await this.reviewBriefing(step.taskKey);
-        return {
-          action: 'review',
-          iteration: step.iteration,
-          task,
-          instructions:
-            `Review ${task.key} (submitted by ${task.handoff?.submitted_by ?? task.assignee}). ` +
-            'Inspect the handoff, diff, criteria evidence, verify steps, and run the project checks. ' +
-            (task.handoff?.protected_changes
-              ? `It changed protected files (${task.handoff.protected_changes.flatMap((c) => c.files).join(', ')}). This project allows that: check each change was needed and is right. `
-              : '') +
-            `Then call review_task (task: "${task.key}", verdict: "accept" or "changes", feedback: "..."). ` +
-            'Then call loop_next_turn again.',
-        };
+        return { action: 'review', iteration: step.iteration, task, instructions: `${reviewInstructions(task)} Then call loop_next_turn again.` };
       }
 
       if (step._kind === 'implement') {
@@ -4719,62 +5089,23 @@ export class Kanban {
             `${step.isRework ? `Address review feedback (latest comment) on ${task.key}` : `Implement ${task.key}`}. ` +
             'Read the briefing, context files, upstream handoffs, and decisions. ' +
             (task.context_drift ? 'Its context has drifted: do what context_drift says first. ' : '') +
+            (task.workspace ? `${task.workspace.rule} ` : '') +
+            (task.lessons ? 'Follow the lessons: they come from earlier reviews in this project. ' : '') +
             'Tick each criterion with check_criteria (with evidence), run the briefing checks, commit your changes, and call submit_for_review. ' +
+            (this.getProject(step.projectKey).verification ? 'Pass the commit: a runner checks exactly that commit in a clean checkout, and sends it straight back if a check fails. ' : '') +
             'Then call loop_next_turn again.',
         };
       }
 
       if (step._kind === 'plan') {
         this.emit('loop.turn', step.projectKey, null, { action: 'plan', actor: name });
-        const backlogTasks = this.listTasks({ project: step.projectKey, status: 'backlog' }).map((t) => ({
-          key: t.key,
-          title: t.title,
-          priority: t.priority,
-          type: t.type,
-          labels: t.labels,
-          missing_fields: t.missing_fields,
-          description: t.description.slice(0, 600),
-        }));
-        const doneTasks = this.listTasks({ project: step.projectKey, status: 'done' }).map((t) => ({
-          key: t.key,
-          title: t.title,
-          type: t.type,
-        }));
-        const projectObj = this.getProject(step.projectKey);
-        const decisions = this.listDecisions(step.projectKey).slice(0, 15);
-        return {
-          action: 'plan',
-          iteration: step.iteration,
-          goal: step.goal,
-          agent_brief: projectObj.agent_brief,
-          repo_path: projectObj.repo_path,
-          allow_task_generation: step.config.allow_task_generation,
-          auto_triage_backlog: step.config.auto_triage_backlog,
-          backlog_tasks: backlogTasks,
-          done_tasks: doneTasks,
-          epics: this.listEpics(step.projectKey).map((e) => ({ key: e.key, title: e.title, progress: e.progress })),
-          sprints: this.listSprints(step.projectKey).map((s) => ({ id: s.id, name: s.name, status: s.status, progress: s.percent })),
-          decisions,
-          instructions:
-            (backlogTasks.length && step.config.auto_triage_backlog
-              ? `Triage the ${backlogTasks.length} backlog task(s): refine criteria/context and move valid ones to "todo" (or delete/close duplicates). `
-              : '') +
-            (step.config.allow_task_generation
-              ? 'Compare the codebase and completed tasks against the project goal. If work remains, create focused tasks in status "todo" (with acceptance criteria, context, priority, and depends_on) via create_tasks. '
-              : '') +
-            'If NO work remains and every aspect of the goal is built and verified, call loop_complete (mode: "propose", summary: "...", verified_checks: [...]). ' +
-            'Then call loop_next_turn again.',
-        };
+        return this.planTurn(step);
       }
 
       if (step._kind === 'verify_completion') {
         this.emit('loop.turn', step.projectKey, null, { action: 'verify_completion', actor: name });
-        const doneTasks = this.listTasks({ project: step.projectKey, status: 'done' }).map((t) => ({
-          key: t.key,
-          title: t.title,
-          type: t.type,
-        }));
         const projectObj = this.getProject(step.projectKey);
+        const shelved = this.shelvedTasks(step.projectKey);
         return {
           action: 'verify_completion',
           iteration: step.iteration,
@@ -4783,9 +5114,13 @@ export class Kanban {
           repo_path: projectObj.repo_path,
           checks: projectObj.checks,
           proposal: step.proposal,
-          done_tasks: doneTasks,
+          done_tasks: this.doneTasks(step.projectKey),
+          ...(shelved.length && { shelved_tasks: shelved }),
           instructions:
-            `${step.proposal.proposed_by} proposed completing ${step.projectKey}. Independently verify that the project goal is fully satisfied and all checks/tests pass. ` +
+            `${step.proposal.proposed_by} proposed completing ${step.projectKey}. Independently verify that the project goal is fully satisfied${
+              step.proposal.proof ? `. The runner has already passed the checks on ${step.proposal.proof.commit?.slice(0, 10) ?? 'the base branch'}, so look for what's missing from the goal, not for failing tests` : ' and all checks/tests pass'
+            }. ` +
+            (shelved.length ? 'shelved_tasks were given up on: reject if the goal needs any of them, and say what to try instead. ' : '') +
             'If anything is missing or broken, create follow-up task(s) in "todo" and call loop_complete (mode: "verify", verdict: "reject", feedback: "..."). ' +
             'If everything is genuinely complete, call loop_complete (mode: "verify", verdict: "accept", feedback: "..."). ' +
             'Then call loop_next_turn again.',
@@ -4795,7 +5130,7 @@ export class Kanban {
       // _kind === 'wait'
       const remainingMs = deadline - Date.now();
       if (remainingMs > 0) {
-        await this.waitForChange(step.projectKey, remainingMs);
+        await this.waitForChange(step.projectKey, remainingMs, signal);
         continue;
       }
       return {
@@ -4805,6 +5140,81 @@ export class Kanban {
         loop: this.getLoop(step.projectKey),
       };
     }
+  }
+
+  // Moves every escalated task in one state to another. In a tx.
+  setEscalations(projectId, from, to) {
+    for (const row of this.q('SELECT id, escalation FROM tasks WHERE project_id = ? AND escalation IS NOT NULL').all(projectId)) {
+      const escalation = JSON.parse(row.escalation);
+      if (escalation.state === from) this.q('UPDATE tasks SET escalation = ? WHERE id = ?').run(JSON.stringify({ ...escalation, state: to }), row.id);
+    }
+  }
+
+  doneTasks(projectKey) {
+    return this.listTasks({ project: projectKey, status: 'done' }).map((t) => ({ key: t.key, title: t.title, type: t.type }));
+  }
+
+  shelvedTasks(projectKey) {
+    return this.listTasks({ project: projectKey, status: 'backlog' })
+      .filter((t) => t.shelved)
+      .map((t) => ({ key: t.key, title: t.title, reason: t.escalation?.reason, failed_by: t.escalation?.failed_by }));
+  }
+
+  // The planning turn: what's on the board, why planning is needed now, and what to do about it.
+  planTurn(step) {
+    const { config } = step;
+    const backlogTasks = this.listTasks({ project: step.projectKey, status: 'backlog' })
+      .filter((t) => !t.shelved)
+      .map((t) => ({
+        key: t.key,
+        title: t.title,
+        priority: t.priority,
+        type: t.type,
+        labels: t.labels,
+        missing_fields: t.missing_fields,
+        description: t.description.slice(0, 600),
+      }));
+    const projectObj = this.getProject(step.projectKey);
+    const shelved = this.shelvedTasks(step.projectKey);
+    const failing = (step.failing ?? []).map((key) => {
+      const row = this.taskRow(key);
+      const { reason, plans, failed_by: failedBy } = readEscalation(row);
+      const feedback = this.commentsFor(row).filter((c) => /^\*\*(Changes requested|Sent back by the runner)/.test(c.body)).slice(-3);
+      return { key, title: row.title, reason, plan: plans, last_plan: plans >= MAX_REPLANS, failed_by: failedBy, feedback: feedback.map((c) => ({ by: c.author, body: c.body.slice(0, 1500) })) };
+    });
+    const focus = {
+      replan: `These tasks keep failing (failing_tasks). For each, work out why from its feedback and get_task, then change the plan: rewrite it with update_task (clearer description, criteria, context), or split it with create_tasks and depends_on. Repeating it unchanged will fail again. When you ask for your next turn they go back to the implementers, ones that haven't failed them first; a last_plan task that fails again is shelved. `,
+      unblock: `To Do has tasks but none can start (stuck). Clear what's in the way: move the blocking backlog tasks to "todo" (refine them first), do setup steps and tick them with check_prerequisites, fix wrong depends_on, or unassign tasks nobody here can take. `,
+    }[step.why];
+    return {
+      action: 'plan',
+      why: step.why,
+      iteration: step.iteration,
+      goal: step.goal,
+      agent_brief: projectObj.agent_brief,
+      repo_path: projectObj.repo_path,
+      allow_task_generation: config.allow_task_generation,
+      auto_triage_backlog: config.auto_triage_backlog,
+      ...(failing.length && { failing_tasks: failing }),
+      ...(step.stuck && { stuck: step.stuck.map(({ key, why }) => ({ key, why })) }),
+      backlog_tasks: backlogTasks,
+      done_tasks: this.doneTasks(step.projectKey),
+      ...(shelved.length && { shelved_tasks: shelved }),
+      epics: this.listEpics(step.projectKey).map((e) => ({ key: e.key, title: e.title, progress: e.progress })),
+      sprints: this.listSprints(step.projectKey).map((s) => ({ id: s.id, name: s.name, status: s.status, progress: s.percent })),
+      decisions: this.listDecisions(step.projectKey).slice(0, 15),
+      instructions: focus
+        ? `${focus}Then call loop_next_turn again.`
+        : (backlogTasks.length && config.auto_triage_backlog
+            ? `Triage the ${backlogTasks.length} backlog task(s): refine criteria/context and move valid ones to "todo" (or delete/close duplicates). `
+            : '') +
+          (config.allow_task_generation
+            ? 'Compare the codebase and completed tasks against the project goal. If work remains, create focused tasks in status "todo" (with acceptance criteria, context, priority, and depends_on) via create_tasks. For a bug in finished work, set caused_by to the task it came from. '
+            : '') +
+          (shelved.length ? 'shelved_tasks were given up on after repeated failures: if the goal needs one, plan a different way to get there. ' : '') +
+          'If NO work remains and every aspect of the goal is built and verified, call loop_complete (mode: "propose", summary: "...", verified_checks: [...]). ' +
+          'Then call loop_next_turn again.',
+    };
   }
 
   // ---------------------------------------------------------------- private

@@ -2,7 +2,7 @@
 // Installs the global Claude Code slash command `~/.claude/commands/kanban-loop.md`
 // so you can type `/kanban-loop <PROJECT> <goal>` from ANY Claude Code terminal
 // to start the AI Kanban loop, pop open a visible side-by-side Gemini (`agy`)
-// Apple Terminal window, and immediately join the loop.
+// terminal, and immediately join the loop.
 //
 // Usage:
 //   npm run install:claude-loop
@@ -97,7 +97,7 @@ description: Start an AI Kanban autonomous loop, launch a visible side-by-side G
 argument-hint: [PROJECT_KEY] <goal description>
 ---
 
-Start an autonomous AI Kanban project loop, open a visible side-by-side Gemini (\`agy\`) Apple Terminal window so the user can watch both agents live, and then immediately join the loop yourself.
+Start an autonomous AI Kanban project loop, open a visible side-by-side Gemini (\`agy\`) terminal so the user can watch both agents live, and then immediately join the loop yourself.
 
 User request: \`$ARGUMENTS\`
 
@@ -124,16 +124,16 @@ Follow these steps in order:
      \`\`\`bash
      node ${launcherPath} <PROJECT> --cwd "$(pwd)"${flagSuffix}
      \`\`\`
-   - This automatically checks/registers the \`kanban\` MCP server in \`agy\`, opens a new Apple Terminal window tiled side-by-side on the right half of the screen, and starts \`agy --mode ${mode} -i "<kickoff prompt>"\` so Gemini immediately begins calling \`loop_next_turn\`.${fallbackNote}
-   - Report in one short line that the loop for \`<PROJECT>\` is running and the Gemini terminal is open side-by-side (include the window ID from the launcher output and the board URL \`${url}\`).
+   - This automatically checks/registers the \`kanban\` MCP server in \`agy\`, opens it next to this one (a pane when you're in tmux, else an Apple Terminal window on a Mac, else a new tmux session: the output then says how to attach), starts the runner if the project has its work checked or merged by one, and starts \`agy --mode ${mode} -i "<kickoff prompt>"\` so Gemini immediately begins calling \`loop_next_turn\`.${fallbackNote}
+   - Report in one short line that the loop for \`<PROJECT>\` is running and the Gemini terminal is open side-by-side (include the window ID, or the \`tmux attach\` command, from the launcher output and the board URL \`${url}\`).
 
 4. **Immediately join the loop in this Claude Code terminal**
    - Repeatedly call \`loop_next_turn\` with \`{"project": "<PROJECT>", "agent": "${claudeAgent}", "wait_seconds": 25}\` until it returns \`action: "stop"\`.
    - Always pass \`agent: "${claudeAgent}"\` on every \`kanban\` MCP call so peer review and task ownership remain distinct from your partner (\`"${agAgent}"\`${next ? `, or \`"${nextAgent}"\` after a swap` : ''}).
    - Handle each returned \`action\` thoroughly:
-     - \`"plan"\`: triage backlog tasks into \`todo\` and/or create concrete, well-scoped tasks toward the goal (with \`criteria\`, \`context\`, \`scope\`). Once everything in the goal is genuinely built and verified with zero open tasks remaining, call \`loop_complete\` with \`mode: "propose"\`.
-     - \`"implement"\`: read the full briefing (\`agent_brief\`, \`checkpoint\`, \`criteria\`, \`context\`, \`comments\`), implement or rework the task, tick criteria with \`check_criteria\` + evidence, run required checks, commit your changes, and call \`submit_for_review\`.
-     - \`"review"\`: inspect the handoff, diff, criteria and verification steps, run checks, and call \`review_task\` (\`verdict: "accept"\` or \`"changes"\`).
+     - \`"plan"\`: triage backlog tasks into \`todo\` and/or create concrete, well-scoped tasks toward the goal (with \`criteria\`, \`context\`, \`scope\`). When the turn names \`failing_tasks\`, rewrite or split those first. Once everything in the goal is genuinely built and verified with zero open tasks remaining, call \`loop_complete\` with \`mode: "propose"\`.
+     - \`"implement"\`: read the full briefing (\`agent_brief\`, \`checkpoint\`, \`criteria\`, \`context\`, \`comments\`), implement or rework the task in its \`workspace\` if the turn names one (create the worktree with the command given), tick criteria with \`check_criteria\` + evidence, run required checks, commit your changes, and call \`submit_for_review\` with the commit. If a runner checks the project, what you submit is run on a clean checkout and comes back if it fails.
+     - \`"review"\`: inspect the handoff, diff, criteria and verification steps, run checks, and call \`review_task\` (\`verdict: "accept"\` or \`"changes"\`). Feedback that would apply to other tasks too also goes in \`lesson\`, as one general sentence.
      - \`"verify_completion"\`: independently audit all work against the project goal and run checks/tests, then call \`loop_complete\` with \`mode: "verify"\` and \`verdict: "accept"\` or \`"reject"\`.
      - \`"wait"\`: immediately call \`loop_next_turn\` again with \`wait_seconds: 25\`. If you want to check on Gemini's terminal after several waits, you can run \`node ${launcherPath} <PROJECT> --peek\`.${waitNote}
      - \`"stop"\`: summarize the final outcome and stop.
@@ -200,7 +200,7 @@ Options:
   --fallback <list>      Agent CLIs that take over when Gemini runs out of usage (default: codex; --no-fallback for none)
   --codex-agent <name>   Codex agent name (default: codex)
   --mode <mode>          agy mode: auto | accept-edits | plan | default (default: auto)
-  --layout <layout>      Apple Terminal layout: side-by-side | window (default: side-by-side)
+  --layout <layout>      Terminal layout: side-by-side | window (default: side-by-side)
   --setup-mcp            Also ensure the kanban MCP server is registered in agy (and in codex, as the fallback)
   --dry-run              Print what would be written without touching disk
 `);

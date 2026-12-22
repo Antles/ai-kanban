@@ -1,0 +1,324 @@
+// The agent registry, the text protocol, and the worker that runs a CLI through a loop.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { startServer } from './helpers.js';
+import { runnerKit } from './runner-helpers.js';
+import { BUILTIN_AGENTS, agentCommand, agentSpec, ensureMcp, loadAgents, parseAgentList, parseOutput } from '../scripts/agents.js';
+import { parseBridgeArgs, runAgents } from '../scripts/loop-bridge.js';
+import { createWorker, runCli } from '../scripts/loop-worker.js';
+import { applyPlan, buildTextPrompt, parseReply } from '../scripts/text-protocol.js';
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kanban-agents-'));
+let s;
+const kit = runnerKit(() => s);
+before(async () => {
+  s = await startServer();
+});
+after(async () => {
+  await s.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+const builtin = loadAgents({ env: {}, file: undefined });
+const agentsFile = (content) => {
+  const file = path.join(dir, `${Math.random().toString(36).slice(2)}.json`);
+  fs.writeFileSync(file, JSON.stringify(content));
+  return file;
+};
+
+// ------------------------------------------------------------ registry
+
+test('every built-in agent starts without a person, with its prompt and model in the right place', () => {
+  for (const name of Object.keys(BUILTIN_AGENTS)) {
+    const spec = agentSpec(name, builtin);
+    const plain = agentCommand(spec, 'headless', { prompt: 'do it', repo: '/r', board: 'http://b' });
+    assert.equal(plain.bin, spec.bin);
+    assert.ok(plain.args.includes('do it'), name);
+    assert.ok(!plain.args.some((a) => /\{\w+\}/.test(a.replace(/^\{"mcpServers.*/, ''))), `${name} has an unfilled slot: ${plain.args}`);
+    const modelled = agentCommand(spec, 'headless', { prompt: 'do it', model: 'm1', board: 'http://b' });
+    assert.equal(modelled.args[modelled.args.indexOf('m1') - 1], '--model', name);
+    assert.equal(modelled.args.length, plain.args.length + 2, 'only the model is added');
+  }
+  assert.deepEqual(agentCommand(agentSpec('codex', builtin), 'headless', { prompt: 'p', repo: '/r', model: 'x' }).args.filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c'), ['exec', '--model', 'x', 'p', '--json', '--approve-for-me', '--add-dir', '/r']);
+});
+
+test("the API key stays in the environment, not in the command line everyone can list", () => {
+  const { args, env } = agentCommand(agentSpec('claude', builtin), 'headless', { prompt: 'p', board: 'http://b', apiKey: 'top-secret' });
+  assert.ok(!args.join(' ').includes('top-secret'));
+  assert.equal(env.KANBAN_API_KEY, 'top-secret');
+  const config = JSON.parse(args[args.indexOf('--mcp-config') + 1]);
+  assert.equal(config.mcpServers.kanban.headers['X-Agent'], 'claude');
+  assert.equal(config.mcpServers.kanban.headers.Authorization, 'Bearer ${KANBAN_API_KEY}');
+});
+
+test('agents.json adds agents, extends built-ins and says what is wrong with a bad entry', () => {
+  const agents = loadAgents({
+    file: agentsFile({
+      agents: {
+        qwen: { extends: 'opencode', provider: 'local', model: 'ollama/qwen3-coder', roles: ['implement'] },
+        mine: { bin: 'my-agent', headless: ['--task', '{prompt}'], usage_limit: ['come back tomorrow'] },
+        claude: { model: 'haiku' },
+      },
+    }),
+  });
+  assert.equal(agents.qwen.agent, 'qwen');
+  assert.equal(agents.qwen.bin, 'opencode');
+  assert.deepEqual(agentCommand(agents.qwen, 'headless', { prompt: 'p' }).args, ['run', '--auto', '--format', 'json', '--model', 'ollama/qwen3-coder', 'p']);
+  assert.equal(agents.mine.protocol, 'text');
+  assert.equal(agents.claude.agent, 'claude');
+  assert.ok(agentCommand(agents.claude, 'headless', { prompt: 'p' }).args.includes('haiku'));
+  for (const [bad, want] of [
+    [{ x: { headless: ['{prompt}'] } }, /bin is required/],
+    [{ x: { bin: 'a', headless: ['no prompt'] } }, /must contain \{prompt\}/],
+    [{ x: { bin: 'a', headless: ['{prompt}'], colour: 'red' } }, /unknown fields: colour/],
+    [{ x: { extends: 'nope' } }, /extends unknown agent/],
+    [{ x: { bin: 'a', headless: ['{prompt}'], model: 'm' } }, /"model" has no effect/],
+    [{ x: { bin: 'a', headless: ['{prompt}'], roles: ['boss'] } }, /unknown boss/],
+  ]) {
+    assert.throws(() => loadAgents({ file: agentsFile({ agents: bad }) }), want);
+  }
+  assert.throws(() => loadAgents({ file: '/nope.json' }), /not found/);
+});
+
+test('one CLI can hold two seats under two names, but never one name twice', () => {
+  assert.deepEqual(parseAgentList('ann=claude, bob=agy', builtin).map((a) => [a.agent, a.bin]), [['ann', 'claude'], ['bob', 'agy']]);
+  assert.throws(() => parseAgentList('claude,claude', builtin), /"claude" is there twice/);
+  assert.throws(() => parseAgentList('clod', builtin), /Unknown agent CLI "clod"/);
+});
+
+test('output is read as each CLI really prints it, with cached tokens kept apart', () => {
+  const read = (name, out) => parseOutput(builtin[name], out);
+  // Trimmed from real runs of claude, codex-cli 0.177 and agy.
+  const claude = read('claude', '{"total_cost_usd":0.179,"usage":{"input_tokens":2,"cache_creation_input_tokens":22078,"cache_read_input_tokens":12022,"output_tokens":4},"modelUsage":{"claude-opus-5-6":{"costUSD":0.179}},"is_error":false,"result":"OK","type":"result"}');
+  assert.deepEqual(claude, { text: 'OK', error: false, usage: { input_tokens: 22080, output_tokens: 4, cached_tokens: 12022, cost_usd: 0.179, model: 'claude-opus-5-6' } });
+  const codex = read('codex', '{"type":"thread.started","thread_id":"1"}\n{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}\n{"type":"turn.completed","usage":{"input_tokens":17715,"cached_input_tokens":9472,"output_tokens":5}}\n');
+  assert.deepEqual(codex, { text: 'OK', error: false, usage: { input_tokens: 8243, output_tokens: 5, cached_tokens: 9472 } });
+  const agy = read('gemini', '{"status":"SUCCESS","response":"OK\\n","usage":{"input_tokens":12375,"output_tokens":23,"thinking_tokens":21,"cache_read_tokens":0}}');
+  assert.deepEqual(agy, { text: 'OK\n', error: false, usage: { input_tokens: 12375, output_tokens: 23, cached_tokens: 0 } });
+  // Anything that isn't what we expect is still text, never a crash.
+  for (const name of Object.keys(builtin)) assert.equal(read(name, 'Segmentation fault').text.includes('Segmentation fault'), true, name);
+});
+
+test('the MCP server is registered once, for CLIs that need it', async () => {
+  const calls = [];
+  const exec = async (bin, args) => (calls.push([bin, ...args]), { stdout: args[1] === 'list' ? 'github  https://x' : '' });
+  assert.equal((await ensureMcp(builtin.gemini, { board: 'http://b', apiKey: 'k' }, exec)).status, 'configured');
+  assert.deepEqual(calls.at(-1), ['agy', 'mcp', 'add', '--header', 'X-Agent: antigravity', '--header', 'Authorization: Bearer k', 'kanban', 'http://b/mcp']);
+  const listed = async () => ({ stdout: 'NAME    TYPE  STATUS   COMMAND/URL\nkanban  http  enabled  http://localhost:8080/mcp\n' });
+  assert.equal((await ensureMcp(builtin.gemini, { board: 'http://127.0.0.1:8080' }, listed)).status, 'already_configured');
+  assert.deepEqual(await ensureMcp(builtin.gemini, { board: 'http://localhost:9090' }, listed), { status: 'other_board', url: 'http://localhost:8080' });
+  // Codex is told on its command line, so its own config never decides which board it works on.
+  assert.equal((await ensureMcp(builtin.codex, { board: 'http://b' }, exec)).status, 'not_needed');
+  const codex = agentCommand({ ...builtin.codex, agent: 'ann' }, 'headless', { prompt: 'go', board: 'http://b', apiKey: 'k' });
+  assert.deepEqual(codex.args.slice(1, 7), ['-c', 'mcp_servers.kanban.url="http://b/mcp"', '-c', 'mcp_servers.kanban.http_headers={"X-Agent"="ann"}', '-c', 'mcp_servers.kanban.bearer_token_env_var="KANBAN_API_KEY"']);
+  assert.equal(codex.args.join(' ').includes('bearer_token_env_var="k"'), false, 'the key itself stays in the environment');
+  assert.equal((await ensureMcp(builtin.opencode, { board: 'http://b' }, exec)).status, 'not_needed');
+});
+
+// ------------------------------------------------------- text protocol
+
+test('closing lines are read whatever the markdown around them, and the last ones win', () => {
+  const r = parseReply(`Let me think. VERDICT: maybe accept?
+VERDICT: accept
+Wait, no.
+
+**VERDICT:** changes
+**FEEDBACK:** The parser drops
+the last line.
+
+- Fix it
+### LESSON: Test the last line of every file.`);
+  assert.equal(r.verdict, 'changes');
+  assert.match(r.feedback, /^The parser drops\nthe last line\.\n\n- Fix it$/);
+  assert.equal(r.lesson, 'Test the last line of every file.');
+
+  const done = parseReply('SUMMARY: Did it.\nCRITERION 1: test "a"\n- **CRITERION 2**: seen in the browser\nCRITERION 3: <how you know>\nCHECK unit tests: passed\nCHECK `lint`: failed (2 errors)\nNO_CODE');
+  assert.equal(done.summary, 'Did it.');
+  assert.deepEqual([...done.criteria], [[1, 'test "a"'], [2, 'seen in the browser']]);
+  assert.deepEqual(done.checks, [{ name: 'unit tests', passed: true }, { name: 'lint', passed: false }]);
+  assert.equal(done.no_code, true);
+});
+
+test("a CLI that prints its prompt back isn't taken at the examples' word", () => {
+  const turn = { action: 'review', instructions: 'Review APP-1. Then call review_task (x).', task: { key: 'APP-1', title: 'T', handoff: { submitted_by: 'ann', commit: 'abc' }, repo: { path: '/r', base_branch: 'main' } } };
+  const prompt = buildTextPrompt(turn, { project: 'APP', agent: 'bob' });
+  assert.ok(!prompt.includes('review_task'));
+  assert.equal(parseReply(prompt, prompt).verdict, null);
+  assert.equal(parseReply(`${prompt}\n\nVERDICT: accept`, prompt).verdict, 'accept');
+  assert.equal(parseReply(prompt.split('\n').map((l) => `> ${l}`).join('\n')).verdict, null, 'even quoted');
+});
+
+test('a plan becomes tasks in dependency order, and a refused one does not sink the rest', async () => {
+  await s.director('POST', '/api/projects', { key: 'PLAN', name: 'x', hands_off: true });
+  const board = async (method, at, body) => {
+    const res = await s.call(method, at, body, 'ann');
+    if (res.status >= 400) throw new Error(res.body.error);
+    return res.body;
+  };
+  const old = (await board('POST', '/api/tasks', { project: 'PLAN', title: 'Old' })).key;
+  const { plan } = parseReply(`Thinking…\n\`\`\`json\n${JSON.stringify({
+    tasks: [
+      { ref: 'b', title: 'Second', depends_on: ['a', old] },
+      { ref: 'a', title: 'First', criteria: ['Works'] },
+      { title: '' },
+      { ref: 'x', title: 'Circle 1', depends_on: ['y'] },
+      { ref: 'y', title: 'Circle 2', depends_on: ['x'] },
+    ],
+    update: [{ task: old, status: 'todo', priority: 'high' }, { task: 'PLAN-99', status: 'todo' }],
+  })}\n\`\`\``);
+  const out = await applyPlan(plan, { project: 'PLAN', board });
+  assert.equal(out.created.length, 4);
+  assert.equal(out.problems.length, 2, out.problems.join('; '));
+  const second = (await board('GET', '/api/tasks?project=PLAN')).find((t) => t.title === 'Second');
+  assert.equal(second.depends_on.length, 2);
+  assert.equal((await board('GET', `/api/tasks/${old}`)).status, 'todo');
+  assert.match(parseReply('```json\n{nope\n```').plan_error, /isn't valid JSON/);
+});
+
+// -------------------------------------------------------------- worker
+
+const script = (name, body) => {
+  const file = path.join(dir, `${name}.mjs`);
+  fs.writeFileSync(file, `import fs from 'node:fs';\nconst prompt = process.argv[2];\n${body}\n`);
+  return { [name]: { bin: process.execPath, headless: [file, '{prompt}'], provider: name } };
+};
+async function setup(key, bodies, extra = {}) {
+  const repo = await kit.project(key, { merge_queue: true, ...extra });
+  const agents = loadAgents({ file: agentsFile({ agents: Object.assign({}, ...Object.entries(bodies).map(([n, b]) => script(n, b))) }) });
+  const log = [];
+  const opts = { ...parseBridgeArgs([key, '--poll', '1', '--turn-timeout', '0.05'], {}), url: s.base, apiKey: '', waitSeconds: 0 };
+  const worker = (name, deps = {}) => createWorker({ ...opts, ...deps.opts }, agents[name], { log: (m) => log.push(m), sleep: async () => {}, ...deps });
+  await s.call('POST', `/api/projects/${key}/loop/start`, { goal: 'g', participants: Object.keys(bodies) });
+  return { repo, agents, worker, log, opts };
+}
+
+test('unfinished work is committed on its branch and handed back with a note', async () => {
+  const { worker, repo } = await setup('HALF', { ann: "fs.writeFileSync('half.txt', 'half'); console.log('I got this far');", bob: '' });
+  const { key } = (await s.call('POST', '/api/tasks', { project: 'HALF', title: 'T', status: 'todo' })).body;
+  await worker('ann', { opts: { once: true } }).work();
+  // It changed files, so it's submitted: silence isn't refusal.
+  assert.equal((await kit.get(key)).status, 'review');
+  assert.equal(repo.git('show', `kanban/${key.toLowerCase()}:half.txt`), 'half');
+  assert.equal(repo.git('status', '--porcelain'), '', 'the main checkout is untouched');
+  assert.equal(fs.existsSync(path.join(repo.dir, 'half.txt')), false);
+});
+
+test('an agent out of usage rests, and its task goes back without counting against it', async () => {
+  const { worker, log } = await setup('LIMIT', { ann: "fs.writeFileSync('wip.txt', 'x'); console.error('You have hit your usage limit. Resets at 5pm.'); process.exit(1);", bob: '' });
+  const { key } = (await s.call('POST', '/api/tasks', { project: 'LIMIT', title: 'T', status: 'todo' })).body;
+  let slept = 0;
+  let clock = Date.now();
+  const state = {};
+  const w = worker('ann', { now: () => clock, sleep: async (ms) => { slept += ms; clock += ms; if (slept >= 30 * 60_000) state.stopping = true; } });
+  assert.equal((await w.work(state)).ended, 'asked');
+  assert.ok(slept >= 30 * 60_000, `rested ${slept} ms`);
+  assert.match(log.join('\n'), /out of usage \("You have hit your usage limit/);
+  const task = await kit.get(key);
+  assert.equal(task.status, 'todo');
+  assert.match(task.checkpoint.body, /ran out of usage\. Its unfinished work is committed on kanban\/limit-1/);
+  assert.equal(s.app.kanban.handedBack(s.app.kanban.taskRow(key), ''), 0);
+});
+
+test('mentioning a usage limit in work that succeeded is not one', async () => {
+  const { worker, log } = await setup('WORDS', { ann: "fs.writeFileSync('limit.js', '// usage limit reached'); console.log('SUMMARY: shows \"usage limit reached\" when the rate limit is hit');", bob: '' });
+  const { key } = (await s.call('POST', '/api/tasks', { project: 'WORDS', title: 'Rate limiter', status: 'todo' })).body;
+  await worker('ann', { opts: { once: true } }).work();
+  assert.equal((await kit.get(key)).status, 'review');
+  assert.ok(!log.join('\n').includes('out of usage'));
+});
+
+test('an agent whose turns come to nothing leaves instead of burning through the loop', async () => {
+  const { worker } = await setup('BROKEN', { ann: "console.error('config error'); process.exit(2);", bob: '' });
+  for (let i = 0; i < 6; i++) await s.call('POST', '/api/tasks', { project: 'BROKEN', title: `T${i}`, status: 'todo' });
+  const out = await worker('ann').work();
+  assert.equal(out.ended, 'broken');
+  assert.match(out.reason, /5 turns in a row came to nothing; the last: its CLI failed \(status 2\)/);
+});
+
+test('a turn that never ends is stopped, and a CLI that is not installed is named', async () => {
+  const { worker, agents } = await setup('HANG', { ann: 'setInterval(() => {}, 1000);', bob: '' });
+  const { key } = (await s.call('POST', '/api/tasks', { project: 'HANG', title: 'T', status: 'todo' })).body;
+  await worker('ann', { opts: { once: true, turnTimeoutMinutes: 0.01 } }).work();
+  assert.match((await kit.get(key)).checkpoint.body, /ran longer than 0\.01 minutes/);
+  agents.bob.bin = 'no-such-cli';
+  const out = await worker('bob').work();
+  assert.equal(out.ended, 'missing');
+  assert.match(out.reason, /no-such-cli isn't installed/);
+  assert.equal((await kit.get(key)).status, 'todo');
+});
+
+test("a reviewer's stray edits never end up in the author's work", async () => {
+  const { worker, repo } = await setup('STRAY', {
+    ann: "fs.writeFileSync('b.txt', 'b\\n'); console.log('SUMMARY: b');",
+    bob: "fs.writeFileSync('b.txt', 'edited by the reviewer'); fs.writeFileSync('junk.txt', 'x'); console.log('VERDICT: accept\\nFEEDBACK: fine');",
+  });
+  const { key } = (await s.call('POST', '/api/tasks', { project: 'STRAY', title: 'T', status: 'todo' })).body;
+  await worker('ann', { opts: { once: true } }).work();
+  await kit.run('STRAY');
+  await worker('bob', { opts: { once: true } }).work();
+  const wt = path.join(repo.dir, '.kanban', 'worktrees', key);
+  assert.equal(fs.readFileSync(path.join(wt, 'b.txt'), 'utf8'), 'b\n');
+  assert.equal(fs.existsSync(path.join(wt, 'junk.txt')), false);
+  await kit.run('STRAY');
+  assert.equal((await kit.get(key)).status, 'done');
+});
+
+test("a review counts even if the runner clears the task's folder before the reviewer's process ends", async () => {
+  const { repo, worker, log, agents } = await setup('GONE', {
+    ann: '',
+    bob: "await fetch(prompt.split(' ')[0], { method: 'POST', headers: { 'content-type': 'application/json', 'x-agent': 'bob' }, body: JSON.stringify({ verdict: 'accept', feedback: 'good' }) }); fs.rmSync(process.cwd(), { recursive: true });",
+  });
+  const { key } = await kit.work(repo, 'GONE', { 'b.txt': 'b\n' });
+  await kit.run('GONE');
+  // One that talks to the board itself.
+  agents.bob.protocol = 'mcp';
+  await worker('bob', { opts: { once: true }, buildMcpPrompt: () => `${s.base}/api/tasks/${key}/review` }).work();
+  assert.deepEqual(log.filter((l) => l.includes('nothing came of it')), []);
+  assert.equal((await kit.get(key)).merge.state, 'queued');
+});
+
+test("an agent whose own config belongs to another board isn't sent there: the bridge does the talking", async () => {
+  await kit.project('ELSE', { merge_queue: true });
+  await s.call('POST', '/api/projects/ELSE/loop/start', { goal: 'g', participants: ['zed', 'yan'] });
+  await s.call('PATCH', '/api/projects/ELSE/loop', { status: 'stopped' });
+  const agents = loadAgents({ file: agentsFile({ agents: { zed: { bin: 'zed', protocol: 'mcp', headless: ['{prompt}'], mcp_list: ['list'], mcp_add: ['add'] } } }) });
+  const log = [];
+  const calls = [];
+  const exec = async (_, args) => (calls.push(args[0]), { stdout: 'kanban  http  enabled  http://localhost:8080/mcp' });
+  await runAgents({ ...parseBridgeArgs(['ELSE', '--agents', 'zed', '--no-runner'], {}), url: s.base }, { agents, exec, log: (tag, m) => log.push(`${tag}: ${m}`) });
+  assert.deepEqual(calls, ['list'], 'its config is read, not changed');
+  assert.match(log.join('\n'), /zed: its kanban MCP server points at http:\/\/localhost:8080, so the bridge talks to http:\/\/127\.0\.0\.1:\d+ for it/);
+});
+
+test('usage is reported per turn, against the task', async () => {
+  const { worker, agents } = await setup('SPEND', { ann: "fs.writeFileSync('b.txt', 'b'); console.log(JSON.stringify({ type: 'result', result: 'SUMMARY: ok', total_cost_usd: 0.25, usage: { input_tokens: 10, output_tokens: 5 } }));", bob: '' });
+  agents.ann.output = 'claude-json';
+  const { key } = (await s.call('POST', '/api/tasks', { project: 'SPEND', title: 'T', status: 'todo' })).body;
+  await worker('ann', { opts: { once: true } }).work();
+  assert.equal((await s.call('GET', '/api/projects/SPEND/loop')).body.spent.cost_usd, 0.25);
+  assert.equal(s.app.kanban.scores.spentOnTask(s.app.kanban.taskRow(key).id).tokens, 15);
+});
+
+test('text agents need the merge queue, and the bridge says how to get it', async () => {
+  await s.director('POST', '/api/projects', { key: 'NOQ', name: 'x', hands_off: true });
+  const agents = loadAgents({ file: agentsFile({ agents: script('zed', '') }) });
+  await assert.rejects(runAgents({ ...parseBridgeArgs(['NOQ', '--agents', 'zed'], {}), url: s.base }, { agents, log: () => {} }), /needs the merge queue on NOQ\. Add --enable/);
+});
+
+test('the bridge takes budgets, and starts the loop with them', () => {
+  const o = parseBridgeArgs(['app', '--agents', 'claude,codex', '--goal', 'G', '--max-cost', '5', '--max-minutes', '60', '--enable'], {});
+  assert.deepEqual(o.budgets, { max_cost_usd: 5, max_minutes: 60 });
+  assert.equal(o.start && o.enable, true);
+  assert.equal(o.project, 'APP');
+});
+
+test('ending a CLI ends what it started', async () => {
+  const mark = path.join(dir, 'late');
+  const out = await runCli({ bin: '/bin/sh', args: ['-c', `(sleep 1; touch '${mark}') & sleep 30`], env: {} }, { cwd: dir, timeoutMs: 150 });
+  assert.equal(out.timedOut, true);
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(fs.existsSync(mark), false);
+});

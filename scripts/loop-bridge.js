@@ -1,8 +1,13 @@
 #!/usr/bin/env node
-// Host CLI bridge that drives an AI Kanban autonomous project loop using
-// Claude Code (CLI / --resume / tmux) and Antigravity (ConversationService / tmux).
+// Host CLI bridge that drives an AI Kanban autonomous project loop. It runs any mix of agent CLIs
+// (scripts/agents.js; add your own in agents.json), a fresh process per turn, plus the runner when the
+// project needs one:
 //
-// Usage:
+//   npm run loop -- APP --agents claude,codex --goal "Build X with tests"
+//   npm run loop -- APP --agents claude,opencode --enable --max-cost 20 --max-minutes 480
+//
+// Without --agents it drives Claude Code (CLI / --resume / tmux) and Antigravity (ConversationService / tmux):
+//
 //   npm run loop -- APP
 //   npm run loop -- APP --url http://localhost:8080 --claude-agent claude --ag-agent antigravity
 //   npm run loop -- APP --claude-mode tmux --claude-tmux main:0.0 --ag-mode conversation
@@ -10,7 +15,11 @@
 //
 // Zero dependencies: Node >= 22 built-ins only.
 import { spawn } from 'node:child_process';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { ensureMcp, loadAgents, parseAgentList } from './agents.js';
+import { boardApi, createWorker, killRunning } from './loop-worker.js';
+import { enabledMessage, parseRunnerArgs, runRunner, runnerClient } from './runner.js';
 
 export function parseBridgeArgs(argv = process.argv.slice(2), env = process.env) {
   const opts = {
@@ -35,13 +44,39 @@ export function parseBridgeArgs(argv = process.argv.slice(2), env = process.env)
     dryRun: false,
     once: false,
     help: false,
+    // --agents mode
+    agents: '',
+    agentsFile: '',
+    goal: '',
+    start: false,
+    enable: false,
+    cwd: '',
+    noRunner: false,
+    exitOnLimit: false,
+    turnTimeoutMinutes: 90,
+    retryMinutes: 30,
+    budgets: {},
   };
+  const budgetFlags = { '--max-iterations': 'max_iterations', '--max-minutes': 'max_minutes', '--max-tokens': 'max_tokens', '--max-cost': 'max_cost_usd', '--task-max-tokens': 'task_max_tokens', '--task-max-cost': 'task_max_cost_usd' };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const next = () => argv[++i] ?? '';
     if (arg === '-h' || arg === '--help') opts.help = true;
     else if (arg === '--dry-run') opts.dryRun = true;
     else if (arg === '--once') opts.once = true;
+    else if (arg === '--agents') opts.agents = next();
+    else if (arg === '--agents-file') opts.agentsFile = next();
+    else if (arg === '--goal') {
+      opts.goal = next();
+      opts.start = true;
+    } else if (arg === '--start') opts.start = true;
+    else if (arg === '--enable') opts.enable = true;
+    else if (arg === '--cwd') opts.cwd = path.resolve(next());
+    else if (arg === '--no-runner') opts.noRunner = true;
+    else if (arg === '--exit-on-limit') opts.exitOnLimit = true;
+    else if (arg === '--turn-timeout') opts.turnTimeoutMinutes = Math.max(0.05, Number(next()) || 90);
+    else if (arg === '--retry-minutes') opts.retryMinutes = Math.max(1, Number(next()) || 30);
+    else if (budgetFlags[arg]) opts.budgets[budgetFlags[arg]] = Number(next());
     else if (arg === '--url') opts.url = next().replace(/\/+$/, '');
     else if (arg === '--api-key') opts.apiKey = next();
     else if (arg === '--claude-agent') opts.claudeAgent = next();
@@ -101,6 +136,8 @@ export function buildTurnPrompt(project, agentName, turn, boardUrl) {
       header,
       'ACTION: PLAN / TRIAGE',
       turn.goal ? `Project Goal:\n${turn.goal}` : '',
+      ...(turn.failing_tasks ?? []).map((f) => `FAILING ${f.key} — ${f.title} (${f.reason})\n${f.feedback.map((c) => `${c.by}: ${c.body}`).join('\n')}`),
+      turn.stuck?.length ? `STUCK:\n${turn.stuck.map((x) => `- ${x.key ?? ''} ${x.why}`).join('\n')}` : '',
       backlog ? `Untriaged Backlog:\n${backlog}` : 'Backlog is empty.',
       `Done tasks so far: ${(turn.done_tasks ?? []).length}`,
       `Instructions: ${turn.instructions}`,
@@ -292,13 +329,84 @@ export async function runAgentWorker(opts, driver, state, log) {
   }
 }
 
+// Runs the agents named in --agents until the loop ends, with a runner alongside when the project needs one
+// and none is up. Returns how each worker ended.
+export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new Date().toISOString().slice(11, 19)}] [${tag}] ${msg}`), state = {}, agents = loadAgents({ file: opts.agentsFile }), exec = execChild, deps = {} } = {}) {
+  const specs = parseAgentList(opts.agents, agents);
+  if (!specs.length) throw new Error('--agents needs at least one agent, e.g. --agents claude,codex');
+  const board = boardApi(opts, 'loop-bridge');
+  const at = `/api/projects/${encodeURIComponent(opts.project)}`;
+  const env = parseRunnerArgs([]);
+  const runnerOpts = { ...env, url: opts.url, apiKey: opts.apiKey || env.apiKey, projects: [opts.project], name: `runner-${opts.project.toLowerCase()}`, ...opts.runner };
+  if (opts.enable) log('bridge', enabledMessage(await runnerClient(runnerOpts).enable(opts.project, { hands_off: true })));
+  const project = await board('GET', at);
+  if (!opts.dryRun) {
+    for (const [i, spec] of specs.entries()) {
+      const mcp = await ensureMcp(spec, { board: opts.url, apiKey: opts.apiKey }, exec).catch((err) => ({ status: 'warning', message: err.message }));
+      if (mcp.status === 'other_board') {
+        // Its own config belongs to another board. Leave that alone, and do the board's side for it.
+        specs[i] = { ...spec, protocol: 'text' };
+        log(spec.agent, `its kanban MCP server points at ${mcp.url}, so the bridge talks to ${opts.url} for it`);
+      } else if (mcp.status !== 'not_needed') log(spec.agent, `kanban MCP server: ${mcp.status.replace('_', ' ')}${mcp.message ? ` (${mcp.message})` : ''}`);
+    }
+  }
+  const textOnly = specs.filter((s) => s.protocol === 'text' && (s.roles ?? ['implement']).includes('implement'));
+  if (textOnly.length && !project.merge_queue) {
+    throw new Error(`${textOnly.map((s) => s.label).join(', ')} can only implement tasks in a folder of its own, which needs the merge queue on ${opts.project}. Add --enable to switch it on.`);
+  }
+  if (opts.start) {
+    const loop = await board('POST', `${at}/loop/start`, {
+      ...(opts.goal && { goal: opts.goal }),
+      participants: specs.map((s) => ({ agent: s.agent, ...(s.roles && { roles: s.roles }), ...(s.provider && { provider: s.provider }) })),
+      config: opts.budgets,
+      reset_iterations: true,
+    });
+    log('bridge', `loop started: ${loop.goal ?? '(no goal)'}`);
+  } else if (Object.keys(opts.budgets).length) await board('PATCH', `${at}/loop`, opts.budgets);
+
+  const stop = new AbortController();
+  let runner = null;
+  if ((project.verification || project.merge_queue) && !opts.noRunner && !opts.dryRun && !(await board('GET', `${at}/runner`)).online) {
+    log('runner', 'none is running, so the bridge runs one');
+    runner = runRunner({ ...runnerOpts, signal: stop.signal }, { log: (line) => log('runner', line) }).catch((err) => log('runner', `stopped: ${err.message}`));
+  }
+  const workers = specs.map((spec) =>
+    createWorker(opts, spec, { ...deps, log: (msg) => log(spec.agent, msg), buildMcpPrompt: (turn, dir) => `${buildTurnPrompt(opts.project, spec.agent, turn, opts.url)}${turn.task?.workspace ? `\n\nYou are already in the task's workspace (${dir}).` : ''}\n\nDo only this turn: don't call loop_next_turn. You're started again for the next one.` }),
+  );
+  const ended = await Promise.all(
+    workers.map(async (w) => {
+      const out = await w.work(state);
+      if (['missing', 'refused', 'broken'].includes(out.ended)) log(w.name, `left the loop: ${out.reason}`);
+      return { agent: w.name, ...out };
+    }),
+  );
+  stop.abort();
+  await runner;
+  if (ended.some((e) => e.ended === 'completed')) log('bridge', `report: ${opts.url}${at}/loop/runs/latest/report.html`);
+  return ended;
+}
+
 function usage() {
-  console.log(`AI Kanban Loop Bridge — drives Claude Code and Antigravity against a project loop.
+  console.log(`AI Kanban Loop Bridge — drives agent CLIs against a project loop, with nobody watching.
 
 Usage:
-  npm run loop -- <PROJECT> [options]
+  npm run loop -- <PROJECT> --agents <list> [options]
 
 Options:
+  --agents <list>            Agent CLIs to run, e.g. claude,codex,opencode. name=cli gives one its own board name, so
+                             ann=claude,bob=claude is two. Built in: ${Object.keys(loadAgents({ env: {} })).join(', ')};
+                             add others, or a local model, in agents.json (see agents.example.json)
+  --agents-file <path>       Agents file (default: $KANBAN_AGENTS, then agents.json in this repo)
+  --goal <text>              Start the loop with this goal and these agents (--start reuses the saved goal)
+  --enable                   Switch hands-off, the merge queue and verification on for the project first
+  --max-minutes, --max-tokens, --max-cost, --max-iterations, --task-max-tokens, --task-max-cost <n>
+                             Budgets: the loop pauses at its own, and a task over its own is replanned
+  --turn-timeout <min>       Minutes one turn may take (default: 90)
+  --retry-minutes <n>        How long an agent out of usage rests before it tries again (default: 30, then doubling)
+  --no-runner                Don't run checks and merges here, even if no runner is up
+  --cwd <dir>                Where agents work outside a task's own folder (default: the project's repo)
+
+Without --agents: Claude Code and Antigravity, as before.
   --url <url>                Board URL (default: $KANBAN_URL or http://localhost:8080)
   --api-key <key>            Board API key (default: $KANBAN_API_KEY)
   --claude-agent <name>      Claude agent name on the board (default: claude)
@@ -323,6 +431,23 @@ async function main() {
     usage();
     process.exit(opts.help ? 0 : 1);
   }
+  const state = { stopping: false };
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => {
+      if (state.stopping || sig === 'SIGTERM') {
+        killRunning();
+        process.exit(1);
+      }
+      state.stopping = true;
+      console.log('\nStopping loop bridge after active turns finish… (Ctrl-C again to stop now)');
+    });
+  }
+  if (opts.agents) {
+    const ended = await runAgents(opts, { state });
+    const limit = ended.find((e) => e.ended === 'limit');
+    if (limit) console.log(limit.reason);
+    process.exit(limit ? 3 : ended.every((e) => ['missing', 'refused', 'broken'].includes(e.ended)) ? 1 : 0);
+  }
   const makeLog = (tag) => (msg) => console.log(`[${new Date().toISOString().slice(11, 19)}] [${tag}] ${msg}`);
   const drivers = [
     createClaudeDriver(opts, makeLog(opts.claudeAgent)),
@@ -332,15 +457,6 @@ async function main() {
   if (!drivers.length) {
     console.error('Both drivers are disabled (--claude-mode none and --ag-mode none). Nothing to run.');
     process.exit(1);
-  }
-
-  const state = { stopping: false };
-  for (const sig of ['SIGINT', 'SIGTERM']) {
-    process.on(sig, () => {
-      if (state.stopping) process.exit(1);
-      state.stopping = true;
-      console.log('\nStopping loop bridge after active turns finish…');
-    });
   }
 
   console.log(`Loop bridge connected to ${opts.url} for project ${opts.project} (workers: ${drivers.map((d) => d.name).join(', ')})`);

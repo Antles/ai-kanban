@@ -4,5 +4,6 @@ data/
 *.db-shm
 *.db-wal
 .env
+agents.json
 .DS_Store
 .no-repos/

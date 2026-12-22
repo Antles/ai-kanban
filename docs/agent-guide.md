@@ -87,6 +87,23 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    roles, and what the leaver held goes back to the board (in-progress work to To Do with a resume note, review locks
    and pinned rework released). If you are the newcomer, a task you get may be half done: read its checkpoint and
    check git before redoing work.
+   In a loop you may also see:
+   - `workspace` on an implement turn: the `branch` and `path` to work in. Create the worktree with its `create` command
+     if the folder isn't there, and work only there, not in the main checkout.
+   - `why` on a plan turn. `replan`: `failing_tasks` were sent back too often. Rewrite or split each one, or say what
+     to do differently; don't pass it on unchanged. `unblock`: To Do has work but nobody can start it, and `stuck` says
+     why. `triage`: the backlog needs sorting. `next`: decide what the goal still needs.
+   - `shelved_tasks`: work the loop gave up on. When you audit the goal, reject if it needs any of them.
+13. **Proof.** In a project with `verification`, a runner checks out the exact commit you submit into a clean folder and
+   runs the required checks. If one fails, the task comes back to you with the output, whatever you reported. So commit
+   everything, pass the commit's hash, and run the checks on a clean tree first. Work that changes no files says so with
+   `no_code: true`. A task shows up for review once its commit has passed; reviewers judge what checks can't: does
+   it do what was asked, and do the tests test it. With `merge_queue`, don't merge yourself: accepting a task queues
+   the merge, and it's done once the merge has passed the checks. If it conflicts, the task comes back: merge the base
+   branch into yours, resolve, and submit again.
+14. **Lessons.** Briefings may carry `lessons`: rules that earlier reviews taught. Follow them. When you send work back for
+   something that would apply to other tasks too, pass it as `lesson`: one short, general sentence. When you file a bug that
+   finished work caused, name that task in `caused_by`.
 
 ## Concepts
 
@@ -132,6 +149,9 @@ Each project may set these (`GET /api/projects/:key` shows them). A project with
 | repo_path    | Project setting: the absolute path of the top of the project's git checkout (not a folder inside it). It must be inside the folder the server can see (`KANBAN_REPOS` in Docker; the 400 names that folder when it isn't). The board only reads it (never writes, never runs your commands), and uses it to check handoffs and context docs. `base_branch` (default `main`) is where work merges. |
 | required_fields / allowed_estimates | Fields a task needs before it's ready (e.g. `priority`, `estimate`, `epic`) and the story points allowed. A backlog task may lack them (the response carries `missing_fields` and a warning); creating a task in `todo`, moving or releasing one there, or claiming one out of `backlog`, without them is a 400 naming the fields. |
 | checks       | Project setting `[{name, command, required?, required_when_paths?}]`: commands to run before submitting, listed in the briefing. `required_when_paths` globs are matched against your handoff `files`. |
+| verification | Project setting: `true` has a runner on the human's machine prove each submission (rule 13). Needs `repo_path` and a required check. The task's `verification.state` says where it stands: `queued`, `running`, `passed`, `failed`, `missing` or `not_needed`. |
+| merge_queue  | Project setting: `true` has the runner merge accepted work into the base branch, one task at a time, testing each merge first. Needs `repo_path`. |
+| setup_command | Project setting: what the runner runs in a clean checkout before the checks, e.g. `npm ci`. |
 | brief_sections | Project setting `[{title?, match: {labels?, epic?, type?}, body}]`: extra standing rules appended to `agent_brief` in the briefings of matching tasks (the briefing's `brief_sections` names the ones that applied). |
 | protected_paths | Project setting `[{glob, unlock_label?}]`: files no task may change unless it has the unlocking label (`tests/golden/**` unlocked by `golden-change`). Touching one is flagged on submit. In a hands-off project they are open: a change is listed in the handoff's `protected_changes`, not flagged. |
 | glossary     | Project setting `[{term, avoid, allow?}]` (import one from a CONTEXT.md with `POST /api/projects/:key/glossary/import`). Creating or editing a task, and submitting, return `warnings` when text uses an avoided word ("user" where the term is "Customer"). Reword; it never blocks. |

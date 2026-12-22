@@ -56,8 +56,16 @@ test('only query subcommands, no writing options, and every call has a timeout',
   await git.changedFiles(first, second);
   assert.equal(repo.git('status', '--porcelain'), status);
   assert.equal(fs.existsSync(path.join(repo.dir, '.git', 'index.lock')), false);
-  // A 1 ms budget can't be met: the call is killed and reported as a timeout.
-  await assert.rejects(new GitReader(repo.dir, { timeout: 1 }).run('log'), /timed out|failed/);
+  // A call that takes too long is killed and reported as a timeout.
+  const slow = path.join(repo.dir, '..', `slow-git-${process.pid}`);
+  fs.writeFileSync(slow, '#!/bin/sh\nexec sleep 5\n', { mode: 0o755 });
+  try {
+    GitReader.binary = slow;
+    await assert.rejects(new GitReader(repo.dir, { timeout: 50 }).run('log'), /timed out after 50 ms/);
+  } finally {
+    GitReader.binary = 'git';
+    fs.rmSync(slow);
+  }
 });
 
 test('repo_path is validated when set; projects without it are unaffected', async () => {

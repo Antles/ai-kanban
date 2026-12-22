@@ -206,6 +206,108 @@ export const MIGRATIONS = [
     completed_at        TEXT
   );
   `,
+  // Unattended loops: work the host runner verifies and merges, spend, lessons, and a record of each run.
+  `
+  ALTER TABLE tasks ADD COLUMN escalation TEXT;
+  ALTER TABLE tasks ADD COLUMN shelved INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE tasks ADD COLUMN caused_by_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL;
+
+  ALTER TABLE project_loops ADD COLUMN active_ms INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE project_loops ADD COLUMN resumed_at TEXT;
+  ALTER TABLE project_loops ADD COLUMN plan_state TEXT;
+  ALTER TABLE project_loops ADD COLUMN seen TEXT NOT NULL DEFAULT '{}';
+  ALTER TABLE project_loops ADD COLUMN run_id INTEGER;
+  UPDATE project_loops SET resumed_at = updated_at WHERE status = 'running';
+
+  CREATE TABLE loop_runs (
+    id                INTEGER PRIMARY KEY,
+    project_id        INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    goal              TEXT NOT NULL DEFAULT '',
+    participants      TEXT NOT NULL DEFAULT '[]',
+    status            TEXT NOT NULL DEFAULT 'running',
+    stop_reason       TEXT,
+    iteration         INTEGER NOT NULL DEFAULT 0,
+    active_ms         INTEGER NOT NULL DEFAULT 0,
+    first_activity_id INTEGER NOT NULL DEFAULT 0,
+    last_activity_id  INTEGER,
+    started_at        TEXT NOT NULL,
+    ended_at          TEXT
+  );
+  CREATE INDEX loop_runs_project ON loop_runs (project_id, id);
+
+  CREATE TABLE runner_jobs (
+    id           INTEGER PRIMARY KEY,
+    project_id   INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    task_id      INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+    kind         TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'queued',
+    commit_sha   TEXT,
+    checks       TEXT NOT NULL DEFAULT '[]',
+    result       TEXT,
+    signature    TEXT,
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    waits_for_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    requested_by TEXT,
+    runner       TEXT,
+    not_before   TEXT,
+    created_at   TEXT NOT NULL,
+    heartbeat_at TEXT,
+    finished_at  TEXT
+  );
+  CREATE INDEX runner_jobs_queue ON runner_jobs (status, id);
+  CREATE INDEX runner_jobs_task ON runner_jobs (task_id, id);
+
+  CREATE TABLE runners (
+    name         TEXT PRIMARY KEY,
+    projects     TEXT NOT NULL DEFAULT '[]',
+    signed       INTEGER NOT NULL DEFAULT 0,
+    last_seen_at TEXT NOT NULL
+  );
+
+  CREATE TABLE usage_reports (
+    id            INTEGER PRIMARY KEY,
+    project_id    INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    task_id       INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    agent         TEXT NOT NULL,
+    provider      TEXT,
+    model         TEXT,
+    action        TEXT,
+    input_tokens  INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd      REAL NOT NULL DEFAULT 0,
+    duration_ms   INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL
+  );
+  CREATE INDEX usage_reports_project ON usage_reports (project_id, created_at);
+  CREATE INDEX usage_reports_task ON usage_reports (task_id);
+
+  CREATE TABLE lessons (
+    id             INTEGER PRIMARY KEY,
+    project_id     INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    number         INTEGER NOT NULL,
+    text           TEXT NOT NULL,
+    match          TEXT NOT NULL DEFAULT '{}',
+    status         TEXT NOT NULL DEFAULT 'candidate',
+    sightings      INTEGER NOT NULL DEFAULT 1,
+    shown          INTEGER NOT NULL DEFAULT 0,
+    recurred       INTEGER NOT NULL DEFAULT 0,
+    source_task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    created_by     TEXT NOT NULL,
+    retired_reason TEXT,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    UNIQUE (project_id, number)
+  );
+
+  -- One row per task a lesson was seen on (review feedback) or shown to (a briefing).
+  CREATE TABLE lesson_tasks (
+    lesson_id INTEGER NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+    task_id   INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind      TEXT NOT NULL,
+    PRIMARY KEY (lesson_id, task_id, kind)
+  );
+  `,
 ];
 
 export function openDb(file) {

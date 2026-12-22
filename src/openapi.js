@@ -25,6 +25,7 @@ const taskRef = pathParam('ref', 'Task key like APP-12, or numeric id');
 const actingAgent = { agent: { type: 'string', description: 'Act as this agent; defaults to the X-Agent header' } };
 const holderOnly = { 403: json(ref('Error'), 'Another agent holds the task (the message names it)') };
 const projectKey = pathParam('key', 'Project key like APP');
+const runId = pathParam('id', 'Numeric id');
 
 const taskInputProps = {
   title: { type: 'string', maxLength: 500 },
@@ -98,6 +99,13 @@ const projectSettingsProps = {
       'The project runs without the Director: holders get 403 moving their own task to done (they submit), any agent that did not submit a task may post its review verdict, ' +
       'questions never park a task, agents may tick prerequisites, and protected_paths are open to agents (changes are noted in handoff.protected_changes). Unset, it follows the server HANDS_OFF environment variable',
   },
+  verification: {
+    type: 'boolean',
+    default: false,
+    description: 'The host runner proves each submission: it runs the required checks on the exact commit in a clean checkout, and agents cannot review or finish work without a pass. 400 without repo_path and a check that is required',
+  },
+  merge_queue: { type: 'boolean', default: false, description: 'Accepted work stays in review until the runner has merged it into the base branch, tested as merged, one task at a time. 400 without repo_path' },
+  setup_command: { type: 'string', nullable: true, description: 'Run by the runner in each clean checkout before the checks, e.g. npm ci' },
   stale_claim_hours: { type: 'number', default: 24, description: 'Flag in_progress tasks idle this long (0 = off); the claim is kept' },
   claim_ttl_minutes: { type: 'number', default: 0, description: 'Auto-release inactive claims, review locks, and pinned rework after this many minutes (0 = off)' },
   max_review_rounds: { type: 'integer', default: 0, description: 'Max review rejections before unassigning and flagging review_limit_reached (0 = unlimited)' },
@@ -241,6 +249,29 @@ export function buildOpenApi(baseUrl) {
               type: 'object',
               properties: { idle: { type: 'string', example: '2 days' }, since: { type: 'string', format: 'date-time' } },
               description: 'Only when in_progress with no activity for the project\'s stale_claim_hours',
+            },
+            verification: {
+              type: 'object',
+              description: 'Only with the project\'s verification on, once submitted: where the runner\'s proof stands',
+              properties: {
+                state: { type: 'string', enum: ['queued', 'running', 'passed', 'failed', 'missing', 'not_needed'] },
+                commit: { type: 'string' },
+                signed: { type: 'boolean', description: 'The result was signed with the runner key' },
+                checks: { type: 'array', items: { type: 'object' } },
+                waits_for: { type: 'string', description: 'The task that fixes the base branch, when that has to happen first' },
+              },
+            },
+            merge: {
+              type: 'object',
+              description: 'Only with merge_queue, once accepted',
+              properties: { state: { type: 'string', enum: ['queued', 'running', 'merged'] }, sha: { type: 'string' }, accepted_by: { type: 'string' }, waits_for: { type: 'string' } },
+            },
+            caused_by: { type: 'string', description: 'For a bug: the finished task that caused it' },
+            shelved: { type: 'boolean', description: 'A loop gave up on it after new plans did not help; moving it to todo tries again' },
+            escalation: {
+              type: 'object',
+              description: 'In a loop: it kept failing, so a planner rethinks it before anyone works on it again',
+              properties: { state: { type: 'string' }, reason: { type: 'string' }, plans: { type: 'integer' }, failed_by: { type: 'array', items: { type: 'string' } } },
             },
             criteria: { type: 'array', items: ref('Criterion') },
             handoff: {
@@ -693,6 +724,79 @@ export function buildOpenApi(baseUrl) {
       '/api/projects/{key}/loop/verify': {
         parameters: [projectKey],
         post: { summary: 'Peer-verify (accept or reject) a pending project loop completion proposal', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/projects/{key}/loop/runs': {
+        parameters: [projectKey],
+        get: { summary: 'Past and current loop runs, newest first', responses: { 200: json({ type: 'array', items: { type: 'object' } }), ...errors } },
+      },
+      '/api/projects/{key}/loop/runs/{id}': {
+        parameters: [projectKey, pathParam('id', 'Run id, or latest')],
+        get: { summary: 'One run\'s report: totals, what was built and its proof, disagreements, agents, lessons, timeline', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/projects/{key}/loop/runs/{id}/report.html': {
+        parameters: [projectKey, runId],
+        get: { summary: 'The same report as one self-contained page', responses: { 200: { description: 'The page', content: { 'text/html': { schema: { type: 'string' } } } }, ...errors } },
+      },
+      '/api/projects/{key}/usage': {
+        parameters: [projectKey],
+        post: {
+          summary: 'Report what one agent turn used; counts toward the loop\'s budgets',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    ...actingAgent,
+                    task: { type: 'string' },
+                    action: { type: 'string', example: 'implement' },
+                    provider: { type: 'string' },
+                    model: { type: 'string' },
+                    input_tokens: { type: 'integer', description: 'Without cached reads' },
+                    output_tokens: { type: 'integer' },
+                    cached_tokens: { type: 'integer' },
+                    cost_usd: { type: 'number' },
+                    duration_ms: { type: 'integer' },
+                  },
+                },
+              },
+            },
+          },
+          responses: { 201: json({ type: 'object' }), ...errors },
+        },
+      },
+      '/api/projects/{key}/scoreboard': {
+        parameters: [projectKey],
+        get: { summary: 'How each agent\'s work held up, overall and by task type, from the activity log', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/projects/{key}/lessons': {
+        parameters: [projectKey, { name: 'status', in: 'query', schema: { type: 'string' }, description: 'candidate, active, retired (comma-separated)' }],
+        get: { summary: 'Rules learned from reviews', responses: { 200: json({ type: 'array', items: { type: 'object' } }), ...errors } },
+        post: { summary: 'Add a lesson', responses: { 201: json({ type: 'object' }), ...errors } },
+      },
+      '/api/projects/{key}/lessons/{id}': {
+        parameters: [projectKey, { name: 'id', in: 'path', required: true, schema: { type: 'string' }, example: 'L-3' }],
+        patch: { summary: 'Edit, activate or retire a lesson', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/projects/{key}/runner': {
+        parameters: [projectKey],
+        get: { summary: 'Whether a runner is connected, its queue and recent results', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/runner/claim': {
+        post: { summary: 'Runner only: take the next check or merge job; supports wait_seconds. With RUNNER_KEY set, requests must be signed (src/runner-auth.js), else 403', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/runner/jobs/{id}/heartbeat': {
+        parameters: [runId],
+        post: { summary: 'Runner only: keep a running job', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/runner/jobs/{id}/finish': {
+        parameters: [runId],
+        post: { summary: 'Runner only: report a job\'s result', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/tasks/{ref}/heartbeat': {
+        parameters: [taskRef],
+        post: { summary: 'Keep a claim alive during a long turn, without touching the task', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/claim-review': {
         parameters: [projectKey],

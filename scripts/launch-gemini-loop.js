@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Launches a visible Apple Terminal window side-by-side with Claude Code running
-// Antigravity CLI (`agy`) in interactive auto mode, pre-connected to the AI Kanban loop.
+// Launches a visible terminal next to Claude Code (an Apple Terminal window, or a tmux pane on Linux and
+// inside tmux) running a partner agent, pre-connected to the AI Kanban loop: Antigravity CLI (`agy`) unless
+// --cli names another one from scripts/agents.js or your agents.json.
 // The window is supervised (scripts/loop-agent-runner.js): when the agent runs out of usage or goes
 // silent, the next agent in the rotation (Codex by default) takes its seat in the loop, and hands it
 // back to Gemini when it runs out in turn, round and round until the loop is over.
@@ -11,6 +12,7 @@
 //   node scripts/launch-gemini-loop.js APP --layout side-by-side --mode auto
 //   node scripts/launch-gemini-loop.js APP --fallback codex        (the default; --no-fallback turns it off)
 //   node scripts/launch-gemini-loop.js APP --cli codex --replace antigravity   (swap by hand)
+//   node scripts/launch-gemini-loop.js APP --cli opencode --fallback aider --terminal tmux
 //   node scripts/launch-gemini-loop.js APP --peek
 //   node scripts/launch-gemini-loop.js APP --dry-run
 //
@@ -21,10 +23,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { agentCommand, agentSpec, ensureMcp, loadAgents, otherBoard } from './agents.js';
 
-const RUNNER_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'loop-agent-runner.js');
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const RUNNER_PATH = path.join(HERE, 'loop-agent-runner.js');
+const BRIDGE_PATH = path.join(HERE, 'loop-bridge.js');
+const JOB_RUNNER_PATH = path.join(HERE, 'runner.js');
 
-// The agent CLIs the side terminal can run. `flags` are the CLI's own flags for a launch; `promptArgs`
+// The agent CLIs the side terminal has options of its own for; any other comes from the registry
+// (scripts/agents.js). `flags` are the CLI's own flags for a launch; `promptArgs`
 // is how it takes an opening prompt and stays interactive.
 export const AGENT_KINDS = {
   gemini: {
@@ -45,20 +52,18 @@ export const AGENT_KINDS = {
 const KIND_ALIASES = { gemini: 'gemini', agy: 'gemini', antigravity: 'gemini', codex: 'codex' };
 const DEFAULT_FALLBACK = ['codex'];
 
-export function agentKind(value) {
-  const kind = KIND_ALIASES[String(value).trim().toLowerCase()];
-  if (!kind) throw new Error(`Unknown agent CLI "${value}". Expected one of: ${Object.keys(AGENT_KINDS).join(', ')}`);
-  return kind;
+export function agentKind(value, agents = loadAgents()) {
+  return KIND_ALIASES[String(value).trim().toLowerCase()] ?? agentSpec(value, agents).kind;
 }
 
 // "codex", "codex,gemini" or "none" -> a list of kinds.
-export function parseFallback(value) {
+export function parseFallback(value, agents) {
   const names = String(value ?? '')
     .split(',')
     .map((v) => v.trim())
     .filter(Boolean);
   if (names.some((n) => n.toLowerCase() === 'none')) return [];
-  return [...new Set(names.map(agentKind))];
+  return [...new Set(names.map((n) => agentKind(n, agents)))];
 }
 
 export function parseLaunchArgs(argv = process.argv.slice(2), env = process.env) {
@@ -93,14 +98,24 @@ export function parseLaunchArgs(argv = process.argv.slice(2), env = process.env)
     peek: false,
     peekLines: 40,
     windowId: '',
+    terminal: 'auto', // auto | apple | tmux
+    agentsFile: '',
+    noRunner: false,
     dryRun: false,
     help: false,
   };
+  // --cli and --fallback may name agents from this file, wherever it comes in the command.
+  const fileAt = argv.indexOf('--agents-file');
+  if (fileAt >= 0) opts.agentsFile = argv[fileAt + 1] ?? '';
+  const kinds = () => loadAgents({ file: opts.agentsFile, env });
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const next = () => argv[++i] ?? '';
     if (arg === '-h' || arg === '--help') opts.help = true;
     else if (arg === '--dry-run') opts.dryRun = true;
+    else if (arg === '--agents-file') next();
+    else if (arg === '--terminal') opts.terminal = next();
+    else if (arg === '--no-runner') opts.noRunner = true;
     else if (arg === '--start') opts.start = true;
     else if (arg === '--skip-mcp-setup') opts.skipMcpSetup = true;
     else if (arg === '--reconfigure-mcp') opts.reconfigureMcp = true;
@@ -119,8 +134,8 @@ export function parseLaunchArgs(argv = process.argv.slice(2), env = process.env)
       opts.cwd = next();
       opts.cwdExplicit = true;
     } else if (arg === '--agy-bin') opts.agyBin = next();
-    else if (arg === '--cli') opts.cli = agentKind(next());
-    else if (arg === '--fallback') opts.fallback = parseFallback(next());
+    else if (arg === '--cli') opts.cli = agentKind(next(), kinds());
+    else if (arg === '--fallback') opts.fallback = parseFallback(next(), kinds());
     else if (arg === '--no-fallback') opts.fallback = [];
     else if (arg === '--codex-agent') opts.codexAgent = next();
     else if (arg === '--codex-bin') opts.codexBin = next();
@@ -192,10 +207,12 @@ export function buildCodexArgs(opts) {
 // The agents this window runs, in order: the one that opens first, then its fallbacks. --model and
 // --effort name one CLI's models, so they go to the first agent only.
 export function agentChain(opts) {
-  const first = agentKind(opts.cli || 'gemini');
+  const agents = loadAgents({ file: opts.agentsFile });
+  const first = agentKind(opts.cli || 'gemini', agents);
   const kinds = [...new Set([first, ...(opts.fallback ?? DEFAULT_FALLBACK)])];
   return kinds.map((kind, i) => {
     const spec = AGENT_KINDS[kind];
+    if (!spec) return registryEntry(agents[kind], i === 0 ? opts : { ...opts, model: '' });
     return {
       kind,
       label: spec.label,
@@ -206,12 +223,37 @@ export function agentChain(opts) {
   });
 }
 
+// A registry agent's place in the window. One that talks to the board itself opens its own interactive
+// session; one that only answers in text runs there through the bridge, which has its own timeouts, so the
+// supervisor doesn't judge it by a quiet screen.
+function registryEntry(spec, opts) {
+  const { kind, label, agent } = spec;
+  if (spec.protocol === 'mcp' && spec.interactive) {
+    const { bin, args, env } = agentCommand(spec, 'interactive', { prompt: '{prompt}', model: opts.model, repo: opts.cwd, project: opts.project, board: opts.url, apiKey: opts.apiKey });
+    delete env.KANBAN_API_KEY;
+    return { kind, label, agent, bin, args: [], interactive: args, ...(Object.keys(env).length && { env }), ...(spec.usage_limit && { usageLimit: spec.usage_limit }) };
+  }
+  return {
+    kind,
+    label,
+    agent,
+    bin: process.execPath,
+    args: [BRIDGE_PATH, opts.project, '--agents', `${agent}=${kind}`, '--url', opts.url, '--exit-on-limit', ...(opts.agentsFile ? ['--agents-file', path.resolve(opts.agentsFile)] : [])],
+    interactive: [],
+    unwatched: true,
+  };
+}
+
+// The opening arguments of a chain entry, prompt included.
+export const entryArgs = (entry, prompt) =>
+  entry.interactive ? [...entry.args, ...entry.interactive.map((a) => a.replaceAll('{prompt}', () => prompt))] : [...entry.args, ...AGENT_KINDS[entry.kind].promptArgs(prompt)];
+
 // The tab title: names the agent running in it, and is what --peek looks for.
 export function loopWindowTitle(project, entry) {
   return `${entry.label} Loop · ${project} (${entry.agent})`;
 }
 
-// The zsh script the new window runs: a header, then the supervisor, which runs the agent CLIs on this TTY.
+// The script the new window or pane runs (zsh or any sh): a header, then the supervisor, which runs the agent CLIs on this TTY.
 export function buildRunnerScript({
   scriptPath,
   configPath,
@@ -352,6 +394,79 @@ if (!matchTab) {
 `.trim();
 }
 
+// ------------------------------------------------------------------- tmux
+
+// Where to open the partner: inside tmux, next to this pane; else in Apple Terminal on a Mac; else in a tmux
+// session of its own, to attach to.
+export async function pickTerminal(wanted, { env = process.env, platform = process.platform, exec = execChild } = {}) {
+  if (!['auto', 'apple', 'tmux'].includes(wanted)) throw new Error(`--terminal must be auto, apple or tmux, not "${wanted}"`);
+  if (wanted === 'apple' || (wanted === 'auto' && !env.TMUX && platform === 'darwin')) return 'apple';
+  try {
+    await exec('tmux', ['-V']);
+  } catch {
+    throw new Error("tmux isn't installed. Install it, or run the agents without a window: npm run loop -- APP --agents claude,codex");
+  }
+  return 'tmux';
+}
+
+export function buildTmuxLaunch({ project, scriptPath, cwd, layout = 'side-by-side', inTmux = false }) {
+  const command = `/bin/sh ${shellQuote(scriptPath)}`;
+  const print = ['-P', '-F', '#{pane_id} #{session_name}'];
+  if (!inTmux) return ['new-session', '-d', ...print, '-s', `kanban-${project.toLowerCase()}-${process.pid}`, '-x', '200', '-y', '50', '-c', cwd, command];
+  return layout === 'window' ? ['new-window', '-d', ...print, '-n', `kanban-${project.toLowerCase()}`, '-c', cwd, command] : ['split-window', '-h', '-d', ...print, '-c', cwd, command];
+}
+
+async function openTmux({ project, scriptPath, cwd, layout, title }, exec, env = process.env) {
+  const inTmux = Boolean(env.TMUX);
+  const { stdout } = await exec('tmux', buildTmuxLaunch({ project, scriptPath, cwd, layout, inTmux }));
+  const [pane, session] = stdout.trim().split(' ');
+  // Marked so --peek finds it, and kept after the agents end, like a Terminal window.
+  await exec('tmux', ['set-option', '-p', '-t', pane, '@kanban_loop', project]);
+  await exec('tmux', ['set-option', '-p', '-t', pane, 'remain-on-exit', 'on']);
+  await exec('tmux', ['select-pane', '-t', pane, '-T', title]);
+  return { kind: 'tmux', windowId: pane, tty: '', title, ...(!inTmux && { attach: `tmux attach -t ${session}` }) };
+}
+
+export async function peekTmux({ project, paneId = '', lines = 40 }, exec = execChild) {
+  let panes;
+  try {
+    panes = (await exec('tmux', ['list-panes', '-a', '-F', '#{pane_id}|#{@kanban_loop}|#{pane_dead}|#{pane_title}'])).stdout.trim().split('\n');
+  } catch {
+    return { found: false, reason: 'No tmux server is running.' };
+  }
+  // The newest pane for the project: ids only go up.
+  const mine = panes.map((p) => p.split('|')).filter(([id, key]) => (paneId ? id === paneId : key === project));
+  const [id, , dead, ...title] = mine.sort((a, b) => Number(b[0].slice(1)) - Number(a[0].slice(1)))[0] ?? [];
+  if (!id) return { found: false, reason: `No tmux pane is running a loop agent for ${project}.` };
+  const { stdout } = await exec('tmux', ['capture-pane', '-p', '-t', id, '-S', '-200']);
+  return { found: true, windowId: id, title: title.join('|'), tty: 'tmux', busy: dead !== '1', output: stdout.replace(/\n{4,}/g, '\n\n').replace(/\s+$/, '').split('\n').slice(-lines).join('\n') };
+}
+
+// ------------------------------------------------------------------ runner
+
+// A project that has its work verified or merged by the runner stands still without one, so the launcher
+// starts one that ends with the loop. Its output goes to a log file.
+export function startJobRunner({ project, url, apiKey }) {
+  const logPath = path.join(os.tmpdir(), `ai-kanban-runner-${project.toLowerCase()}.log`);
+  const out = fs.openSync(logPath, 'a', 0o600);
+  const child = spawn(process.execPath, [JOB_RUNNER_PATH, project, '--url', url, '--name', `runner-${project.toLowerCase()}`, '--until-loop-ends'], {
+    detached: true,
+    stdio: ['ignore', out, out],
+    env: { ...process.env, ...(apiKey && { KANBAN_API_KEY: apiKey }) },
+  });
+  child.on('error', () => {});
+  child.unref();
+  fs.closeSync(out);
+  return { pid: child.pid, log: logPath };
+}
+
+async function ensureJobRunner(opts, project, { fetchApi, startRunner }) {
+  if (opts.noRunner || !(project?.verification || project?.merge_queue)) return { status: 'not_needed' };
+  const { online } = await fetchApi(opts, 'GET', `/api/projects/${encodeURIComponent(opts.project)}/runner`);
+  if (online) return { status: 'online' };
+  return { status: 'started', ...startRunner({ project: opts.project, url: opts.url, apiKey: opts.apiKey }) };
+}
+
 function execChild(cmd, args, { cwd, env, stdin } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
@@ -398,6 +513,8 @@ export async function ensureAgyKanbanMcp(opts, exec = execChild) {
   } catch (err) {
     return { status: 'warning', message: `Could not inspect agy MCP config (${err.message}); continuing.` };
   }
+  const other = otherBoard(existing, opts.url);
+  if (other && !opts.reconfigureMcp) return { status: 'other_board', url: other };
   const hasKanban = /^\s*kanban\b|"kanban"\s*:|\bkanban\b.*\/mcp/im.test(existing);
   if (hasKanban && !opts.reconfigureMcp) {
     return { status: 'already_configured' };
@@ -418,6 +535,8 @@ export async function ensureCodexKanbanMcp(opts, exec = execChild) {
   } catch (err) {
     return { status: 'warning', message: `Could not inspect codex MCP config (${err.message}); continuing.` };
   }
+  const other = otherBoard(existing, opts.url);
+  if (other && !opts.reconfigureMcp) return { status: 'other_board', url: other };
   if (/^\s*kanban\b/im.test(existing) && !opts.reconfigureMcp) return { status: 'already_configured' };
   // Codex takes a bearer token from an environment variable; the supervisor sets KANBAN_API_KEY for it.
   const args = ['mcp', 'add', 'kanban', '--url', mcpUrl];
@@ -427,12 +546,17 @@ export async function ensureCodexKanbanMcp(opts, exec = execChild) {
 }
 
 export function ensureKanbanMcp(kind, opts, exec = execChild) {
+  if (!AGENT_KINDS[kind]) return opts.skipMcpSetup ? { status: 'skipped' } : ensureMcp(loadAgents({ file: opts.agentsFile })[kind], { board: opts.url, apiKey: opts.apiKey }, exec);
   return kind === 'codex' ? ensureCodexKanbanMcp(opts, exec) : ensureAgyKanbanMcp(opts, exec);
 }
 
-export async function launchGeminiLoop(opts, { exec = execChild, fetchApi = apiJson } = {}) {
+export async function launchGeminiLoop(opts, { exec = execChild, fetchApi = apiJson, startRunner = startJobRunner, env = process.env, platform = process.platform } = {}) {
   if (!opts.project) throw new Error('Project key is required (e.g. APP)');
 
+  if (opts.peek && opts.terminal !== 'apple' && !opts.dryRun && (opts.terminal === 'tmux' || env.TMUX || platform !== 'darwin' || opts.windowId.startsWith('%'))) {
+    const seen = await peekTmux({ project: opts.project, paneId: opts.windowId, lines: opts.peekLines }, exec);
+    if (seen.found || opts.terminal === 'tmux' || platform !== 'darwin') return seen;
+  }
   if (opts.peek) {
     const jxa = buildTerminalPeekScript({ project: opts.project, windowId: opts.windowId, lines: opts.peekLines });
     if (opts.dryRun) return { dryRun: true, peek: true, jxa };
@@ -440,6 +564,7 @@ export async function launchGeminiLoop(opts, { exec = execChild, fetchApi = apiJ
     return JSON.parse(res.stdout.trim());
   }
 
+  const terminalKind = opts.dryRun && opts.terminal === 'auto' ? (env.TMUX || platform !== 'darwin' ? 'tmux' : 'apple') : await pickTerminal(opts.terminal || 'auto', { env, platform, exec });
   const chain = agentChain(opts);
   const [first, ...fallbacks] = chain;
   const names = [opts.claudeAgent, ...chain.map((c) => c.agent)].map((n) => n.toLowerCase());
@@ -538,6 +663,8 @@ export async function launchGeminiLoop(opts, { exec = execChild, fetchApi = apiJ
       ...(opts.replace && { wouldReplace: { from: opts.replace, to: first.agent } }),
       scriptPath,
       prompt,
+      terminal: terminalKind,
+      ...(terminalKind === 'tmux' && { tmux: buildTmuxLaunch({ project: opts.project, scriptPath, cwd, layout: opts.layout, inTmux: Boolean(env.TMUX) }) }),
       runnerConfig: { ...runnerConfig, apiKey: runnerConfig.apiKey ? '<redacted>' : '' },
       runnerScript,
       jxa,
@@ -546,26 +673,34 @@ export async function launchGeminiLoop(opts, { exec = execChild, fetchApi = apiJ
 
   // 2. Ensure every agent CLI in the chain has the `kanban` MCP server configured, so a swap needs no setup.
   const mcp = await ensureKanbanMcp(first.kind, opts, exec);
+  if (mcp.status === 'other_board') {
+    throw new Error(`${first.label}'s kanban MCP server points at ${mcp.url}, but this loop is on ${opts.url}. Point it here with --reconfigure-mcp, or leave its config alone and use: npm run loop -- ${opts.project} --url ${opts.url} --agents ${first.kind}`);
+  }
   const fallbackMcp = [];
   for (const entry of fallbacks) {
     const status = await ensureKanbanMcp(entry.kind, opts, exec).catch((err) => ({ status: 'warning', message: err.message }));
     fallbackMcp.push({ agent: entry.agent, label: entry.label, ...status });
   }
 
-  // 3. Write the supervisor config and runner script, then open Apple Terminal side-by-side.
+  const runner = await ensureJobRunner(opts, projectInfo, { fetchApi, startRunner }).catch((err) => ({ status: 'warning', message: err.message }));
+
+  // 3. Write the supervisor config and runner script, then open the terminal side-by-side.
   fs.writeFileSync(configPath, JSON.stringify(runnerConfig), { mode: 0o600 });
   fs.writeFileSync(scriptPath, runnerScript, { mode: 0o700 });
   let terminal = null;
   try {
-    const res = await exec('osascript', ['-l', 'JavaScript'], { stdin: jxa });
-    terminal = JSON.parse(res.stdout.trim());
+    if (terminalKind === 'tmux') terminal = await openTmux({ project: opts.project, scriptPath, cwd, layout: opts.layout, title }, exec, env);
+    else {
+      const res = await exec('osascript', ['-l', 'JavaScript'], { stdin: jxa });
+      terminal = JSON.parse(res.stdout.trim());
+    }
   } catch (err) {
     for (const file of [scriptPath, configPath]) {
       try {
         fs.unlinkSync(file);
       } catch {}
     }
-    throw new Error(`Failed to open Apple Terminal: ${err.message}`);
+    throw new Error(`Failed to open ${terminalKind === 'tmux' ? 'a tmux pane' : 'Apple Terminal'}: ${err.message}`);
   }
 
   return {
@@ -580,12 +715,13 @@ export async function launchGeminiLoop(opts, { exec = execChild, fetchApi = apiJ
     ...(swap && { swapped: swap.swapped, released: swap.released }),
     mcp,
     fallback: fallbackMcp,
+    runner,
     terminal,
   };
 }
 
 function usage() {
-  console.log(`AI Kanban Gemini Terminal Launcher — opens a visible Apple Terminal side-by-side running Antigravity CLI (agy).
+  console.log(`AI Kanban Loop Terminal — opens a visible terminal side-by-side running a partner agent: Antigravity CLI (agy), or --cli.
 The window is supervised: if the agent runs out of usage or goes silent, the next agent CLI (Codex by default) takes its place in the loop,
 and hands it back when it runs out in turn, round and round until the loop is over.
 
@@ -606,7 +742,12 @@ Options:
   --effort <level>           Optional --effort passed to agy (low|medium|high|xhigh|max)
   --layout <mode>            side-by-side | window (default: side-by-side)
   --agy-bin <path>           Path to agy binary (default: $AGY_BIN or agy)
-  --cli <gemini|codex>       Agent CLI that opens first (default: gemini)
+  --cli <agent>              Agent CLI that opens first (default: gemini). Any from scripts/agents.js or agents.json:
+                             ${Object.keys(loadAgents({ env: {} })).join(', ')}
+  --agents-file <path>       Agents file (default: $KANBAN_AGENTS, then agents.json in this repo)
+  --terminal <where>         auto | apple | tmux (default: auto: a pane if you're in tmux, Apple Terminal on a Mac,
+                             else a new tmux session)
+  --no-runner                Don't start the runner for a project that needs one
   --fallback <list>          Agent CLIs that take turns with the first one: each takes over, in order, when the
                              one running hits its usage limit, and the last hands back to the first
                              (default: codex; "none" or --no-fallback turns it off)
@@ -621,9 +762,9 @@ Options:
                              out then, it rests twice as long next time, up to 4 hours (default: 30)
   --skip-mcp-setup           Skip checking/adding the kanban MCP server in agy
   --reconfigure-mcp          Force-update the kanban MCP server URL/headers in agy
-  --peek                     Read the last lines of the live Gemini Apple Terminal window
+  --peek                     Read the last lines of the partner's live window or pane
   --lines <n>                Number of lines for --peek (default: 40)
-  --window-id <id>           Target Apple Terminal window ID for --peek
+  --window-id <id>           Target window ID (or tmux pane, like %3) for --peek
   --dry-run                  Print generated prompt, runner script, and AppleScript without launching
 `);
 }
@@ -651,6 +792,9 @@ async function main() {
   console.log(
     `${result.label} terminal launched side-by-side for ${result.project} as "${result.agAgent}" (window ${result.terminal?.windowId}, tty ${result.terminal?.tty || 'n/a'}, mode: ${opts.skipPermissions ? 'skip-permissions' : opts.mode}, mcp: ${result.mcp?.status}).`,
   );
+  if (result.terminal?.attach) console.log(`Watch it with: ${result.terminal.attach}`);
+  if (result.runner?.status === 'started') console.log(`Runner started for ${result.project}: it checks and merges the work until the loop ends (log: ${result.runner.log}).`);
+  if (result.runner?.status === 'warning') console.log(`Runner not started: ${result.runner.message}`);
   if (result.swapped) {
     console.log(`Took over from "${result.swapped.from}" in the loop (${result.released.length} claim(s) handed back to the board).`);
   }

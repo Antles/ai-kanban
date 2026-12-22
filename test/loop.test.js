@@ -17,6 +17,8 @@ import {
   ensureAgyKanbanMcp,
   ensureCodexKanbanMcp,
   launchGeminiLoop,
+  entryArgs,
+  pickTerminal,
 } from '../scripts/launch-gemini-loop.js';
 import {
   findUsageLimit,
@@ -900,4 +902,74 @@ test('Claude Code /kanban-loop command renderer and installer', async () => {
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+// ------------------------------------------------------------- any agent, tmux
+
+test('launcher: registry agents get a seat: interactive for MCP agents, through the bridge for text ones', () => {
+  const opts = parseLaunchArgs(['APP', '--cli', 'opencode', '--fallback', 'claude,codex'], {});
+  const [opencode, claude, codex] = agentChain(opts);
+  assert.equal(opencode.bin, process.execPath);
+  assert.match(opencode.args.join(' '), /loop-bridge\.js APP --agents opencode=opencode --url http:\/\/localhost:8080 --exit-on-limit/);
+  assert.deepEqual(entryArgs(opencode, 'hello'), opencode.args, 'the bridge gets no prompt');
+  assert.equal(entryArgs(claude, 'say $& {prompt}').at(-1), 'say $& {prompt}');
+  assert.deepEqual(entryArgs(codex, 'hi').at(-1), 'hi');
+  assert.throws(() => parseLaunchArgs(['APP', '--cli', 'clippy'], {}), /Unknown agent CLI "clippy"/);
+});
+
+test('launcher: picks tmux inside tmux and off the Mac, Terminal otherwise, and says so when neither is there', async () => {
+  const ok = async () => ({ stdout: 'tmux 3.5' });
+  const missing = async () => {
+    throw new Error('ENOENT');
+  };
+  assert.equal(await pickTerminal('auto', { env: {}, platform: 'darwin', exec: missing }), 'apple');
+  assert.equal(await pickTerminal('auto', { env: { TMUX: 'x' }, platform: 'darwin', exec: ok }), 'tmux');
+  assert.equal(await pickTerminal('auto', { env: {}, platform: 'linux', exec: ok }), 'tmux');
+  await assert.rejects(pickTerminal('auto', { env: {}, platform: 'linux', exec: missing }), /tmux isn't installed.*npm run loop/);
+  await assert.rejects(pickTerminal('screen', {}), /must be auto, apple or tmux/);
+});
+
+test('launcher: opens a tmux session off the Mac, marks it for --peek, and starts a runner if the project needs one', async () => {
+  const calls = [];
+  const exec = async (cmd, args) => {
+    calls.push([cmd, ...args]);
+    if (args[0] === 'new-session') return { stdout: '%7 kanban-app-1\n' };
+    if (args[0] === 'list-panes') return { stdout: '%3|APP|1|old\n%7|APP|0|Codex Loop · APP (codex)\n%9|OTHER|0|x\n' };
+    if (args[0] === 'capture-pane') return { stdout: 'line 1\n\n\n\n\n\nline 2\n\n\n' };
+    return { stdout: 'kanban' };
+  };
+  const started = [];
+  const fetchApi = async (_, method, url) => (url.endsWith('/runner') ? { online: false } : { status: 'running', goal: 'G', merge_queue: true, repo_path: '/nope' });
+  const opts = parseLaunchArgs(['APP', '--cli', 'codex', '--no-fallback'], {});
+  const out = await launchGeminiLoop(opts, { exec, fetchApi, env: {}, platform: 'linux', startRunner: (o) => (started.push(o.project), { pid: 1, log: '/l' }) });
+  assert.equal(out.terminal.attach, 'tmux attach -t kanban-app-1');
+  assert.equal(out.runner.status, 'started');
+  assert.deepEqual(started, ['APP']);
+  assert.ok(calls.some((c) => c.join(' ') === 'tmux set-option -p -t %7 @kanban_loop APP'));
+  const launch = calls.find((c) => c[1] === 'new-session');
+  fs.rmSync(launch.at(-1).match(/'(.+)'/)[1]);
+  const seen = await launchGeminiLoop({ ...opts, peek: true }, { exec, env: {}, platform: 'linux' });
+  assert.equal(seen.windowId, '%7', 'the newest pane for the project');
+  assert.equal(seen.output, 'line 1\n\nline 2');
+});
+
+test('supervisor: the bridge is judged by how it exits, not by a quiet screen', async () => {
+  const child = new EventEmitter();
+  child.kill = () => {};
+  let polls = 0;
+  const cfg = { project: 'APP', boardUrl: 'http://b', cwd: '/', pollSeconds: 60, quietSeconds: 60, stallMinutes: 1 };
+  const entry = { kind: 'opencode', label: 'OpenCode', agent: 'opencode', bin: 'node', args: ['bridge'], interactive: [], unwatched: true };
+  const out = await runAgent(cfg, entry, 'p', {
+    spawnAgent: () => child,
+    screen: { read: async () => 'Implement APP-4: Show "usage limit reached"', setTitle: async () => {} },
+    board: { status: async () => 'running' },
+    sleep: async () => {
+      if (++polls === 50) child.emit('exit', 0, null);
+      await new Promise((r) => setImmediate(r));
+    },
+    now: () => polls * 60_000,
+    log: () => {},
+  });
+  assert.equal(out.failover, false);
+  assert.ok(polls >= 50);
 });

@@ -9,6 +9,7 @@ import { EventHub } from './events.js';
 import { registerApi } from './api.js';
 import { handleMcp } from './mcp.js';
 import { buildOpenApi } from './openapi.js';
+import { verifySignature } from './runner-auth.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -114,15 +115,20 @@ async function readBody(req, limit) {
   return Buffer.concat(chunks);
 }
 
-async function readJson(req) {
-  const raw = (await readBody(req, MAX_BODY_BYTES)).toString('utf8').trim();
-  if (!raw) return {};
+async function readText(req) {
+  return (await readBody(req, MAX_BODY_BYTES)).toString('utf8');
+}
+
+function parseJson(raw) {
+  if (!raw.trim()) return {};
   try {
     return JSON.parse(raw);
   } catch {
     throw new ApiError(400, 'Request body must be valid JSON');
   }
 }
+
+const readJson = async (req) => parseJson(await readText(req));
 
 function baseUrl(req) {
   const proto = req.headers['x-forwarded-proto'] ?? 'http';
@@ -152,6 +158,27 @@ function resolveRole(req, directorKey) {
   return String(req.headers['x-role'] ?? '').trim().toLowerCase() === 'director' ? 'director' : 'agent';
 }
 
+// Aborts when the client hangs up before its answer, so a long poll never hands work to someone who left.
+function clientGone(res) {
+  const gone = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) gone.abort();
+  });
+  return gone.signal;
+}
+
+// Only the host runner may take jobs and report results: they are the proof everything else trusts. With a
+// runner key each request must be signed with it; without one the board runs open and X-Role: runner is
+// enough, so its results are marked unsigned.
+function resolveRunner(req, runnerKey, pathname, body) {
+  if (!runnerKey) {
+    return String(req.headers['x-role'] ?? '').trim().toLowerCase() === 'runner' ? { signed: false, signature: null } : null;
+  }
+  const signature = req.headers['x-runner-signature'];
+  const ok = verifySignature(runnerKey, { method: req.method, path: pathname, timestamp: req.headers['x-runner-timestamp'], signature, body });
+  return ok ? { signed: true, signature } : null;
+}
+
 function serveStatic(req, res, pathname) {
   if (req.method !== 'GET' && req.method !== 'HEAD') throw new ApiError(405, 'Method not allowed');
   const rel = PAGES[pathname] ?? decodeURIComponent(pathname).replace(/^\/+/, '');
@@ -167,12 +194,14 @@ function serveStatic(req, res, pathname) {
   fs.createReadStream(file).pipe(res);
 }
 
-export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '' } = {}) {
+export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', runnerKey = '' } = {}) {
+  const closing = new AbortController();
+  const goneSignal = (res) => AbortSignal.any([closing.signal, clientGone(res)]);
   const db = openDb(dbPath);
   const hub = new EventHub();
   const kanban = new Kanban(db, {
     onChange: (event) => hub.publish(event),
-    waitForChange: (project, timeoutMs) => hub.waitForChange(project, timeoutMs),
+    waitForChange: (project, timeoutMs, signal) => hub.waitForChange(project, timeoutMs, signal),
   });
   const guideTemplate = fs.readFileSync(GUIDE_PATH, 'utf8');
   const guide = (base) => guideTemplate.replaceAll('{{BASE_URL}}', base);
@@ -211,7 +240,7 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '' }
         return res.end();
       }
       const body = await readJson(req);
-      const [status, payload] = await handleMcp(body, kanban, resolveActor(req, null, url));
+      const [status, payload] = await handleMcp(body, kanban, resolveActor(req, null, url), { signal: goneSignal(res) });
       if (payload === null) {
         res.writeHead(status);
         return res.end();
@@ -227,7 +256,8 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '' }
       throw new ApiError(404, `No route for ${req.method} ${pathname}. See ${baseUrl(req)}/api/guide`);
     }
     const raw = match.raw ? await readBody(req, MAX_ATTACHMENT_BYTES) : undefined;
-    const body = !match.raw && ['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method) ? await readJson(req) : {};
+    const bodyText = !match.raw && ['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method) ? await readText(req) : '';
+    const body = parseJson(bodyText);
     if (body === null || typeof body !== 'object' || Array.isArray(body)) {
       throw new ApiError(400, 'Request body must be a JSON object');
     }
@@ -239,6 +269,8 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '' }
       raw,
       actor: resolveActor(req, body, url),
       role: resolveRole(req, directorKey),
+      runner: pathname.startsWith('/api/runner/') ? resolveRunner(req, runnerKey, pathname, bodyText) : null,
+      signal: goneSignal(res),
       baseUrl: baseUrl(req),
       status: 200,
       type: null,
@@ -261,6 +293,7 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '' }
     kanban,
     close: () =>
       new Promise((resolve) => {
+        closing.abort();
         hub.closeAll();
         server.close(() => {
           db.close();

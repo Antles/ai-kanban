@@ -22,19 +22,23 @@ export class EventHub {
     });
   }
 
-  // Resolves with the matching event as soon as one publishes, or null on timeout/close.
-  waitForChange(project, timeoutMs) {
+  // Resolves with the matching event as soon as one publishes, or null on timeout, close, or when signal
+  // aborts (whoever was waiting has gone).
+  waitForChange(project, timeoutMs, signal) {
     const target = project ? project.toUpperCase() : null;
-    if (!timeoutMs || timeoutMs <= 0) return Promise.resolve(null);
+    if (!timeoutMs || timeoutMs <= 0 || signal?.aborted) return Promise.resolve(null);
     return new Promise((resolve) => {
       const waiter = {
         project: target,
         done: (event) => {
           clearTimeout(waiter.timer);
+          signal?.removeEventListener('abort', onAbort);
           this.waiters.delete(waiter);
           resolve(event);
         },
       };
+      const onAbort = () => waiter.done(null);
+      signal?.addEventListener('abort', onAbort, { once: true });
       waiter.timer = setTimeout(() => waiter.done(null), timeoutMs);
       this.waiters.add(waiter);
     });

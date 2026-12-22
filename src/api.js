@@ -83,12 +83,45 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   router.get('/api/projects/:key/loop', (ctx) => kanban.getLoop(ctx.params.key));
   router.post('/api/projects/:key/loop/start', (ctx) => kanban.startLoop(ctx.params.key, ctx.body, as(ctx), { role: ctx.role }));
   router.patch('/api/projects/:key/loop', (ctx) => kanban.updateLoop(ctx.params.key, ctx.body, as(ctx), { role: ctx.role }));
-  router.post('/api/projects/:key/loop/next', (ctx) => kanban.nextLoopTurn(ctx.params.key, ctx.body.agent ?? ctx.actor, ctx.body));
+  router.post('/api/projects/:key/loop/next', (ctx) => kanban.nextLoopTurn(ctx.params.key, ctx.body.agent ?? ctx.actor, ctx.body, ctx.signal));
   router.post('/api/projects/:key/loop/swap', (ctx) => kanban.swapLoopParticipant(ctx.params.key, ctx.body, as(ctx), { role: ctx.role }));
   router.post('/api/projects/:key/loop/complete', (ctx) => kanban.proposeLoopCompletion(ctx.params.key, ctx.body, as(ctx)));
   router.post('/api/projects/:key/loop/verify', (ctx) =>
     kanban.verifyLoopCompletion(ctx.params.key, ctx.body, as(ctx), { role: ctx.role }),
   );
+
+  // Runs of the loop, each with a report: as data, or as one page that can be shared as a file. The page
+  // shows text agents wrote, so it runs without this origin's privileges and can't make requests.
+  router.get('/api/projects/:key/loop/runs', (ctx) => kanban.runs.list(ctx.params.key));
+  router.get('/api/projects/:key/loop/runs/:id', (ctx) => kanban.runs.report(ctx.params.key, ctx.params.id));
+  router.get('/api/projects/:key/loop/runs/:id/report.html', (ctx) => {
+    ctx.type = 'text/html; charset=utf-8';
+    ctx.responseHeaders = {
+      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; sandbox allow-scripts",
+      'x-content-type-options': 'nosniff',
+      'content-disposition': `${ctx.query.download ? 'attachment' : 'inline'}; filename="${ctx.params.key.toUpperCase()}-loop-report.html"`,
+    };
+    return kanban.runs.html(ctx.params.key, ctx.params.id);
+  });
+
+  // Spend, the scoreboard worked out from the activity log, and lessons from reviews
+  router.post('/api/projects/:key/usage', (ctx) => created(ctx, kanban.scores.report(ctx.params.key, ctx.body, ctx.actor)));
+  router.get('/api/projects/:key/scoreboard', (ctx) => kanban.scores.scoreboard(ctx.params.key, ctx.query));
+  router.get('/api/projects/:key/lessons', (ctx) => kanban.lessons.list(ctx.params.key, ctx.query));
+  router.post('/api/projects/:key/lessons', (ctx) => created(ctx, kanban.lessons.create(ctx.params.key, ctx.body, as(ctx))));
+  router.patch('/api/projects/:key/lessons/:id', (ctx) => kanban.lessons.update(ctx.params.key, ctx.params.id, ctx.body));
+
+  // The host runner (scripts/runner.js): takes jobs and reports what it saw. Agents can read the status only.
+  const runner = (ctx) => {
+    if (!ctx.runner) {
+      throw new ApiError(403, 'Only the runner may do this: with a runner key (RUNNER_KEY), sign the request with it (see src/runner-auth.js); without one, send X-Role: runner');
+    }
+    return ctx.runner;
+  };
+  router.get('/api/projects/:key/runner', (ctx) => kanban.jobs.status(ctx.params.key));
+  router.post('/api/runner/claim', async (ctx) => ({ job: await kanban.jobs.claim(ctx.actor, ctx.body, { ...runner(ctx), signal: ctx.signal }) }));
+  router.post('/api/runner/jobs/:id/heartbeat', (ctx) => kanban.jobs.heartbeat(ctx.params.id, ctx.actor, runner(ctx)));
+  router.post('/api/runner/jobs/:id/finish', (ctx) => kanban.jobs.finish(ctx.params.id, ctx.actor, ctx.body, runner(ctx)));
 
   // Milestones
   router.get('/api/projects/:key/milestones', (ctx) => kanban.listMilestones(ctx.params.key, ctx.query));
@@ -132,9 +165,11 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
       status: ctx.body.status,
       force: ctx.body.force === true,
       checkpoint: ctx.body.checkpoint,
+      out_of_usage: ctx.body.out_of_usage === true,
       role: ctx.role,
     }),
   );
+  router.post('/api/tasks/:ref/heartbeat', (ctx) => kanban.heartbeat(ctx.params.ref, ctx.body.agent ?? ctx.actor));
   router.post('/api/tasks/:ref/criteria', (ctx) => kanban.checkCriteria(ctx.params.ref, ctx.body, as(ctx), { role: ctx.role }));
   router.post('/api/tasks/:ref/criteria/extract', (ctx) => kanban.extractCriteria(ctx.params.ref, as(ctx), { role: ctx.role }));
   router.post('/api/tasks/:ref/context/recheck', (ctx) => kanban.recheckContext(ctx.params.ref, ctx.body, as(ctx), { role: ctx.role }));

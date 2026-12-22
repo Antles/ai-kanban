@@ -12,7 +12,7 @@ const str = (description) => ({ type: 'string', description });
 const strList = (description) => ({ type: 'array', items: { type: 'string' }, description });
 const task = str('Task key, e.g. "APP-12"');
 const project = str('Project key, e.g. "APP"');
-const agent = str('Act as this agent (default: your X-Agent). Subagents pass the name they claimed with.');
+const agent = str('Your name, or your subagent\'s (default: X-Agent)');
 
 const taskFields = {
   title: str('Short, imperative summary'),
@@ -26,7 +26,7 @@ const taskFields = {
   priority: {
     type: 'string',
     enum: [...PRIORITIES].reverse(),
-    description: 'How much it matters. Columns sort highest first and claim_next_task hands out work in that order.',
+    description: 'Columns sort highest first and claim_next_task hands out work in that order.',
   },
   type: { type: 'string', enum: TYPES.filter((t) => t !== 'epic'), description: 'Use create_epic for epics' },
   assignee: { type: ['string', 'null'], description: 'Agent or person name; null to unassign. Only on your own or unassigned tasks (403 otherwise).' },
@@ -58,6 +58,7 @@ const taskFields = {
     'Globs of the files this task may change ("src/checkout/**", "docs/checkout.md"). On submit, changed files outside it are flagged to the reviewer. Widen via update_task.',
   ),
   external_id: { type: ['string', 'null'], description: 'An ID from outside the board, e.g. "T07" from docs/backlog.md; unique per project' },
+  caused_by: { type: ['string', 'null'], description: 'For a bug: the finished task it came from' },
   prerequisites: strList(
     'Setup steps before an agent can start ("Install the .NET 8 SDK"). Unticked ones block claiming. In hands_off projects, agents tick them with check_prerequisites.',
   ),
@@ -495,6 +496,7 @@ const TOOLS = [
           'Screenshots, clips or logs. "repo:<path>" attaches a file from the project repo (needs repo_path; path relative to its top; images, video, .txt/.log/.json up to 20 MB). ' +
             'Or attachment URLs from POST /api/tasks/:key/attachments?filename=NAME (raw file body, its Content-Type, X-Agent header), or http(s) URLs. Other local paths are stored as text and can\'t be opened.',
         ),
+        no_code: { type: 'boolean', description: 'The task changed no files (a spike). Else a project with a runner needs commit.' },
         checks: {
           type: 'array',
           items: {
@@ -563,6 +565,7 @@ const TOOLS = [
         agent,
         verdict: { type: 'string', enum: ['accept', 'changes'] },
         feedback: str('Posted as a comment. Required for changes: what to fix. On accept: what you verified.'),
+        lesson: str('If the feedback holds for other tasks too: one short rule. Repeated ones go into briefings.'),
       },
       ['task', 'verdict'],
     ),
@@ -647,7 +650,7 @@ const TOOLS = [
         max_review_rounds: { type: 'integer' },
         claim_ttl_minutes: { type: 'number' },
         reset_iterations: { type: 'boolean' },
-        config: { type: 'object', description: 'Optional loop flags' },
+        config: { type: 'object', description: 'Optional: max_tokens, max_cost_usd, max_minutes, task_max_tokens, task_max_cost_usd, stuck_minutes, routing' },
       },
       ['project'],
     ),
@@ -703,7 +706,7 @@ const TOOLS = [
       },
       ['project'],
     ),
-    run: (k, a, actor) => k.nextLoopTurn(a.project, a.agent ?? actor, a),
+    run: (k, a, actor, signal) => k.nextLoopTurn(a.project, a.agent ?? actor, a, signal),
   },
   {
     name: 'loop_complete',
@@ -910,7 +913,7 @@ Only a task's holder ticks, submits or moves it; subagents pass agent: "<name>".
 hands_off projects: done is refused; submit, and another agent calls claim_review + review_task. Questions don't park; use check_prerequisites, answer_question, create_decision.
 You run sprints: start the next planned one if none is active; complete it when done.
 Director only (403; propose with ask_director): review verdicts (unless hands_off), "human" criteria, prerequisites, project settings, unlock labels (unless hands_off), needs_review, forced claims.
-Stay inside the task's scope and never touch protected_paths unless unlocked: true (always, in hands_off). update_task widens the scope.
+If the briefing has a workspace, work only there. Stay inside the task's scope and never touch protected_paths unless unlocked: true (always, in hands_off). update_task widens the scope.
 Drift (context_drift, stale_context, missing_context, dangling_references): read what changed, then recheck_context with a note and update: {...} to fix the task. ask_director only if it changes what they asked for.
 When docs disagree or a choice is the Director's, ask_director with options and a recommendation. A blocking question parks the task, but you keep the claim: do other work; claim_next_task hands it back once answered. Follow list_decisions.
 Can't finish? add_comment why, then release_task with a checkpoint. Follow-ups: create_task (lands in backlog).
@@ -919,7 +922,7 @@ Details: GET /api/guide.`;
 
 const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message } });
 
-async function handleMessage(msg, kanban, actor) {
+async function handleMessage(msg, kanban, actor, signal) {
   if (!msg || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
     return rpcError(msg?.id, -32600, 'Invalid JSON-RPC request');
   }
@@ -944,7 +947,7 @@ async function handleMessage(msg, kanban, actor) {
       const tool = TOOLS.find((t) => t.name === msg.params?.name);
       if (!tool) return rpcError(msg.id, -32602, `Unknown tool: ${msg.params?.name}`);
       try {
-        const result = await tool.run(kanban, msg.params.arguments ?? {}, actor);
+        const result = await tool.run(kanban, msg.params.arguments ?? {}, actor, signal);
         return reply({ content: result?.[CONTENT] ?? [{ type: 'text', text: JSON.stringify(result) }] });
       } catch (err) {
         if (!(err instanceof ApiError)) throw err;
@@ -959,13 +962,13 @@ async function handleMessage(msg, kanban, actor) {
 }
 
 // Returns [httpStatus, body|null].
-export async function handleMcp(body, kanban, actor) {
+export async function handleMcp(body, kanban, actor, { signal } = {}) {
   if (Array.isArray(body)) {
     const responses = [];
-    for (const m of body) responses.push(await handleMessage(m, kanban, actor));
+    for (const m of body) responses.push(await handleMessage(m, kanban, actor, signal));
     const replies = responses.filter(Boolean);
     return replies.length ? [200, replies] : [202, null];
   }
-  const response = await handleMessage(body, kanban, actor);
+  const response = await handleMessage(body, kanban, actor, signal);
   return response ? [200, response] : [202, null];
 }

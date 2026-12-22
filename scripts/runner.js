@@ -1,0 +1,523 @@
+#!/usr/bin/env node
+// The host runner. The board never runs anything, so this process does the part agents can't be trusted to
+// report on themselves: it runs a project's checks on the exact commit an agent submitted, in a clean
+// checkout, and lands accepted work on the base branch once the checks pass on the merged result.
+//
+//   npm run runner                     every project that asks for it
+//   npm run runner -- APP              one project
+//   npm run runner -- APP --enable     also switch verification and the merge queue on for it
+//
+// It runs the commands in your project settings and the code your agents wrote, as you. Give it the same
+// trust you'd give the agents. It never pushes, and it never touches your uncommitted work.
+//
+// Zero dependencies: Node >= 22 built-ins only.
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { signedHeaders } from '../src/runner-auth.js';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const OUTPUT_KEEP = 64 * 1024;
+const HEARTBEAT_MS = 20_000;
+const LOCK_STALE_MS = 10 * 60_000;
+// Files that hold tests, to tell the reviewer when a change removes some.
+const TEST_FILE = /(^|\/)(tests?|__tests__|specs?|e2e)\/|(^|[./_-])(test|spec)\.[a-z]+$|(^|\/)test_[^/]+\.py$|_test\.(go|py|rb|exs?)$/i;
+
+// Values from this repo's .env, so the runner finds the same keys and port as docker compose.
+export function readEnvFile(file) {
+  let raw = '';
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch {
+    return {};
+  }
+  const out = {};
+  for (const line of raw.split('\n')) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (m) out[m[1]] = m[2].replace(/^(['"])(.*)\1$/, '$2');
+  }
+  return out;
+}
+
+export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env, file = readEnvFile(path.join(REPO_ROOT, '.env'))) {
+  const get = (name) => env[name] || file[name] || '';
+  const opts = {
+    projects: [],
+    url: get('KANBAN_URL') || `http://localhost:${get('KANBAN_PORT') || 8080}`,
+    apiKey: get('KANBAN_API_KEY') || env.API_KEY || '',
+    runnerKey: get('KANBAN_RUNNER_KEY') || env.RUNNER_KEY || '',
+    directorKey: get('KANBAN_DIRECTOR_KEY') || env.DIRECTOR_KEY || '',
+    name: 'runner',
+    workDir: path.join(os.homedir(), '.cache', 'ai-kanban', 'runner'),
+    checkTimeoutMinutes: 20,
+    concurrency: 1,
+    enable: false,
+    once: false,
+    untilLoopEnds: false,
+    help: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const next = () => argv[++i] ?? '';
+    if (arg === '-h' || arg === '--help') opts.help = true;
+    else if (arg === '--url') opts.url = next();
+    else if (arg === '--api-key') opts.apiKey = next();
+    else if (arg === '--runner-key') opts.runnerKey = next();
+    else if (arg === '--director-key') opts.directorKey = next();
+    else if (arg === '--name') opts.name = next() || 'runner';
+    else if (arg === '--work-dir') opts.workDir = path.resolve(next());
+    else if (arg === '--check-timeout') opts.checkTimeoutMinutes = Math.max(0.01, Number(next()) || 20);
+    else if (arg === '--concurrency') opts.concurrency = Math.min(8, Math.max(1, Math.round(Number(next()) || 1)));
+    else if (arg === '--enable') opts.enable = true;
+    else if (arg === '--once') opts.once = true;
+    else if (arg === '--until-loop-ends') opts.untilLoopEnds = true;
+    else if (!arg.startsWith('-')) opts.projects.push(arg.toUpperCase());
+    else throw new Error(`Unknown option: ${arg}`);
+  }
+  opts.url = opts.url.replace(/\/+$/, '');
+  return opts;
+}
+
+// ------------------------------------------------------------------- git
+
+export class GitFailure extends Error {}
+
+// Runs git without hooks, signing or prompts, so nothing in the repo's config runs or waits for a person.
+export function git(cwd, args, { allowFail = false, env = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'git',
+      ['-C', cwd, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', ...env } },
+      (err, stdout, stderr) => {
+        const out = { ok: !err, stdout: stdout.trimEnd(), stderr: String(stderr).trim() };
+        if (err && !allowFail) reject(new GitFailure(`git ${args[0]} failed: ${out.stderr || out.stdout || err.message}`));
+        else resolve(out);
+      },
+    );
+  });
+}
+
+const revParse = async (cwd, ref) => {
+  const out = await git(cwd, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { allowFail: true });
+  return out.ok ? out.stdout : null;
+};
+
+const worktrees = async (repo) =>
+  (await git(repo, ['worktree', 'list', '--porcelain'])).stdout.split('\n\n').map((block) => {
+    const get = (key) => block.match(new RegExp(`^${key} (.*)$`, 'm'))?.[1] ?? null;
+    return { path: get('worktree'), branch: get('branch') };
+  });
+
+// Checks a commit out in a folder of its own, runs fn in it, and removes it again.
+export async function withCheckout(repo, commit, workDir, label, fn) {
+  fs.mkdirSync(workDir, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(workDir, `${label}-`));
+  try {
+    await git(repo, ['worktree', 'add', '--detach', '--force', dir, commit]);
+    return await fn(dir);
+  } finally {
+    await git(repo, ['worktree', 'remove', '--force', dir], { allowFail: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+    await git(repo, ['worktree', 'prune'], { allowFail: true });
+  }
+}
+
+// ---------------------------------------------------------------- checks
+
+// The checks run code that agents wrote: it gets none of the board's keys.
+export function childEnv(env = process.env) {
+  const out = { ...env, CI: '1' };
+  for (const key of Object.keys(out)) {
+    if (/^(KANBAN_|API_KEY$|DIRECTOR_KEY$|RUNNER_KEY$|GIT_DIR$|GIT_WORK_TREE$|GIT_INDEX_FILE$|NODE_TEST_CONTEXT$)/.test(key)) delete out[key];
+  }
+  return out;
+}
+
+export function runCommand(command, cwd, { timeoutMs, signal } = {}) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    let output = '';
+    let timedOut = false;
+    // Its own process group, so a timeout also ends what the command started.
+    const child = spawn('/bin/sh', ['-c', command], { cwd, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    const kill = () => {
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {}
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      kill();
+    }, timeoutMs);
+    signal?.addEventListener('abort', kill, { once: true });
+    const keep = (chunk) => {
+      output = (output + chunk).slice(-OUTPUT_KEEP);
+    };
+    child.stdout.on('data', keep);
+    child.stderr.on('data', keep);
+    const done = (code, error) => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', kill);
+      kill();
+      resolve({
+        passed: code === 0 && !timedOut,
+        ...(Number.isInteger(code) && { exit_code: code }),
+        ...(timedOut && { timed_out: true }),
+        duration_ms: Date.now() - started,
+        output_tail: error ? `${output}\n${error.message}` : output,
+      });
+    };
+    child.on('error', (error) => done(null, error));
+    // "exit", not "close": a background process the check left behind may hold the pipes open.
+    child.on('exit', (code) => setTimeout(() => done(code), 50));
+  });
+}
+
+// Runs the setup and every check in a checkout. A broken setup fails every check that needed it.
+async function runChecks(job, dir, opts, log) {
+  const timeoutMs = opts.checkTimeoutMinutes * 60_000;
+  const results = [];
+  if (!job.checks.length) return results;
+  if (job.setup_command) {
+    log(`setup: ${job.setup_command}`);
+    const setup = await runCommand(job.setup_command, dir, { timeoutMs, signal: opts.signal });
+    if (!setup.passed) {
+      return job.checks.map((c) => ({ ...setup, name: c.name, output_tail: `The setup command failed (${job.setup_command}), so this didn't run.\n${setup.output_tail}` }));
+    }
+  }
+  for (const check of job.checks) {
+    const result = await runCommand(check.command, dir, { timeoutMs, signal: opts.signal });
+    log(`${check.name}: ${result.passed ? 'passed' : result.timed_out ? 'timed out' : 'FAILED'} (${(result.duration_ms / 1000).toFixed(1)} s)`);
+    results.push({ name: check.name, ...result });
+  }
+  return results;
+}
+
+// Test files the change made smaller or deleted: a common way to make a check "pass".
+export async function testChanges(repo, from, to) {
+  const out = await git(repo, ['diff', '--numstat', '--no-renames', `${from}..${to}`], { allowFail: true });
+  const gone = await git(repo, ['diff', '--name-only', '--diff-filter=D', '--no-renames', `${from}..${to}`], { allowFail: true });
+  const deleted = new Set(gone.stdout.split('\n').filter(Boolean));
+  return out.stdout
+    .split('\n')
+    .map((line) => line.split('\t'))
+    .filter(([added, removed, file]) => file && TEST_FILE.test(file) && Number(removed) > Number(added))
+    .map(([added, removed, file]) => ({ file, added: Number(added) || 0, removed: Number(removed) || 0, ...(deleted.has(file) && { deleted: true }) }));
+}
+
+// Which of the failed checks also fail on the base branch, so this work isn't to blame for them.
+async function brokenOnBase(job, baseSha, failed, opts, log) {
+  if (!job.compare_base || !failed.length) return [];
+  log(`checking whether ${job.base_branch} fails too`);
+  const names = new Set(failed.map((c) => c.name));
+  const results = await withCheckout(job.repo_path, baseSha, opts.workDir, 'base', (dir) =>
+    runChecks({ ...job, checks: job.checks.filter((c) => names.has(c.name)) }, dir, opts, () => {}),
+  );
+  return results.filter((r) => !r.passed).map((r) => r.name);
+}
+
+// ------------------------------------------------------------------ jobs
+
+async function verify(job, opts, log) {
+  const repo = job.repo_path;
+  if (!(await revParse(repo, job.commit))) return { status: 'failed', checks: [], message: `Commit ${job.commit} isn't in ${repo}.` };
+  const baseSha = await revParse(repo, job.base_branch);
+  const checks = await withCheckout(repo, job.commit, opts.workDir, 'verify', (dir) => runChecks(job, dir, opts, log));
+  const failed = checks.filter((c) => !c.passed);
+  if (failed.length) {
+    const broken = baseSha ? await brokenOnBase(job, baseSha, failed, opts, log) : [];
+    // Only when every failure is the base's own: one failure of its own is enough to send the work back.
+    return { status: 'failed', checks, base_sha: baseSha, ...(broken.length === failed.length && { base_broken: broken }) };
+  }
+  const from = baseSha && (await git(repo, ['merge-base', baseSha, job.commit], { allowFail: true })).stdout;
+  return { status: 'passed', checks, base_sha: baseSha, test_changes: from ? await testChanges(repo, from, job.commit) : [] };
+}
+
+async function checkBase(job, opts, log) {
+  const baseSha = await revParse(job.repo_path, job.base_branch);
+  if (!baseSha) return { status: 'failed', checks: [], message: `The base branch ${job.base_branch} doesn't exist.` };
+  const checks = await withCheckout(job.repo_path, baseSha, opts.workDir, 'base', (dir) => runChecks(job, dir, opts, log));
+  return { status: checks.every((c) => c.passed) ? 'passed' : 'failed', checks, base_sha: baseSha };
+}
+
+// One merge at a time per repo, even with several runners on it.
+async function withRepoLock(repo, fn) {
+  const common = (await git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).stdout;
+  const lock = path.join(common, 'ai-kanban-merge.lock');
+  try {
+    if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) fs.rmSync(lock, { force: true });
+  } catch {}
+  let handle;
+  try {
+    handle = fs.openSync(lock, 'wx');
+  } catch {
+    return { status: 'retry', checks: [], message: 'Another runner is merging into this repo.' };
+  }
+  const beat = setInterval(() => fs.utimesSync(lock, new Date(), new Date()), 60_000);
+  try {
+    return await fn();
+  } finally {
+    clearInterval(beat);
+    fs.closeSync(handle);
+    fs.rmSync(lock, { force: true });
+  }
+}
+
+// Moves the base branch to the tested merge. Where it's checked out the files have to follow, so that goes
+// through a fast-forward, which refuses rather than overwrite anyone's uncommitted work.
+async function land(job, baseSha, mergedSha) {
+  const ref = `refs/heads/${job.base_branch}`;
+  const home = (await worktrees(job.repo_path)).find((w) => w.branch === ref);
+  if ((await revParse(job.repo_path, ref)) !== baseSha) return { retry: `${job.base_branch} moved while the merge was being tested.` };
+  if (home) {
+    const out = await git(home.path, ['merge', '--ff-only', mergedSha], { allowFail: true });
+    if (!out.ok) return { retry: `Can't update ${job.base_branch} in ${home.path}: ${out.stderr.split('\n').slice(0, 12).join('\n')}` };
+  } else {
+    const out = await git(job.repo_path, ['update-ref', '-m', `kanban: merge ${job.task.key}`, ref, mergedSha, baseSha], { allowFail: true });
+    if (!out.ok) return { retry: `${job.base_branch} moved while the merge was being tested.` };
+  }
+  return {};
+}
+
+// The task's own worktree and branch have done their job once the work is on the base branch. Anything
+// uncommitted in there keeps both.
+async function tidy(job, mergedSha) {
+  const branch = `kanban/${job.task.key.toLowerCase()}`;
+  const home = (await worktrees(job.repo_path)).find((w) => w.branch === `refs/heads/${branch}`);
+  if (home) {
+    const out = await git(job.repo_path, ['worktree', 'remove', home.path], { allowFail: true });
+    if (!out.ok) return;
+  }
+  const tip = await revParse(job.repo_path, `refs/heads/${branch}`);
+  if (tip && (await git(job.repo_path, ['merge-base', '--is-ancestor', tip, mergedSha], { allowFail: true })).ok) {
+    await git(job.repo_path, ['update-ref', '-d', `refs/heads/${branch}`, tip], { allowFail: true });
+  }
+}
+
+async function merge(job, opts, log) {
+  const repo = job.repo_path;
+  if (!(await revParse(repo, job.commit))) return { status: 'failed', checks: [], message: `Commit ${job.commit} isn't in ${repo}.` };
+  const baseSha = await revParse(repo, `refs/heads/${job.base_branch}`);
+  if (!baseSha) return { status: 'failed', checks: [], message: `The merge queue needs a local branch to merge into, and ${job.base_branch} isn't one. Set base_branch in the project settings.` };
+  return withRepoLock(repo, async () => {
+    const already = (await git(repo, ['merge-base', '--is-ancestor', job.commit, baseSha], { allowFail: true })).ok;
+    if (already) log(`already on ${job.base_branch}`);
+    return withCheckout(repo, baseSha, opts.workDir, 'merge', async (dir) => {
+      let mergedSha = baseSha;
+      if (!already) {
+        // The author of the merge is whoever commits in this repo; without an identity, the runner.
+        const known = (await git(repo, ['config', 'user.email'], { allowFail: true })).ok;
+        const who = known ? {} : { GIT_AUTHOR_NAME: 'AI Kanban', GIT_AUTHOR_EMAIL: 'runner@ai-kanban.local', GIT_COMMITTER_NAME: 'AI Kanban', GIT_COMMITTER_EMAIL: 'runner@ai-kanban.local' };
+        const out = await git(dir, ['merge', '--no-ff', '--no-edit', '-m', `Merge ${job.task.key}: ${job.task.title}`, job.commit], { allowFail: true, env: who });
+        if (!out.ok) {
+          const conflicts = (await git(dir, ['diff', '--name-only', '--diff-filter=U'], { allowFail: true })).stdout.split('\n').filter(Boolean);
+          if (conflicts.length) return { status: 'failed', checks: [], conflicts, base_sha: baseSha };
+          return { status: 'failed', checks: [], base_sha: baseSha, message: `git merge failed: ${out.stderr || out.stdout}` };
+        }
+        mergedSha = await revParse(dir, 'HEAD');
+      }
+      const checks = await runChecks(job, dir, opts, log);
+      const failed = checks.filter((c) => !c.passed);
+      if (failed.length) {
+        const broken = await brokenOnBase(job, baseSha, failed, opts, log);
+        return { status: 'failed', checks, base_sha: baseSha, ...(broken.length === failed.length && { base_broken: broken }) };
+      }
+      if (!already) {
+        const { retry } = await land(job, baseSha, mergedSha);
+        if (retry) return { status: 'retry', checks: [], message: retry };
+        log(`landed on ${job.base_branch} as ${mergedSha.slice(0, 10)}`);
+      }
+      await tidy(job, mergedSha);
+      return { status: 'passed', checks, base_sha: baseSha, merged_sha: mergedSha };
+    });
+  });
+}
+
+// Does one job and returns what to report. Trouble of the runner's own is a "retry", never a verdict on the work.
+export async function runJob(job, opts, log = () => {}) {
+  try {
+    if (!job.repo_path || !fs.existsSync(job.repo_path)) return { status: 'retry', checks: [], message: `The runner can't see ${job.repo_path ?? 'a repo_path'}.` };
+    if (job.kind === 'verify') return await verify(job, opts, log);
+    if (job.kind === 'merge') return await merge(job, opts, log);
+    return await checkBase(job, opts, log);
+  } catch (err) {
+    return { status: 'retry', checks: [], message: err.message.slice(0, 2000) };
+  }
+}
+
+// ---------------------------------------------------------------- client
+
+export function runnerClient(opts, fetchFn = fetch) {
+  const call = async (method, apiPath, body, extra = {}, signal) => {
+    const raw = body === undefined ? '' : JSON.stringify(body);
+    const signed = apiPath.startsWith('/api/runner/') ? signedHeaders(opts.runnerKey, { method, path: apiPath, body: raw }) : {};
+    const res = await fetchFn(`${opts.url}${apiPath}`, {
+      method,
+      headers: { 'Content-Type': 'application/json', 'X-Agent': opts.name, ...(opts.apiKey && { Authorization: `Bearer ${opts.apiKey}` }), ...signed, ...extra },
+      ...(raw && { body: raw }),
+      ...(signal && { signal }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status });
+    return data;
+  };
+  return {
+    call,
+    claim: (waitSeconds) => call('POST', '/api/runner/claim', { projects: opts.projects, wait_seconds: waitSeconds }, {}, opts.signal).then((r) => r.job),
+    heartbeat: (id) => call('POST', `/api/runner/jobs/${id}/heartbeat`, {}),
+    finish: (id, result) => call('POST', `/api/runner/jobs/${id}/finish`, result),
+    project: (key) => call('GET', `/api/projects/${encodeURIComponent(key)}`),
+    loop: (key) => call('GET', `/api/projects/${encodeURIComponent(key)}/loop`),
+    // Without a required check there's nothing to verify, so such a project gets the merge queue alone.
+    enable: async (key, extra = {}) => {
+      const at = `/api/projects/${encodeURIComponent(key)}`;
+      const { checks } = await call('GET', at);
+      const verification = checks.some((c) => c.required || c.required_when_paths?.length);
+      return call('PATCH', at, { merge_queue: true, verification, ...extra }, { 'X-Role': 'director', ...(opts.directorKey && { 'X-Director-Key': opts.directorKey }) });
+    },
+  };
+}
+
+export const enabledMessage = (project) =>
+  `${project.key}: merge queue on${project.verification ? ' and submissions verified' : '. It has no required checks, so nothing is run on its work: add some in its settings to have it verified'} (repo ${project.repo_path})`;
+
+const LOOP_OVER = new Set(['completed', 'stopped', 'idle']);
+const sleep = (ms, signal) =>
+  new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true });
+  });
+
+// Takes jobs until told to stop (opts.signal), or until there are none left (once), or the loops are over.
+export async function runRunner(opts, { client = runnerClient(opts), log = (line) => console.log(line) } = {}) {
+  let trouble = 0;
+  let sawLoop = false;
+  const startedAt = Date.now();
+  const worker = async () => {
+    while (!opts.signal?.aborted) {
+      let job;
+      try {
+        job = await client.claim(opts.once ? 0 : (opts.waitSeconds ?? 25));
+        trouble = 0;
+      } catch (err) {
+        if (opts.signal?.aborted) return;
+        // A refusal (bad key, unknown project) won't fix itself; a board that's restarting will.
+        if (err.status >= 400 && err.status < 500) throw err;
+        if (opts.once) throw err;
+        if (trouble++ === 0) log(`Can't reach the board at ${opts.url} (${err.message}); trying again.`);
+        await sleep(Math.min(30_000, 1000 * 2 ** Math.min(trouble, 5)), opts.signal);
+        continue;
+      }
+      if (!job) {
+        if (opts.once) return;
+        if (opts.untilLoopEnds && opts.projects.length) {
+          const states = await Promise.all(opts.projects.map((p) => client.loop(p).then((l) => l.status, () => null)));
+          sawLoop ||= states.includes('running');
+          // One that hasn't started yet isn't over, for an hour.
+          if ((sawLoop || Date.now() - startedAt > 3_600_000) && states.every((s) => LOOP_OVER.has(s))) return;
+        }
+        continue;
+      }
+      sawLoop = true;
+      const label = job.kind === 'base' ? `${job.project} ${job.base_branch}` : job.task.key;
+      const say = (line) => log(`${label}: ${line}`);
+      say(`${{ verify: 'verifying', merge: 'merging', base: 'checking' }[job.kind]} ${job.commit?.slice(0, 10) ?? job.base_branch}`);
+      const stop = new AbortController();
+      const onAbort = () => stop.abort();
+      opts.signal?.addEventListener('abort', onAbort, { once: true });
+      // The board takes a job back when it's cancelled (the agent resubmitted): stop working on it.
+      let dropped = false;
+      const beat = setInterval(() => {
+        client.heartbeat(job.id).catch((err) => {
+          if (err.status === 409) {
+            dropped = true;
+            stop.abort();
+          }
+        });
+      }, HEARTBEAT_MS);
+      let result = await runJob(job, { ...opts, signal: stop.signal }, say);
+      clearInterval(beat);
+      opts.signal?.removeEventListener('abort', onAbort);
+      if (dropped) {
+        say('dropped: the board no longer needs it');
+        continue;
+      }
+      // A run cut short by a shutdown says nothing about the work, unless it had already landed.
+      if (opts.signal?.aborted && !result.merged_sha) result = { status: 'retry', checks: [], message: 'The runner was stopped.' };
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const out = await client.finish(job.id, result);
+          say(`${result.status}${out.next ? ` (${out.next})` : ''}${result.status === 'retry' ? `: ${result.message}` : ''}`);
+          break;
+        } catch (err) {
+          if (err.status || attempt >= 5) {
+            say(`couldn't report the result: ${err.message}`);
+            break;
+          }
+          await sleep(1000 * 2 ** attempt);
+        }
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: opts.concurrency ?? 1 }, worker));
+}
+
+function usage() {
+  console.log(`AI Kanban runner — runs checks on submitted commits in a clean checkout, and merges accepted work.
+
+Usage:
+  npm run runner -- [PROJECT ...] [options]
+
+Without a project it serves every project that has verification or the merge queue on.
+
+Options:
+  --enable                 Switch verification and the merge queue on for the named projects first
+  --url <url>              Board URL (default: $KANBAN_URL, or localhost on $KANBAN_PORT)
+  --api-key <key>          Board API key (default: $KANBAN_API_KEY)
+  --runner-key <key>       Signs results (default: $KANBAN_RUNNER_KEY; must match the board's)
+  --director-key <key>     For --enable, on boards that have one (default: $KANBAN_DIRECTOR_KEY)
+  --check-timeout <min>    Minutes one check may take (default: 20)
+  --concurrency <n>        Jobs at a time (default: 1; merges are always one at a time per project)
+  --work-dir <dir>         Where checkouts go (default: ~/.cache/ai-kanban/runner)
+  --name <name>            Name on the board (default: runner)
+  --until-loop-ends        Exit when the named projects' loops are over
+  --once                   Do what's queued now and exit
+
+It reads KANBAN_* values from this repo's .env when they aren't set. It never pushes.
+`);
+}
+
+async function main() {
+  const opts = parseRunnerArgs();
+  if (opts.help) return usage();
+  const stop = new AbortController();
+  opts.signal = stop.signal;
+  const client = runnerClient(opts);
+  if (opts.enable) {
+    if (!opts.projects.length) throw new Error('--enable needs a project: npm run runner -- APP --enable');
+    for (const key of opts.projects) {
+      const project = await client.enable(key);
+      console.log(enabledMessage(project));
+    }
+  }
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => {
+      if (stop.signal.aborted) process.exit(1);
+      console.log('\nStopping…');
+      stop.abort();
+    });
+  }
+  console.log(`Runner "${opts.name}" serving ${opts.projects.join(', ') || 'every project'} on ${opts.url}${opts.runnerKey ? ' (signed results)' : ''}`);
+  await runRunner(opts, { client, log: (line) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${line}`) });
+  process.exit(0);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((err) => {
+    console.error(err.message);
+    process.exit(1);
+  });
+}

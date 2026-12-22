@@ -50,6 +50,7 @@ const state = {
   plan: null,
   review: null, // tasks waiting in review, with handoffs
   loop: null, // autonomous project loop state
+  loopExtras: null, // its runner, scoreboard, lessons and past runs (Loop view)
   inbox: null, // everything waiting on the human
   reviewing: null, // key of the task whose "request changes" box is open
   reviewDrafts: {}, // unsent feedback per task key
@@ -469,7 +470,7 @@ const SETTING_EDITORS = {
   },
   checks: {
     title: 'Checks',
-    hint: 'Commands agents run before submitting and report in their handoff. Missing or failed required checks show as warnings in Review. The board never runs anything.',
+    hint: 'Commands agents run before submitting and report in their handoff. Missing or failed required checks show as warnings in Review. With “Prove work with the runner” on (under Repository), the runner runs the required ones itself. The board never runs anything.',
     columns: [
       { key: 'name', label: 'Name', placeholder: 'unit tests' },
       { key: 'command', label: 'Command', placeholder: 'npm test', grow: true },
@@ -569,6 +570,15 @@ function repoSettingsHtml(project) {
       <button type="button" class="btn" data-action="check-repo">Check</button>
     </div>
     <div class="repo-status small"></div>
+    <p class="muted small">The runner (<code>npm run runner -- ${esc(project.key)}</code>) works on your machine, next to the repo. It checks out the exact
+      commit an agent submitted, runs the required checks there, and sends work that fails straight back. With merging on, it
+      also lands accepted work on the base branch one at a time, testing each merge first. Loops started with
+      <code>npm run loop</code> or <code>npm run loop:agent</code> start it for you.</p>
+    <div class="setting-row">
+      <label class="field check"><input type="checkbox" name="verification" ${project.verification ? 'checked' : ''}><span>Prove work with the runner</span></label>
+      <label class="field check"><input type="checkbox" name="merge_queue" ${project.merge_queue ? 'checked' : ''}><span>Merge accepted work</span></label>
+      <label class="field grow"><span>Setup command (runs before the checks in a clean checkout)</span><input name="setup_command" value="${esc(project.setup_command ?? '')}" placeholder="npm ci" spellcheck="false"></label>
+    </div>
   </details>`;
 }
 
@@ -668,6 +678,10 @@ function openProjectModal(project) {
               max_review_rounds: data.max_review_rounds === '' ? 0 : Number(data.max_review_rounds),
               capture_label: data.capture_label.trim() || null,
               hands_off: form.elements.hands_off.checked,
+              // Only when changed: they need a repo and a required check, which other edits shouldn't trip over.
+              ...(form.elements.verification.checked !== Boolean(project.verification) && { verification: form.elements.verification.checked }),
+              ...(form.elements.merge_queue.checked !== Boolean(project.merge_queue) && { merge_queue: form.elements.merge_queue.checked }),
+              ...((data.setup_command.trim() || null) !== (project.setup_command || null) && { setup_command: data.setup_command.trim() || null }),
               // Only re-validate the repo when it changed, so an unreachable path doesn't block other edits.
               ...((data.repo_path.trim() || null) !== project.repo_path && { repo_path: data.repo_path.trim() || null }),
               ...((data.base_branch.trim() || null) !== project.base_branch && { base_branch: data.base_branch.trim() || null }),
@@ -1123,6 +1137,9 @@ function cardHtml(t) {
       <div class="card-foot">
         ${blockedChips(t)}
         ${t.rework ? '<span class="chip-rework" title="Review sent this back; it goes to its agent first">rework</span>' : ''}
+        ${proofChip(t)}
+        ${t.shelved ? `<span class="chip-stale" title="The loop gave up on it: ${esc(t.escalation?.reason ?? 'it kept failing')}. Move it to To Do to try again.">shelved</span>` : ''}
+        ${t.escalation?.state === 'open' && !t.shelved ? `<span class="chip-rework" title="It was ${esc(t.escalation.reason)}, so an agent rethinks it before anyone works on it again">replanning</span>` : ''}
         ${t.stale_claim ? `<span class="chip-stale" title="No activity for ${esc(t.stale_claim.idle)} (since ${esc(fullDate(t.stale_claim.since))}). The claim is kept.">stale ${esc(t.stale_claim.idle)}</span>` : ''}
         ${t.waiting_on_director ? '<span class="chip-waiting" title="An agent asked you a question; open the task to answer">Waiting on Director</span>' : ''}
         ${t.missing_fields?.length ? `<span class="chip-missing" title="The project requires these fields">${esc(missingLabel(t))}</span>` : ''}
@@ -1136,6 +1153,27 @@ function cardHtml(t) {
         ${assignee}
       </div>
     </article>`;
+}
+
+// Where a submission stands with the runner, as [tone, text, title]; null when the project doesn't use one.
+function proofState(t) {
+  const proof = t.verification;
+  const merge = t.merge;
+  const on = (p) => (p.commit ? ` ${p.commit.slice(0, 8)}` : '');
+  if (merge?.state === 'merged') return ['pass', 'merged', `Checked and merged as ${merge.sha.slice(0, 8)}`];
+  if (merge) return ['muted', merge.waits_for ? `merge waits for ${merge.waits_for}` : 'merging', 'Accepted; the runner tests the merge before it lands'];
+  if (t.status !== 'review' && t.status !== 'done') return null;
+  if (!proof || proof.state === 'not_needed') return null;
+  if (proof.state === 'passed') return ['pass', 'proven', `The runner ran the checks on${on(proof)} in a clean checkout${proof.signed ? ', signed' : ''}`];
+  if (proof.state === 'missing') return ['warn', 'not proven', 'The handoff names no commit the runner checked'];
+  if (proof.waits_for) return ['muted', `waits for ${proof.waits_for}`, 'The base branch fails its checks; this is checked once that is fixed'];
+  return ['muted', proof.state === 'running' ? 'checking' : 'check queued', `The runner checks${on(proof)} in a clean checkout`];
+}
+
+const CHIP_FOR = { pass: 'chip-proven', warn: 'chip-rework', muted: 'chip-pending' };
+function proofChip(t) {
+  const p = proofState(t);
+  return p ? `<span class="${CHIP_FOR[p[0]]}" title="${esc(p[2])}">${esc(p[1])}</span>` : '';
 }
 
 // Dependency-blocked (waiting on other tasks) vs waiting on the human's setup steps.
@@ -1485,6 +1523,44 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `swapped <b>${esc(a.detail.from)}</b> for <b>${esc(a.detail.to)}</b> in the loop${a.detail.reason ? ` (${esc(a.detail.reason)})` : ''}${
         a.detail.released?.length ? ` · ${a.detail.released.length} claim${a.detail.released.length === 1 ? '' : 's'} handed back` : ''
       }`;
+    case 'verified':
+      return `ran the checks on ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}${task ? ` for${task}` : ''}: all passed`;
+    case 'verify_failed':
+      return `sent back${task}: ${a.detail.failed.length ? `${a.detail.failed.map(esc).join(', ')} failed` : esc(a.detail.message ?? 'it could not be checked')}${
+        a.detail.claimed_passed?.length ? ` <span class="warn">(reported as passed)</span>` : ''
+      }`;
+    case 'merge_failed':
+      return `could not merge${task}: ${
+        a.detail.conflicts?.length ? `conflicts in ${a.detail.conflicts.map((f) => `<code>${esc(f)}</code>`).join(', ')}` : a.detail.failed.length ? `${a.detail.failed.map(esc).join(', ')} failed` : esc(a.detail.message ?? 'it failed')
+      }`;
+    case 'waiting_on_base':
+      return `holds${task} until the base branch is fixed in ${taskLink(a.detail.fix)}`;
+    case 'merged':
+      return `merged${task} as ${copyCode(a.detail.sha, a.detail.sha.slice(0, 8))}`;
+    case 'base_verified':
+      return `checked the base branch${a.detail.commit ? ` at ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}` : ''}: all passed`;
+    case 'base_failed':
+      return `found the base branch failing ${a.detail.checks.filter((c) => !c.passed).map((c) => esc(c.name)).join(', ') || 'its checks'}; the fix is ${taskLink(a.detail.fix)}`;
+    case 'escalated':
+      return `sent${task} back to planning: it was ${esc(a.detail.reason)}`;
+    case 'shelved':
+      return `shelved${task}: it was ${esc(a.detail.reason)}, even with new plans`;
+    case 'lesson_learned':
+      return `now briefs agents with lesson ${esc(a.detail.id)}: “${esc(a.detail.text)}”`;
+    case 'lesson_retired':
+      return `retired lesson ${esc(a.detail.id)}: “${esc(a.detail.text)}”${a.detail.reason ? ` (${esc(a.detail.reason)})` : ''}`;
+    case 'loop_started':
+      return 'started the loop';
+    case 'loop_updated':
+      return `set the loop to ${esc(a.detail.status)}${a.detail.stop_reason ? `: ${esc(a.detail.stop_reason)}` : ''}`;
+    case 'loop_paused':
+      return `paused the loop: ${esc(a.detail.reason)}`;
+    case 'loop_completed':
+      return 'finished the loop';
+    case 'loop_completion_proposed':
+      return `proposed that the goal is met: “${esc(a.detail.summary)}”`;
+    case 'loop_completion_rejected':
+      return `rejected that the goal is met${a.detail.feedback ? `: “${esc(a.detail.feedback)}”` : ''}`;
     case 'sprint_created':
       return `created sprint <b>${esc(a.detail.name)}</b>`;
     case 'sprint_started':
@@ -1509,8 +1585,17 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `submitted${task} for review${a.detail.round > 1 ? ` (round ${a.detail.round})` : ''}: “${esc(a.detail.summary?.slice(0, 160))}”`;
     case 'reviewed':
       return a.detail.verdict === 'accepted'
-        ? `accepted${task} ${statusPill('done')}`
+        ? `accepted${task} ${a.detail.merging ? '<span class="muted">to be merged by the runner</span>' : statusPill('done')}`
         : `requested changes${task ? ` on${task}` : ''}: “${esc(a.detail.feedback?.slice(0, 160))}”`;
+    case 'review_claimed':
+      return `started reviewing${task || ' it'}`;
+    case 'review_released':
+      return `handed back the review${task ? ` of${task}` : ''}`;
+    case 'claim_expired':
+    case 'review_claim_expired':
+      return `freed${task}: ${a.action === 'claim_expired' ? 'its claim' : 'the review'} ran out (was with <b>${esc(a.detail.previous_assignee ?? a.detail.previous_reviewer)}</b>)`;
+    case 'rework_unpinned':
+      return `opened the rework${task ? ` on${task}` : ''} to any agent`;
     case 'criteria_checked':
       return `${a.detail.done ? 'checked' : 'unchecked'} ${a.detail.items
         .map((i, n) => `“${esc(i)}”${a.detail.evidence?.[n] ? ` <span class="muted">(${esc(a.detail.evidence[n])})</span>` : ''}`)
@@ -1755,7 +1840,9 @@ function bindImageFallback() {
 function checkPillsHtml(h) {
   const pills = (h.checks ?? [])
     .map(
-      (c) => `<details class="check-pill ${c.passed ? 'pass' : 'fail'}"><summary>${icon(c.passed ? 'check' : 'x', { size: 12, label: c.passed ? 'Passed' : 'Failed' })}${esc(c.name)}</summary>${
+      (c) => `<details class="check-pill ${c.passed ? 'pass' : 'fail'}"><summary>${icon(c.passed ? 'check' : 'x', { size: 12, label: c.passed ? 'Passed' : 'Failed' })}${esc(c.name)}${
+        c.verified ? ' <span class="muted">run by the runner</span>' : ''
+      }</summary>${
         c.output_tail ? `<pre>${esc(c.output_tail)}</pre>` : '<p class="muted small">No output attached.</p>'
       }</details>`,
     )
@@ -1795,6 +1882,8 @@ function handoffHtml(t, { skipLead = false } = {}) {
           ? `<dl class="handoff-meta">
               ${h.branch ? `<dt>Branch</dt><dd>${copyCode(h.branch)}</dd>` : ''}
               ${h.commit ? `<dt>Commit</dt><dd>${copyCode(h.commit, h.commit.slice(0, 10))}</dd>` : ''}
+              ${h.merged ? `<dt>Merged</dt><dd>${copyCode(h.merged.sha, h.merged.sha.slice(0, 10))}${h.merged.accepted_by ? ` <span class="muted">accepted by ${esc(h.merged.accepted_by)}</span>` : ''}</dd>` : ''}
+              ${h.test_changes?.length ? `<dt>Tests changed</dt><dd>${h.test_changes.map((c) => copyCode(c.file)).join(' ')}${h.test_changes.some((c) => c.deleted || c.removed > c.added) ? ' <span class="warn">fewer tests than before</span>' : ''}</dd>` : ''}
               ${files}
             </dl>`
           : ''
@@ -3447,15 +3536,19 @@ async function loadReview() {
 // The line of facts a reviewer scans first: checks, warnings, criteria.
 function reviewFactsHtml(t, agentItems, done) {
   const h = t.handoff ?? {};
+  // With a runner, a check only the agent has reported isn't a pass yet.
+  const claimed = (c) => Boolean(t.verification) && c.passed && !c.verified;
   const checks = (h.checks ?? [])
     .map(
-      (c) => `<span class="fact ${c.passed ? 'fact-pass' : 'fact-fail'}" title="${c.passed ? 'Passed' : 'Failed'}">${
+      (c) => `<span class="fact ${claimed(c) ? 'muted' : c.passed ? 'fact-pass' : 'fact-fail'}" title="${claimed(c) ? 'The agent says it passed; the runner has not run it' : c.passed ? 'Passed' : 'Failed'}">${
         c.passed ? icon('check', { size: 12 }) : icon('x', { size: 12 })
       }${esc(c.name)}</span>`,
     )
     .join('');
   const warnings = (h.warnings?.length ?? 0) + (h.violations?.length ?? 0);
+  const proof = proofState(t);
   return `<div class="review-facts">
+    ${proof ? `<span class="fact ${{ pass: 'fact-pass', warn: 'fact-warn', muted: 'muted' }[proof[0]]}" title="${esc(proof[2])}">${icon('lock', { size: 12 })}${esc(proof[1])}</span>` : ''}
     ${checks || '<span class="fact muted">No checks reported</span>'}
     <span class="fact ${warnings ? 'fact-warn' : 'muted'}">${icon('triangle-alert', { size: 12 })}${warnings ? `${warnings} warning${warnings === 1 ? '' : 's'}` : 'No warnings'}</span>
     ${
@@ -3805,11 +3898,18 @@ async function loadLoop() {
     return;
   }
   if (!state.loop && state.view === 'loop') renderLoop();
-  const loop = await api(`/api/projects/${state.projectKey}/loop`).catch(() => null);
-  if (!loop) return;
+  const key = state.projectKey;
+  const at = `/api/projects/${key}`;
+  const loop = await api(`${at}/loop`).catch(() => null);
+  if (!loop || key !== state.projectKey) return;
   state.loop = loop;
+  if (state.view === 'loop') {
+    const [runner, scoreboard, lessons, runs] = await Promise.all(['runner', 'scoreboard', 'lessons', 'loop/runs'].map((p) => api(`${at}/${p}`).catch(() => null)));
+    if (key !== state.projectKey) return;
+    state.loopExtras = { project: key, runner, scoreboard, lessons, runs };
+  }
   renderLoopBadge();
-  const typing = els.loop.contains(document.activeElement) && document.activeElement.matches('input, textarea');
+  const typing = els.loop.contains(document.activeElement) && document.activeElement.matches('input:not([type="checkbox"]), textarea');
   if (state.view === 'loop' && !typing) renderLoop();
 }
 
@@ -3832,15 +3932,17 @@ function renderLoop() {
   }
   const l = state.loop;
   const s = l.board_summary;
+  const extras = state.loopExtras?.project === l.project ? state.loopExtras : {};
   const running = l.status === 'running';
   const paused = l.status === 'paused';
-  const claudeName = l.participants[0]?.agent || 'claude';
-  const agName = l.participants[1]?.agent || 'antigravity';
+  const names = l.participants.length ? l.participants.map((p) => p.agent) : ['claude', 'antigravity'];
+  const [firstName, secondName = 'antigravity'] = names;
   const claudeSlashCmd = `/kanban-loop ${l.project} ${l.goal ? l.goal.replace(/\s+/g, ' ').trim() : '<describe the complete goal>'}`;
-  const geminiLaunchCmd = `npm run loop:gemini -- ${l.project} --url ${location.origin} --claude-agent ${claudeName} --ag-agent ${agName}`;
-  const claudePrompt = openSessionPrompt(l.project, claudeName);
-  const agPrompt = openSessionPrompt(l.project, agName);
-  const bridgeCmd = `npm run loop -- ${l.project} --url ${location.origin} --claude-agent ${claudeName} --ag-agent ${agName}`;
+  const windowCmd = `npm run loop:agent -- ${l.project} --url ${location.origin} --claude-agent ${firstName} --ag-agent ${secondName}`;
+  const bridgeCmd = `npm run loop -- ${l.project} --url ${location.origin} --agents ${names.join(',')}`;
+  // Unsaved edits outlive the live updates that redraw the view.
+  const oldForm = $('#loop-form', els.loop);
+  const edited = oldForm?.dataset.edited === l.project ? oldForm : null;
 
   els.loop.innerHTML = `
     <div class="review-main">
@@ -3882,7 +3984,10 @@ function renderLoop() {
           <div class="loop-stat"><span class="loop-stat-label">In Progress</span><span class="loop-stat-value">${s.in_progress}</span></div>
           <div class="loop-stat"><span class="loop-stat-label">Review</span><span class="loop-stat-value">${s.review}</span></div>
           <div class="loop-stat"><span class="loop-stat-label">Done</span><span class="loop-stat-value">${s.done}</span></div>
+          ${s.shelved ? `<div class="loop-stat" title="Kept failing even with new plans, so the loop carries on without them"><span class="loop-stat-label">Shelved</span><span class="loop-stat-value">${s.shelved}</span></div>` : ''}
         </div>
+        ${loopLimitsHtml(l)}
+        ${runnerHtml(l, extras.runner)}
       </div>
 
       <form class="review-card" id="loop-form">
@@ -3895,7 +4000,7 @@ function renderLoop() {
           <label class="field">
             <span>Participants</span>
             <input name="participants" value="${esc(formatParticipantsInput(l.participants))}" placeholder="claude, antigravity" spellcheck="false" />
-            <small>Comma-separated agent names (optional :roles, e.g. claude:plan+implement+review)</small>
+            <small>Comma-separated agent names, any mix of providers (optional :roles, e.g. claude:plan+implement+review)</small>
           </label>
           <label class="field">
             <span>Max iterations</span>
@@ -3914,58 +4019,161 @@ function renderLoop() {
           <label class="field check"><input type="checkbox" name="auto_triage_backlog" ${l.config.auto_triage_backlog ? 'checked' : ''} /><span>Auto-triage backlog</span></label>
           <label class="field check"><input type="checkbox" name="allow_task_generation" ${l.config.allow_task_generation ? 'checked' : ''} /><span>Generate new tasks toward goal</span></label>
           <label class="field check"><input type="checkbox" name="require_completion_signoff" ${l.config.require_completion_signoff ? 'checked' : ''} /><span>Require peer sign-off to complete</span></label>
+          <label class="field check" title="Once agents have a record here, offer each kind of task to whoever does it best"><input type="checkbox" name="routing" ${l.config.routing ? 'checked' : ''} /><span>Give work to the agent with the best record</span></label>
         </div>
+        <details class="settings-group" data-open-id="loop-limits"${state.changesOpen.has('loop-limits') || BUDGETS.some(([k]) => l.config[k] && k !== 'stuck_minutes') ? ' open' : ''}>
+          <summary>Limits</summary>
+          <p class="muted small">The loop pauses when it reaches one, or when nothing moves for a while. 0 means no limit. Token and cost
+            limits count what agents report: the ones started with <code>npm run loop</code> do, if their CLI says what a turn used.</p>
+          <div class="loop-grid">
+            ${BUDGETS.map(([k, label, step]) => `<label class="field"><span>${label}</span><input name="${k}" type="number" min="0" step="${step}" value="${l.config[k]}" /></label>`).join('')}
+          </div>
+        </details>
         <div class="actions">
           <button type="submit" class="btn">Save config</button>
           ${!running ? '<button type="button" class="btn btn-primary" data-loop-action="save-and-start">Save &amp; Start loop</button>' : ''}
         </div>
       </form>
 
+      ${scoreboardHtml(extras.scoreboard)}
+      ${lessonsHtml(extras.lessons)}
+      ${runsHtml(extras.runs)}
+
       <div class="review-card">
-        <h3>Connect Claude &amp; Gemini (Antigravity)</h3>
-        <p class="muted small">Fastest: run <code>npm run install:claude-loop</code> once, then type <code>/kanban-loop</code> in your Claude Code terminal. Claude starts the loop, pops open a visible side-by-side Gemini (<code>agy</code>) Apple Terminal window, and immediately joins the loop. If Gemini runs out of usage, Codex takes over its seat in the same window, and the two trade the seat each time one runs out until the loop is over.</p>
+        <h3>Connect agents</h3>
+        <p class="muted small">Any mix works: Claude Code, Codex, Antigravity, Gemini CLI, OpenCode, Aider, or any command line agent you add to
+          <code>agents.json</code>. When one runs out of usage, the others carry on and it comes back later.</p>
         <div class="loop-prompts">
-          <div class="loop-prompt-box">
-            <div class="loop-prompt-head">
-              <strong>Option 1: One-prompt from Claude Code (opens visible Gemini terminal side-by-side)</strong>
-              <span class="spacer"></span>
-              <button type="button" class="btn btn-ghost" data-copy-prompt="slash">${icon('copy', { size: 14 })}Copy command</button>
-            </div>
-            <pre class="loop-code" data-prompt-text="slash">${esc(claudeSlashCmd)}</pre>
-            <p class="muted small">Or launch just the visible Gemini (<code>agy --mode auto -i</code>) Apple Terminal directly: <code>${esc(geminiLaunchCmd)}</code></p>
-          </div>
-          <div class="loop-prompt-box">
-            <div class="loop-prompt-head">
-              <strong>Option 2a: Open Claude session (${esc(claudeName)})</strong>
-              <span class="spacer"></span>
-              <button type="button" class="btn btn-ghost" data-copy-prompt="claude">${icon('copy', { size: 14 })}Copy prompt</button>
-            </div>
-            <pre class="loop-code" data-prompt-text="claude">${esc(claudePrompt)}</pre>
-          </div>
-          <div class="loop-prompt-box">
-            <div class="loop-prompt-head">
-              <strong>Option 2b: Open Gemini / Antigravity session (${esc(agName)})</strong>
-              <span class="spacer"></span>
-              <button type="button" class="btn btn-ghost" data-copy-prompt="ag">${icon('copy', { size: 14 })}Copy prompt</button>
-            </div>
-            <pre class="loop-code" data-prompt-text="ag">${esc(agPrompt)}</pre>
-          </div>
-          <div class="loop-prompt-box">
-            <div class="loop-prompt-head">
-              <strong>Option 3: Unattended Host CLI Bridge</strong>
-              <span class="spacer"></span>
-              <button type="button" class="btn btn-ghost" data-copy-prompt="bridge">${icon('copy', { size: 14 })}Copy command</button>
-            </div>
-            <pre class="loop-code" data-prompt-text="bridge">${esc(bridgeCmd)}</pre>
-            <p class="muted small">Runs locally on your Mac, listens to live board events, and dispatches turns to Claude CLI (or tmux) and Antigravity ConversationService.</p>
-          </div>
+          ${promptBoxHtml('bridge', 'Run them all unattended', bridgeCmd, 'Starts each agent for one turn at a time, in its own git worktree, and records what every turn cost. Run it from the AI Kanban folder on the machine with the repo.')}
+          ${promptBoxHtml('slash', 'Work next to one in Claude Code', claudeSlashCmd, `Run <code>npm run install:claude-loop</code> once to get the command. Claude starts the loop, opens a second agent in a terminal beside it (tmux, or Terminal on a Mac), and joins in. To open only that terminal: <code>${esc(windowCmd)}</code>`)}
+          ${names.map((n, i) => promptBoxHtml(`agent-${i}`, `Paste into an open session (${esc(n)})`, openSessionPrompt(l.project, n), '')).join('')}
         </div>
       </div>
     </div>`;
+  if (edited) $('#loop-form', els.loop).replaceWith(edited);
+}
+
+const BUDGETS = [
+  ['max_minutes', 'Minutes', 1],
+  ['max_tokens', 'Tokens', 1],
+  ['max_cost_usd', 'Cost (USD)', 'any'],
+  ['task_max_tokens', 'Tokens per task', 1],
+  ['task_max_cost_usd', 'Cost per task (USD)', 'any'],
+  ['stuck_minutes', 'Pause after minutes with no progress', 1],
+];
+
+const compact = (n) => Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(n);
+const usd = (n) => `$${n.toFixed(2)}`;
+const minutes = (n) => (n > 0 && n < 1 ? `${Math.max(1, Math.round(n * 60))} s` : n >= 60 ? `${Math.floor(n / 60)} h ${Math.round(n % 60)} min` : `${Math.round(n)} min`);
+
+// What the run has used, against its limits where it has any.
+function loopLimitsHtml(l) {
+  if (!l.started_at) return '';
+  const used = [
+    ['Time', (l.active_ms ?? 0) / 60_000, l.config.max_minutes, minutes],
+    ['Tokens', l.spent?.tokens ?? 0, l.config.max_tokens, compact],
+    ['Cost', l.spent?.cost_usd ?? 0, l.config.max_cost_usd, usd],
+  ].filter(([, value, max]) => value > 0 || max > 0);
+  if (!used.length) return '';
+  return `<div class="loop-limits">${used
+    .map(([label, value, max, show]) => {
+      const part = max ? Math.min(100, Math.round((value / max) * 100)) : 0;
+      return `<div class="loop-limit"><span class="muted small">${label}</span> <span class="small">${show(value)}${max ? ` of ${show(max)}` : ''}</span>
+        ${max ? `<progress class="${part >= 90 ? 'is-near' : ''}" max="100" value="${part}" aria-label="${label} used"></progress>` : ''}</div>`;
+    })
+    .join('')}</div>`;
+}
+
+function runnerHtml(l, runner) {
+  if (!runner?.needed) return '';
+  const cmd = `npm run runner -- ${l.project} --url ${location.origin}`;
+  if (!runner.online) {
+    if (l.status !== 'running' && !runner.queue.length) return '';
+    return `<div class="loop-banner"><span class="small"><strong>No runner is connected.</strong> Work waits until one checks it. Loops started with <code>npm run loop</code> bring their own; to start one by itself: ${copyCode(cmd)}</span></div>`;
+  }
+  const now = runner.queue.find((j) => j.status === 'running');
+  const what = { verify: 'checking', merge: 'merging', base: 'checking the base branch' };
+  return `<p class="muted small">Runner <strong>${esc(runner.runner.name)}</strong> is connected${runner.runner.signed ? ', results signed' : ''}: ${
+    now ? `${what[now.kind]}${now.task ? ` ${taskLink(now.task)}` : ''}` : 'idle'
+  }${runner.queue.length > (now ? 1 : 0) ? ` · ${runner.queue.length - (now ? 1 : 0)} waiting` : ''}</p>`;
+}
+
+const percent = (r) => (r === null ? '<span class="muted">n/a</span>' : `${Math.round(r * 100)}%`);
+
+function scoreboardHtml(board) {
+  if (!board?.agents.length) return '';
+  const paid = board.agents.some((a) => a.cost_usd > 0);
+  return `<div class="review-card">
+    <h3>Agents</h3>
+    <p class="muted small">Worked out from the board's own history. With ${board.min_samples} finished submissions of a kind of task, an agent's record starts to steer who gets the next one.</p>
+    <div class="table-scroll"><table class="data-table">
+      <thead><tr><th>Agent</th><th title="Accepted out of submitted">Accepted</th><th title="Accepted the first time it was submitted">First try</th><th title="Reported a check as passed that failed when the runner ran it">False claims</th><th title="Accepted, but later caused a bug">Escaped bugs</th><th title="Accepted a review that turned out to have a bug, out of reviews done">Missed in review</th><th>Tokens</th>${paid ? '<th>Cost per accepted</th>' : ''}</tr></thead>
+      <tbody>${board.agents
+        .map(
+          (a) => `<tr><td><span class="who">${avatar(a.agent)}${esc(a.agent)}</span>${a.provider ? ` <span class="muted small">${esc(a.provider)}</span>` : ''}</td>
+            <td>${a.accepted} of ${a.submissions}</td><td>${percent(a.first_pass_rate)}</td>
+            <td${a.false_claims ? ' class="bad"' : ''}>${a.false_claims}</td><td${a.escaped_bugs ? ' class="bad"' : ''}>${a.escaped_bugs}</td>
+            <td>${a.missed_in_review} of ${a.reviews}</td><td>${a.tokens ? compact(a.tokens) : '<span class="muted">n/a</span>'}</td>
+            ${paid ? `<td>${a.cost_per_accepted === null ? '<span class="muted">n/a</span>' : usd(a.cost_per_accepted)}</td>` : ''}</tr>`,
+        )
+        .join('')}</tbody>
+    </table></div>
+  </div>`;
+}
+
+const LESSON_STATE = {
+  active: ['chip-proven', 'in briefings', 'Every matching task is briefed with it'],
+  candidate: ['chip-pending', 'seen once', 'Goes into briefings if it comes up again'],
+};
+
+function lessonsHtml(lessons) {
+  const live = (lessons ?? []).filter((l) => l.status !== 'retired').sort((a, b) => (a.status === 'active' ? 0 : 1) - (b.status === 'active' ? 0 : 1));
+  const retired = (lessons ?? []).length - live.length;
+  if (!live.length && !retired) return '';
+  return `<div class="review-card">
+    <h3>Lessons</h3>
+    <p class="muted small">Rules this project learned from its own reviews. One that comes up twice goes into the briefings; one that keeps coming up anyway is dropped.${retired ? ` ${retired} retired so far.` : ''}</p>
+    <ul class="lesson-list">${live
+      .map((l) => {
+        const [cls, label, title] = LESSON_STATE[l.status];
+        return `<li><span class="${cls}" title="${title}">${label}</span><span class="lesson-text">${inline(esc(l.text))}
+          ${l.sightings > 1 ? `<span class="muted small">came up ${l.sightings} times${l.shown ? `, briefed on ${l.shown} task${l.shown === 1 ? '' : 's'}` : ''}</span>` : ''}</span>
+          <button type="button" class="btn btn-ghost" data-lesson="${esc(l.id)}">Retire</button></li>`;
+      })
+      .join('')}</ul>
+  </div>`;
+}
+
+function runsHtml(runs) {
+  if (!runs?.length) return '';
+  return `<div class="review-card">
+    <h3>Runs</h3>
+    <p class="muted small">Each has a report on one page: what was built, what proves it, and where the agents disagreed. Save the page to share it; it needs nothing else.</p>
+    <ul class="run-list">${runs
+      .slice(0, 10)
+      .map(
+        (r) => `<li><span class="loop-status loop-status-${esc(r.status)}">${esc(r.status)}</span>
+          <a href="${fileUrl(r.report_url)}" target="_blank" rel="noopener">${esc(r.goal.split('\n')[0] || 'Run report')}</a>
+          <span class="muted small">${minutes((r.active_ms ?? 0) / 60_000)} · <time title="${fullDate(r.started_at)}">${ago(r.started_at)}</time></span></li>`,
+      )
+      .join('')}</ul>
+  </div>`;
+}
+
+// note is HTML.
+function promptBoxHtml(id, title, text, note) {
+  return `<div class="loop-prompt-box">
+    <div class="loop-prompt-head"><strong>${title}</strong><span class="spacer"></span>
+      <button type="button" class="btn btn-ghost" data-copy-prompt="${id}">${icon('copy', { size: 14 })}Copy</button></div>
+    <pre class="loop-code" data-prompt-text="${id}">${esc(text)}</pre>
+    ${note ? `<p class="muted small">${note}</p>` : ''}
+  </div>`;
 }
 
 function collectLoopForm(form) {
   return {
+    ...Object.fromEntries(BUDGETS.map(([k]) => [k, Number(form.elements[k].value || 0)])),
+    routing: form.elements.routing.checked,
     goal: form.elements.goal.value,
     participants: parseParticipantsInput(form.elements.participants.value),
     max_iterations: Number(form.elements.max_iterations.value || 100),
@@ -3978,6 +4186,11 @@ function collectLoopForm(form) {
 }
 
 function bindLoop() {
+  els.loop.addEventListener('input', (e) => {
+    const form = e.target.closest('#loop-form');
+    if (form) form.dataset.edited = state.projectKey;
+  });
+
   els.loop.addEventListener('submit', async (e) => {
     const form = e.target.closest('#loop-form');
     if (!form) return;
@@ -3985,6 +4198,7 @@ function bindLoop() {
     const updated = await attempt(api(`/api/projects/${state.projectKey}/loop`, { method: 'PATCH', body: collectLoopForm(form) }));
     if (updated) {
       state.loop = updated;
+      delete form.dataset.edited;
       renderLoopBadge();
       renderLoop();
       toast('Saved loop configuration');
@@ -3999,6 +4213,15 @@ function bindLoop() {
       if (text) navigator.clipboard?.writeText(text).then(() => toast('Copied to clipboard'));
       return;
     }
+    const lesson = e.target.closest('[data-lesson]')?.dataset.lesson;
+    if (lesson) {
+      const done = await attempt(api(`/api/projects/${state.projectKey}/lessons/${lesson}`, { method: 'PATCH', body: { status: 'retired' } }));
+      if (done) {
+        toast(`Retired ${lesson}`);
+        loadLoop();
+      }
+      return;
+    }
     const btn = e.target.closest('[data-loop-action]');
     if (!btn || !state.projectKey) return;
     const action = btn.dataset.loopAction;
@@ -4007,7 +4230,10 @@ function bindLoop() {
     if (action === 'start' || action === 'save-and-start') {
       const body = form ? collectLoopForm(form) : {};
       updated = await attempt(api(`/api/projects/${state.projectKey}/loop/start`, { method: 'POST', body }));
-      if (updated) toast(`Started loop for ${state.projectKey}`);
+      if (updated) {
+        delete form?.dataset.edited;
+        toast(`Started loop for ${state.projectKey}`);
+      }
     } else if (action === 'pause') {
       updated = await attempt(api(`/api/projects/${state.projectKey}/loop`, { method: 'PATCH', body: { status: 'paused', stop_reason: 'Paused from board' } }));
       if (updated) toast('Loop paused');

@@ -21,6 +21,10 @@ questions and accepts or sends back their work. Everyone else is an agent.
   with your feedback.
 - **Hands-off mode** (optional): the board runs without you. One agent implements, a different one reviews the
   work and moves it to Done or sends it back, questions don't park tasks, and nothing waits in your Inbox.
+- **Unattended loops with any mix of agents**: give a project a goal, and Claude Code, Codex, Antigravity, Gemini CLI,
+  OpenCode, Aider or a local model plan it, build it and review each other's work until it's done. A runner on your
+  machine [proves each result](#run-agents-unattended) instead of taking an agent's word for it. See it without an API
+  key: `npm run demo`.
 - **Quick capture**: a phone-friendly page (`/capture`) that turns a one-line note plus screenshots into a
   backlog task labeled `capture`, ready for you or an agent to triage.
 - **Director inbox**: one view of everything waiting on you, oldest first: agents' questions, reviews (with the
@@ -53,6 +57,7 @@ rebuilds. To configure it, copy `.env.example` to `.env` and fill in what you ne
 | `KANBAN_DIRECTOR_KEY` | *(off)* | Your key for the Director role. When set, only requests carrying it (the board UI, once you enter it: click **Enter Director key** at the bottom of the sidebar) may tick your criteria and prerequisites, answer questions and record decisions; `X-Role: director` alone is treated as an agent. Don't give it to agents. When unset the board runs open and the sidebar shows **Open board**. |
 | `KANBAN_BIND`    | `127.0.0.1` | Host interface. `0.0.0.0` makes it reachable from your phone and other machines. |
 | `KANBAN_REPOS`   | *(none)* | A folder holding your repos (e.g. `/Users/you/Developer`), mounted read-only at the same path so projects can set `repo_path`. |
+| `KANBAN_RUNNER_KEY` | *(off)* | Any long random string. When set, only runner results signed with it count as proof. See [Run agents unattended](#run-agents-unattended). |
 | `KANBAN_HANDS_OFF` | *(off)* | `1` makes every project hands-off unless you switch it off in its settings: agents review each other's work and nothing waits for you. See [Hands-off mode](#how-the-board-works). |
 
 The port is bound to `127.0.0.1` by default. To reach it from other machines, set `KANBAN_BIND=0.0.0.0` **and**
@@ -68,6 +73,7 @@ variables instead:
 | `DB_PATH`        | `./data/kanban.db` | SQLite database file |
 | `API_KEY`        | *(off)* | Same as `KANBAN_API_KEY` above |
 | `DIRECTOR_KEY`   | *(off)* | Same as `KANBAN_DIRECTOR_KEY` above |
+| `RUNNER_KEY`     | *(off)* | Same as `KANBAN_RUNNER_KEY` above |
 | `HANDS_OFF`      | *(off)* | Same as `KANBAN_HANDS_OFF` above |
 
 Both ways also read `DIRECTOR_NAMES` (default `director,human`): assignee names that mean you. A task assigned to
@@ -191,15 +197,8 @@ run this project without me*) or for every project with `KANBAN_HANDS_OFF=1`. Th
   protected files the work changed, so the reviewing agent checks them.
 - **Agents tick setup steps** (prerequisites) once they've done them and may record Decisions (`D-001`, …) so future briefings inherit them.
 
-**Autonomous Project Loop** (the **Loop** view in the sidebar) drives a project continuously from a **Project Goal** until everything is built and peer-verified:
-
-- Configure a goal, participants (e.g. `claude` and `antigravity`), max iterations, max review rounds (circuit breaker), and claim TTL (auto-reclaim for dropped sessions), then click **Start loop** — or start directly from Claude Code!
-- **One-prompt launch from Claude Code (with visible side-by-side Gemini terminal)**: run `npm run install:claude-loop` once, then type `/kanban-loop APP Build feature X with tests` in any Claude Code terminal. Claude calls `loop_start`, opens a visible Apple Terminal window side-by-side running `agy --mode auto -i "..."` (auto-registering the `kanban` MCP server in `agy` if needed), and immediately joins the loop alongside Gemini. You can also launch or peek at the Gemini terminal directly with `npm run loop:gemini -- APP` / `npm run loop:gemini -- APP --peek`.
-- **An agent that runs out of usage is swapped out, not waited on**: the Gemini window is supervised. If Gemini hits its usage limit (the error sits on a screen that has stopped moving for 90 seconds), its CLI crashes, or its window shows nothing new for 15 minutes while the loop is running, the supervisor stops it and starts **Codex** in the same window. The board replaces participant `antigravity` with `codex` (`loop_swap_agent` / `POST /api/projects/:key/loop/swap`): Codex takes the seat and roles, Gemini's half-done task returns to To Do with a resume note, its review locks drop, and Claude carries on with its new partner.
-- **The seat goes round until the loop is over**: when Codex runs out in turn, Gemini gets the seat back the same way, then Codex again, and so on. An agent that ran out of usage rests 30 minutes before its turn comes back (`--retry-minutes`); if both are out, the window says so and waits for the next one's rest to end, and if that agent is still out when it starts, it rests twice as long next time (up to 4 hours). A loop that completes or is stopped during the wait ends it. An agent whose CLI can't be started leaves the rotation. Choose the order with `--cli` and `--fallback` (`npm run loop:gemini -- APP --cli codex --fallback gemini`), turn it off with `--no-fallback`, or swap by hand with `npm run loop:gemini -- APP --cli codex --replace antigravity`. Only the side window is supervised: the Claude Code session you typed `/kanban-loop` in is not.
-- **Connect open sessions via MCP long-poll**: paste the ready-to-copy kickoff prompts from the **Loop** view into your open Claude Code and Antigravity sessions. Both call `loop_next_turn` (`wait_seconds: 25`), which atomically dispatches `verify_completion` → `review` (with an exclusive `review_assignee` lock + full review briefing) → `implement` / `rework` → `plan` / triage → `wait` (waking immediately on live board events) → `stop`.
-- **Or run the unattended Host CLI Bridge**: `npm run loop -- APP` drives Claude (`claude -p` / `--resume` or `tmux`) and Antigravity (`ConversationService` or `tmux`) automatically on your machine.
-- When no open work remains, one agent proposes completion (`loop_complete` with `mode: "propose"`), and a *different* agent must independently audit the goal and accept (`mode: "verify"`) before the loop stops.
+**The loop** (the **Loop** view) drives a hands-off project from a goal until everything in it is built and checked: see
+[Run agents unattended](#run-agents-unattended).
 
 The one thing that still waits for you is a task you yourself set to **I review it**; agents can't set that.
 "A different agent" means a different agent name: names are self-declared (`X-Agent`), so this keeps honest agents
@@ -239,7 +238,7 @@ verdicts and unlock labels (unless the project is hands-off), a task's **I revie
   briefings include for tasks with matching labels or epic.
 - **Prerequisites** (per task): your setup steps. Until ticked, the task is blocked like a dependency.
 - **Checks**: commands agents must run and report on submit (optionally only when certain paths change).
-  Missing or failed ones show as warnings in Review; the board never runs anything.
+  Missing or failed ones show as warnings in Review. The board never runs them; the [runner](#the-runner) can.
 - **Brief sections**: extra standing rules for tasks matching labels, an epic or a type.
 - **Task fields**: fields a task needs before it can go to To Do (backlog captures may lack them), allowed estimates,
   and when a claim counts as stale.
@@ -256,6 +255,95 @@ verdicts and unlock labels (unless the project is hands-off), a task's **I revie
 
 UI tips: `/` focuses the filter, `Esc` closes dialogs, and each task has its own URL (`#/APP-12`). The
 name box at the bottom of the sidebar sets the name recorded on your own changes.
+
+## Run agents unattended
+
+Watch it first. This runs a whole loop with two pretend agents, a private board and a small repo, and needs no API key:
+
+```bash
+npm run demo
+```
+
+Then on a project of your own, on the machine with the repo:
+
+```bash
+npm run loop -- APP --agents claude,codex --goal "Search works across all documents, with tests" --enable --max-cost 20
+```
+
+`--enable` turns on hands-off mode, proof and merging for the project, which needs a `repo_path` and at least one required
+**check** (Project settings), such as `npm test`. Each agent gets one turn at a time: plan, build, review, or audit the
+finished goal. The run stops when a *different* agent than the one proposing it agrees that the goal is met.
+
+> Agents started this way run commands and edit files without asking you. Use a machine, a user account or a container
+> where that's fine. The loop commits and merges to your **local** base branch; it never pushes.
+
+**What keeps a run honest and moving:**
+
+- **Proof, not claims.** The runner checks out the exact commit an agent submitted into a clean folder, runs the required
+  checks there, and sends failing work straight back with the output. Work can't be reviewed or finished without a pass.
+  The board itself still never runs anything.
+- **One folder per task, one merge at a time.** Every task gets its own branch and git worktree, so agents don't trip over
+  each other. Accepted work is merged onto the current base, tested as merged, and only then lands. If the base branch
+  itself breaks, the runner files an urgent fix and holds the rest until it's in.
+- **Failures change something.** Work that keeps being sent back goes to a planner, who rewrites or splits it, and then to
+  an agent that hasn't failed it. After two new plans it's shelved and the loop carries on.
+- **Limits.** `--max-cost`, `--max-tokens` and `--max-minutes` pause the run; `--task-max-cost` and `--task-max-tokens`
+  send one expensive task back to planning. A run where nothing moves for 30 minutes pauses and says why. Costs and tokens
+  are what the agent CLIs report, so a CLI that reports none isn't counted.
+- **Work goes to whoever does it best.** The Loop view scores each agent from the board's own history: how much was
+  accepted, how much the first time, checks it claimed that failed, bugs that got past its reviews. After five
+  submissions of a kind of task, that decides who is offered the next one.
+- **Lessons stick.** A rule a reviewer attaches to their feedback goes into every matching briefing once it has come up
+  twice, and is dropped if the briefing doesn't help.
+- **A report per run.** One page with what was built, what proves it, what was sent back and why, and what it cost. It's a
+  single file you can share.
+- **Usage limits are waited out.** An agent that runs out hands its work back and rests while the others go on.
+
+### Which agents
+
+| `--agents` name | CLI | Talks to the board | Status |
+|---|---|---|---|
+| `claude` | Claude Code | itself, over MCP | used in real loops |
+| `codex` | Codex | itself, over MCP | used in real loops |
+| `gemini` | Antigravity (`agy`) | itself, over MCP | used in real loops |
+| `gemini-cli` | Gemini CLI | through the bridge | options checked against 0.74.1, not yet run in a loop |
+| `opencode` | OpenCode | through the bridge | options checked against 1.19.6, not yet run in a loop |
+| `aider` | Aider | through the bridge | options taken from its docs, not yet run in a loop |
+
+If you run one of the last three, please report how it went. For anything else, including local models, copy
+[`agents.example.json`](agents.example.json) to `agents.json`: any command that takes a prompt and edits files can join.
+Two of the same kind need their own names: `--agents ann=claude,bob=claude`.
+
+### Watch and steer from Claude Code
+
+Run `npm run install:claude-loop` once, then type `/kanban-loop APP <goal>` in Claude Code. Claude starts the loop, opens a
+second agent in a terminal next to it, and joins in. The second one is Antigravity, with Codex taking its place when it
+runs out of usage and handing back later. To open that terminal yourself, or with other agents:
+
+```bash
+npm run loop:agent -- APP --cli codex --fallback opencode   # a tmux pane, or Terminal on a Mac
+npm run loop:agent -- APP --peek                            # what it shows right now
+```
+
+It opens beside you when you're in tmux, in Apple Terminal on a Mac, and otherwise in a new tmux session
+(`--terminal tmux|apple` to choose). An agent out of usage rests 30 minutes before its turn comes back
+(`--retry-minutes`), and longer each time it's still out. To swap one by hand: `--cli codex --replace antigravity`.
+
+You can also paste the prompts from the Loop view into sessions you already have open. They call `loop_next_turn`, which
+waits for work and hands out the next turn.
+
+### The runner
+
+`npm run loop` and `npm run loop:agent` start it when the project needs it. To keep one running for all your projects:
+
+```bash
+npm run runner
+```
+
+Turn it on for a project under Project settings → Repository, or with `npm run runner -- APP --enable`. A **setup command**
+such as `npm ci` runs first in each clean checkout. Set `KANBAN_RUNNER_KEY` in `.env` for both the board and the runner, and
+only signed results count. That stops an agent from reporting its own work as proven. It doesn't stop one that runs as your
+user and goes looking for the key; for that, run the agents in a container or under another account.
 
 ## API at a glance
 
@@ -275,6 +363,12 @@ POST   /api/tasks/:key/prerequisites       POST /api/tasks/:key/criteria/extract
 POST   /api/tasks/:key/context/recheck     GET  /api/projects/:key/repo[/file?path=]
 POST   /api/projects/:key/import           GET  /api/projects/:key/export.md
 POST   /api/projects/:key/glossary/import
+GET    /api/projects/:key/loop             PATCH /api/projects/:key/loop
+POST   /api/projects/:key/loop/start       POST /api/projects/:key/loop/next   (the next turn; can wait)
+POST   /api/projects/:key/loop/complete    POST /api/projects/:key/loop/verify
+GET    /api/projects/:key/loop/runs        GET  /api/projects/:key/loop/runs/:id[/report.html]
+GET    /api/projects/:key/scoreboard       POST /api/projects/:key/usage
+GET    /api/projects/:key/lessons          GET  /api/projects/:key/runner
 GET    /api/tasks/:key/attachments         POST /api/tasks/:key/attachments  (raw body, ?filename=)
 GET    /api/attachments/:id                DELETE /api/attachments/:id
 GET    /api/tasks/:key/comments            POST /api/tasks/:key/comments
@@ -305,10 +399,19 @@ src/api.js       REST routes          src/mcp.js      MCP tools
 src/server.js    HTTP, auth, static   src/db.js       SQLite schema + migrations
 src/git.js       read-only git reader src/glob.js     path globs
 src/glossary.js  glossary parse + lint
+src/runner-jobs.js   proof and merge queue        src/scores.js     scoreboard, budgets
+src/lessons.js   lessons from reviews src/loop-runs.js  run reports
+scripts/runner.js    runs checks and merges on your machine
+scripts/loop-bridge.js   runs agent CLIs (scripts/agents.js lists them)
+scripts/demo.js  a whole loop with pretend agents
 public/          web UI (vanilla JS); capture.html is the phone page at /capture
 docs/agent-guide.md  served at /api/guide
 docs/design-system.md  UI tokens and rules, for contributors
 ```
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). `npm test` and `npm run demo -- --exit` need nothing but Node and git.
 
 ## License
 

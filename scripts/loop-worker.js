@@ -1,0 +1,324 @@
+// Runs one agent CLI through a loop, a fresh process per turn: gets the turn from the board, starts the CLI
+// in the right folder, keeps its claim alive while it works, reports what it spent, and makes sure nothing
+// it held is left hanging when it stops, fails or runs out of usage. Used by scripts/loop-bridge.js.
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { agentCommand, findUsageLimit, limitPatterns, parseOutput } from './agents.js';
+import { restAfter } from './loop-agent-runner.js';
+import { git, withCheckout } from './runner.js';
+import { applyPlan, buildTextPrompt, parseReply } from './text-protocol.js';
+
+const OUTPUT_KEEP = 4 * 1024 * 1024;
+const BEAT_MS = 60_000;
+const MAX_FRUITLESS = 5;
+const LOOP_OVER = new Set(['completed', 'stopped', 'idle', 'paused']);
+const realSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export function boardApi({ url, apiKey }, agent, fetchFn = fetch) {
+  return async (method, apiPath, body) => {
+    const res = await fetchFn(`${url}${apiPath}`, {
+      method,
+      headers: { 'Content-Type': 'application/json', 'X-Agent': agent, ...(apiKey && { Authorization: `Bearer ${apiKey}` }) },
+      ...(body !== undefined && { body: JSON.stringify(body) }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status} on ${method} ${apiPath}`), { status: res.status });
+    return data;
+  };
+}
+
+// Processes to end if the bridge itself is stopped.
+const running = new Set();
+export function killRunning() {
+  for (const pid of running) {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {}
+  }
+}
+
+// Runs a CLI to its end, or kills it (and everything it started) at the timeout.
+export function runCli({ bin, args, env }, { cwd, timeoutMs }) {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let child;
+    try {
+      child = spawn(bin, args, { cwd, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    } catch (error) {
+      resolve({ code: null, stdout, stderr: error.message, error });
+      return;
+    }
+    if (child.pid) running.add(child.pid);
+    const kill = () => {
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {}
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      kill();
+    }, timeoutMs);
+    child.stdout.on('data', (d) => (stdout = (stdout + d).slice(-OUTPUT_KEEP)));
+    child.stderr.on('data', (d) => (stderr = (stderr + d).slice(-256 * 1024)));
+    let done = false;
+    const finish = (out) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      running.delete(child.pid);
+      if (child.pid) kill();
+      resolve({ stdout, stderr, timedOut, ...out });
+    };
+    child.on('error', (error) => finish({ code: null, error, stderr: stderr || error.message }));
+    child.on('exit', (code, signal) => setTimeout(() => finish({ code, signal }), 100));
+  });
+}
+
+// ------------------------------------------------------------- workspaces
+
+// A folder that's gone has nothing in it to lose: the runner clears a task's away once it's merged, which can
+// be before the reviewer's own process has ended.
+const dirty = async (dir) => fs.existsSync(dir) && (await git(dir, ['status', '--porcelain'])).stdout !== '';
+
+// The task's own worktree and branch, as the briefing's "workspace" describes it. Safe to repeat.
+export async function ensureWorkspace(repo, base, { path: dir, branch }) {
+  if (fs.existsSync(path.join(dir, '.git'))) return dir;
+  const common = (await git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).stdout;
+  const exclude = path.join(common, 'info', 'exclude');
+  const known = fs.existsSync(exclude) ? fs.readFileSync(exclude, 'utf8') : '';
+  if (!/^\.kanban\/$/m.test(known)) {
+    fs.mkdirSync(path.dirname(exclude), { recursive: true });
+    fs.writeFileSync(exclude, `${known}${known && !known.endsWith('\n') ? '\n' : ''}.kanban/\n`);
+  }
+  await git(repo, ['worktree', 'prune']);
+  const exists = (await git(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { allowFail: true })).ok;
+  await git(repo, ['worktree', 'add', ...(exists ? [dir, branch] : ['-b', branch, dir, base])]);
+  return dir;
+}
+
+// Commits whatever an agent left behind in its worktree, and returns the head.
+export async function commitAll(dir, message, agent) {
+  if (await dirty(dir)) {
+    await git(dir, ['add', '-A']);
+    const known = (await git(dir, ['config', 'user.email'], { allowFail: true })).ok;
+    const env = known ? {} : { GIT_AUTHOR_NAME: agent, GIT_AUTHOR_EMAIL: `${agent}@ai-kanban.local`, GIT_COMMITTER_NAME: agent, GIT_COMMITTER_EMAIL: `${agent}@ai-kanban.local` };
+    await git(dir, ['commit', '-m', message], { env });
+  }
+  return (await git(dir, ['rev-parse', 'HEAD'])).stdout;
+}
+
+// ------------------------------------------------------------------- turns
+
+export function createWorker(opts, spec, deps = {}) {
+  const { log = console.log, run = runCli, sleep = realSleep, now = Date.now, api = boardApi(opts, spec.agent), buildMcpPrompt } = deps;
+  const me = spec.agent;
+  const mine = (name) => String(name ?? '').toLowerCase() === me.toLowerCase();
+  const taskUrl = (key) => `/api/tasks/${encodeURIComponent(key)}`;
+  const projectUrl = `/api/projects/${encodeURIComponent(opts.project)}`;
+  const quietly = (promise) => promise.catch((err) => log(`(${err.message})`));
+
+  // Gives back whatever of this turn the agent still holds, with a note for whoever is next. Returns
+  // whether there was anything, which means the turn came to nothing.
+  async function settle(turn, { reason, dir, outOfUsage = false, tail = '' }) {
+    if (!turn.task || !['implement', 'review'].includes(turn.action)) return false;
+    const task = await api('GET', taskUrl(turn.task.key));
+    if (turn.action === 'review') {
+      if (task.status !== 'review' || !mine(task.review_assignee)) return false;
+      await api('POST', `${taskUrl(task.key)}/release`, {});
+      return true;
+    }
+    // A question to the Director keeps its claim: the answer brings the agent back.
+    if (task.status !== 'in_progress' || !mine(task.assignee) || task.waiting_on_director) return false;
+    let kept = '';
+    if (dir && turn.task.workspace) {
+      const before = (await git(dir, ['rev-parse', 'HEAD'])).stdout;
+      const head = await commitAll(dir, `${task.key}: work in progress (${me})`, me);
+      if (head !== before) kept = ` Its unfinished work is committed on ${turn.task.workspace.branch}.`;
+    }
+    await api('POST', `${taskUrl(task.key)}/release`, {
+      checkpoint: `${me} stopped without submitting: ${reason}.${kept}${tail ? `\n\nThe end of its output:\n${tail.slice(-1500)}` : ''}`,
+      ...(outOfUsage && { out_of_usage: true }),
+    });
+    return true;
+  }
+
+  // The board's side of a turn, for an agent that only answers in text. Returns why nothing came of it, or null.
+  async function applyReply(turn, reply, dir) {
+    const { task } = turn;
+    if (turn.action === 'implement') {
+      if (reply.blocked && !reply.summary) return `blocked: ${reply.blocked}`;
+      const before = (await git(dir, ['merge-base', 'HEAD', task.repo.base_branch], { allowFail: true })).stdout;
+      const head = await commitAll(dir, `${task.key}: ${task.title}`, me);
+      const changed = head !== before;
+      if (!changed && !reply.no_code) return 'it changed no files';
+      const met = [...reply.criteria].filter(([n]) => n >= 1 && n <= (task.criteria ?? []).length && task.criteria[n - 1].owner !== 'human');
+      if (met.length) await quietly(api('POST', `${taskUrl(task.key)}/criteria`, { items: met.map(([n, evidence]) => ({ item: n - 1, evidence })) }));
+      await api('POST', `${taskUrl(task.key)}/submit`, {
+        summary: reply.summary || `(${me} gave no summary)`,
+        checks: reply.checks,
+        ...(changed ? { commit: head, branch: task.workspace.branch } : { no_code: true }),
+      });
+      return null;
+    }
+    if (turn.action === 'review') {
+      const verdict = reply.verdict === 'reject' ? 'changes' : reply.verdict;
+      if (!verdict) return 'it gave no verdict';
+      if (verdict === 'changes' && !reply.feedback) return 'it asked for changes without saying which';
+      await api('POST', `${taskUrl(task.key)}/review`, { verdict, feedback: reply.feedback || 'Accepted without comment.', ...(reply.lesson && { lesson: reply.lesson }) });
+      return null;
+    }
+    if (turn.action === 'verify_completion') {
+      if (!reply.verdict) return 'it gave no verdict';
+      if (reply.verdict !== 'accept' && reply.plan) await planned(reply.plan);
+      await api('POST', `${projectUrl}/loop/verify`, { verdict: reply.verdict === 'accept' ? 'accept' : 'reject', feedback: reply.feedback || 'No reason given.' });
+      return null;
+    }
+    if (reply.plan_error || !reply.plan) return reply.plan_error ?? 'it gave no plan';
+    const out = await planned(reply.plan);
+    if (reply.plan.complete && !out.created.length && !out.updated.length) {
+      const summary = typeof reply.plan.complete === 'string' ? reply.plan.complete : (reply.plan.complete.summary ?? 'Everything in the goal is done.');
+      await api('POST', `${projectUrl}/loop/complete`, { summary });
+      log('proposed that the project is complete');
+    }
+    return null;
+  }
+  async function planned(plan) {
+    const out = await applyPlan(plan, { project: opts.project, board: api });
+    log(`planned: ${out.created.length} new, ${out.updated.length} changed${out.problems.length ? `; refused: ${out.problems.join('; ').slice(0, 600)}` : ''}`);
+    return out;
+  }
+
+  // Runs one turn. Returns {limit, why}: the usage-limit message if it hit one, and why nothing came of it.
+  async function turnIn(turn, dir, repo) {
+    const text = spec.protocol === 'text';
+    const prompt = text ? buildTextPrompt(turn, { project: opts.project, agent: me }) : buildMcpPrompt(turn, dir);
+    const command = agentCommand(spec, 'headless', { prompt, repo, project: opts.project, board: opts.url, apiKey: opts.apiKey });
+    if (opts.dryRun) {
+      log(`Dry run: ${command.bin} ${JSON.stringify(command.args).slice(0, 600)} (in ${dir})`);
+      return {};
+    }
+    const wasClean = turn.action === 'review' && turn.task.workspace ? !(await dirty(dir)) : false;
+    const beat = turn.task ? setInterval(() => api('POST', `${taskUrl(turn.task.key)}/heartbeat`, {}).catch(() => {}), BEAT_MS) : null;
+    const startedAt = now();
+    let out;
+    try {
+      out = await run(command, { cwd: dir, timeoutMs: opts.turnTimeoutMinutes * 60_000 });
+    } finally {
+      clearInterval(beat);
+    }
+    const parsed = parseOutput(spec, out.stdout);
+    if (parsed.usage) {
+      await quietly(api('POST', `${projectUrl}/usage`, { ...parsed.usage, action: turn.action, duration_ms: now() - startedAt, ...(turn.task && { task: turn.task.key }), ...(spec.provider && { provider: spec.provider }) }));
+    }
+    const tail = `${parsed.text}\n${out.stderr}`.trim();
+    if (out.error?.code === 'ENOENT') return { missing: `${spec.bin} isn't installed or isn't on the PATH` };
+    const failed = out.code !== 0 || parsed.error;
+    const limit = failed && !out.timedOut ? findUsageLimit(tail.slice(-4000), limitPatterns(spec)) : null;
+    let why = out.timedOut ? `it ran longer than ${opts.turnTimeoutMinutes} minutes` : failed ? `its CLI failed (${out.signal ?? `status ${out.code}`})` : null;
+    if (text && !limit && !out.timedOut) {
+      const reply = parseReply(parsed.text, prompt);
+      try {
+        // A CLI may finish its work and still exit badly, so a usable answer counts.
+        const nothing = await applyReply(turn, reply, dir);
+        why = nothing ? (why ?? nothing) : null;
+      } catch (err) {
+        why = `the board refused its answer: ${err.message}`;
+      }
+    }
+    if (wasClean && (await dirty(dir))) {
+      // A reviewer that edited files anyway: its edits aren't the author's work.
+      await git(dir, ['reset', '--hard', '--quiet']);
+      await git(dir, ['clean', '-fdq']);
+    }
+    const left = await settle(turn, { reason: limit ? 'it ran out of usage' : (why ?? 'its session ended'), dir, outOfUsage: Boolean(limit), tail: limit ? '' : tail });
+    return { limit, why: why ?? (left ? 'its session ended without finishing' : null) };
+  }
+
+  async function runTurn(turn) {
+    const { task } = turn;
+    const repo = task?.repo?.path ?? turn.repo_path ?? opts.cwd ?? process.cwd();
+    if (task?.workspace && !opts.dryRun) return turnIn(turn, await ensureWorkspace(repo, task.repo.base_branch, task.workspace), repo);
+    // Planning and audits read the base branch as it is, in a checkout where a stray edit does no harm.
+    if (spec.protocol === 'text' && !opts.dryRun) {
+      if (turn.action === 'implement') {
+        await api('POST', `${taskUrl(task.key)}/release`, { checkpoint: '', out_of_usage: true });
+        return { missing: `${spec.label} needs the project's merge queue, so each task has a folder of its own (npm run loop -- ${opts.project} --enable)` };
+      }
+      const base = (await api('GET', `${projectUrl}/repo`).catch(() => null))?.base ?? 'HEAD';
+      return withCheckout(repo, base, path.join(os.homedir(), '.cache', 'ai-kanban', 'loop'), 'read', (dir) => turnIn(turn, dir, repo));
+    }
+    return turnIn(turn, opts.cwd && !task ? opts.cwd : repo, repo);
+  }
+
+  // Waits, unless the loop ends first.
+  async function rest(ms, state) {
+    const until = now() + ms;
+    while (now() < until && !state.stopping) {
+      const loop = await api('GET', `${projectUrl}/loop`).catch(() => null);
+      if (loop && LOOP_OVER.has(loop.status)) return loop.status !== 'paused' ? 'over' : 'paused';
+      await sleep(Math.min(60_000, Math.max(0, until - now())));
+    }
+    return null;
+  }
+
+  // Takes turns until the loop stops. Resolves with why it ended.
+  async function work(state = {}) {
+    let resting = null;
+    let fruitless = 0;
+    while (!state.stopping) {
+      let turn;
+      try {
+        turn = await api('POST', `${projectUrl}/loop/next`, { agent: me, wait_seconds: opts.once ? 0 : opts.waitSeconds });
+      } catch (err) {
+        if (err.status >= 400 && err.status < 500) return { ended: 'refused', reason: err.message };
+        log(`Board error: ${err.message}; retrying in ${opts.pollSeconds}s`);
+        if (opts.once) return { ended: 'error', reason: err.message };
+        await sleep(opts.pollSeconds * 1000);
+        continue;
+      }
+      if (turn.action === 'stop') {
+        log(`Stopping (${turn.loop_status}): ${turn.reason}`);
+        return { ended: turn.loop_status, reason: turn.reason };
+      }
+      if (turn.action === 'wait') {
+        log(`Waiting: ${turn.reason}`);
+        if (opts.once) return { ended: 'wait', reason: turn.reason };
+        await sleep(Math.min(turn.retry_after_seconds ?? 2, opts.pollSeconds) * 1000);
+        continue;
+      }
+      log(`${turn.action.replace('_', ' ')}${turn.task ? ` ${turn.task.key}: ${turn.task.title}` : ''}`);
+      const startedAt = now();
+      let outcome;
+      try {
+        outcome = await runTurn(turn);
+      } catch (err) {
+        outcome = { why: err.message };
+        await quietly(settle(turn, { reason: err.message }));
+      }
+      if (outcome.missing) {
+        log(outcome.missing);
+        await quietly(settle(turn, { reason: outcome.missing, outOfUsage: true }));
+        return { ended: 'missing', reason: outcome.missing };
+      }
+      if (outcome.why) log(`nothing came of it: ${outcome.why.slice(0, 500)}`);
+      if (opts.once) return { ended: 'once', turn };
+      if (outcome.limit) {
+        if (opts.exitOnLimit) return { ended: 'limit', reason: outcome.limit };
+        resting = restAfter(resting, { why: 'limit' }, now() - startedAt, now(), { retryMinutes: opts.retryMinutes });
+        log(`out of usage ("${outcome.limit}"); trying again in ${Math.round(resting.delayMs / 60_000)} min. Its work went back to the board.`);
+        if ((await rest(resting.delayMs, state)) !== null) continue;
+      } else resting = null;
+      // An agent whose turns come to nothing slows down, so a broken setup doesn't burn through the loop.
+      fruitless = outcome.why && !outcome.limit ? fruitless + 1 : 0;
+      if (fruitless >= MAX_FRUITLESS) return { ended: 'broken', reason: `${MAX_FRUITLESS} turns in a row came to nothing; the last: ${outcome.why}` };
+      if (fruitless) await sleep(Math.min(120_000, opts.pollSeconds * 1000 * 2 ** (fruitless - 1)));
+    }
+    return { ended: 'asked' };
+  }
+
+  return { name: me, spec, work, runTurn };
+}
