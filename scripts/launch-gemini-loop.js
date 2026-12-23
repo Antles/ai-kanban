@@ -453,7 +453,7 @@ export function startJobRunner({ project, url, apiKey }) {
   const child = spawn(process.execPath, [JOB_RUNNER_PATH, project, '--url', url, '--name', `runner-${project.toLowerCase()}`, '--until-loop-ends'], {
     detached: true,
     stdio: ['ignore', out, out],
-    env: agentEnv(apiKey && { KANBAN_API_KEY: apiKey }),
+    env: { ...agentEnv(apiKey && { KANBAN_API_KEY: apiKey }), ...Object.fromEntries(['KANBAN_RUNNER_KEY', 'KANBAN_RUNNER_TOKEN'].filter((n) => process.env[n]).map((n) => [n, process.env[n]])) },
   });
   child.on('error', () => {});
   child.unref();

@@ -1,5 +1,5 @@
-// Agent tokens (docs/design/teams.md, sections 3 and 4). On a team board an agent is whoever its token says, so it can't
-// review its own work under a second name.
+// The tokens of agents and runners (docs/design/teams.md, sections 3 and 4). On a team board an agent is whoever its token says, so
+// it can't review its own work under a second name.
 import crypto from 'node:crypto';
 import { hashSecret } from './accounts.js';
 import { ApiError, now, oneOf, text } from './validate.js';
@@ -8,7 +8,8 @@ import { RESERVED_NAMES } from './teams.js';
 // Who made the model, for the rule that a reviewer comes from another vendor. A local model has a maker too, so 'local' is for
 // when that doesn't matter.
 export const VENDORS = ['anthropic', 'openai', 'google', 'alibaba', 'deepseek', 'mistral', 'local', 'other'];
-const PREFIX = 'kba_';
+const PREFIX = { agent: 'kba_', runner: 'kbr_' };
+export const TOKEN_KINDS = Object.keys(PREFIX);
 const MAX_NAME = 40;
 const MAX_ACTOR = 64; // As agentName() in validate.js
 // How stale "last used" may get, so that an agent's every request doesn't write to the board.
@@ -69,10 +70,11 @@ export class Tokens {
       last_used_at: row.last_used_at,
       revoked_at: row.revoked_at,
       paused: row.revoked_at ? null : this.paused(row),
+      ...(row.kind === 'runner' && !row.revoked_at && this.kanban.jobs.presence(row.id)),
     };
   }
 
-  // Who a request with this token is: {kind: 'agent', key, name, vendor, token_id, team_id, user: the owner}.
+  // Who a request with this token is: {kind: 'agent' or 'runner', key, name, vendor, token_id, team_id, user: the owner}.
   callerFor(secret) {
     const found = this.q('SELECT id FROM tokens WHERE token_hash = ?').get(hashSecret(secret));
     if (!found) throw new ApiError(401, "This token isn't valid. Check that you have all of it, or ask its owner for a new one");
@@ -81,7 +83,8 @@ export class Tokens {
     const paused = this.paused(row);
     if (paused) throw new ApiError(403, `The token "${row.name}" is paused: ${paused}`);
     if (!row.last_used_at || Date.now() - Date.parse(row.last_used_at) > USED_EVERY_MS) this.q('UPDATE tokens SET last_used_at = ? WHERE id = ?').run(now(), row.id);
-    return { kind: 'agent', key: `token:${row.id}`, name: row.name, vendor: row.vendor, token_id: row.id, team_id: row.team_id, user: { id: row.owner_id, username: row.owner } };
+    if (!row.last_used_at) this.teams.changed(row.team_id); // Whoever is setting it up sees that it works.
+    return { kind: row.kind, key: `token:${row.id}`, name: row.name, vendor: row.vendor, token_id: row.id, team_id: row.team_id, user: { id: row.owner_id, username: row.owner } };
   }
 
   // owner: only theirs.
@@ -116,11 +119,13 @@ export class Tokens {
   // The secret is in the answer, once, and stored nowhere.
   create(teamId, input = {}, ownerId) {
     const name = text(input.name, 'name', { max: MAX_NAME, required: true });
+    const kind = oneOf(input.kind ?? 'agent', TOKEN_KINDS, 'kind');
     const vendor = input.vendor === undefined || input.vendor === null || input.vendor === '' ? null : oneOf(input.vendor, VENDORS, 'vendor');
+    if (kind === 'runner' && vendor) throw new ApiError(400, 'Only an agent has a vendor');
     return this.kanban.tx(() => {
       const team = this.teams.row(teamId);
       const role = this.teams.roleOf(team.id, ownerId);
-      if (!role || role === 'viewer') throw new ApiError(403, "Viewers can't own agents. An admin can make you a member");
+      if (!role || role === 'viewer') throw new ApiError(403, "Viewers can't own agents or machines. An admin can make you a member");
       const known = this.namesWithoutToken(team.id).some((n) => n.toLowerCase() === name.toLowerCase());
       if (name.includes('/') || (!known && !/^[\p{L}\p{N}][\p{L}\p{N}._-]*$/u.test(name))) {
         throw new ApiError(400, 'A token name starts with a letter or digit and has only letters, digits, dots, dashes and underscores');
@@ -130,26 +135,26 @@ export class Tokens {
       const twin = this.q('SELECT revoked_at FROM tokens WHERE team_id = ? AND name = ?').get(team.id, name);
       if (twin) throw new ApiError(409, twin.revoked_at ? `"${name}" was revoked, and its name stays with what it did. Pick another` : `There is already a token called "${name}"`);
       if (known && role !== 'admin') throw new ApiError(403, `"${name}" already did work here before it had a token, so only an admin can make one with that name`);
-      const secret = PREFIX + crypto.randomBytes(32).toString('base64url');
+      const secret = PREFIX[kind] + crypto.randomBytes(32).toString('base64url');
       const ts = now();
       const { lastInsertRowid } = this.q(
-        "INSERT INTO tokens (kind, team_id, owner_id, name, vendor, token_hash, hint, created_at, updated_at) VALUES ('agent', ?, ?, ?, ?, ?, ?, ?, ?)",
-      ).run(team.id, ownerId, name, vendor, hashSecret(secret), this.hint(secret), ts, ts);
-      this.teams.log(team.id, ownerId, 'token_made', { token: name, vendor });
+        'INSERT INTO tokens (kind, team_id, owner_id, name, vendor, token_hash, hint, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(kind, team.id, ownerId, name, vendor, hashSecret(secret), this.hint(secret), ts, ts);
+      this.teams.log(team.id, ownerId, 'token_made', { token: name, ...(kind === 'agent' ? { vendor } : { kind }) });
       return { ...this.format(this.row(Number(lastInsertRowid))), token: secret };
     });
   }
 
   hint(secret) {
-    return `${PREFIX}…${secret.slice(-4)}`;
+    return `${secret.slice(0, 4)}…${secret.slice(-4)}`;
   }
 
-  // A new secret for the same agent: its name, claims and history stay, and the old secret stops at once.
+  // A new secret for the same agent or runner: its name, claims and history stay, and the old secret stops at once.
   replace(id, by = null) {
     const out = this.kanban.tx(() => {
       const row = this.row(id);
       if (row.revoked_at) throw new ApiError(409, `"${row.name}" was revoked. Make a new token`);
-      const secret = PREFIX + crypto.randomBytes(32).toString('base64url');
+      const secret = PREFIX[row.kind] + crypto.randomBytes(32).toString('base64url');
       this.q('UPDATE tokens SET token_hash = ?, hint = ?, last_used_at = NULL, updated_at = ? WHERE id = ?').run(hashSecret(secret), this.hint(secret), now(), row.id);
       this.teams.log(row.team_id, by, 'token_replaced', { token: row.name });
       return { ...this.format(this.row(row.id)), token: secret };
@@ -163,6 +168,7 @@ export class Tokens {
       const row = this.row(id);
       if (patch.name !== undefined && patch.name !== row.name) throw new ApiError(400, "A token's name can't change: it is on everything the agent did. Make a new token instead");
       if (patch.vendor !== undefined) {
+        if (row.kind === 'runner') throw new ApiError(400, 'Only an agent has a vendor');
         const vendor = patch.vendor === null || patch.vendor === '' ? null : oneOf(patch.vendor, VENDORS, 'vendor');
         this.q('UPDATE tokens SET vendor = ?, updated_at = ? WHERE id = ?').run(vendor, now(), row.id);
         if (vendor !== row.vendor) this.teams.log(row.team_id, by, 'token_vendor_changed', { token: row.name, from: row.vendor, to: vendor });

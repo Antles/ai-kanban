@@ -28,8 +28,14 @@ export class Teams {
     return this.q("SELECT value FROM board_settings WHERE key = 'board_id'").get().value;
   }
 
+  // Tells the team's open pages that its people or tokens changed. Who may see what is asked again when they fetch it.
+  changed(teamId) {
+    this.kanban.onChange({ type: 'team.changed', project: null, task: null }, teamId);
+  }
+
   // What happened in a team outside its projects. userId is null for the operator. In a tx.
   log(teamId, userId, action, detail = {}) {
+    this.changed(teamId);
     this.q('INSERT INTO team_log (team_id, user_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)').run(teamId, userId, action, JSON.stringify(detail), now());
   }
 
@@ -89,6 +95,7 @@ export class Teams {
       const row = this.row(id);
       this.assertNameFree(name, row.id);
       this.q('UPDATE teams SET name = ?, updated_at = ? WHERE id = ?').run(name, now(), row.id);
+      this.changed(row.id);
       return this.get(row.id);
     });
   }

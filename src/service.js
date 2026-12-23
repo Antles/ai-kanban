@@ -1141,6 +1141,7 @@ export class Kanban {
       name: row.name,
       description: row.description,
       agent_brief: row.agent_brief,
+      ...(this.teams.mode() === 'team' && { team: { id: row.team_id, name: this.teams.row(row.team_id).name } }),
       ...readSettings(row),
       task_counts: counts,
       created_at: row.created_at,

@@ -30,6 +30,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   router.get('/api/auth', (ctx) => ({
     mode: kanban.teams.mode(),
     ...(ctx.caller?.kind === 'person' && { user: { ...ctx.caller.user, teams: kanban.teams.of(ctx.caller.user.id) } }),
+    ...(ctx.caller?.kind === 'runner' && { runner: { name: ctx.caller.name, owner: ctx.caller.user.username } }),
     ...(ctx.caller?.kind === 'agent' && { agent: { name: ctx.caller.name, vendor: ctx.caller.vendor, owner: ctx.caller.user.username } }),
     role: ctx.role,
     director_key_required: directorLocked,
@@ -145,8 +146,10 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   router.get('/api/projects/:key/runner', (ctx) => kanban.jobs.status(ctx.params.key));
   router.post('/api/runner/claim', async (ctx) => ({ job: await kanban.jobs.claim(ctx.actor, ctx.body, { ...runner(ctx), signal: ctx.signal }) }));
   // The board's questions about code that is on the runner's machine, and the answers (src/runner-reads.js).
-  router.post('/api/runner/reads/claim', (ctx) => (runner(ctx), kanban.reads.claim(ctx.actor, ctx.body, { signal: ctx.signal })));
-  router.post('/api/runner/reads/:id/answer', (ctx) => (runner(ctx), kanban.reads.answer(ctx.params.id, ctx.actor, ctx.body)), { maxBody: MAX_ANSWER_BYTES });
+  // Two teams can have a runner of the same name, so here one is known by its token if it has one.
+  const reader = (ctx) => (runner(ctx), ctx.caller?.key ?? ctx.actor);
+  router.post('/api/runner/reads/claim', (ctx) => kanban.reads.claim(reader(ctx), ctx.body, { signal: ctx.signal }));
+  router.post('/api/runner/reads/:id/answer', (ctx) => kanban.reads.answer(ctx.params.id, reader(ctx), ctx.body), { maxBody: MAX_ANSWER_BYTES });
   router.post('/api/runner/jobs/:id/heartbeat', (ctx) => kanban.jobs.heartbeat(ctx.params.id, ctx.actor, runner(ctx)));
   router.post('/api/runner/jobs/:id/finish', (ctx) => kanban.jobs.finish(ctx.params.id, ctx.actor, ctx.body, runner(ctx)));
 

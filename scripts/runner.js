@@ -56,6 +56,7 @@ export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env,
     url: get('KANBAN_URL') || `http://localhost:${get('KANBAN_PORT') || 8080}`,
     apiKey: get('KANBAN_API_KEY') || env.API_KEY || '',
     runnerKey: get('KANBAN_RUNNER_KEY') || env.RUNNER_KEY || '',
+    token: get('KANBAN_RUNNER_TOKEN'),
     directorKey: get('KANBAN_DIRECTOR_KEY') || env.DIRECTOR_KEY || '',
     name: 'runner',
     workDir: path.join(os.homedir(), '.cache', 'ai-kanban', 'runner'),
@@ -75,6 +76,7 @@ export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env,
     else if (arg === '--url') opts.url = next();
     else if (arg === '--api-key') opts.apiKey = next();
     else if (arg === '--runner-key') opts.runnerKey = next();
+    else if (arg === '--token') opts.token = next();
     else if (arg === '--director-key') opts.directorKey = next();
     else if (arg === '--name') opts.name = next() || 'runner';
     else if (arg === '--work-dir') opts.workDir = path.resolve(next());
@@ -372,10 +374,12 @@ export async function runJob(job, opts, log = () => {}) {
 export function runnerClient(opts, fetchFn = fetch) {
   const call = async (method, apiPath, body, extra = {}, signal) => {
     const raw = body === undefined ? '' : JSON.stringify(body);
-    const signed = apiPath.startsWith('/api/runner/') ? signedHeaders(opts.runnerKey, { method, path: apiPath, body: raw }) : {};
+    // On a team board the token says who this is, and counts as the signature.
+    const signed = apiPath.startsWith('/api/runner/') && !opts.token ? signedHeaders(opts.runnerKey, { method, path: apiPath, body: raw }) : {};
+    const key = opts.token || opts.apiKey;
     const res = await fetchFn(`${opts.url}${apiPath}`, {
       method,
-      headers: { 'Content-Type': 'application/json', 'X-Agent': opts.name, ...(opts.apiKey && { Authorization: `Bearer ${opts.apiKey}` }), ...signed, ...extra },
+      headers: { 'Content-Type': 'application/json', 'X-Agent': opts.name, ...(key && { Authorization: `Bearer ${key}` }), ...signed, ...extra },
       ...(raw && { body: raw }),
       ...(signal && { signal }),
     });
@@ -394,6 +398,7 @@ export function runnerClient(opts, fetchFn = fetch) {
     answerRead: (id, answer) => call('POST', `/api/runner/reads/${encodeURIComponent(id)}/answer`, answer),
     heartbeat: (id) => call('POST', `/api/runner/jobs/${id}/heartbeat`, {}),
     finish: (id, result) => call('POST', `/api/runner/jobs/${id}/finish`, result),
+    me: () => call('GET', '/api/auth'),
     project: (key) => call('GET', `/api/projects/${encodeURIComponent(key)}`),
     loop: (key) => call('GET', `/api/projects/${encodeURIComponent(key)}/loop`),
     // Without a required check there's nothing to verify, so such a project gets the merge queue alone.
@@ -568,11 +573,13 @@ Options:
   --url <url>              Board URL (default: $KANBAN_URL, or localhost on $KANBAN_PORT)
   --api-key <key>          Board API key (default: $KANBAN_API_KEY)
   --runner-key <key>       Signs results (default: $KANBAN_RUNNER_KEY; must match the board's)
+  --token <token>          This machine's token, on a team board: made in Team settings, under Machines (default:
+                           $KANBAN_RUNNER_TOKEN, which keeps it out of the list of running programs)
   --director-key <key>     For --enable, on boards that have one (default: $KANBAN_DIRECTOR_KEY)
   --check-timeout <min>    Minutes one check may take (default: 20)
   --concurrency <n>        Jobs at a time (default: 1; merges are always one at a time per project)
   --work-dir <dir>         Where checkouts go (default: ~/.cache/ai-kanban/runner)
-  --name <name>            Name on the board (default: runner)
+  --name <name>            Name on the board (default: runner). On a team board it's the token's
   --until-loop-ends        Exit when the named projects' loops are over
   --once                   Do what's queued now and exit
 
@@ -587,6 +594,13 @@ async function main() {
   opts.signal = stop.signal;
   opts.repos = await loadRepos({ file: opts.reposFile, flags: opts.repos, log: console.error });
   const client = runnerClient(opts);
+  // A board that is down now is waited for below.
+  const board = await client.me().catch((err) => (err.status ? Promise.reject(err) : null));
+  if (board?.mode === 'team') {
+    if (!board.runner) throw new Error(`${opts.url} is a team board: this machine needs a token of its own. Make one there in Team settings, under Machines, and run the command it shows`);
+    if (opts.enable) throw new Error("--enable doesn't work on a team board: an admin switches verification and the merge queue on in the project's settings");
+    opts.name = board.runner.name;
+  }
   if (opts.enable) {
     const named = opts.projects.length ? opts.projects : Object.keys(opts.repos);
     if (!named.length) throw new Error('--enable needs a project: npm run runner -- APP --enable');

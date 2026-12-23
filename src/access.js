@@ -200,14 +200,18 @@ export class Access {
     return Boolean(currentRequest()?.team);
   }
 
-  // What someone is in a team: a role, 'agent', or null when they aren't in it.
+  // What someone is in a team: a role, 'agent', 'runner', or null when they aren't in it.
   roleIn(teamId, caller = currentRequest()?.caller) {
     if (!caller || teamId === null) return null;
-    if (caller.kind === 'agent') return caller.team_id === teamId ? 'agent' : null;
+    if (caller.kind !== 'person') return caller.team_id === teamId ? caller.kind : null;
     return this.kanban.teams.roleOf(teamId, caller.user.id);
   }
 
   door(rule, caller) {
+    if (caller?.kind === 'runner') {
+      if (rule.runner !== 'no') return;
+      throw new ApiError(403, "A runner's token is only for taking jobs and reading code");
+    }
     if (caller?.kind === 'agent') {
       if (rule.agent !== 'no') return;
     } else {
@@ -223,7 +227,7 @@ export class Access {
     }
     if (rule.person !== 'no') throw new ApiError(403, 'Only people can do that, not agents');
     if (rule.agent !== 'no') throw new ApiError(403, 'Only agents can do that');
-    if (rule.runner !== 'no') throw new ApiError(403, "Only runners can do that, and they can't connect to a team board yet");
+    if (rule.runner !== 'no') throw new ApiError(403, 'Only runners can do that. Make a token for one in Team settings, under Machines');
     throw new ApiError(409, 'This is a team board already'); // Only turning on team mode is for nobody.
   }
 
@@ -245,7 +249,9 @@ export class Access {
     const project = this.teamOf(projectId);
     const role = this.roleIn(project.team_id);
     if (role === null) return false;
-    if (role === 'agent') {
+    if (role === 'runner') {
+      if (rule.runner === 'no') throw new ApiError(403, "A runner's token is only for taking jobs and reading code");
+    } else if (role === 'agent') {
       if (rule.agent === 'no') throw new ApiError(403, 'Only people can do that, not agents');
       if (rule.agent === 'hands-off' && !this.kanban.settingsFor(projectId).hands_off) {
         throw new ApiError(403, `Only people can do that in ${project.key}. Agents may in hands-off projects, and ${project.key} isn't one`);
@@ -263,7 +269,7 @@ export class Access {
   within(column) {
     if (!this.limited) return '1 = 1';
     const { caller } = currentRequest();
-    const ids = !caller ? [] : caller.kind === 'agent' ? [caller.team_id] : this.kanban.teams.of(caller.user.id).map((t) => t.id);
+    const ids = !caller ? [] : caller.kind !== 'person' ? [caller.team_id] : this.kanban.teams.of(caller.user.id).map((t) => t.id);
     return `${column} IN (${ids.map(Number).join(', ')})`;
   }
 

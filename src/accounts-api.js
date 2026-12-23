@@ -27,7 +27,7 @@ export function registerAccounts(router, accounts, { cookie, backup, apiKey = ''
     return { user: { ...user, teams: teams.of(user.id) } };
   };
   const person = (ctx) => {
-    if (ctx.caller?.kind === 'agent') throw new ApiError(403, 'Only people can do that, not agents');
+    if (['agent', 'runner'].includes(ctx.caller?.kind)) throw new ApiError(403, `Only people can do that, not ${ctx.caller.kind}s`);
     if (ctx.caller?.kind !== 'person') throw new ApiError(teams.mode() === 'team' ? 401 : 409, teams.mode() === 'team' ? 'Sign in first' : 'This is a personal board: it has no accounts');
     return ctx.caller;
   };
@@ -38,7 +38,7 @@ export function registerAccounts(router, accounts, { cookie, backup, apiKey = ''
     const id = Number(ctx.params.id);
     const role = teams.roleOf(id, me.user.id);
     if (!role) throw new ApiError(404, `Team not found: ${ctx.params.id}`);
-    if (!enough(role, needed)) throw new ApiError(403, needed === 'admin' ? "Only the team's admins can do that" : "Viewers don't have agents");
+    if (!enough(role, needed)) throw new ApiError(403, needed === 'admin' ? "Only the team's admins can do that" : "Viewers don't have agents or machines");
     return { id, by: me.user.id, role };
   };
   // Links are put together by the page, which knows the address people reach the board at.

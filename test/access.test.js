@@ -18,8 +18,8 @@ const SECRET = 'XYZZY';
 
 // ---------------------------------------------------------------- the board
 //
-// Our team: the admin ann, the member max (whose agents are max-bot and max-peer) and the viewer vic. The other team: its admin
-// oz and their agent oz-bot. Our projects: OPEN is hands-off, SHUT isn't, DONE and SIGN are for ending a loop.
+// Our team: the admin ann, the member max (whose agents are max-bot and max-peer, and whose machine is max-mac) and the viewer vic.
+// The other team: its admin oz, their agent oz-bot and their machine, called max-mac too. Our projects: OPEN is hands-off, SHUT isn't, DONE and SIGN are for ending a loop.
 
 let dir;
 let repo;
@@ -75,6 +75,10 @@ before(async () => {
     const made = await as(owner)('POST', `/api/teams/${team}/tokens`, { name });
     who[name] = { headers: { authorization: `Bearer ${made.token}` } };
     tokens[name] = made.id;
+  }
+  for (const [owner, name, team] of [['max', 'max-mac', 1], ['oz', 'oz-mac', theirs.id]]) {
+    const made = await as(owner)('POST', `/api/teams/${team}/tokens`, { name: 'max-mac', kind: 'runner' });
+    who[name] = { headers: { authorization: `Bearer ${made.token}` } };
   }
   await as('oz')('POST', '/api/projects', { key: 'THEIRS', name: 'Theirs' });
 
@@ -157,9 +161,10 @@ const REQUESTS = {
   'POST /api/projects/:key/usage': () => ({ body: { input_tokens: 5 } }),
   'POST /api/projects/:key/lessons': () => ({ body: { text: 'Test first' } }),
   'PATCH /api/projects/:key/lessons/:id': () => ({ id: 'L-1', body: { text: 'Test last' } }),
+  'POST /api/runner/reads/claim': () => ({ body: { projects: ['OPEN'] } }),
   'POST /api/runner/reads/:id/answer': () => ({ id: 1 }),
   'POST /api/runner/jobs/:id/heartbeat': () => ({ id: 1 }),
-  'POST /api/runner/jobs/:id/finish': () => ({ id: 1 }),
+  'POST /api/runner/jobs/:id/finish': () => ({ id: 1, body: { status: 'retry' } }),
   'POST /api/projects/:key/milestones': () => ({ body: { name: 'M' } }),
   'GET /api/milestones/:id': ({ c }) => ({ id: c.milestone }),
   'PATCH /api/milestones/:id': ({ c }) => ({ id: c.milestone, body: { description: 'x' } }),
@@ -257,6 +262,35 @@ test('every route does what the table says for an admin, a member and a viewer',
     assert.equal(jobs.length, 3 * (Object.keys(ROUTES).length - 2));
   } finally {
     await shared.close();
+  }
+});
+
+test('every route does what the table says for a runner', async () => {
+  const s = await board();
+  try {
+    const watch = await watcher(s, ['max-mac', 'oz-mac']);
+    const allowed = [];
+    await each(routes(), async ([route, rule]) => {
+      const req = make(route, 'max-mac', ours('OPEN'));
+      if (rule.runner !== 'no') return allowed.push(req);
+      const res = await request(s.base, { ...who['max-mac'].headers, 'x-role': 'director', 'x-agent': 'max-bot' }, req);
+      assert.equal(res.status, 403, label('max-mac', req, res));
+      assert.match(res.body.error, /only for taking jobs and reading code/);
+    });
+    watch('a refused request changed the board');
+    for (const req of allowed) {
+      const mine = await s.ask('max-mac', req);
+      // Nobody has job 1, and nobody asked question 1.
+      assert.ok(/:id/.test(req.route) ? mine.status === 404 : mine.status < 300, label('max-mac', req, mine));
+      const theirs = await s.ask('oz-mac', req);
+      assert.equal(theirs.text.includes(SECRET), false, label('oz-mac', req, theirs));
+      if (req.url.includes('OPEN')) assert.equal(theirs.status, 404, label('oz-mac', req, theirs));
+    }
+    assert.ok(allowed.length >= 10);
+    assert.equal((await s.ask('max-mac', { method: 'POST', url: '/mcp', body: {} })).status, 401);
+    assert.equal((await s.ask('max-mac', { url: '/api/events' })).status, 403);
+  } finally {
+    await s.close();
   }
 });
 
@@ -634,9 +668,11 @@ test('live updates say only what happens in your own teams, from the moment you 
     await new Promise((r) => setTimeout(r, 50));
     const heard = ({ got }) => got.map((e) => `${e.type} ${e.project}`);
     assert.deepEqual(heard(vic), ['task.created OPEN', 'task.created SHUT', 'project.deleted DONE', 'task.created THEIRS']);
-    for (const other of [oz, agent]) assert.deepEqual(heard(other), Array(3).fill('task.created THEIRS'));
+    // The first is oz-bot's token being used for the first time (by the stream after this one): news for its own team only.
+    assert.deepEqual(heard(oz), ['team.changed null', ...Array(3).fill('task.created THEIRS')]);
+    assert.deepEqual(heard(agent), Array(3).fill('task.created THEIRS'));
     assert.deepEqual(heard(bot), ['task.created OPEN']);
-    assert.equal(JSON.stringify(oz.got).includes('team'), false);
+    assert.ok(oz.got.every((e) => !('team' in e)), 'which team it was is not said');
     assert.equal((await s.ask('oz', { url: '/api/events?project=OPEN' })).status, 404);
   } finally {
     for (const req of open) req.destroy();

@@ -417,6 +417,21 @@ export const MIGRATIONS = [
 
   ALTER TABLE activity ADD COLUMN token_id INTEGER REFERENCES tokens(id) ON DELETE SET NULL;
   `,
+
+  // A runner on a team board is its token: two teams can both have one called "laptop". Without a token it is one of a personal board.
+  `
+  CREATE TABLE runners_new (
+    name         TEXT NOT NULL,
+    token_id     INTEGER REFERENCES tokens(id) ON DELETE CASCADE,
+    projects     TEXT NOT NULL DEFAULT '[]',
+    signed       INTEGER NOT NULL DEFAULT 0,
+    last_seen_at TEXT NOT NULL
+  );
+  INSERT INTO runners_new (name, projects, signed, last_seen_at) SELECT name, projects, signed, last_seen_at FROM runners;
+  DROP TABLE runners;
+  ALTER TABLE runners_new RENAME TO runners;
+  CREATE UNIQUE INDEX runners_who ON runners (name, COALESCE(token_id, 0));
+  `,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

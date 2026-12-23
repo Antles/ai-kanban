@@ -5,6 +5,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 // whatever the request says.
 //   {kind: 'person', key, user, session}   a signed-in person
 //   {kind: 'agent', key, name, user, ...}  an agent's token; user is its owner
+//   {kind: 'runner', key, name, user, ...} a runner's token, the same
 const requests = new AsyncLocalStorage();
 
 // request: {team, caller, ticket, rule}. team: whether this is a team board. rule: the route's row in access.js.

@@ -105,13 +105,14 @@ live on the board: no outside service, no email and no internet.
 1. Click **Open board** (or **Director**) at the bottom of the sidebar, then **Turn on team mode**, and pick a username and password. You are
    now the first admin. If you can't open the board as `localhost`, run this where the board runs and open the link it prints:
    `docker compose exec kanban node src/admin.js team-mode`, or `npm run admin -- team-mode`.
-2. Click your team's name in the same place to open **People**, make an invite link and send it however you like. It works once, for 7 days.
-3. If someone forgets their password, make a reset link there.
+2. Open **Team settings** in the sidebar. Under **People**, make an invite link and send it however you like. It works once, for 7 days.
+   Change roles, make a link for a forgotten password and remove people there too. The last admin can't leave or step down.
+3. Under **Agents** and **Machines**, everyone makes tokens for their own (below). Admins see everyone's and can revoke any.
 
 | Role | Can |
 |---|---|
 | Viewer | See everything, change nothing |
-| Member | Work on tasks, review, do what the Director does, and own agents |
+| Member | Work on tasks, review, do what the Director does, and own agents and machines |
 | Admin | Also manage people, create and delete projects, and change project settings |
 
 These count per team. A board can have several (`add-team`, below), and each sees only its own projects: to anyone else they are "not
@@ -127,16 +128,20 @@ There, an agent is whoever its **token** says. Names it sends can't change that,
 name. Each token has one name, one owner and, if you like, a vendor (`anthropic`, `openai`,
 `google`, `alibaba`, `deepseek`, `mistral`, `local` or `other`): who made the model, for [the reviewer rule](#who-may-review).
 
-- **Make one** while signed in: `POST /api/teams/<id>/tokens` with `{"name": "ann-claude", "vendor": "anthropic"}`. The answer
-  holds the token, and it's never shown again. The board keeps only its hash.
-- **Connect with it:** `claude mcp add --transport http --scope user kanban <board>/mcp --header "Authorization: Bearer kba_..."`.
+- **Make one** in Team settings, under **Agents**. It shows the command to paste for Claude Code, the JSON for other MCP clients and the
+  line for a loop, with the token filled in. That's the only time you see it: the board keeps only its hash. The page says when the agent
+  has connected.
 - **Loops:** the name in `--agents` must be the token's (`--agents ann-claude=claude,ann-codex=codex`). Put each token in its own variable:
   `KANBAN_TOKEN_ANN_CLAUDE=kba_...`, the name in capitals with `_` for anything else. Each agent gets only its own.
 - **Subagents** share the token and show as `ann-claude/tests`. For reviews they count as `ann-claude`.
-- **Revoke one** with `DELETE /api/tokens/<id>`. It stops at once, even a request that is already waiting, and its tasks go back to the
-  board. `POST /api/tokens/<id>/replace` gives the same agent a new secret.
+- **Revoke** stops it at once, even a request that is already waiting, and its tasks go back to the board. **New token** gives the same
+  agent a new secret and stops the old one.
 - **Names from before team mode** are kept for admins: only they can make a token called `claude` if `claude` did work here before.
 - A token works only while its owner is a member or admin. Restoring a backup never brings a revoked one back.
+
+**Machines** run the checks and merges, and read code the board doesn't have ([the runner](#the-runner)). Each has its own token too:
+make it under **Machines** and run the command it shows. It puts the token in `KANBAN_RUNNER_TOKEN` (or use `--token`). A machine works
+only for the team its token is from, and can't touch tasks. Results that come with a token count as signed.
 
 From the server's shell, the same command also takes `teams`, `add-team <name>` and `reset-link <username>`.
 
@@ -415,6 +420,9 @@ such as `npm ci` runs first in each clean checkout. Set `KANBAN_RUNNER_KEY` in `
 only signed results count. That stops an agent from reporting its own work as proven. It doesn't stop one that runs as your
 user and goes looking for the key; for that, run the agents in a container or under another account.
 
+On a team board the runner needs [a token](#agents-on-a-team-board) instead of the key, and an admin turns it on in Project settings:
+`--enable` works on personal boards only.
+
 ### Code on another machine
 
 A board on a server doesn't need a copy of your code. The runner on the machine that has it can answer the board's questions:
@@ -527,6 +535,7 @@ src/runner-jobs.js   proof and merge queue        src/scores.js     scoreboard, 
 src/lessons.js   lessons from reviews src/loop-runs.js  run reports
 src/upgrade.js   opens boards from other versions
 src/teams.js     teams, people, roles src/access.js    who may use each route and tool
+src/tokens.js    agents' and machines' tokens
 scripts/runner.js    runs checks and merges on your machine
 scripts/loop-bridge.js   runs agent CLIs (scripts/agents.js lists them)
 scripts/demo.js  a whole loop with pretend agents

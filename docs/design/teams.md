@@ -206,7 +206,7 @@ longer documents it. Team boards refuse it.
 2. In one transaction the board becomes a team board, the account is made, and it becomes the admin of the default team, which already
    owns every project. A backup is made first (KB-81); restoring it is the way back.
 3. Running loops are paused with the reason, because their agents have no tokens yet.
-4. The board lists the agent names it has seen and offers to make a token for each. With its old name, an agent
+4. Team settings (KB-75) lists the agent names the board has seen and offers to make a token for each. With its old name, an agent
    finds its claims, rework, scores and loop seat where it left them.
 5. The admin gives each agent and runner its token, resumes the loops and invites the others.
 
@@ -364,7 +364,7 @@ compares it with this section.
 | `POST /api/teams/:id/invites` | admin | no | no | |
 | `DELETE /api/teams/:id/invites/:invite` | admin | no | no | |
 | `GET /api/teams/:id/log` | admin | no | no | |
-| `GET /api/teams/:id/tokens` | member | no | no | Your own, or everyone's as an admin. Never holds a secret |
+| `GET /api/teams/:id/tokens` | member | no | no | Agents' and runners': your own, or everyone's as an admin. Never holds a secret |
 | `POST /api/teams/:id/tokens` | member | no | no | You make your own. A name with history here: admins only |
 | `POST /api/tokens/:id/replace` | member | no | no | Own only: whoever replaces a token gets the new secret |
 | `PATCH /api/tokens/:id` | member | no | no | Own, or any as an admin. Request limits are admin only (KB-85) |

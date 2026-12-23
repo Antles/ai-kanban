@@ -8,6 +8,7 @@ import { menuButton, bindMenus, menuIsOpen, openMenu, openMenuAt, openPalette, p
 import { fuzzyRank } from './fuzzy.js';
 import { fileChip, imageHtml } from './media.js';
 import { createTeamUi, joinSecret } from './team.js';
+import { createTeamSettings } from './team-settings.js';
 import { sendKey, tradeSavedKey } from './key.js';
 
 const STATUS_NAMES = { backlog: 'Backlog', todo: 'To Do', in_progress: 'In Progress', review: 'Review', done: 'Done' };
@@ -86,6 +87,7 @@ const els = {
   projectsSection: $('#projects-section'),
   viewNav: $('#view-nav'),
   projectSettings: $('#project-settings'),
+  teamSettings: $('#team-settings'),
   crumbProject: $('#crumb-project'),
   crumbView: $('#crumb-view'),
   viewActions: $('#view-actions'),
@@ -306,6 +308,7 @@ function renderProjectPicker() {
         }>${projectMark(p)}<span class="nav-label">${esc(p.name)}</span></button></li>`,
     )
     .join('');
+  showRole();
   // The views follow the current project in the list.
   $(`[data-entry="${CSS.escape(state.projectKey ?? '')}"]`, els.projectList)?.append(els.viewNav);
   renderLocation();
@@ -370,7 +373,7 @@ function bindSidebar() {
       closeModal();
       if (project !== state.projectKey) selectProject(project);
     }
-    if (e.target.closest('[data-project], [data-view], #capture-link, #activity-toggle, #project-settings')) setDrawer(false);
+    if (e.target.closest('[data-project], [data-view], #capture-link, #activity-toggle, #project-settings, #team-settings, #account, #director-mode')) setDrawer(false);
   });
   els.viewActions.addEventListener('click', (e) => {
     const action = e.target.closest('[data-top-action]')?.dataset.topAction;
@@ -616,7 +619,7 @@ function repoSettingsHtml(project) {
     <div class="setting-row">
       <div class="field"><span>Where the code is</span>${repoSourceMenu(source)}<input type="hidden" name="repo_source" value="${esc(source)}"></div>
     </div>
-    <p class="muted small" ${only('runner')}>Run <code>npm run runner -- --repo ${esc(project.key)}=~/path/to/the/code${location.origin === 'http://localhost:8080' ? '' : ` --url ${esc(location.origin)}`}</code> on the machine that has it, or list it
+    <p class="muted small" ${only('runner')}>Run <code>npm run runner -- --repo ${esc(project.key)}=~/path/to/the/code${location.origin === 'http://localhost:8080' ? '' : ` --url ${esc(location.origin)}`}</code> on the machine that has it${state.auth?.mode === 'team' ? ', with a token from Team settings, under Machines' : ''}, or list it
       in <code>repos.json</code> there. It connects to this board, so nothing has to be able to reach that machine, and it
       answers questions about that repo only. While it's away, agents can still claim and submit; the board says what it couldn't check,
       and checks it once the runner is back.</p>
@@ -1340,6 +1343,7 @@ function bindBoard() {
   els.board.addEventListener('dragstart', (e) => {
     const card = e.target.closest('.card');
     if (!card) return;
+    if (!may('member')) return e.preventDefault();
     state.drag = { key: card.dataset.key };
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('text/plain', card.dataset.key);
@@ -1460,7 +1464,11 @@ function openQuickAdd(column, { value = '', focused = true } = {}) {
 
 // ---------------------------------------------------------------- task modal
 
+let modalOpener = null; // What had the focus before the dialog, so that closing it goes back there.
+
 function openModal(html) {
+  if (!els.modalRoot.firstChild) modalOpener = document.activeElement;
+  els.app.inert = true; // Tab stays in the dialog.
   els.modalRoot.innerHTML = `<div class="overlay">${html}</div>`;
   const overlay = $('.overlay', els.modalRoot);
   overlay.addEventListener('mousedown', (e) => {
@@ -1475,7 +1483,13 @@ function openModal(html) {
 function closeModal() {
   const wasOpen = Boolean(els.modalRoot.firstChild);
   els.modalRoot.innerHTML = '';
-  if (wasOpen) markSelection({ refocus: true });
+  els.app.inert = teamUi.isOpen();
+  if (wasOpen) {
+    // After a task, its card has the focus. After anything else, what opened it.
+    const opener = modalOpener?.isConnected && modalOpener !== document.body ? modalOpener : null;
+    const card = markSelection({ refocus: Boolean(state.task) || !opener });
+    if (opener && !(state.task && card)) opener.focus({ preventScroll: true });
+  }
   state.msEditing = null;
   if (state.task) {
     state.task = null;
@@ -2328,8 +2342,8 @@ function renderTaskModal(isNew) {
               state.descEditing
                 ? `<div class="desc-editor"><textarea aria-label="Description" placeholder="Markdown supported. Add context and acceptance criteria as - [ ] checklists.">${esc(t.description)}</textarea>
                    <div class="actions"><span class="muted left">Markdown · ⌘/Ctrl+Enter to save</span><button class="btn" data-action="cancel-desc">Cancel</button><button class="btn btn-primary" data-action="save-desc">Save</button></div></div>`
-                : `<div class="markdown desc-view" data-action="edit-desc" title="Click to edit">${
-                    markdown(t.description) || '<p class="muted">No description. Click to add one.</p>'
+                : `<div class="markdown desc-view" ${may('member') ? 'data-action="edit-desc" title="Click to edit"' : ''}>${
+                    markdown(t.description) || `<p class="muted">No description.${may('member') ? ' Click to add one.' : ''}</p>`
                   }</div>`
             }
           </section>
@@ -2396,6 +2410,7 @@ function renderTaskModal(isNew) {
     $('.overlay', els.modalRoot).scrollTop = scrollTop;
   }
   autosize($('.title-input', els.modalRoot));
+  if (!may('member')) for (const el of $$('.task-modal :is(input, textarea, .menu-trigger)', els.modalRoot)) el.disabled = true;
   if (state.descEditing) $('.desc-editor textarea', els.modalRoot)?.focus();
   watchTitle();
   if (state.refocus) {
@@ -2576,7 +2591,7 @@ const capitalize = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 // Everything the palette can do right now: act on the open task, open a task, go somewhere, create.
 function paletteCommands() {
   const cmds = [];
-  const t = state.task;
+  const t = may('member') ? state.task : null;
   if (t) {
     const group = `${t.key} · ${t.title}`;
     for (const s of STATUSES.filter((x) => x !== t.status)) {
@@ -2607,7 +2622,8 @@ function paletteCommands() {
       },
     });
   }
-  cmds.push({ group: 'Help', label: 'Backups', icon: icon('copy', { size: 14 }), run: openBackupsModal });
+  if (state.auth?.user) cmds.push({ group: 'Go to', label: 'Team settings', icon: icon('users', { size: 14 }), run: () => teamSettings.open() });
+  if (may('admin')) cmds.push({ group: 'Help', label: 'Backups', icon: icon('copy', { size: 14 }), run: openBackupsModal });
   cmds.push({ group: 'Help', label: 'Keyboard shortcuts', shortcut: '?', icon: icon('settings', { size: 14 }), run: openShortcutSheet });
   for (const p of state.projects.filter((x) => x.key !== state.projectKey)) {
     cmds.push({
@@ -2659,6 +2675,7 @@ function openCommandPalette() {
       const ranked = fuzzyRank(all, q, (o) => [o.label, ...(o.hint ? [o.hint] : [])], recency)
         .slice(0, 50)
         .map((o) => ({ ...o, hint: o.group === 'Tasks' ? o.hint : o.hint ?? (o.group === 'Go to' ? '' : o.group.split(' · ')[0]), group: undefined }));
+      if (!may('member')) return ranked;
       return [...ranked, { value: 'create', label: `Create task “${q}”`, icon: icon('plus', { size: 14 }), hint: 'Backlog', create: true, run: () => createTaskFromPalette(q) }];
     },
     onChange: (_value, option) => option.run(),
@@ -2812,6 +2829,7 @@ async function updateListedTask(key, body) {
 
 // S, P, A: the open task's own menu, or a menu under the selected card or row.
 function openFieldMenu(field) {
+  if (!may('member')) return;
   if (state.task) {
     openMenu(`task-${field}`);
     return;
@@ -2846,6 +2864,7 @@ function openFieldMenu(field) {
 
 // C: on the Board, the quick add in To Do; elsewhere a title prompt that creates the task in Backlog.
 function newTaskShortcut() {
+  if (!may('member')) return;
   const column = state.view === 'board' && $('.column[data-status="todo"]', els.board);
   if (column) return openQuickAdd(column);
   openPalette({
@@ -3591,6 +3610,7 @@ function bindPlan() {
   els.plan.addEventListener('dragstart', (e) => {
     const row = e.target.closest('.plan-row');
     if (!row) return;
+    if (!may('member')) return e.preventDefault();
     state.planDrag = row.dataset.key;
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('text/plain', row.dataset.key);
@@ -4190,10 +4210,11 @@ function loopLimitsHtml(l) {
 
 function runnerHtml(l, runner) {
   if (!runner?.needed) return '';
+  const team = state.auth?.mode === 'team';
   const cmd = `npm run runner -- ${l.project} --url ${location.origin}`;
   if (!runner.online) {
     if (l.status !== 'running' && !runner.queue.length) return '';
-    return `<div class="loop-banner"><span class="small"><strong>No runner is connected.</strong> Work waits until one checks it. Loops started with <code>npm run loop</code> bring their own; to start one by itself: ${copyCode(cmd)}</span></div>`;
+    return `<div class="loop-banner"><span class="small"><strong>No runner is connected.</strong> Work waits until one checks it. Loops started with <code>npm run loop</code> bring their own; to start one by itself: ${team ? 'make it a token in Team settings, under Machines' : copyCode(cmd)}.</span></div>`;
   }
   const now = runner.queue.find((j) => j.status === 'running');
   const what = { verify: 'checking', merge: 'merging', base: 'checking the base branch' };
@@ -4439,8 +4460,23 @@ const reloadProjects = debounce(async () => {
   }
 }, 150);
 
+const reloadTeam = debounce(async () => {
+  const before = JSON.stringify(state.auth?.user?.teams);
+  await loadAuth();
+  if (needsSignIn()) return;
+  if (JSON.stringify(state.auth?.user?.teams) !== before) await loadProjects();
+  refreshBoard();
+  refreshTask();
+  teamSettings.refresh();
+}, 100);
+
 function onServerChange(event) {
   if (event.type === 'board.backup') return loadBackups();
+  // Its people or tokens: what I may do, and whether an agent can review something, can be different now.
+  if (event.type === 'team.changed') {
+    reloadTeam();
+    return;
+  }
   // The whole board changed underneath us: a backup was restored.
   if (event.type === 'board.replaced') {
     reloadProjects();
@@ -4495,9 +4531,24 @@ function openApiKeyModal() {
 
 // ------------------------------------------------------------------ accounts
 
-const teamUi = createTeamUi({ $, api, menuButton, esc, avatar, ago, fullDate, toast, attempt, openModal, modalRoot: els.modalRoot, auth: () => state.auth, onSignedIn });
-teamUi.onRename(() => renderDirectorMode());
+const teamUi = createTeamUi({ $, api, esc, toast, attempt, openModal, modalRoot: els.modalRoot, auth: () => state.auth, onSignedIn });
+const teamSettings = createTeamSettings({ $, $$, api, menuButton, icon, esc, avatar, ago, fullDate, toast, attempt, confirmClick, openModal, modalRoot: els.modalRoot, auth: () => state.auth, projects: () => state.projects, openAccount: teamUi.openAccount });
 const needsSignIn = () => state.auth?.mode === 'team' && !state.auth.user;
+
+// Someone's role in the current project's team. On a personal board they may do everything. The server decides (src/access.js); the
+// page only leaves out what would be refused: styles.css hides it, by the role on <body>.
+const ROLE_ORDER = ['viewer', 'member', 'admin'];
+function myRole() {
+  const teams = state.auth?.user?.teams;
+  if (!teams) return 'admin';
+  const project = state.projects.find((p) => p.key === state.projectKey);
+  return (teams.find((t) => t.id === project?.team?.id) ?? teams[0])?.role ?? 'viewer';
+}
+const may = (role) => ROLE_ORDER.indexOf(myRole()) >= ROLE_ORDER.indexOf(role);
+function showRole() {
+  document.body.dataset.role = myRole();
+  $('#new-project').hidden = Boolean(state.auth?.user) && !state.auth.user.teams.some((t) => t.role === 'admin');
+}
 
 function askToSignIn() {
   if (!teamUi.isOpen()) teamUi.signIn(state.board ? { title: 'Sign in to go on' } : {});
@@ -4537,6 +4588,8 @@ function renderDirectorMode() {
   if (!a) return;
   $('#me-field').hidden = a.mode === 'team';
   els.account.hidden = !a.user;
+  els.teamSettings.hidden = !a.user;
+  showRole();
   if (a.mode === 'team') {
     chip.hidden = !a.user;
     if (!a.user) return;
@@ -4545,7 +4598,7 @@ function renderDirectorMode() {
     chip.className = 'director-mode ok';
     const [team, ...others] = a.user.teams;
     chip.textContent = !team ? 'No team yet' : others.length ? `${others.length + 1} teams` : `${team.name} · ${team.role}`;
-    chip.title = 'The people in your team';
+    chip.title = 'Team settings';
     return;
   }
   if (!a.director_key_required) {
@@ -4565,7 +4618,7 @@ function renderDirectorMode() {
 
 function openDirectorKeyModal() {
   const a = state.auth ?? {};
-  if (a.mode === 'team') return teamUi.openPeople();
+  if (a.mode === 'team') return teamSettings.open();
   const open = !a.director_key_required;
   openModal(`
     <form class="modal" data-form="director-key">
@@ -4691,6 +4744,7 @@ function bindTopbar() {
     const project = state.projects.find((p) => p.key === state.projectKey);
     if (project) openProjectModal(project);
   });
+  els.teamSettings.addEventListener('click', () => teamSettings.open());
   els.search.addEventListener('input', () => {
     state.q = els.search.value.trim();
     renderView();

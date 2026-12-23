@@ -202,6 +202,9 @@ function resolveRunner(req, runnerKey, pathname, body) {
   return ok ? { signed: true, signature } : null;
 }
 
+// On a team board a runner is its token, which only the runner has, so what it reports counts as signed.
+const tokenRunner = (caller) => (caller?.kind === 'runner' ? { signed: true, signature: null, token: caller.token_id } : null);
+
 function serveStatic(req, res, pathname) {
   if (req.method !== 'GET' && req.method !== 'HEAD') throw new ApiError(405, 'Method not allowed');
   const rel = PAGES[pathname] ?? decodeURIComponent(pathname).replace(/^\/+/, '');
@@ -337,7 +340,7 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
     const { pathname } = url;
     // Its credential ended while it waited.
     const assertOpen = () => {
-      if (ticket.signal.aborted) throw new ApiError(401, caller?.kind === 'agent' ? `The token "${caller.name}" stopped working while this request waited` : 'This request was cut off: sign in, or send it again');
+      if (ticket.signal.aborted) throw new ApiError(401, caller && caller.kind !== 'person' ? `The token "${caller.name}" stopped working while this request waited` : 'This request was cut off: sign in, or send it again');
     };
 
     if (pathname === '/mcp') {
@@ -390,7 +393,7 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
       keySession,
       actor: team ? (caller?.name ?? caller?.user.username ?? 'anonymous') : resolveActor(req, body, url),
       role: team ? personRole(caller) : resolveRole(req, directorKey),
-      runner: !team && pathname.startsWith('/api/runner/') ? resolveRunner(req, runnerKey, pathname, bodyText) : null,
+      runner: !pathname.startsWith('/api/runner/') ? null : team ? tokenRunner(caller) : resolveRunner(req, runnerKey, pathname, bodyText),
       secure: isHttps(req),
       signal,
       baseUrl: baseUrl(req),

@@ -707,13 +707,32 @@ button.chip-setup, button.chip-blocked { border: 0; font-family: inherit; cursor
 .modal-head h2 { margin: 0; font-size: var(--text-lg); }
 .modal-head .spacer { flex: 1; }
 .modal-body { padding: var(--space-4) var(--space-5) var(--space-5); display: flex; flex-direction: column; gap: var(--space-4); }
-.backups .modal-body p, .people .modal-body p, .team-mode .modal-body p, .gate p { margin: 0; }
+.backups .modal-body p, .team-settings p, .team-mode .modal-body p, .gate p { margin: 0; }
 .stack { display: flex; flex-direction: column; gap: var(--space-3); }
 .field-row > .btn { align-self: flex-end; }
 .person-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
 .person { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) 0; border-bottom: var(--hairline) solid var(--border); }
 .person-name { flex: 1; min-width: 120px; overflow-wrap: anywhere; }
-.modal.people { width: min(100%, 560px); }
+.person-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
+.machine-mark { display: inline-grid; place-items: center; width: 20px; height: 20px; flex: none; color: var(--text-2); }
+.connected { color: var(--success-text); font-weight: var(--weight-medium); }
+.modal.team-settings { width: min(100%, 720px); }
+.team-settings .setting-row { align-items: flex-start; }
+.team-settings .setting-row > .btn { margin-top: calc(var(--text-sm) * 1.5 + var(--space-1)); } /* level with the inputs, whose labels are above them */
+.team-settings .warn { margin-left: 0; }
+.team-settings .settings-title { margin: var(--space-2) 0 calc(-1 * var(--space-2)); }
+.tabs { display: flex; gap: var(--space-1); padding: 0 var(--space-4); border-bottom: var(--hairline) solid var(--border); }
+.tab { font: inherit; font-weight: var(--weight-medium); height: 36px; padding: 0 var(--space-2); border: 0; border-bottom: 2px solid transparent; background: none; color: var(--text-2); cursor: pointer; transition: color var(--motion), border-color var(--motion); }
+.tab:hover { color: var(--text-1); }
+.tab[aria-selected='true'] { color: var(--text-1); border-color: var(--accent); }
+.tab .count { margin-left: 2px; font-weight: var(--weight-regular); }
+[data-part]:empty { display: none; }
+[data-part] { display: flex; flex-direction: column; gap: var(--space-3); }
+.copy-box { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+.copy-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--text-2); }
+.copy-box pre { margin: 0; padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); background: var(--surface-1); font-size: var(--text-sm); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.link-box summary { cursor: pointer; }
+.link-box details .copy-box { margin-top: var(--space-2); }
 .link-box { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3); border: var(--hairline) solid var(--accent); border-radius: var(--radius-md); background: var(--accent-weak); }
 .gate { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; overflow: auto; padding: var(--space-5); background: var(--bg); }
 .gate[hidden] { display: none; }
@@ -830,8 +849,9 @@ button.chip-setup, button.chip-blocked { border: 0; font-family: inherit; cursor
 .markdown hr { border: 0; border-top: var(--hairline) solid var(--border); }
 .markdown strong { font-weight: var(--weight-semibold); }
 .muted { color: var(--text-3); }
-.desc-view { cursor: text; border-radius: var(--radius-md); padding: var(--space-2); margin: calc(-1 * var(--space-2)); transition: background var(--motion); }
-.desc-view:hover { background: var(--surface-1); }
+.desc-view { border-radius: var(--radius-md); padding: var(--space-2); margin: calc(-1 * var(--space-2)); transition: background var(--motion); }
+.desc-view[data-action] { cursor: text; }
+.desc-view[data-action]:hover { background: var(--surface-1); }
 
 /* ------------------------------------------------------------------ toasts */
 
@@ -842,6 +862,12 @@ button.chip-setup, button.chip-blocked { border: 0; font-family: inherit; cursor
 .toast.error { background: var(--danger); color: var(--on-accent); }
 .toast-action { border: 0; background: transparent; color: var(--accent-text); font-weight: var(--weight-semibold); height: var(--control-h); padding: 0 var(--space-2); border-radius: var(--radius-sm); cursor: pointer; transition: background var(--motion); }
 .toast-action:hover { background: var(--surface-3); }
+
+/* What someone's role in the team can't use (src/access.js refuses it anyway). app.js puts the role on <body>. */
+body:not([data-role='admin']) #project-settings,
+body[data-role='viewer'] :is(#capture-link, .add-btn, .quick-add, [data-top-action], .comment-form, .list-add, .add-row, #loop-form, [data-loop-action], [data-lesson], .question-form .btn),
+body[data-role='viewer'] button:is([data-action='quick-add'], [data-action^='new-'], [data-action^='edit-'], [data-action^='delete-'], [data-action^='remove-'], [data-action$='-sprint'],
+  [data-action='accept'], [data-action='request-changes'], [data-action='send-back'], [data-action='attach'], [data-action='clear-checkpoint'], [data-action='extract-criteria'], [data-action='recheck-context'], [data-action='toggle-owner'], [data-action='toggle-ms']) { display: none; }
 
 /* ------------------------------------------------------------------ mobile */
 
@@ -890,6 +916,9 @@ button.chip-setup, button.chip-blocked { border: 0; font-family: inherit; cursor
   .sprint-title .muted { display: none; }
   .overlay { padding: 0; }
   .modal { border-radius: 0; min-height: 100%; }
+  .team-settings .setting-row > :is(.field, .btn) { flex: 1 0 100%; margin-top: 0; justify-content: center; }
+  .person-name { flex-basis: calc(100% - var(--space-10)); }
+  .person > :not(.person-name):first-child ~ .person-actions { padding-left: calc(20px + var(--space-2)); } /* under the name */
   .task-modal .modal-head { top: 0; border-radius: 0; }
   /* Scrolled on a phone, the header trades the epic for the title. */
   .task-modal .modal-head.show-title > :is(.muted, .epic-link) { display: none; }

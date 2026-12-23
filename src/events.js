@@ -54,12 +54,12 @@ export class EventHub {
     });
   }
 
-  // team: the one the event's project belongs to. Events of no project are for everyone.
+  // team: the one the event is about, or its project belongs to. Events of neither are for everyone.
   publish(event, team = null) {
     const stamped = { ...event, at: new Date().toISOString() };
     const payload = `event: change\ndata: ${JSON.stringify(stamped)}\n\n`;
     for (const client of this.clients) {
-      if (!event.project || ((!client.project || client.project === event.project) && client.sees(team))) client.res.write(payload);
+      if (event.project ? (!client.project || client.project === event.project) && client.sees(team) : team === null || (!client.project && client.sees(team))) client.res.write(payload);
     }
     for (const waiter of [...this.waiters]) {
       if (!waiter.project || !event.project || waiter.project === event.project) waiter.done(stamped);

@@ -1,14 +1,7 @@
-// Accounts and teams in the page: signing in, opening a one-time link, your account, the people in a team, and turning
-// team mode on. app.js hands over its helpers, so this file knows nothing about the board itself.
+// Accounts in the page: signing in, opening a one-time link, your account, and turning team mode on. The team itself is in
+// team-settings.js. app.js hands over its helpers, so this file knows nothing about the board itself.
 
-const ROLE_HINTS = {
-  viewer: 'Sees everything, changes nothing',
-  member: 'Does the work and owns agents',
-  admin: 'Also manages people and project settings',
-};
-const ROLES = Object.entries(ROLE_HINTS).map(([value, hint]) => ({ value, label: value[0].toUpperCase() + value.slice(1), hint }));
-
-const aRole = (role) => (role === 'admin' ? 'an admin' : `a ${role}`);
+export const aRole = (role) => (role === 'admin' ? 'an admin' : `a ${role}`);
 
 // The secret in a one-time link's address: the part after #/join/, which browsers never send anywhere.
 export const joinSecret = (hash) => /^#\/join\/([\w-]+)$/.exec(hash)?.[1] ?? null;
@@ -23,7 +16,7 @@ const NEW_ACCOUNT = `${usernameField('Shown on everything you do here. It can’
   <label class="field"><span>Your name <span class="muted">(optional)</span></span><input name="display_name" maxlength="100" autocomplete="name"></label>
   ${passwordField('Password', 'password', { isNew: true, hint: 'At least 10 characters. A few unrelated words work well.' })}`;
 
-export function createTeamUi({ $, api, menuButton, esc, avatar, ago, fullDate, toast, attempt, openModal, modalRoot, auth, onSignedIn }) {
+export function createTeamUi({ $, api, esc, toast, attempt, openModal, modalRoot, auth, onSignedIn }) {
   const gate = $('#gate');
   const app = $('#app');
 
@@ -54,7 +47,7 @@ export function createTeamUi({ $, api, menuButton, esc, avatar, ago, fullDate, t
   function closeGate() {
     gate.hidden = true;
     gate.innerHTML = '';
-    app.inert = false;
+    app.inert = Boolean(modalRoot.firstChild);
   }
 
   // title: why it is asked now, when it isn't the first time.
@@ -169,103 +162,5 @@ export function createTeamUi({ $, api, menuButton, esc, avatar, ago, fullDate, t
     }
   }
 
-  // ------------------------------------------------------------------- people
-
-  const linkBox = (what, { secret, expires_at: until }) => `<div class="link-box" role="status"><p>${what} It works once, until ${fullDate(until)}.</p>
-      <div class="field-row"><label class="field"><input readonly aria-label="Link" value="${esc(`${location.origin}/#/join/${secret}`)}"></label><button type="button" class="btn btn-primary" data-copy-link>Copy</button></div></div>`;
-
-  // Needs https or localhost for the clipboard; selecting it works everywhere.
-  async function copyLink(box) {
-    const input = $('input', box);
-    input.select();
-    const copied = await (navigator.clipboard?.writeText(input.value) ?? Promise.reject(new Error('no clipboard'))).then(() => true, () => document.execCommand('copy'));
-    toast(copied ? 'Link copied' : 'Press ⌘C or Ctrl+C to copy it');
-  }
-
-  async function openPeople(teamId = auth().user.teams[0]?.id, notice = '') {
-    const mine = auth().user;
-    const team = mine.teams.find((t) => t.id === teamId);
-    if (!team) return openAccount();
-    const admin = team.role === 'admin';
-    const [members, invites] = (await attempt(Promise.all([api(`/api/teams/${team.id}/members`), admin ? api(`/api/teams/${team.id}/invites`) : []]))) ?? [];
-    if (!members) return undefined;
-    let inviteRole = 'member';
-    const inviteMenu = () =>
-      menuButton('invite-role', {
-        label: 'Invite someone as',
-        options: ROLES,
-        value: inviteRole,
-        onChange: (role) => {
-          inviteRole = role;
-          $('[data-menu="invite-role"]', modalRoot).outerHTML = inviteMenu();
-        },
-      });
-    const base = `/api/teams/${team.id}`;
-    const again = (html) => openPeople(team.id, html);
-    async function setRole({ id, role: had }, role) {
-      if (role === had) return undefined;
-      const saved = await attempt(api(`${base}/members/${id}`, { method: 'PATCH', body: { role } }));
-      if (saved) toast(`${saved.username} is now ${aRole(saved.role)}`);
-      return saved && id === mine.id ? location.reload() : again();
-    }
-    const row = (m) => `<li class="person" data-user="${m.id}">${avatar(m.username)}
-        <span class="person-name">${esc(m.display_name)}${m.display_name === m.username ? '' : ` <span class="muted small">${esc(m.username)}</span>`}${m.id === mine.id ? ' <span class="muted small">you</span>' : ''}</span>
-        ${admin ? `${menuButton(`role-${m.id}`, { label: `Role of ${m.username}`, options: ROLES, value: m.role, variant: 'compact', onChange: (role) => setRole(m, role) })}` : `<span class="muted small">${m.role}</span>`}
-        ${admin && m.id !== mine.id ? '<button type="button" class="btn btn-ghost small" data-reset title="Make a link that sets a new password">Reset password</button>' : ''}
-        ${admin || m.id === mine.id ? `<button type="button" class="btn btn-danger small" data-remove>${m.id === mine.id ? 'Leave' : 'Remove'}</button>` : ''}</li>`;
-    openModal(`<div class="modal people" role="dialog" aria-label="People"><div class="modal-head"><h2>People</h2><span class="spacer"></span>
-        ${mine.teams.length > 1 ? `${menuButton('people-team', { label: 'Team', options: mine.teams.map((t) => ({ value: t.id, label: t.name })), value: team.id, onChange: (id) => openPeople(Number(id)) })}` : ''}</div>
-      <div class="modal-body">${notice}
-        ${admin ? `<form class="field-row" data-form="rename"><label class="field"><span>Team name</span><input name="name" required maxlength="100" value="${esc(team.name)}"></label><button class="btn">Rename</button></form>` : `<p>${esc(team.name)}</p>`}
-        <ul class="person-list">${members.map(row).join('')}</ul>
-        ${
-          admin
-            ? `<form class="field-row" data-form="invite"><div class="field"><span>Invite someone as</span>${inviteMenu()}</div><button class="btn btn-primary">Make a link</button></form>
-               ${invites.length ? `<div><p class="muted small">Open invites</p><ul class="person-list">${invites.map((i) => `<li class="person" data-invite="${i.id}"><span class="person-name">${i.role} <span class="muted small">made ${ago(i.created_at)}${i.created_by ? ` by ${esc(i.created_by)}` : ''}, until ${fullDate(i.expires_at)}</span></span><button type="button" class="btn btn-ghost small" data-cancel>Cancel</button></li>`).join('')}</ul></div>` : ''}`
-            : '<p class="muted small">Your team’s admins invite people and change roles.</p>'
-        }
-        <div class="actions"><button type="button" class="btn" data-close>Close</button></div>
-      </div></div>`);
-    const root = $('.people', modalRoot);
-    root.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      if (e.target.dataset.form === 'rename') {
-        const saved = await attempt(api(base, { method: 'PATCH', body: Object.fromEntries(new FormData(e.target)) }));
-        if (!saved) return;
-        team.name = saved.name;
-        toast('Team renamed');
-        onRenamed();
-      } else {
-        const link = await attempt(api(`${base}/invites`, { method: 'POST', body: { role: inviteRole } }));
-        if (link) again(linkBox(`Send this link to one person. They join as ${aRole(link.role)}.`, link));
-      }
-    });
-    root.addEventListener('click', async (e) => {
-      const id = Number(e.target.closest('[data-user]')?.dataset.user);
-      if (e.target.closest('[data-copy-link]')) return copyLink(e.target.closest('.link-box'));
-      if (e.target.closest('[data-cancel]')) {
-        await attempt(api(`${base}/invites/${e.target.closest('[data-invite]').dataset.invite}`, { method: 'DELETE' }));
-        return again();
-      }
-      if (e.target.closest('[data-reset]')) {
-        const link = await attempt(api(`${base}/members/${id}/reset`, { method: 'POST' }));
-        return link && again(linkBox(`Send this link to ${esc(link.username)} to set a new password.`, link));
-      }
-      const remove = e.target.closest('[data-remove]');
-      if (!remove) return undefined;
-      if (!remove.classList.contains('confirming')) {
-        remove.classList.add('confirming');
-        remove.textContent = id === mine.id ? 'Leave the team?' : 'Remove and sign out?';
-        return undefined;
-      }
-      const gone = await attempt(api(`${base}/members/${id}`, { method: 'DELETE' }));
-      if (gone && id === mine.id) return location.reload();
-      if (gone) toast(`${gone.removed} is out of ${gone.team}`);
-      return again();
-    });
-    return undefined;
-  }
-  let onRenamed = () => {};
-
-  return { signIn, noTeam, openLink, openTeamMode, openAccount, openPeople, signOut, isOpen: () => !gate.hidden, onRename: (fn) => (onRenamed = fn) };
+  return { signIn, noTeam, openLink, openTeamMode, openAccount, signOut, isOpen: () => !gate.hidden };
 }

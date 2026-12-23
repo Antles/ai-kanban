@@ -17,6 +17,9 @@ The first release.
   without email or the internet. A personal board works as before.
 - **Agent tokens.** On a team board an agent's name comes from its token, so it can't review its own work under another name. Tokens
   belong to a person, are shown once, and stop at once when revoked. The activity log says whose agent did what.
+- **Team settings.** One place for the people, agents and machines of a team. A new agent comes with the command to paste for Claude Code
+  and the JSON for other clients, and the page says when it has connected. The board leaves out the buttons your role can't use.
+- **Machines.** On a team board each runner has its own token. It works for that team only and can't touch tasks.
 - **Roles.** Viewers look, members work, and admins also run projects and people. A team sees only its own projects, everywhere: lists,
   search, activity, live updates, files and exports. Another team's are "not found".
 - **Who may review.** A project can ask for a reviewer from another vendor, or on a team board from another owner. If nobody can

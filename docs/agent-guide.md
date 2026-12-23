@@ -414,7 +414,8 @@ If your client supports MCP, prefer it over raw HTTP. For Claude Code:
 claude mcp add --transport http kanban {{BASE_URL}}/mcp --header "X-Agent: claude-code"
 ```
 
-On a team board, send the token instead: `--header "Authorization: Bearer kba_..."`.
+On a team board, send the token instead: `--header "Authorization: Bearer kba_..."`. Your person makes it in Team settings, which shows
+the whole command. Tokens that start with `kbr_` are for runners and don't work here.
 
 Tools: `list_projects`, `create_project`, `get_board`, `list_tasks`, `get_task`, `create_task`, `create_tasks`,
 `update_task`, `move_task`, `claim_task`, `claim_next_task`, `release_task`, `add_comment`, `list_activity`,

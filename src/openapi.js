@@ -241,6 +241,7 @@ export function buildOpenApi(baseUrl) {
             name: { type: 'string' },
             description: { type: 'string' },
             agent_brief: { type: 'string' },
+            team: { type: 'object', description: 'Only on a team board: {id, name} of the team it belongs to' },
             ...projectSettingsProps,
             task_counts: { type: 'object', additionalProperties: { type: 'integer' } },
             created_at: { type: 'string', format: 'date-time' },
@@ -632,11 +633,11 @@ export function buildOpenApi(baseUrl) {
       '/api/teams/{id}/invites/{invite}': { parameters: [teamId, pathParam('invite', 'Invite id')], delete: { summary: 'Cancel an invite (admins)', responses: { 200: { description: '{cancelled}' }, ...errors } } },
       '/api/teams/{id}/tokens': {
         parameters: [teamId],
-        get: { summary: "Agent tokens: your own, or everyone's for admins. Never a secret", responses: { 200: { description: '{tokens: [{id, kind, name, vendor, owner, hint, created_at, last_used_at, revoked_at, paused}], names_without_token}. names_without_token (admins only): agents from before team mode' }, ...errors } },
+        get: { summary: "The tokens of agents and runners: your own, or everyone's for admins. Never a secret", responses: { 200: { description: '{tokens: [{id, kind, name, vendor, owner, hint, created_at, last_used_at, revoked_at, paused}], names_without_token}. A runner also has connected and projects (the keys it serves; empty means all). names_without_token (admins only): agents from before team mode' }, ...errors } },
         post: {
-          summary: "Make a token for an agent of yours (members and admins). Only an admin can use a name that did work here before it had a token",
-          requestBody: body(fields({ name: 'string', vendor: 'string' }, ['name'])),
-          responses: { 201: { description: 'The token, with its secret in "token": the only time it is shown. vendor is anthropic, openai, google, local or other' }, ...errors },
+          summary: "Make a token for an agent or a runner of yours (members and admins). Only an admin can use a name that did work here before it had a token",
+          requestBody: body(fields({ name: 'string', kind: 'string', vendor: 'string' }, ['name'])),
+          responses: { 201: { description: 'The token, with its secret in "token": the only time it is shown. kind is agent (default) or runner. vendor, for agents, is anthropic, openai, google, alibaba, deepseek, mistral, local or other' }, ...errors },
         },
       },
       '/api/tokens/{id}': {
@@ -875,7 +876,7 @@ export function buildOpenApi(baseUrl) {
         get: { summary: 'Whether a runner is connected, its queue and recent results', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/runner/claim': {
-        post: { summary: 'Runner only: take the next check or merge job; supports wait_seconds. With RUNNER_KEY set, requests must be signed (src/runner-auth.js), else 403', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Runner only: take the next check or merge job; supports wait_seconds. On a team board it takes a runner token (Authorization: Bearer kbr_...). On a personal board with RUNNER_KEY set, requests must be signed (src/runner-auth.js), else 403', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/runner/reads/claim': {
         post: {
