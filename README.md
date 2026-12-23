@@ -428,6 +428,7 @@ src/glossary.js  glossary parse + lint
 src/backups.js   backups and restore    src/admin.js   the operator's commands
 src/runner-jobs.js   proof and merge queue        src/scores.js     scoreboard, budgets
 src/lessons.js   lessons from reviews src/loop-runs.js  run reports
+src/teams.js     teams, people, roles
 scripts/runner.js    runs checks and merges on your machine
 scripts/loop-bridge.js   runs agent CLIs (scripts/agents.js lists them)
 scripts/demo.js  a whole loop with pretend agents

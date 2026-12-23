@@ -11,6 +11,7 @@ import { RunnerJobs } from './runner-jobs.js';
 import { Scores, normProvider } from './scores.js';
 import { Lessons } from './lessons.js';
 import { LoopRuns } from './loop-runs.js';
+import { Teams } from './teams.js';
 
 export { ApiError };
 
@@ -1034,6 +1035,7 @@ export class Kanban {
     this.scores = new Scores(this);
     this.lessons = new Lessons(this);
     this.runs = new LoopRuns(this);
+    this.teams = new Teams(this);
   }
 
   // ---------------------------------------------------------------- helpers
@@ -1120,7 +1122,8 @@ export class Kanban {
     }
   }
 
-  async createProject(input, actor) {
+  // `team` is the id of the team that will own it. Not part of the input: callers don't get to pick one freely.
+  async createProject(input, actor, { team } = {}) {
     if (input.repo_path) await this.assertRepoPath(input.repo_path);
     const key = String(input.key ?? '').trim().toUpperCase();
     if (!/^[A-Z][A-Z0-9]{1,9}$/.test(key)) {
@@ -1137,8 +1140,8 @@ export class Kanban {
       }
       const ts = now();
       const { lastInsertRowid } = this.q(
-        'INSERT INTO projects (key, name, description, agent_brief, settings, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      ).run(key, name, description, brief, JSON.stringify(settings), ts, ts);
+        'INSERT INTO projects (team_id, key, name, description, agent_brief, settings, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(this.teams.forNewProject(team), key, name, description, brief, JSON.stringify(settings), ts, ts);
       this.log(Number(lastInsertRowid), null, null, actor, 'project_created', { name });
       return this.getProject(key);
     });

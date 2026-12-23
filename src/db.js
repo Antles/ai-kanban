@@ -308,6 +308,54 @@ export const MIGRATIONS = [
     PRIMARY KEY (lesson_id, task_id, kind)
   );
   `,
+  // Teams and people (docs/design/teams.md, section 2). The board so far becomes one team that owns every project.
+  `
+  CREATE TABLE board_settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+  INSERT INTO board_settings (key, value) VALUES ('mode', 'personal'), ('board_id', lower(hex(randomblob(8))));
+
+  CREATE TABLE teams (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE UNIQUE INDEX teams_name ON teams (name COLLATE NOCASE);
+  INSERT INTO teams (name, created_at, updated_at)
+    VALUES ('My team', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+
+  CREATE TABLE users (
+    id            INTEGER PRIMARY KEY,
+    username      TEXT NOT NULL,
+    display_name  TEXT NOT NULL,
+    password_hash TEXT,
+    disabled_at   TEXT,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+  );
+  CREATE UNIQUE INDEX users_username ON users (username COLLATE NOCASE);
+
+  CREATE TABLE memberships (
+    team_id    INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role       TEXT NOT NULL CHECK (role IN ('viewer', 'member', 'admin')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (team_id, user_id)
+  );
+  CREATE INDEX memberships_user ON memberships (user_id);
+
+  -- SQLite can't add a NOT NULL reference to a table with rows, so triggers refuse a project without a team.
+  ALTER TABLE projects ADD COLUMN team_id INTEGER REFERENCES teams(id);
+  UPDATE projects SET team_id = (SELECT MIN(id) FROM teams);
+  CREATE INDEX projects_team ON projects (team_id);
+  CREATE TRIGGER projects_team_on_insert BEFORE INSERT ON projects WHEN NEW.team_id IS NULL
+    BEGIN SELECT RAISE(ABORT, 'a project needs a team'); END;
+  CREATE TRIGGER projects_team_on_update BEFORE UPDATE OF team_id ON projects WHEN NEW.team_id IS NULL
+    BEGIN SELECT RAISE(ABORT, 'a project needs a team'); END;
+  `,
 ];
 
 export function openDb(file) {
