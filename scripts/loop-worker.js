@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { agentCommand, agentEnv, findUsageLimit, keyFor, limitPatterns, parseOutput } from './agents.js';
+import { boardFetch } from './board-fetch.js';
 import { restAfter } from './loop-agent-runner.js';
 import { git, withCheckout } from './runner.js';
 import { applyPlan, buildTextPrompt, parseReply } from './text-protocol.js';
@@ -19,11 +20,11 @@ const realSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export function boardApi({ url, apiKey }, agent, fetchFn = fetch) {
   const key = keyFor(agent, apiKey);
   return async (method, apiPath, body) => {
-    const res = await fetchFn(`${url}${apiPath}`, {
+    const res = await boardFetch(`${url}${apiPath}`, {
       method,
       headers: { 'Content-Type': 'application/json', 'X-Agent': agent, ...(key && { Authorization: `Bearer ${key}` }) },
       ...(body !== undefined && { body: JSON.stringify(body) }),
-    });
+    }, { fetchFn });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status} on ${method} ${apiPath}`), { status: res.status });
     return data;

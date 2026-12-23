@@ -18,6 +18,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { agentEnv, ensureMcp, keyFor, loadAgents, parseAgentList } from './agents.js';
+import { boardFetch } from './board-fetch.js';
 import { boardApi, createWorker, killRunning } from './loop-worker.js';
 import { loadRepos } from './repos.js';
 import { enabledMessage, parseRunnerArgs, runRunner, runnerClient } from './runner.js';
@@ -286,7 +287,7 @@ async function fetchNextTurn(opts, agentName) {
   const headers = { 'Content-Type': 'application/json', 'X-Agent': agentName };
   const key = keyFor(agentName, opts.apiKey);
   if (key) headers.Authorization = `Bearer ${key}`;
-  const res = await fetch(`${opts.url}/api/projects/${encodeURIComponent(opts.project)}/loop/next`, {
+  const res = await boardFetch(`${opts.url}/api/projects/${encodeURIComponent(opts.project)}/loop/next`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ agent: agentName, wait_seconds: opts.once ? 0 : opts.waitSeconds }),

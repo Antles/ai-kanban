@@ -1,9 +1,12 @@
 // The routes for signing in, teams and people. Thin, like api.js: the rules are in accounts.js and teams.js.
 import { ApiError } from './validate.js';
-import { SESSION_MAX_MS } from './accounts.js';
+import { BROWSER_MAX_MS, SESSION_MAX_MS } from './accounts.js';
 import { enough } from './access.js';
 
 export const cookieName = (boardId) => `kanban_session_${boardId}`;
+// Says whose browser this is, for the limit on wrong passwords. Only sent where people sign in.
+const browserCookie = (cookie) => cookie.replace('_session_', '_browser_');
+const BROWSER_PATH = '/api/session';
 
 export function readCookie(header, name) {
   for (const part of String(header ?? '').split(';')) {
@@ -14,16 +17,21 @@ export function readCookie(header, name) {
 }
 
 // backup(): makes one before team mode changes the board.
-// apiKey: the personal board's, if it has one.
-export function registerAccounts(router, accounts, { cookie, backup, apiKey = '' }) {
+// apiKey: the personal board's, if it has one. isApiKey(ctx, sent): whether that is it.
+export function registerAccounts(router, accounts, { cookie, backup, apiKey = '', isApiKey = () => false }) {
   const { teams, tokens } = accounts;
-  const setCookie = (ctx, value) => {
-    const parts = [`${cookie}=${value ?? ''}`, 'Path=/', 'HttpOnly', 'SameSite=Strict', `Max-Age=${value ? Math.floor(SESSION_MAX_MS / 1000) : 0}`];
+  const setCookie = (ctx, value, { name = cookie, path = '/', life = SESSION_MAX_MS } = {}) => {
+    const parts = [`${name}=${value ?? ''}`, `Path=${path}`, 'HttpOnly', 'SameSite=Strict', `Max-Age=${value ? Math.floor(life / 1000) : 0}`];
     if (ctx.secure) parts.push('Secure');
-    ctx.responseHeaders['set-cookie'] = parts.join('; ');
+    ctx.responseHeaders['set-cookie'] = [...(ctx.responseHeaders['set-cookie'] ?? []), parts.join('; ')];
   };
+  const browser = browserCookie(cookie);
+  const browserIn = (ctx) => readCookie(ctx.headers.cookie, browser);
   const signedIn = (ctx, { user, secret }) => {
-    if (secret) setCookie(ctx, secret);
+    if (secret) {
+      setCookie(ctx, secret);
+      setCookie(ctx, accounts.browserValue(user.id, browserIn(ctx)), { name: browser, path: BROWSER_PATH, life: BROWSER_MAX_MS });
+    }
     return { user: { ...user, teams: teams.of(user.id) } };
   };
   const person = (ctx) => {
@@ -48,8 +56,8 @@ export function registerAccounts(router, accounts, { cookie, backup, apiKey = ''
   };
 
   router.post('/api/session', async (ctx) => {
-    if (ctx.body.api_key === undefined) return created(ctx, signedIn(ctx, await accounts.signIn(ctx.body)));
-    setCookie(ctx, accounts.openKeySession(ctx.body.api_key, apiKey));
+    if (ctx.body.api_key === undefined) return created(ctx, signedIn(ctx, await accounts.signIn(ctx.body, { address: ctx.address, browser: browserIn(ctx) })));
+    setCookie(ctx, accounts.openKeySession(() => isApiKey(ctx, ctx.body.api_key), apiKey));
     return created(ctx, { api_key: 'accepted' });
   });
   router.delete('/api/session', (ctx) => {
@@ -100,7 +108,7 @@ export function registerAccounts(router, accounts, { cookie, backup, apiKey = ''
     const role = teams.roleOf(row.team_id, me.user.id);
     if (!role) throw new ApiError(404, `Token not found: ${ctx.params.id}`);
     if (row.owner_id !== me.user.id && (own || role !== 'admin')) throw new ApiError(403, own ? `Only ${row.owner ?? 'its owner'} can replace this token. You can revoke it` : `This token is ${row.owner ?? 'someone else'}'s: only they or an admin can change it`);
-    return { id: row.id, by: me.user.id };
+    return { id: row.id, by: me.user.id, role };
   };
   router.get('/api/teams/:id/tokens', (ctx) => {
     const { id, by, role } = inTeam(ctx);
@@ -115,7 +123,8 @@ export function registerAccounts(router, accounts, { cookie, backup, apiKey = ''
     return tokens.replace(id, by);
   });
   router.patch('/api/tokens/:id', (ctx) => {
-    const { id, by } = ofToken(ctx);
+    const { id, by, role } = ofToken(ctx);
+    if (ctx.body.request_limit !== undefined && role !== 'admin') throw new ApiError(403, "Only the team's admins can change a token's request limit");
     return tokens.update(id, ctx.body, by);
   });
   router.delete('/api/tokens/:id', (ctx) => {

@@ -146,6 +146,41 @@ their own: see [Several machines](#several-machines).
 
 From the server's shell, the same command also takes `teams`, `add-team <name>` and `reset-link <username>`.
 
+### Limits
+
+- **Wrong passwords.** Five are free. After that each one doubles the wait, from 2 to 32 seconds, and then signing in as that person from that
+  address pauses for 15 minutes. One address that tries many names is paused too, after 35.
+- **Nobody can be kept out by someone else's guessing.** A browser you signed in from before has tries of its own. In a new browser at the
+  address of whoever is guessing, or while many addresses guess at your name, you may have to wait: a link from an admin
+  (**Reset password**, or `reset-link`) works at any time.
+- **Requests.** Each agent's token may make 600 requests a minute and each machine's 6,000, far more than their work takes. Over that, the
+  board answers 429 and says when to try again. Our own scripts wait and go on by themselves. An admin can change the number
+  per token in Team settings, which also shows who went over it.
+- **On a personal board,** different wrong API or Director keys pause an address as well, but only if your key has fewer than 20 characters. A
+  longer one can't be guessed: `openssl rand -hex 32` makes one.
+
+A restart forgets all counts.
+
+### Behind a proxy
+
+With a proxy in front (for HTTPS, say), every request reaches the board from the proxy's address. Tell the board which address that is, so
+that it can count wrong passwords for the address behind it:
+
+```
+KANBAN_TRUSTED_PROXIES=172.20.0.5
+```
+
+It takes several, and ranges like `10.0.0.0/24`. Without Docker the name is `TRUSTED_PROXIES`. The board believes the `X-Forwarded-For` header from
+these addresses only, and only the part they added. So:
+
+- **Name the proxy, not your whole network.** Anyone at a listed address can claim to be any other.
+- **The proxy has to set the header itself.** nginx passes on whatever the caller sent unless you tell it to:
+  `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`
+
+Without this setting everyone behind the proxy counts as one address. That is safe, but someone guessing passwords can then make others wait
+when they sign in from a new browser. The log says so when it sees such a header. With Docker Desktop, that is also how other machines on your
+network look when they open the board's port directly.
+
 ## Connect your agents
 
 **Claude Code:** run once, from anywhere:

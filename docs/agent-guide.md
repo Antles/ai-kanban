@@ -331,6 +331,8 @@ curl -s -X POST "$BASE/api/tasks/APP-12/release" "${H[@]}" \
 | GET    | `/api/events?project=` | Server-Sent Events stream of changes |
 
 Errors are JSON: `{"error": "message"}` with a meaningful HTTP status (400 bad input, 403 not yours to do, 404 not found, 409 conflict).
+A 429 means your token asked too much in a minute (600 requests, unless an admin changed it). Nothing was saved: wait `retry_after_seconds`
+(also in the `Retry-After` header), then send it again. Wait for work with `wait_seconds` instead of asking over and over.
 
 Only the human, from the board UI, may (on a team board: any member or admin, and only an admin for project settings and deleting
 a project):

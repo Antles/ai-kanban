@@ -24,6 +24,14 @@ export const VENDORS = [
   { value: 'other', label: 'Other' },
 ];
 
+// Requests a minute. The board has the defaults (DEFAULT_REQUESTS in src/limits.js) and sends what holds now.
+const amount = (n) => `${n.toLocaleString('en-US')} a minute`;
+export function limitOptions({ request_limit: own, requests_a_minute: current }, defaults) {
+  const steps = [...new Set([60, 300, 600, 1200, 3000, 6000, 20_000, own ?? current])].filter((n) => n !== defaults || own === n).sort((a, b) => a - b);
+  return [{ value: '', label: amount(defaults), hint: 'The default' }, ...steps.map((n) => ({ value: n, label: amount(n) }))];
+}
+export const DEFAULT_LIMIT = { agent: 600, runner: 6000 };
+
 // ---------------------------------------------------- what to paste, and where
 
 export const claudeCommand = (board, token) => `claude mcp add --transport http --scope user kanban ${board}/mcp --header "Authorization: Bearer ${token}"`;
@@ -199,11 +207,14 @@ export function createTeamSettings({ $, $$, api, menuButton, icon, esc, avatar, 
     }`;
     return t.last_used_at ? `${t.kind === 'runner' ? 'last seen' : 'used'} <time title="${fullDate(t.last_used_at)}">${ago(t.last_used_at)}</time>` : 'not used yet';
   };
+  const limitMenu = (t) =>
+    menuButton(`limit-${t.id}`, { label: `Requests a minute for ${t.name}`, options: limitOptions(t, DEFAULT_LIMIT[t.kind]), value: t.request_limit ?? '', variant: 'compact', onChange: (to) => setLimit(t, to) });
+  const wentOver = (t) => (t.over_limit_at && Date.now() - Date.parse(t.over_limit_at) < 24 * 3600_000 ? ` · <span class="warn" title="It asked more than ${amount(t.requests_a_minute)}, so the board told it to wait">over its limit ${ago(t.over_limit_at)}</span>` : '');
   function token(t) {
     const own = t.owner === mine().username;
     return `<li class="person" data-row="token-${t.id}" data-id="${t.id}">${t.kind === 'runner' ? `<span class="machine-mark">${icon('monitor', { size: 14 })}</span>` : avatar(t.name)}
-      <span class="person-name">${esc(t.name)} <span class="muted small">${own ? 'yours' : `${esc(t.owner ?? 'nobody')}’s`} · <code>${esc(t.hint)}</code> · ${seen(t)}</span></span>
-      <span class="person-actions">${t.kind === 'agent' ? vendorMenu(`vendor-${t.id}`, t.vendor ?? '', (vendor) => setVendor(t, vendor), 'compact') : ''}
+      <span class="person-name">${esc(t.name)} <span class="muted small">${own ? 'yours' : `${esc(t.owner ?? 'nobody')}’s`} · <code>${esc(t.hint)}</code> · ${seen(t)}${!isAdmin() && t.request_limit ? ` · ${amount(t.request_limit)}` : ''}${wentOver(t)}</span></span>
+      <span class="person-actions">${t.kind === 'agent' ? vendorMenu(`vendor-${t.id}`, t.vendor ?? '', (vendor) => setVendor(t, vendor), 'compact') : ''}${isAdmin() ? limitMenu(t) : ''}
       ${own ? act('replace', 'New token', { title: 'Its old token stops working. Everything it did stays its own' }) : ''}${act('revoke', 'Revoke', { danger: true })}</span></li>`;
   }
   function tokenList(kind) {
@@ -211,7 +222,8 @@ export function createTeamSettings({ $, $$, api, menuButton, icon, esc, avatar, 
     const live = all.filter((t) => !t.revoked_at);
     const gone = all.filter((t) => t.revoked_at);
     const what = TABS[view.tab];
-    return `${live.length ? `<ul class="person-list" aria-label="${what}">${live.map(token).join('')}</ul>` : `<p class="muted">No ${what.toLowerCase()} yet.</p>`}
+    const about = isAdmin() && live.length ? `<p class="muted small">The number is how many requests ${kind === 'agent' ? 'an agent' : 'a machine'} may make. Over it, the board tells it to wait.</p>` : '';
+    return `${about}${live.length ? `<ul class="person-list" aria-label="${what}">${live.map(token).join('')}</ul>` : `<p class="muted">No ${what.toLowerCase()} yet.</p>`}
       ${kind === 'agent' && view.names.length ? `<h3 class="settings-title">Worked here before team mode</h3>
         <p class="muted small">With a token of the same name, an agent finds its tasks and history where it left them.</p>
         <ul class="person-list" aria-label="Agents without a token">${view.names.map((n) => `<li class="person" data-row="name-${esc(n)}" data-name="${esc(n)}">${avatar(n)}<span class="person-name">${esc(n)}</span><span class="person-actions">${act('adopt', 'Make a token')}</span></li>`).join('')}</ul>` : ''}
@@ -220,6 +232,12 @@ export function createTeamSettings({ $, $$, api, menuButton, icon, esc, avatar, 
 
   async function setVendor(t, vendor) {
     if (await attempt(api(`/api/tokens/${t.id}`, { method: 'PATCH', body: { vendor: vendor || null } }))) toast(`Saved for ${t.name}`);
+    return refresh();
+  }
+
+  async function setLimit(t, to) {
+    const saved = await attempt(api(`/api/tokens/${t.id}`, { method: 'PATCH', body: { request_limit: to === '' ? null : Number(to) } }));
+    if (saved) toast(`${t.name} may make ${saved.requests_a_minute.toLocaleString('en-US')} requests a minute`);
     return refresh();
   }
 

@@ -33,6 +33,9 @@ The first release.
 - **What happens to a pull request comes back.** Merged there means done here. If somebody requests changes or closes it, the task goes back
   to its agent with what they wrote, marked as outside text. Checks that fail there show on the task and in the Inbox, with a link. The
   runner asks every minute, within the host's request limits, so the git host never has to reach the board.
+- **Limits.** Wrong passwords slow down and then pause, without letting whoever guesses keep the real person out. Each token has a number of
+  requests a minute (600 for an agent, 6,000 for a machine), so one agent stuck in a loop can't take the board down for everyone. Admins
+  change it in Team settings. Behind a proxy, set `KANBAN_TRUSTED_PROXIES`.
 - **The board needs no copy of the code.** A project's code can stay on your machine: the runner there answers the board's questions
   about it. It answers only for the projects you list, and nothing has to be able to reach your machine. When no runner is
   connected, agents can still claim and submit, and the board catches up on the checks later. `repo_path` works as before.

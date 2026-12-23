@@ -24,6 +24,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { agentCommand, agentEnv, agentSpec, ensureMcp, keyFor, loadAgents, otherBoard, tokenVar } from './agents.js';
+import { boardFetch } from './board-fetch.js';
 import { loadRepos } from './repos.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -495,7 +496,7 @@ async function apiJson(opts, method, apiPath, body) {
   const headers = { 'Content-Type': 'application/json', 'X-Agent': opts.claudeAgent };
   const key = [opts.claudeAgent, opts.agAgent, opts.codexAgent].map((agent) => agent && keyFor(agent)).find(Boolean) ?? opts.apiKey;
   if (key) headers.Authorization = `Bearer ${key}`;
-  const res = await fetch(`${opts.url}${apiPath}`, {
+  const res = await boardFetch(`${opts.url}${apiPath}`, {
     method,
     headers,
     ...(body !== undefined && { body: JSON.stringify(body) }),

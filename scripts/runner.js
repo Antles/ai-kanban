@@ -24,6 +24,7 @@ import { GitReader } from '../src/git.js';
 import { ReadRefused, answerRead } from '../src/repo-reads.js';
 import { gitHost } from '../src/pull-request.js';
 import { signedHeaders } from '../src/runner-auth.js';
+import { boardFetch } from './board-fetch.js';
 import { CERT_FIX, HOSTS, HostTrouble } from './git-hosts.js';
 import { loadRepos, parseRepo } from './repos.js';
 
@@ -665,12 +666,12 @@ export function runnerClient(opts, fetchFn = fetch) {
     // On a team board the token says who this is, and counts as the signature.
     const signed = apiPath.startsWith('/api/runner/') && !opts.token ? signedHeaders(opts.runnerKey, { method, path: apiPath, body: raw }) : {};
     const key = opts.token || opts.apiKey;
-    const res = await fetchFn(`${opts.url}${apiPath}`, {
+    const res = await boardFetch(`${opts.url}${apiPath}`, {
       method,
       headers: { 'Content-Type': 'application/json', 'X-Agent': opts.name, ...(key && { Authorization: `Bearer ${key}` }), ...signed, ...extra },
       ...(raw && { body: raw }),
       ...(signal && { signal }),
-    });
+    }, { fetchFn });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status });
     return data;

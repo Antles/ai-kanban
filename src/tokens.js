@@ -2,7 +2,8 @@
 // it can't review its own work under a second name.
 import crypto from 'node:crypto';
 import { hashSecret } from './accounts.js';
-import { ApiError, now, oneOf, text } from './validate.js';
+import { DEFAULT_REQUESTS, REQUESTS_RANGE, RequestLimit } from './limits.js';
+import { ApiError, now, num, oneOf, text } from './validate.js';
 import { RESERVED_NAMES } from './teams.js';
 
 // Who made the model, for the rule that a reviewer comes from another vendor. A local model has a maker too, so 'local' is for
@@ -36,6 +37,7 @@ export class Tokens {
     this.kanban = kanban;
     this.teams = kanban.teams;
     this.onEnd = () => {}; // (key) => ends what a token still has open. The server sets it.
+    this.requests = new RequestLimit(); // The server gives it its log.
   }
 
   q(sql) {
@@ -70,11 +72,14 @@ export class Tokens {
       last_used_at: row.last_used_at,
       revoked_at: row.revoked_at,
       paused: row.revoked_at ? null : this.paused(row),
+      request_limit: row.request_limit, // null: the default
+      requests_a_minute: row.request_limit ?? DEFAULT_REQUESTS[row.kind],
+      over_limit_at: this.requests.overAt(`token:${row.id}`),
       ...(row.kind === 'runner' && !row.revoked_at && this.kanban.jobs.presence(row.id)),
     };
   }
 
-  // Who a request with this token is: {kind: 'agent' or 'runner', key, name, vendor, token_id, team_id, user: the owner}.
+  // Who a request with this token is: {kind: 'agent' or 'runner', key, name, vendor, token_id, team_id, requests: how many a minute, user: the owner}.
   callerFor(secret) {
     const found = this.q('SELECT id FROM tokens WHERE token_hash = ?').get(hashSecret(secret));
     if (!found) throw new ApiError(401, "This token isn't valid. Check that you have all of it, or ask its owner for a new one");
@@ -84,7 +89,12 @@ export class Tokens {
     if (paused) throw new ApiError(403, `The token "${row.name}" is paused: ${paused}`);
     if (!row.last_used_at || Date.now() - Date.parse(row.last_used_at) > USED_EVERY_MS) this.q('UPDATE tokens SET last_used_at = ? WHERE id = ?').run(now(), row.id);
     if (!row.last_used_at) this.teams.changed(row.team_id); // Whoever is setting it up sees that it works.
-    return { kind: row.kind, key: `token:${row.id}`, name: row.name, vendor: row.vendor, token_id: row.id, team_id: row.team_id, user: { id: row.owner_id, username: row.owner } };
+    return { kind: row.kind, key: `token:${row.id}`, name: row.name, vendor: row.vendor, token_id: row.id, team_id: row.team_id, requests: row.request_limit ?? DEFAULT_REQUESTS[row.kind], user: { id: row.owner_id, username: row.owner } };
+  }
+
+  // Counts a request, or the calls in it. Over the token's limit it throws 429, with when to try again.
+  count(caller, calls = 1) {
+    this.requests.count({ id: caller.key, name: caller.name }, caller.requests, calls);
   }
 
   // owner: only theirs.
@@ -166,6 +176,7 @@ export class Tokens {
   }
 
   update(id, patch = {}, by = null) {
+    const limit = num(patch.request_limit, 'request_limit', { ...REQUESTS_RANGE, integer: true, fallback: null });
     return this.kanban.tx(() => {
       const row = this.row(id);
       if (patch.name !== undefined && patch.name !== row.name) throw new ApiError(400, "A token's name can't change: it is on everything the agent did. Make a new token instead");
@@ -174,6 +185,11 @@ export class Tokens {
         const vendor = patch.vendor === null || patch.vendor === '' ? null : oneOf(patch.vendor, VENDORS, 'vendor');
         this.q('UPDATE tokens SET vendor = ?, updated_at = ? WHERE id = ?').run(vendor, now(), row.id);
         if (vendor !== row.vendor) this.teams.log(row.team_id, by, 'token_vendor_changed', { token: row.name, from: row.vendor, to: vendor });
+      }
+      if (patch.request_limit !== undefined && limit !== row.request_limit) {
+        this.q('UPDATE tokens SET request_limit = ?, updated_at = ? WHERE id = ?').run(limit, now(), row.id);
+        this.teams.log(row.team_id, by, 'token_limit_changed', { token: row.name, from: row.request_limit, to: limit });
+        this.requests.forget(`token:${row.id}`);
       }
       return this.format(this.row(row.id));
     });

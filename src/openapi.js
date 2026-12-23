@@ -18,6 +18,7 @@ const errors = {
   400: json(ref('Error'), 'Invalid input'),
   404: json(ref('Error'), 'Not found'),
   409: json(ref('Error'), 'Conflict (already claimed, blocked, or exists)'),
+  429: json(ref('Error'), 'Too many requests with this token in a minute, or too many wrong passwords or keys. Nothing was saved. retry_after_seconds, also in the Retry-After header, says when to try again'),
 };
 const fields = (types, required) => ({ type: 'object', properties: Object.fromEntries(Object.entries(types).map(([name, type]) => [name, { type }])), ...(required && { required }) });
 const pathParam = (name, description) => ({ name, in: 'path', required: true, schema: { type: 'string' }, description });
@@ -686,7 +687,7 @@ export function buildOpenApi(baseUrl) {
       '/api/teams/{id}/invites/{invite}': { parameters: [teamId, pathParam('invite', 'Invite id')], delete: { summary: 'Cancel an invite (admins)', responses: { 200: { description: '{cancelled}' }, ...errors } } },
       '/api/teams/{id}/tokens': {
         parameters: [teamId],
-        get: { summary: "The tokens of agents and runners: your own, or everyone's for admins. Never a secret", responses: { 200: { description: '{tokens: [{id, kind, name, vendor, owner, hint, created_at, last_used_at, revoked_at, paused}], names_without_token}. A runner also has connected and projects (the keys it serves; empty means all). names_without_token (admins only): agents from before team mode' }, ...errors } },
+        get: { summary: "The tokens of agents and runners: your own, or everyone's for admins. Never a secret", responses: { 200: { description: '{tokens: [{id, kind, name, vendor, owner, hint, created_at, last_used_at, revoked_at, paused, request_limit, requests_a_minute, over_limit_at}], names_without_token}. request_limit is what an admin set, or null; requests_a_minute is what holds; over_limit_at is when it last went over that. A runner also has connected and projects (the keys it serves; empty means all). names_without_token (admins only): agents from before team mode' }, ...errors } },
         post: {
           summary: "Make a token for an agent or a runner of yours (members and admins). Only an admin can use a name that did work here before it had a token",
           requestBody: body(fields({ name: 'string', kind: 'string', vendor: 'string' }, ['name'])),
@@ -695,7 +696,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/tokens/{id}': {
         parameters: [pathParam('id', 'Token id')],
-        patch: { summary: "Change a token's vendor (its owner, or an admin). The name never changes", requestBody: body(fields({ vendor: 'string' })), responses: { 200: { description: 'The token' }, ...errors } },
+        patch: { summary: "Change a token's vendor (its owner, or an admin) or its request_limit, in requests a minute (admins only; 10 to 100000, null for the default: 600 for an agent, 6000 for a runner). The name never changes", requestBody: body(fields({ vendor: 'string', request_limit: 'integer' })), responses: { 200: { description: 'The token' }, ...errors } },
         delete: { summary: 'Revoke a token (its owner, or an admin). It stops at once, waiting requests included, and its tasks go back to the board', responses: { 200: { description: 'The token, and "released": the task keys it held' }, ...errors } },
       },
       '/api/tokens/{id}/replace': {

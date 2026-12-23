@@ -459,6 +459,9 @@ export const MIGRATIONS = [
   ALTER TABLE pull_requests ADD COLUMN checks TEXT;
   ALTER TABLE pull_requests ADD COLUMN looked_at TEXT;
   ALTER TABLE comments ADD COLUMN outside TEXT;`,
+
+  // Requests a minute that an admin allows a token. Null: the default for its kind (src/limits.js).
+  `ALTER TABLE tokens ADD COLUMN request_limit INTEGER;`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

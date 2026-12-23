@@ -11,14 +11,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createApp } from '../src/server.js';
-import { loadAgents } from './agents.js';
+import { loadAgents, tokenVar } from './agents.js';
 import { killRunning } from './loop-worker.js';
 import { parseBridgeArgs, runAgents } from './loop-bridge.js';
 
 const AGENT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'demo-agent.js');
 const GOAL = 'A small text toolkit: count words and sentences, turn titles into slugs, and a command that prints both for a file. Every part has tests.';
 
-export async function runDemo({ port = 0, pace = 0, log = () => {}, onReady = () => {} } = {}) {
+// team: on a team board, where each agent and the runner has a token of its own, with its limits (the tests do this).
+export async function runDemo({ port = 0, pace = 0, team = false, log = () => {}, onReady = () => {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-kanban-demo-'));
   const repo = path.join(dir, 'text-toolkit');
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
@@ -33,12 +34,20 @@ export async function runDemo({ port = 0, pace = 0, log = () => {}, onReady = ()
   const app = createApp({ dbPath: path.join(dir, 'board.db') });
   await new Promise((resolve, reject) => app.server.once('error', reject).listen(port, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${app.server.address().port}`;
+  let cookie = '';
   const board = async (method, at, body) => {
-    const res = await fetch(url + at, { method, headers: { 'Content-Type': 'application/json', 'X-Agent': 'human', 'X-Role': 'director' }, ...(body && { body: JSON.stringify(body) }) });
+    const res = await fetch(url + at, { method, headers: { 'Content-Type': 'application/json', 'X-Agent': 'human', 'X-Role': 'director', ...(cookie && { cookie }) }, ...(body && { body: JSON.stringify(body) }) });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error);
+    if (at === '/api/team-mode') cookie = res.headers.get('set-cookie').split(';')[0];
     return data;
   };
+  const tokens = {};
+  if (team) {
+    await board('POST', '/api/team-mode', { username: 'director-of-demo', password: `demo ${path.basename(dir)}` });
+    for (const [name, kind] of [['ada', 'agent'], ['bo', 'agent'], ['machine', 'runner']]) tokens[name] = (await board('POST', '/api/teams/1/tokens', { name, kind })).token;
+    for (const name of ['ada', 'bo']) process.env[tokenVar(name)] = tokens[name];
+  }
   await board('POST', '/api/projects', {
     key: 'DEMO',
     name: 'Text toolkit',
@@ -54,16 +63,18 @@ export async function runDemo({ port = 0, pace = 0, log = () => {}, onReady = ()
   const demo = (name) => ({ label: `Pretend agent ${name}`, bin: process.execPath, protocol: 'text', headless: [AGENT, name, '{prompt}', String(pace)], provider: `demo-${name}` });
   const file = path.join(dir, 'agents.json');
   fs.writeFileSync(file, JSON.stringify({ agents: { ada: demo('ada'), bo: demo('bo') } }));
-  const opts = { ...parseBridgeArgs(['DEMO', '--agents', 'ada,bo', '--goal', GOAL, '--max-minutes', '10', '--poll', '1', '--turn-timeout', '2'], {}), url, apiKey: '', waitSeconds: 5 };
+  const opts = { ...parseBridgeArgs(['DEMO', '--agents', 'ada,bo', '--goal', GOAL, '--max-minutes', '10', '--poll', '1', '--turn-timeout', '2'], {}), url, apiKey: '', waitSeconds: 5, ...(team && { runner: { token: tokens.machine } }) };
   const ended = await runAgents(opts, { log, agents: loadAgents({ file }), exec: async () => ({ stdout: '' }), state: {} , deps: {} });
   const report = await board('GET', '/api/projects/DEMO/loop/runs/latest');
   const reportFile = path.join(dir, 'report.html');
-  fs.writeFileSync(reportFile, await (await fetch(`${url}${report.run.report_url}`)).text());
+  fs.writeFileSync(reportFile, await (await fetch(`${url}${report.run.report_url}`, { headers: { cookie } })).text());
+  const usage = team ? (await board('GET', '/api/teams/1/tokens')).tokens : [];
   const close = async () => {
+    for (const name of Object.keys(tokens)) delete process.env[tokenVar(name)];
     await app.close();
     fs.rmSync(dir, { recursive: true, force: true });
   };
-  return { url, repo, dir, ended, report, reportFile, git, close };
+  return { url, repo, dir, ended, report, reportFile, git, usage, close };
 }
 
 // What the demo promises to show. Returns what's missing.

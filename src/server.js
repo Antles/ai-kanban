@@ -3,10 +3,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openBoard } from './upgrade.js';
+import { BoardError, openBoard } from './upgrade.js';
 import { Accounts, sameSecret } from './accounts.js';
 import { cookieName, readCookie, registerAccounts } from './accounts-api.js';
 import { OpenRequests, withRequest } from './caller.js';
+import { KeyLimit, LONG_KEY, SignInLimit, addressGroup, clientAddress, parseProxies } from './limits.js';
 import { ROUTES, TOOLS, assertComplete } from './access.js';
 import { actingAs } from './tokens.js';
 import { Kanban, ApiError, MAX_ATTACHMENT_BYTES } from './service.js';
@@ -84,6 +85,7 @@ const SQLITE_BUSY = 5;
 
 function sendError(res, err) {
   if (res.headersSent) return res.end();
+  if (err.extra?.retry_after_seconds) res.setHeader('retry-after', String(err.extra.retry_after_seconds));
   if (err instanceof ApiError) return sendJson(res, err.status, { error: err.message, ...err.extra });
   if (err.errcode === SQLITE_BUSY) {
     res.setHeader('retry-after', '5');
@@ -163,11 +165,11 @@ function resolveActor(req, body, url) {
 // Only the human may tick Director-owned items, answer questions and tick prerequisites.
 // With a Director key configured, the role takes that key (X-Director-Key, sent by the board UI);
 // without one the board runs open and "X-Role: director" is enough. Agents (and every MCP call)
-// act as "agent".
-function resolveRole(req, directorKey) {
+// act as "agent". isKey(sent): whether that is the Director key.
+function resolveRole(req, directorKey, isKey) {
   if (directorKey) {
     const sent = req.headers['x-director-key'];
-    return typeof sent === 'string' && sent && sameSecret(sent, directorKey) ? 'director' : 'agent';
+    return typeof sent === 'string' && sent && isKey(sent) ? 'director' : 'agent';
   }
   return String(req.headers['x-role'] ?? '').trim().toLowerCase() === 'director' ? 'director' : 'agent';
 }
@@ -223,8 +225,18 @@ function serveStatic(req, res, pathname) {
 // How often to look for changes made to the database from outside this process (a restore, by src/admin.js).
 const OUTSIDE_CHANGE_MS = 1000;
 
+function readProxies(value) {
+  try {
+    return parseProxies(value);
+  } catch (err) {
+    throw new BoardError(`KANBAN_TRUSTED_PROXIES (TRUSTED_PROXIES without Docker) is not right: ${err.message}. The board doesn't start with it, because limits on wrong passwords depend on it.`);
+  }
+}
+
 // backups: {dir, everyHours, keep} (see src/backups.js); without it, or in memory, none are made.
-export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', runnerKey = '', backups: backupOptions = null, log = () => {} } = {}) {
+// trustedProxies: the addresses of the proxies in front of the board, whose X-Forwarded-For is believed (src/limits.js).
+export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', runnerKey = '', trustedProxies = '', backups: backupOptions = null, log = () => {} } = {}) {
+  const proxies = readProxies(trustedProxies);
   const closing = new AbortController();
   const goneSignal = (res) => AbortSignal.any([closing.signal, clientGone(res)]);
   const db = openBoard(dbPath, { dir: backupOptions?.dir, keep: backupOptions?.keep, log });
@@ -255,12 +267,16 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
   const router = new Router();
   registerApi(router, kanban, { guide, openapi: buildOpenApi, directorLocked: Boolean(directorKey), backups });
   const open = new OpenRequests();
-  const accounts = new Accounts(kanban, { onSessionEnd: (session) => open.end((key) => key === session), onTeamMode: () => open.end(() => true) });
+  const signIns = new SignInLimit({ log });
+  const keys = new KeyLimit({ log });
+  kanban.tokens.requests.log = log;
+  const accounts = new Accounts(kanban, { limit: signIns, onSessionEnd: (session) => open.end((key) => key === session), onTeamMode: () => open.end(() => true) });
   kanban.tokens.onEnd = (token) => open.end((key) => key === token);
   const cookie = cookieName(kanban.teams.boardId());
   registerAccounts(router, accounts, {
     cookie,
     apiKey,
+    isApiKey: (ctx, sent) => isKey('API key', apiKey, sent, ctx.address),
     backup: async () => {
       try {
         await backups?.run('before-team-mode');
@@ -272,16 +288,32 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
   // Restoring a backup can change the mode, so it is asked each time.
   const isTeam = () => kanban.teams.mode() === 'team';
 
+  // The address wrong passwords and keys are counted for.
+  let toldProxy = false;
+  const addressOf = (req) => {
+    if (!proxies.any && !toldProxy && req.headers['x-forwarded-for'] !== undefined) {
+      toldProxy = true;
+      log(`A request came with an X-Forwarded-For header from ${req.socket.remoteAddress}. If that is your own proxy, put its address in KANBAN_TRUSTED_PROXIES (README, "Behind a proxy"). Until then everyone behind it counts as one address for the limit on wrong passwords.`);
+    }
+    return addressGroup(clientAddress(req, proxies));
+  };
+  const isKey = (kind, key, sent, address) => keys.check(kind, key, sent, address, () => sameSecret(sent, key));
+  for (const [name, key] of [['KANBAN_API_KEY', apiKey], ['KANBAN_DIRECTOR_KEY', directorKey], ['KANBAN_RUNNER_KEY', runnerKey]]) {
+    if (key && key.length < LONG_KEY && !isTeam()) log(`Warning: ${name} has fewer than ${LONG_KEY} characters, so it can be guessed. A long random one can't: openssl rand -hex 32`);
+  }
+
   // Whether a request to a personal board knows its API key: {} when it does, with the session if a cookie says so. Null when not.
   let warned = false;
-  const authorized = (req, url) => {
+  // is: how a key is compared. The door counts wrong ones; asking again later doesn't.
+  const authorized = (req, url, is = (sent) => sameSecret(sent, apiKey)) => {
     if (!apiKey) return {};
     const bearer = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '')?.[1];
-    if ([bearer, req.headers['x-api-key']].some((key) => key !== undefined && sameSecret(key, apiKey))) return {};
+    // The cookie first: no wrong key, of whoever shares the address, keeps out a browser that has traded the right one.
     const session = accounts.keySession(readCookie(req.headers.cookie, cookie), apiKey);
     if (session) return { session };
+    if ([bearer, req.headers['x-api-key']].some((key) => key !== undefined && is(key))) return {};
     // As before 1.0, for the scripts and bookmarks that still do it.
-    if (!url.searchParams.has('api_key') || !sameSecret(url.searchParams.get('api_key'), apiKey)) return null;
+    if (!url.searchParams.has('api_key') || !is(url.searchParams.get('api_key'))) return null;
     if (!warned) log(`Warning: a request to ${url.pathname} had the API key in its address (?api_key=), where logs and browsers keep it. Send "Authorization: Bearer <key>" instead: a later version will stop accepting this.`);
     warned = true;
     return {};
@@ -315,7 +347,8 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
     const rule = ROUTES[match.name];
     // On a team board the only names that count are the ones its credentials say.
     const caller = team && !PUBLIC_API_PATHS.has(pathname) ? callerOf(req) : null;
-    const known = team ? null : authorized(req, url);
+    const known = team ? null : authorized(req, url, PUBLIC_API_PATHS.has(pathname) ? undefined : (sent) => isKey('API key', apiKey, sent, addressOf(req)));
+    if (caller?.token_id) kanban.tokens.count(caller);
     if (team) {
       if (url.searchParams.has('api_key')) throw new ApiError(401, `${IN_ADDRESS}. ${signInMessage(req, url)}`);
       if (pathname === '/mcp' && caller?.kind !== 'agent') throw new ApiError(401, AGENTS_NEED_TOKENS);
@@ -350,6 +383,8 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
       }
       const body = await readJson(req);
       assertOpen();
+      // The first call was counted at the door.
+      if (team && Array.isArray(body) && body.length > 1) kanban.tokens.count(caller, body.length - 1);
       const [status, payload] = await handleMcp(body, kanban, team ? caller.name : resolveActor(req, null, url), {
         signal,
         ...(team && { nameFor: (sent) => actingAs(caller.name, sent) }),
@@ -392,9 +427,10 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
       caller,
       keySession,
       actor: team ? (caller?.name ?? caller?.user.username ?? 'anonymous') : resolveActor(req, body, url),
-      role: team ? personRole(caller) : resolveRole(req, directorKey),
+      role: team ? personRole(caller) : resolveRole(req, directorKey, (sent) => isKey('Director key', directorKey, sent, addressOf(req))),
       runner: !pathname.startsWith('/api/runner/') ? null : team ? tokenRunner(caller) : resolveRunner(req, runnerKey, pathname, bodyText),
       secure: isHttps(req),
+      address: addressOf(req),
       signal,
       baseUrl: baseUrl(req),
       status: 200,
@@ -426,6 +462,7 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
     server,
     kanban,
     backups,
+    limits: { signIns, keys },
     close: async () => {
       clearInterval(outside);
       closing.abort();

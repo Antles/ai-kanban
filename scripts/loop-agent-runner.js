@@ -13,6 +13,7 @@ import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { USAGE_LIMIT_PATTERNS, agentEnv, findUsageLimit } from './agents.js';
+import { boardFetch } from './board-fetch.js';
 import { buildKickoffPrompt, entryArgs, loopWindowTitle } from './launch-gemini-loop.js';
 
 export { USAGE_LIMIT_PATTERNS, findUsageLimit };
@@ -116,7 +117,7 @@ export function boardClient(cfg, fetchFn = fetch) {
   const key = Object.values(cfg.keys ?? {})[0] ?? cfg.apiKey;
   if (key) headers.Authorization = `Bearer ${key}`;
   const call = async (method, url, body) => {
-    const res = await fetchFn(url, { method, headers, ...(body !== undefined && { body: JSON.stringify(body) }) });
+    const res = await boardFetch(url, { method, headers, ...(body !== undefined && { body: JSON.stringify(body) }) }, { fetchFn });
     const data = await res.json().catch(() => ({}));
     return { ok: res.ok, status: res.status, data };
   };

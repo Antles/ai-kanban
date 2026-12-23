@@ -4,9 +4,10 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { test } from 'node:test';
-import { VENDORS as SHOWN, claudeCommand, clientJson, loopLine, runnerCommand } from '../public/team-settings.js';
+import { DEFAULT_LIMIT, VENDORS as SHOWN, claudeCommand, clientJson, limitOptions, loopLine, runnerCommand } from '../public/team-settings.js';
 import { tokenVar } from '../scripts/agents.js';
 import { parseRunnerArgs } from '../scripts/runner.js';
+import { DEFAULT_REQUESTS } from '../src/limits.js';
 import { VENDORS } from '../src/tokens.js';
 import { startServer } from './helpers.js';
 
@@ -76,4 +77,13 @@ test('what the page hides from a role still exists under that name', () => {
   for (const [, how, name] of named) assert.match(page, new RegExp(`data-action="${{ '^': `${name}[\\w-]`, $: `[\\w-]+${name}"` }[how] ?? `${name}"`}`), name);
   for (const [, id] of rule.matchAll(/#([\w-]+)/g)) assert.ok(page.includes(`id="${id}"`), id);
   for (const [, name] of rule.matchAll(/[(\s]\.([\w-]+)/g)) assert.ok(new RegExp(`class="[^"]*\\b${name}\\b`).test(page), name);
+});
+
+test('the menu of request limits has the default, and whatever an admin set', () => {
+  assert.deepEqual(DEFAULT_LIMIT, DEFAULT_REQUESTS);
+  const values = (own, current, normal) => limitOptions({ request_limit: own, requests_a_minute: current }, normal).map((o) => o.value);
+  assert.deepEqual(values(null, 600, 600), ['', 60, 300, 1200, 3000, 6000, 20_000]);
+  assert.deepEqual(values(45, 45, 600), ['', 45, 60, 300, 1200, 3000, 6000, 20_000], 'set over the API');
+  assert.deepEqual(values(600, 600, 600), ['', 60, 300, 600, 1200, 3000, 6000, 20_000], 'the default, but set');
+  assert.deepEqual(limitOptions({ request_limit: null, requests_a_minute: 6000 }, 6000)[0], { value: '', label: '6,000 a minute', hint: 'The default' });
 });

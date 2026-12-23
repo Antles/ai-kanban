@@ -162,9 +162,11 @@ test('the cookie is HttpOnly and SameSite, Secure over HTTPS, and named after th
   const { s } = await teamBoard(t);
   const plain = await browser(s).call('POST', '/api/session', { username: 'ANN', password: PASSWORD });
   assert.equal(plain.status, 201);
-  assert.match(plain.cookie, /^kanban_session_[0-9a-f]{16}=[\w-]{43}; Path=\/; HttpOnly; SameSite=Strict; Max-Age=7776000$/);
+  const [session, known] = plain.cookie.split(', ');
+  assert.match(session, /^kanban_session_[0-9a-f]{16}=[\w-]{43}; Path=\/; HttpOnly; SameSite=Strict; Max-Age=7776000$/);
+  assert.match(known, /^kanban_browser_[0-9a-f]{16}=\d+\.[\w-]{16}\.[\w-]{43}; Path=\/api\/session; HttpOnly; SameSite=Strict; Max-Age=31536000$/);
   const https = await browser(s, { 'x-forwarded-proto': 'https' }).call('POST', '/api/session', { username: 'ann', password: PASSWORD });
-  assert.match(https.cookie, /; Secure$/);
+  assert.ok(https.cookie.split(', ').every((c) => c.endsWith('; Secure')), https.cookie);
   // Another site's page can't use it, whatever the browser sends.
   assert.equal((await browser(s, { origin: 'https://evil.example' }).call('POST', '/api/session', { username: 'ann', password: PASSWORD })).status, 403);
 });

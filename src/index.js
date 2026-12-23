@@ -9,7 +9,7 @@ const { dbPath, backups } = readConfig();
 
 let app;
 try {
-  app = createApp({ dbPath, apiKey: process.env.API_KEY || '', directorKey: process.env.DIRECTOR_KEY || '', runnerKey: process.env.RUNNER_KEY || '', backups, log: console.log });
+  app = createApp({ dbPath, apiKey: process.env.API_KEY || '', directorKey: process.env.DIRECTOR_KEY || '', runnerKey: process.env.RUNNER_KEY || '', trustedProxies: process.env.TRUSTED_PROXIES || '', backups, log: console.log });
 } catch (err) {
   if (!(err instanceof BoardError)) throw err;
   console.error(err.message);

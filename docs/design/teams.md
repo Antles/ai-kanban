@@ -40,7 +40,7 @@ New tables, added as migrations (KB-70, KB-71, KB-72, KB-77). Names are unique i
 | `memberships` | `team_id`, `user_id`, `role` | One role per person per team |
 | `sessions` | `token_hash`, `user_id`, `expires_at`, `last_seen_at` | `user_id` is null for a personal board's key session (section 6) |
 | `one_time_links` | `kind`, `token_hash`, `team_id`, `role`, `user_id`, `created_by`, `expires_at`, `used_at`, `cancelled_at` | `kind` is `invite`, `reset` or `setup` |
-| `tokens` | `id`, `kind`, `team_id`, `owner_id`, `name`, `vendor`, `token_hash`, `hint`, `last_used_at`, `revoked_at` | `kind` is `agent` or `runner`. `name` is unique per team, revoked ones included |
+| `tokens` | `id`, `kind`, `team_id`, `owner_id`, `name`, `vendor`, `token_hash`, `hint`, `last_used_at`, `revoked_at`, `request_limit` | `kind` is `agent` or `runner`. `name` is unique per team, revoked ones included |
 | `team_log` | `team_id`, `user_id`, `action`, `detail`, `created_at` | Invites, role changes, tokens. `activity` can't hold these: its rows need a project |
 
 Changes to existing tables:
@@ -147,6 +147,12 @@ goes back to the board with a note, as `loop_swap_agent` does today.
 replaced one keeps its new secret. People who were removed after the backup are members again, because the backup says so, and so are
 agents that the board no longer knew. The command names them, so the operator can take them out again.
 
+**Requests per token** (KB-85). Each token may make a number of requests a minute, all at once or spread out: 600 for an agent, 6,000 for a
+machine, or what an admin sets. Calls in one MCP request count one by one. Over it the answer is 429 with `Retry-After`, before
+anything is done. A two-agent loop at full speed makes about 25 requests per agent in all. A machine gets more because it
+answers what the board asks: about 4,000 requests in the busiest minute we could make with a project of 400 tasks. People have no such limit. The
+counts are in memory (`src/limits.js`).
+
 **Two layers keep teams apart** (KB-73):
 
 1. *The door.* Every route and MCP tool declares who may use it, from the tables below. One that declares nothing stops the
@@ -165,6 +171,16 @@ agents that the board no longer knew. The command names them, so the operator ca
   when the board is reached over HTTPS. `Strict` costs nothing here: the page itself is public and static, and its own
   requests carry the cookie. A session ends after 30 days without use, or 90 days in all. The cookie's name includes the board's id
   because browsers share cookies between ports, and two boards on one machine would sign each other out.
+- **Wrong passwords** (KB-85) are counted for the name together with the address (5 free, then 2 to 32 seconds, then 15 minutes), for the address
+  over all names (30 free, then the same), and for the name over all addresses (50 free, never more than 30 seconds). A try counts before it is
+  checked, so many at once are no way around it, and signing in only clears the count for that name at that address. An unknown name is counted
+  like a known one.
+- **Nobody gets locked out by a stranger.** After signing in, a browser keeps a mark for a year (`kanban_browser_<board_id>`, signed, for
+  this person only, sent only to `/api/session`). It opens nothing, but its wrong tries are counted apart from everyone else's. For a new browser
+  there is a choice to make, since a right password that always worked at once would leave guessing unlimited: it may have to wait, and
+  an admin's one-time link is the way in that no guessing can block.
+- **The address** is the connection's, unless that is a proxy named in `TRUSTED_PROXIES`. Then it is the last entry of `X-Forwarded-For`, and so on
+  backwards while the entry is a named proxy too. What comes before that is the caller's to make up. IPv6 addresses count per /64.
 - **Other websites** are kept out by `SameSite=Strict` and by today's check that a request's `Origin` is this board.
 - **Invites, resets and setup** are one-time links that an admin copies and sends however they like: `https://board/#/join/<secret>`.
   The secret is after the `#`, a part browsers never send, so it reaches no server log; the page then posts it in a body and removes
@@ -385,7 +401,7 @@ compares it with this section.
 | `GET /api/teams/:id/tokens` | member | no | no | Agents' and runners': your own, or everyone's as an admin. Never holds a secret |
 | `POST /api/teams/:id/tokens` | member | no | no | You make your own. A name with history here: admins only |
 | `POST /api/tokens/:id/replace` | member | no | no | Own only: whoever replaces a token gets the new secret |
-| `PATCH /api/tokens/:id` | member | no | no | Own, or any as an admin. Request limits are admin only (KB-85) |
+| `PATCH /api/tokens/:id` | member | no | no | Own, or any as an admin. Request limits are admin only |
 | `DELETE /api/tokens/:id` | member | no | no | Own, or any as an admin |
 
 **New in this version.** The task that adds a route may adjust its shape, but not who may use it without changing this table.
@@ -453,5 +469,7 @@ compares it with this section.
 - **Names are shared by the whole board.** Project keys and usernames are unique across teams, so one that is taken says so.
 - **Any repository the server can read** can be the `repo_path` of any team's project: an admin picks it. While the board reads
   its own disk, only mount what every team may see. Projects whose code is with a runner need nothing mounted.
+- **A flood of requests without a token** is refused quickly, but not limited: that is for the proxy or firewall in front. Nor is there a request
+  limit on a personal board, where names are only claims.
 - **Plain HTTP on a shared network** shows cookies and tokens to anyone listening. The board warns when a team board is reached
   that way from another machine.

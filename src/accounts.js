@@ -2,6 +2,7 @@
 // and turning a personal board into a team board. The people and their roles are in teams.js.
 import crypto from 'node:crypto';
 import { promisify } from 'node:util';
+import { inTurn } from './limits.js';
 import { ApiError, now, oneOf, text } from './validate.js';
 import { TEAM_ROLES } from './teams.js';
 
@@ -18,6 +19,8 @@ const SESSION_IDLE_MS = 30 * DAY;
 export const SESSION_MAX_MS = 90 * DAY;
 // How stale "last seen" may get, so that reading the board doesn't write to it every time.
 const SEEN_EVERY_MS = 5 * MINUTE;
+// A browser is remembered as someone's for a year after they last signed in there.
+export const BROWSER_MAX_MS = 365 * DAY;
 const LINK_LIFE_MS = { invite: 7 * DAY, reset: DAY, setup: HOUR };
 
 const secret = () => crypto.randomBytes(32).toString('base64url');
@@ -29,14 +32,14 @@ const clean = (password) => password.normalize('NFKC');
 
 export async function hashPassword(password, cost = COST) {
   const salt = crypto.randomBytes(16);
-  const key = await scrypt(clean(password), salt, 32, { ...cost, maxmem: MAX_MEMORY });
+  const key = await inTurn(() => scrypt(clean(password), salt, 32, { ...cost, maxmem: MAX_MEMORY }));
   return ['scrypt', cost.N, cost.r, cost.p, salt.toString('base64url'), key.toString('base64url')].join('$');
 }
 
 export async function passwordMatches(password, stored) {
   const [, N, r, p, salt, key] = stored.split('$');
   const want = Buffer.from(key, 'base64url');
-  const got = await scrypt(clean(password), Buffer.from(salt, 'base64url'), want.length, { N: Number(N), r: Number(r), p: Number(p), maxmem: MAX_MEMORY });
+  const got = await inTurn(() => scrypt(clean(password), Buffer.from(salt, 'base64url'), want.length, { N: Number(N), r: Number(r), p: Number(p), maxmem: MAX_MEMORY }));
   return crypto.timingSafeEqual(got, want);
 }
 
@@ -54,13 +57,14 @@ function newPassword(value, username) {
 
 export class Accounts {
   // onSessionEnd(sessionId): ends what that session still has open, such as live updates.
-  // onTeamMode(): ends what was opened without a sign-in.
-  constructor(kanban, { onSessionEnd = () => {}, onTeamMode = () => {} } = {}) {
+  // onTeamMode(): ends what was opened without a sign-in. limit: a SignInLimit.
+  constructor(kanban, { onSessionEnd = () => {}, onTeamMode = () => {}, limit } = {}) {
     this.kanban = kanban;
     this.teams = kanban.teams;
     this.tokens = kanban.tokens;
     this.onSessionEnd = onSessionEnd;
     this.onTeamMode = onTeamMode;
+    this.limit = limit;
   }
 
   q(sql) {
@@ -79,10 +83,11 @@ export class Accounts {
   // In a tx, or alone. Returns the secret for the cookie, which is stored nowhere.
   // A personal board's API key, traded for a cookie that says "knew the key". The key is part of what is hashed, so changing
   // it ends these sessions, and nothing about the key is stored.
-  openKeySession(sent, apiKey) {
+  // matches(): whether it is the key.
+  openKeySession(matches, apiKey) {
     if (this.teams.mode() === 'team') throw new ApiError(409, 'This is a team board: sign in with your username and password');
     if (!apiKey) throw new ApiError(409, "This board has no API key, so there is nothing to sign in to");
-    if (!sameSecret(sent, apiKey)) throw new ApiError(401, 'Wrong API key');
+    if (!matches()) throw new ApiError(401, 'Wrong API key');
     return this.kanban.tx(() => this.openSession(null, apiKey));
   }
 
@@ -132,13 +137,41 @@ export class Accounts {
     this.onSessionEnd(session);
   }
 
-  async signIn({ username, password } = {}) {
+  // ------------------------------------------------- browsers someone signed in from
+  // A value for a cookie that says "someone who knew this person's password used this browser". It opens nothing. It only gives the
+  // browser wrong tries of its own, so that a stranger who guesses at someone's password can't keep that person out.
+
+  #browserKey() {
+    const get = () => this.q("SELECT value FROM board_settings WHERE key = 'browser_key'").get()?.value;
+    if (!get()) this.q("INSERT INTO board_settings (key, value) VALUES ('browser_key', ?) ON CONFLICT (key) DO NOTHING").run(secret());
+    return get();
+  }
+
+  #browserMark(userId, id) {
+    return crypto.createHmac('sha256', this.#browserKey()).update(`${userId}.${id}`).digest('base64url');
+  }
+
+  browserValue(userId, known = null) {
+    const id = this.browserOf(known, userId) ?? crypto.randomBytes(12).toString('base64url');
+    return `${userId}.${id}.${this.#browserMark(userId, id)}`;
+  }
+
+  // The browser's id if its cookie is this person's, or null.
+  browserOf(value, userId) {
+    const [user, id, mark] = String(value ?? '').split('.');
+    return mark && Number(user) === userId && sameSecret(mark, this.#browserMark(userId, id)) ? id : null;
+  }
+
+  // from: {address, browser}, where they are and the cookie from browserValue().
+  async signIn({ username, password } = {}, { address = 'unknown', browser = null } = {}) {
     if (this.teams.mode() !== 'team') throw new ApiError(409, 'This is a personal board: there is nothing to sign in to');
     const row = this.q('SELECT * FROM users WHERE username = ? COLLATE NOCASE').get(String(username ?? '').trim());
+    const attempt = this.limit.begin({ username, address, browser: row && this.browserOf(browser, row.id) });
     const decoy = await (nobody ??= hashPassword(secret()));
     const right = await passwordMatches(String(password ?? ''), row?.password_hash ?? decoy);
     // The same answer whichever part is wrong.
     if (!right || !row || row.disabled_at) throw new ApiError(401, 'Wrong username or password');
+    attempt.right();
     return { user: this.teams.formatUser(row), secret: this.openSession(row.id) };
   }
 
@@ -147,7 +180,9 @@ export class Accounts {
     const displayName = patch.display_name === undefined ? row.display_name : text(patch.display_name, 'display_name', { max: 100, required: true });
     let hash = row.password_hash;
     if (patch.password !== undefined) {
+      const attempt = this.limit.beginOwn(caller.session);
       if (!(await passwordMatches(String(patch.current_password ?? ''), row.password_hash))) throw new ApiError(403, 'That is not your current password');
+      attempt.right();
       hash = await hashPassword(newPassword(patch.password, row.username));
     }
     return this.kanban.tx(() => {
