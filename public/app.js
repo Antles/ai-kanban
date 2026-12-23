@@ -551,17 +551,20 @@ const REVIEWER_RULES = [
   { value: 'different_owner', label: 'Another owner', hint: "Someone else's agent, or someone else" },
 ];
 
+// A menu in the settings form: its choice goes in a hidden field, and the menu is drawn again with the focus still on it.
+function picked(menu, field, value, html) {
+  $(`[name="${field}"]`, els.modalRoot).value = value;
+  $(`[data-menu="${menu}"]`, els.modalRoot).outerHTML = html;
+  $(`[data-menu="${menu}"]`, els.modalRoot).focus();
+}
+
 function reviewerRuleMenu(value) {
   return menuButton('reviewer-rule', {
     label: 'Who may review',
     // On a personal board every agent is yours.
     options: REVIEWER_RULES.filter((r) => r.value !== 'different_owner' || state.auth?.mode === 'team'),
     value,
-    onChange: (rule) => {
-      const trigger = $('[data-menu="reviewer-rule"]', els.modalRoot);
-      $('[name="reviewer_rule"]', els.modalRoot).value = rule;
-      trigger.outerHTML = reviewerRuleMenu(rule);
-    },
+    onChange: (rule) => picked('reviewer-rule', 'reviewer_rule', rule, reviewerRuleMenu(rule)),
   });
 }
 
@@ -601,16 +604,37 @@ function repoSourceMenu(value) {
     value,
     onChange: (source) => {
       const root = els.modalRoot;
-      $('[name="repo_source"]', root).value = source;
-      $('[data-menu="repo-source"]', root).outerHTML = repoSourceMenu(source);
+      picked('repo-source', 'repo_source', source, repoSourceMenu(source));
       for (const el of $$('[data-repo-source]', root)) el.hidden = el.dataset.repoSource !== source;
       $('.repo-status', root).textContent = '';
     },
   });
 }
 
+// What happens to accepted work: merge_queue and pull_requests, of which only one can be on.
+const LANDINGS = [
+  { value: 'none', label: 'It is done' },
+  { value: 'merge', label: 'The runner merges it', hint: 'Into the base branch, tested first' },
+  { value: 'github', label: 'It becomes a pull request on GitHub' },
+];
+const landingOf = (project) => project.pull_requests ?? (project.merge_queue ? 'merge' : 'none');
+
+function landingMenu(value) {
+  return menuButton('landing', {
+    label: 'When work is accepted',
+    options: LANDINGS,
+    value,
+    onChange: (landing) => {
+      picked('landing', 'landing', landing, landingMenu(landing));
+      for (const el of $$('[data-landing]', els.modalRoot)) el.hidden = el.dataset.landing !== landing;
+    },
+  });
+}
+
 function repoSettingsHtml(project) {
   const source = project.repo_source ?? 'disk';
+  const landing = landingOf(project);
+  const after = (which) => `data-landing="${which}"${which === landing ? '' : ' hidden'}`;
   const only = (which) => `data-repo-source="${which}"${which === source ? '' : ' hidden'}`;
   return `<details class="settings-group" ${project.repo_path || source === 'runner' ? 'open' : ''}>
     <summary>Repository</summary>
@@ -630,12 +654,19 @@ function repoSettingsHtml(project) {
     </div>
     <div class="repo-status small"></div>
     <p class="muted small">The runner (<code>npm run runner -- ${esc(project.key)}</code>) works on your machine, next to the repo. It checks out the exact
-      commit an agent submitted, runs the required checks there, and sends work that fails straight back. With merging on, it
-      also lands accepted work on the base branch one at a time, testing each merge first. Loops started with
+      commit an agent submitted, runs the required checks there, and sends work that fails straight back. Loops started with
       <code>npm run loop</code> or <code>npm run loop:agent</code> start it for you.</p>
     <div class="setting-row">
+      <div class="field"><span>When work is accepted</span>${landingMenu(landing)}<input type="hidden" name="landing" value="${esc(landing)}"></div>
+      <p class="muted small grow" ${after('none')}>Nothing is merged or pushed.</p>
+      <p class="muted small grow" ${after('merge')}>One task at a time, on the runner's machine. Each merge has to pass the checks before it lands. Nothing is pushed.</p>
+      <p class="muted small grow" ${after('github')}>The runner pushes it to a branch of its own (<code>kanban/${esc(project.key.toLowerCase())}-12</code>) on the repo's
+        <code>origin</code>, never to the base branch and never with force. The pull request shows the summary, the evidence for each
+        criterion, the review and the checks, to everyone who can see that repository. It uses the login on the runner's machine
+        (<code>gh auth login</code>), which the board never sees.</p>
+    </div>
+    <div class="setting-row">
       <label class="field check"><input type="checkbox" name="verification" ${project.verification ? 'checked' : ''}><span>Prove work with the runner</span></label>
-      <label class="field check"><input type="checkbox" name="merge_queue" ${project.merge_queue ? 'checked' : ''}><span>Merge accepted work</span></label>
       <label class="field grow"><span>Setup command (runs before the checks in a clean checkout)</span><input name="setup_command" value="${esc(project.setup_command ?? '')}" placeholder="npm ci" spellcheck="false"></label>
     </div>
   </details>`;
@@ -745,7 +776,7 @@ function openProjectModal(project) {
               ...(data.reviewer_rule !== (project.reviewer_rule ?? 'different_agent') && { reviewer_rule: data.reviewer_rule }),
               // Only when changed: they need a repo and a required check, which other edits shouldn't trip over.
               ...(form.elements.verification.checked !== Boolean(project.verification) && { verification: form.elements.verification.checked }),
-              ...(form.elements.merge_queue.checked !== Boolean(project.merge_queue) && { merge_queue: form.elements.merge_queue.checked }),
+              ...(data.landing !== landingOf(project) && { merge_queue: data.landing === 'merge', pull_requests: data.landing === 'github' ? 'github' : null }),
               ...((data.setup_command.trim() || null) !== (project.setup_command || null) && { setup_command: data.setup_command.trim() || null }),
               // Only re-validate the repo when it changed, so an unreachable path doesn't block other edits.
               ...((data.repo_path.trim() || null) !== project.repo_path && { repo_path: data.repo_path.trim() || null }),
@@ -1222,12 +1253,20 @@ function cardHtml(t) {
     </article>`;
 }
 
+const GIT_HOSTS = { github: 'GitHub' };
+const pullLink = (p) => `<a href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">#${esc(p.number)}</a>`;
+
 // Where a submission stands with the runner, as [tone, text, title]; null when the project doesn't use one.
 function proofState(t) {
   const proof = t.verification;
   const merge = t.merge;
   const on = (p) => (p.commit ? ` ${p.commit.slice(0, 8)}` : '');
   if (merge?.state === 'merged') return ['pass', 'merged', `Checked and merged as ${merge.sha.slice(0, 8)}`];
+  if (merge?.via === 'pull_request') {
+    if (merge.state === 'open') return ['pass', `pull request #${merge.number}`, `Accepted. It is done once its pull request is merged on ${GIT_HOSTS[merge.host] ?? 'the git host'}`];
+    if (merge.problem) return ['warn', 'no pull request yet', `Accepted, but: ${merge.problem}`];
+    return ['muted', 'opening pull request', 'Accepted; the runner pushes it and opens a pull request'];
+  }
   if (merge) return ['muted', merge.waits_for ? `merge waits for ${merge.waits_for}` : 'merging', 'Accepted; the runner tests the merge before it lands'];
   if (t.status !== 'review' && t.status !== 'done') return null;
   if (!proof || proof.state === 'not_needed') return null;
@@ -1309,7 +1348,8 @@ function criteriaBadge(t) {
 }
 
 function renderReviewCount() {
-  const n = state.board?.columns.find((c) => c.status === 'review')?.tasks.length ?? 0;
+  // Not what is accepted and waits to be merged on the git host.
+  const n = state.board?.columns.find((c) => c.status === 'review')?.tasks.filter((t) => !landsAsPull(t)).length ?? 0;
   els.reviewCount.hidden = n === 0;
   els.reviewCount.textContent = n;
 }
@@ -1617,6 +1657,11 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `could not merge${task}: ${
         a.detail.conflicts?.length ? `conflicts in ${a.detail.conflicts.map((f) => `<code>${esc(f)}</code>`).join(', ')}` : a.detail.failed.length ? `${a.detail.failed.map(esc).join(', ')} failed` : esc(a.detail.message ?? 'it failed')
       }`;
+    case 'pull_request_opened':
+    case 'pull_request_updated':
+      return `${a.action === 'pull_request_opened' ? 'opened' : 'updated'} pull request ${pullLink(a.detail)}${task ? ` for${task}` : ''}`;
+    case 'pull_request_failed':
+      return `couldn't open a pull request${task ? ` for${task}` : ''}: ${esc(a.detail.message)}`;
     case 'waiting_on_base':
       return `holds${task} until the base branch is fixed in ${taskLink(a.detail.fix)}`;
     case 'merged':
@@ -1669,7 +1714,7 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `submitted${task} for review${a.detail.round > 1 ? ` (round ${a.detail.round})` : ''}: “${esc(a.detail.summary?.slice(0, 160))}”`;
     case 'reviewed':
       return a.detail.verdict === 'accepted'
-        ? `accepted${task} ${a.detail.merging ? '<span class="muted">to be merged by the runner</span>' : statusPill('done')}`
+        ? `accepted${task} ${a.detail.merging ? `<span class="muted">${a.detail.merging === 'pull_request' ? 'to become a pull request' : 'to be merged by the runner'}</span>` : statusPill('done')}`
         : `requested changes${task ? ` on${task}` : ''}: “${esc(a.detail.feedback?.slice(0, 160))}”`;
     case 'review_claimed':
       return `started reviewing${task || ' it'}`;
@@ -1967,6 +2012,7 @@ function handoffHtml(t, { skipLead = false } = {}) {
           ? `<dl class="handoff-meta">
               ${h.branch ? `<dt>Branch</dt><dd>${copyCode(h.branch)}</dd>` : ''}
               ${h.commit ? `<dt>Commit</dt><dd>${copyCode(h.commit, h.commit.slice(0, 10))}</dd>` : ''}
+              ${t.pull_request ? `<dt>Pull request</dt><dd>${pullLink(t.pull_request)} <span class="muted">on ${GIT_HOSTS[t.pull_request.host] ?? esc(t.pull_request.host)}</span></dd>` : ''}
               ${h.merged ? `<dt>Merged</dt><dd>${copyCode(h.merged.sha, h.merged.sha.slice(0, 10))}${h.merged.accepted_by ? ` <span class="muted">accepted by ${esc(h.merged.accepted_by)}</span>` : ''}</dd>` : ''}
               ${h.test_changes?.length ? `<dt>Tests changed</dt><dd>${h.test_changes.map((c) => copyCode(c.file)).join(' ')}${h.test_changes.some((c) => c.deleted || c.removed > c.added) ? ' <span class="warn">fewer tests than before</span>' : ''}</dd>` : ''}
               ${files}
@@ -2086,10 +2132,38 @@ function mineToAccept(t) {
   return (last?.person ? last.by : last?.owner) !== me;
 }
 
+// What keeps accepted work from becoming a pull request, with what to do about it. Shared with the Inbox.
+function pullTroubleHtml({ problem, fix, retry_at: at }) {
+  const when = at && Date.parse(at) > Date.now() ? ` The runner tries again at ${new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.` : ' The runner tries again soon.';
+  return `<div class="pull-trouble small">${icon('triangle-alert', { size: 14 })}<div>
+      <p><b>Accepted, but there is no pull request yet.</b> ${inline(esc(problem))}</p>
+      ${fix ? `<p>${inline(esc(fix))}</p>` : ''}
+      <p class="muted">The work is safe on its branch.${when}</p>
+      <button type="button" class="btn small" data-action="retry-pull">Try again now</button></div></div>`;
+}
+
+// Accepted already, and in Review only until its pull request is merged.
+const landsAsPull = (t) => t.merge?.via === 'pull_request';
+
+function landingHtml(t) {
+  const m = t.merge;
+  if (!landsAsPull(t)) return '';
+  if (m.problem) return pullTroubleHtml(m);
+  const by = m.accepted_by ? `Accepted by ${esc(m.accepted_by)}` : 'Accepted';
+  return m.state === 'open'
+    ? `<p class="small">${by}. Pull request ${pullLink(m)} is open on ${GIT_HOSTS[m.host] ?? 'the git host'}. Once it is merged there, move this to Done.</p>`
+    : `<p class="muted small">${by}. The runner is about to push it and open a pull request.</p>`;
+}
+
+async function retryPull(key) {
+  if (await attempt(api(`/api/tasks/${key}/pull-request/retry`, { method: 'POST' }))) toast(`The runner tries ${key} again`);
+}
+
 function reviewActionsHtml(t) {
   const target = t.handoff?.submitted_by ?? t.assignee;
   const open = state.reviewing === t.key;
   return `
+    ${landingHtml(t)}
     <div class="review-actions" data-key="${esc(t.key)}">
       ${
         open
@@ -2103,7 +2177,7 @@ function reviewActionsHtml(t) {
             ? `<button class="btn" data-action="cancel-changes">Cancel</button>
                <button class="btn btn-warn" data-action="send-back">Send back${target ? ` to ${esc(target)}` : ''}</button>`
             : `<button class="btn" data-action="request-changes">Request changes</button>
-               ${mineToAccept(t) ? '<button class="btn btn-primary" data-action="accept">Accept</button>' : ''}`
+               ${mineToAccept(t) && !t.merge ? '<button class="btn btn-primary" data-action="accept">Accept</button>' : ''}`
         }
       </div>
     </div>`;
@@ -2111,6 +2185,7 @@ function reviewActionsHtml(t) {
 
 // Shared by the Review view and the task modal.
 async function reviewAction(action, key, container) {
+  if (action === 'retry-pull') return retryPull(key);
   if (action === 'request-changes') {
     state.reviewing = key;
   } else if (action === 'cancel-changes') {
@@ -2151,7 +2226,7 @@ function renderTaskModal(isNew) {
   const handoffSection =
     t.handoff || t.status === 'review'
       ? `<section class="handoff-section${t.status === 'review' ? ' in-review' : ''}">
-          <div class="section-head"><h3>${t.status === 'review' ? 'Waiting for review' : 'Last handoff'}${round > 1 ? ` · round ${round}` : ''}</h3>
+          <div class="section-head"><h3>${t.status === 'review' ? (landsAsPull(t) ? 'Accepted' : 'Waiting for review') : 'Last handoff'}${round > 1 ? ` · round ${round}` : ''}</h3>
             ${t.handoff ? `<span class="muted small">${esc(t.handoff.submitted_by)} · ${ago(t.handoff.submitted_at)}</span>` : ''}</div>
           ${handoffHtml(t)}
           ${t.status === 'review' ? reviewActionsHtml(t) : ''}
@@ -3717,7 +3792,7 @@ function reviewCardHtml(t, index = 0) {
       ${
         t.no_reviewer
           ? `<p class="small no-reviewer">${icon('triangle-alert', { size: 14 })}<span>${esc(t.no_reviewer)}</span></p>`
-          : t.reviewer === 'agent'
+          : t.reviewer === 'agent' && !t.merge
           ? `<p class="muted small">${
               t.review_assignee ? `Currently being reviewed by <strong>${esc(t.review_assignee)}</strong>.` : 'Waiting for another agent to review it.'
             } ${
@@ -3766,13 +3841,15 @@ function renderReview() {
     return;
   }
   const queue = state.review;
-  const visible = queue.filter((t) => matchesFilter(t));
+  const accepted = queue.filter(landsAsPull).length;
+  // What still needs a review comes first.
+  const visible = queue.filter((t) => matchesFilter(t)).sort((a, b) => landsAsPull(a) - landsAsPull(b));
   const hidden = queue.length - visible.length;
   els.review.innerHTML = `
     <div class="review-main">
       <div class="plan-toolbar">
         <h2>Review</h2>
-        <span class="muted">${queue.length ? `${queue.length} waiting${hidden ? ` · ${hidden} hidden by filters` : ''}` : ''}</span>
+        <span class="muted">${queue.length ? `${queue.length - accepted} waiting${accepted ? ` · ${accepted} accepted, not merged yet` : ''}${hidden ? ` · ${hidden} hidden by filters` : ''}` : ''}</span>
       </div>
       ${
         visible.length
@@ -3854,6 +3931,7 @@ const INBOX_KINDS = {
   review: { label: 'Review', hint: 'Submitted work to accept or send back' },
   prerequisite: { label: 'Setup', hint: 'Agents can’t start until you do this' },
   gate: { label: 'Your task', hint: 'Assigned to you, and nothing blocks it any more' },
+  pull_request: { label: 'Pull request', hint: 'Accepted work that the runner can’t push' },
   stale: { label: 'Stale claim', hint: 'Claimed, but nothing has happened on it for a while' },
 };
 
@@ -3874,6 +3952,8 @@ function inboxItemHtml(item) {
     body = `<ul class="checklist">${item.prerequisites
       .map((p) => `<li><label><input type="checkbox" data-prereq="${p.index}"><span>${inline(esc(p.text))}</span></label></li>`)
       .join('')}</ul>`;
+  } else if (item.kind === 'pull_request') {
+    body = pullTroubleHtml(item);
   } else if (item.kind === 'gate') {
     body = `<p class="muted small">Assigned to ${esc(item.assignee)} · ${STATUS_NAMES[item.status]}</p>`;
   } else if (item.kind === 'stale') {
@@ -3969,6 +4049,7 @@ function bindInbox() {
   els.inbox.addEventListener('click', (e) => {
     const action = e.target.closest('[data-action]')?.dataset.action;
     if (action === 'open-review') setView('review');
+    if (action === 'retry-pull') retryPull(e.target.closest('.inbox-item').dataset.key);
   });
   els.inbox.addEventListener('focusout', () => setTimeout(() => !els.inbox.contains(document.activeElement) && renderInbox(), 300));
 }

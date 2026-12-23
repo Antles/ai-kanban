@@ -139,7 +139,7 @@ name. Each token has one name, one owner and, if you like, a vendor (`anthropic`
 - **Names from before team mode** are kept for admins: only they can make a token called `claude` if `claude` did work here before.
 - A token works only while its owner is a member or admin. Restoring a backup never brings a revoked one back.
 
-**Machines** run the checks and merges, and read code the board doesn't have ([the runner](#the-runner)). Each has its own token too:
+**Machines** run the checks and merges, open pull requests, and read code the board doesn't have ([the runner](#the-runner)). Each has its own token too:
 make it under **Machines** and run the command it shows. It puts the token in `KANBAN_RUNNER_TOKEN` (or use `--token`). A machine works
 only for the team its token is from, and can't touch tasks. Results that come with a token count as signed.
 
@@ -350,7 +350,8 @@ npm run loop -- APP --agents claude,codex --goal "Search works across all docume
 finished goal. The run stops when a *different* agent than the one proposing it agrees that the goal is met.
 
 > Agents started this way run commands and edit files without asking you. Use a machine, a user account or a container
-> where that's fine. The loop commits and merges to your **local** base branch; it never pushes.
+> where that's fine. The loop commits and merges to your **local** base branch. It pushes only if you turn on
+> [pull requests](#pull-requests), and then only to branches of its own.
 
 **What keeps a run honest and moving:**
 
@@ -423,6 +424,34 @@ user and goes looking for the key; for that, run the agents in a container or un
 On a team board the runner needs [a token](#agents-on-a-team-board) instead of the key, and an admin turns it on in Project settings:
 `--enable` works on personal boards only.
 
+### Pull requests
+
+Accepted work can become a pull request on GitHub instead of a merge on your machine. That is also how a team that works from several
+machines brings its work together. It is off until you turn it on: **Project settings → Repository → When work is accepted**, or
+`pull_requests: "github"`. On a team board that takes an admin.
+
+The runner needs a login on the machine it runs on, and the repo needs its GitHub address as `origin`:
+
+- **Signed in with GitHub's own program:** `gh auth login`. Nothing else to do.
+- **Or a token:** a [fine-grained token](https://github.com/settings/personal-access-tokens) for that repository, with read and write
+  access to **Contents** and **Pull requests**, as `KANBAN_GITHUB_TOKEN` in the `.env` of the AI Kanban folder on that machine.
+- **GitHub Enterprise Server:** the same, plus `KANBAN_GITHUB_URL=https://github.example.com` when you use a token.
+
+What it does with accepted work:
+
+- It pushes the exact commit that was reviewed, with its Git LFS files, to a branch of its own, `kanban/app-12`, and opens a pull request
+  into the base branch. It never pushes to the base branch and never uses force.
+- The pull request says what changed, which criteria were met with what evidence, which agent built it, which one reviewed it and what
+  the checks returned. Everyone who can see the repository can read that.
+- Another round on the same task updates the same pull request. What people wrote above or below the board's text stays, and so do
+  commits they pushed to the branch: the agent is asked to merge those first.
+- The task stays in Review until the pull request is merged. Move it to Done then.
+- If something is wrong with the login or the connection, the work stays accepted and the task and your Inbox say how to fix it. The runner
+  keeps trying. Only what an agent has to fix, such as a conflict or a file GitHub refuses, goes back to the agent.
+
+The login stays on that machine. The board never sees it, the runner sends it only to the host in the address of `origin`, and agents that
+the loop starts don't get `KANBAN_GITHUB_TOKEN`. An agent that runs as your user can still use your `gh` login, as it can today.
+
 ### Code on another machine
 
 A board on a server doesn't need a copy of your code. The runner on the machine that has it can answer the board's questions:
@@ -433,7 +462,7 @@ npm run runner -- --repo APP=~/code/app --url https://board.example.com
 ```
 
 and choose **On another machine** under Project settings → Repository (`repo_source: "runner"`), or add `--enable`, which also
-switches the merge queue on. For more projects, list them in `repos.json` ([`repos.example.json`](repos.example.json)); loops
+switches the merge queue on (unless the project uses pull requests). For more projects, list them in `repos.json` ([`repos.example.json`](repos.example.json)); loops
 read that file too.
 
 - **Nothing connects to your machine.** The runner calls the board and keeps the request open.
@@ -441,7 +470,7 @@ read that file too.
   with git, refuses paths outside the repo, and doesn't tell the board which folder a project is in. The one thing it reads
   straight from the folder is a file an agent attaches with `repo:<path>`: images, video, `.txt`, `.log` and `.json`, committed
   or not.
-- **Its other job runs commands.** With verification or the merge queue on, the runner runs the project's checks on that machine,
+- **Its other job runs commands.** With verification, the merge queue or pull requests on, the runner runs the project's checks on that machine,
   as you. Whoever can change the project's settings decides what those are.
 - **When it's away**, agents can still claim and submit. The board says which checks were skipped and does them once the
   runner is back: a commit that doesn't exist is sent back then, and work that has to be proven or merged waits for it.
@@ -531,12 +560,13 @@ src/server.js    HTTP, auth, static   src/db.js       SQLite schema + migrations
 src/git.js       read-only git reader src/glob.js     path globs
 src/glossary.js  glossary parse + lint
 src/backups.js   backups and restore    src/admin.js   the operator's commands
-src/runner-jobs.js   proof and merge queue        src/scores.js     scoreboard, budgets
+src/runner-jobs.js   proof, merges and PRs        src/scores.js     scoreboard, budgets
 src/lessons.js   lessons from reviews src/loop-runs.js  run reports
 src/upgrade.js   opens boards from other versions
 src/teams.js     teams, people, roles src/access.js    who may use each route and tool
 src/tokens.js    agents' and machines' tokens
-scripts/runner.js    runs checks and merges on your machine
+scripts/runner.js    runs checks and merges on your machine, opens pull requests
+scripts/git-hosts.js what differs between git hosts (GitHub)
 scripts/loop-bridge.js   runs agent CLIs (scripts/agents.js lists them)
 scripts/demo.js  a whole loop with pretend agents
 scripts/release.js   builds and checks a release   release/   what the offline bundle adds

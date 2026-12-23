@@ -432,6 +432,19 @@ export const MIGRATIONS = [
   ALTER TABLE runners_new RENAME TO runners;
   CREATE UNIQUE INDEX runners_who ON runners (name, COALESCE(token_id, 0));
   `,
+
+  // The pull request of a task's accepted work. number is null while its branch is pushed and the pull request isn't opened yet.
+  `CREATE TABLE pull_requests (
+    task_id    INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    host       TEXT NOT NULL,
+    branch     TEXT NOT NULL,
+    head_sha   TEXT NOT NULL,
+    number     INTEGER,
+    url        TEXT,
+    state      TEXT NOT NULL,
+    opened_at  TEXT,
+    updated_at TEXT NOT NULL
+  );`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

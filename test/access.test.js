@@ -189,6 +189,7 @@ const REQUESTS = {
   'POST /api/tasks/:ref/context/recheck': () => ({ body: { note: 'still right' } }),
   'POST /api/tasks/:ref/prerequisites': ({ c }) => ({ ref: c.gated, body: { items: [0] } }),
   'POST /api/tasks/:ref/submit': ({ c }) => ({ ref: c.plain, body: { summary: 'Done', commit: ids.commit, branch: 'work' } }),
+  'POST /api/tasks/:ref/pull-request/retry': ({ c }) => ({ ref: c.review, reached: /no pull request waiting to be tried again/ }),
   'POST /api/tasks/:ref/review': ({ c }) => ({ ref: c.review, body: { verdict: 'accept', feedback: 'Read it' }, agent: 'max-peer' }),
   'POST /api/tasks/:ref/comments': () => ({ body: { body: 'Hi' } }),
   'POST /api/tasks/:ref/questions': ({ c, me }) => ({ ref: who[me]?.id ? c.free : c.held, body: { question: 'Which?' } }),

@@ -7,6 +7,7 @@ import { GitReader, GitError } from './git.js';
 import { parseGlossary, lintGlossary, glossaryWarning } from './glossary.js';
 import { matchAllSafe, REGEX_BUDGET_MS } from './safe-regex.js';
 import { ApiError, agentName, csv, flag, list, now, num, obj, oneOf, requireAgent, same, text } from './validate.js';
+import { GIT_HOSTS, landsLater, taskBranch } from './pull-request.js';
 import { RunnerJobs } from './runner-jobs.js';
 import { Scores, normProvider } from './scores.js';
 import { Lessons } from './lessons.js';
@@ -510,6 +511,13 @@ SETTINGS.merge_queue = {
   norm: (value) => flag(value, 'merge_queue', false),
 };
 
+SETTINGS.pull_requests = {
+  // Instead of merge_queue: the runner pushes accepted work to a branch of its own and opens a pull request on this git host. Nothing is
+  // ever pushed while this is off.
+  default: null,
+  norm: (value) => (['', 'off', 'none', false, 'false'].includes(value) ? null : oneOf(value, Object.keys(GIT_HOSTS), 'pull_requests')),
+};
+
 SETTINGS.setup_command = {
   // Run by the runner in each clean checkout before the checks ("npm ci").
   default: null,
@@ -586,8 +594,11 @@ const sectionTitle = (sec) =>
 
 // The runner works on commits, so it needs to know the repo they're in.
 function assertRunnerSettings(settings) {
-  if ((settings.verification || settings.merge_queue) && !hasRepo(settings)) {
-    throw new ApiError(400, `${settings.merge_queue ? 'merge_queue' : 'verification'} needs repo_path (or repo_source: "runner"): the runner checks out commits from the project's repo`);
+  if (settings.merge_queue && settings.pull_requests) {
+    throw new ApiError(400, 'Accepted work is either merged by the runner (merge_queue) or becomes a pull request (pull_requests): switch one of them off');
+  }
+  if ((settings.verification || landsLater(settings)) && !hasRepo(settings)) {
+    throw new ApiError(400, `${settings.merge_queue ? 'merge_queue' : settings.pull_requests ? 'pull_requests' : 'verification'} needs repo_path (or repo_source: "runner"): the runner checks out commits from the project's repo`);
   }
   // Without one the runner would have nothing to run, and "verified" would mean nothing.
   if (settings.verification && !settings.checks.some((c) => c.required || c.required_when_paths?.length)) {
@@ -682,8 +693,9 @@ const pathUnlocked = (rule, labels, settings) => settings.hands_off || hasUnlock
 // its own folder, so agents working at the same time never touch each other's files. The folder is inside
 // the repo (some agents may only write there) and ignored through .git/info/exclude, not a commit.
 // repo: null when it's in the agent's own clone, wherever that is: then create finds the clone from where it is run.
-function taskWorkspace(repo, base, key) {
-  const branch = `kanban/${key.toLowerCase()}`;
+// host: where its pull request is opened once it is accepted, if it is.
+function taskWorkspace(repo, base, key, host = null) {
+  const branch = taskBranch(key);
   const inside = `.kanban/worktrees/${key}`;
   const dir = repo ? `${repo}/${inside}` : inside;
   // $TOP has to be in double quotes. What follows it is a task key, so there is nothing in it to escape.
@@ -698,9 +710,11 @@ function taskWorkspace(repo, base, key) {
       `mkdir -p "$(dirname ${exclude})"`,
       `{ grep -qxF .kanban/ ${exclude} 2>/dev/null || echo .kanban/ >> ${exclude}; }`,
       `${git} worktree prune`,
-      `{ [ -e ${at(`/${inside}/.git`)} ] || ${git} worktree add ${at(`/${inside}`)} ${shellQuote(branch)} 2>/dev/null || ${git} worktree add -b ${shellQuote(branch)} ${at(`/${inside}`)} ${shellQuote(base)}; }`,
+      // Others' work lands on the git host. Without a network, it starts from what was fetched last.
+      ...(host ? [`{ GIT_TERMINAL_PROMPT=0 ${git} fetch -q origin 2>/dev/null || true; }`] : []),
+      `{ [ -e ${at(`/${inside}/.git`)} ] || ${git} worktree add ${at(`/${inside}`)} ${shellQuote(branch)} 2>/dev/null || ${git} worktree add ${host ? '--no-track ' : ''}-b ${shellQuote(branch)} ${at(`/${inside}`)} ${shellQuote(base)}; }`,
     ].join(' && '),
-    rule: `Work only in ${dir}${repo ? '' : ' of your own clone of the repo'}, on ${branch}: run create${repo ? '' : ' anywhere in the clone'} (safe to repeat; then setup, if there is one), edit and commit there, and submit that branch and commit. Never commit to ${base} or merge into it; the runner merges your work once it is accepted.`,
+    rule: `Work only in ${dir}${repo ? '' : ' of your own clone of the repo'}, on ${branch}: run create${repo ? '' : ' anywhere in the clone'} (safe to repeat; then setup, if there is one), edit and commit there, and submit that branch and commit. ${host ? `Never push, and never commit to ${base}: once your work is accepted, the runner pushes it and opens a pull request on ${GIT_HOSTS[host]}` : `Never commit to ${base} or merge into it; the runner merges your work once it is accepted`}.`,
   };
 }
 
@@ -1225,6 +1239,7 @@ export class Kanban {
         now(),
         row.id,
       );
+      if (before.pull_requests && !settings.pull_requests) this.jobs.stopPushing(row.id);
       this.log(row.id, null, null, actor, 'project_updated', {
         name,
         ...(brief !== row.agent_brief && { brief: 'edited' }),
@@ -1291,6 +1306,16 @@ export class Kanban {
     return repoPath ? new GitReader(repoPath) : null;
   }
 
+  // The branch work starts from and is compared with. With pull requests it lands on the git host, so that is origin's copy, as far as
+  // it was fetched (the runner does that).
+  async baseOf(git, settings) {
+    const named = settings.base_branch;
+    if (settings.pull_requests && !named?.startsWith('origin/')) {
+      for (const name of named ? [named] : ['main', 'master']) if (await git.resolve(`origin/${name}`)) return `origin/${name}`;
+    }
+    return git.baseRef(named);
+  }
+
   // The baseline entries a task keeps when its context changes: the ones still in its context.
   // New entries are filled in by recordBaselines once the change is saved (git is asynchronous,
   // transactions aren't).
@@ -1314,7 +1339,7 @@ export class Kanban {
     const paths = [...new Set(JSON.parse(row.context).map(contextPath).filter(Boolean))];
     let out;
     try {
-      const rev = await git.baseRef(settings.base_branch);
+      const rev = await this.baseOf(git, settings);
       const found = await inTurns(paths, (p) => (!reset && previous[p] ? previous[p] : git.lastCommit(p, rev)));
       out = Object.fromEntries(paths.map((p, i) => [p, found[i]]).filter(([, sha]) => sha));
     } catch (err) {
@@ -1332,7 +1357,7 @@ export class Kanban {
   async repoInsights(row, git = this.repoFor(row.project_id)) {
     const settings = this.settingsFor(row.project_id);
     if (!git) return {};
-    const rev = await git.baseRef(settings.base_branch);
+    const rev = await this.baseOf(git, settings);
     const baseline = JSON.parse(row.context_baseline);
     const missingContext = [];
     const paths = JSON.parse(row.context).map(contextPath).filter(Boolean);
@@ -1411,7 +1436,7 @@ export class Kanban {
     let base = null;
     try {
       insights = await this.repoInsights(row, git);
-      base = await git.baseRef(settings.base_branch);
+      base = await this.baseOf(git, settings);
     } catch (err) {
       if (!(err instanceof RepoUnavailable)) throw err;
       const skipped = skippedChecks(row, settings);
@@ -1446,7 +1471,7 @@ export class Kanban {
       let base = settings.base_branch ?? 'main';
       let head = null;
       try {
-        base = await git.baseRef(settings.base_branch);
+        base = await this.baseOf(git, settings);
         head = await git.head(base);
       } catch (err) {
         if (!(err instanceof RepoUnavailable)) throw err;
@@ -1455,7 +1480,7 @@ export class Kanban {
       // Through a runner, the folder is that machine's own business: null means your own clone.
       const folder = settings.repo_source === 'runner' ? null : settings.repo_path;
       out.repo = { path: folder, base_branch: base, head: head ? head.sha.slice(0, 10) : null };
-      if (settings.merge_queue && row.type !== 'epic') out.workspace = { ...taskWorkspace(folder, base, taskKey(row)), ...(settings.setup_command && { setup: settings.setup_command }) };
+      if (landsLater(settings) && row.type !== 'epic') out.workspace = { ...taskWorkspace(folder, base, taskKey(row), settings.pull_requests), ...(settings.setup_command && { setup: settings.setup_command }) };
     }
     if (settings.protected_paths.length) {
       const labels = JSON.parse(row.labels);
@@ -1524,7 +1549,7 @@ export class Kanban {
     if (!git) throw new ApiError(400, `${project.key} has no repo_path`);
     const p = contextPath(String(file ?? ''));
     if (!p) throw new ApiError(400, 'path must be a file path inside the repo');
-    const content = await git.showFile(await git.baseRef(settings.base_branch), p);
+    const content = await git.showFile(await this.baseOf(git, settings), p);
     if (content === null) throw new ApiError(404, `Not in the repo: ${p}`);
     return content;
   }
@@ -1608,12 +1633,14 @@ export class Kanban {
       idle > staleHours * 3600000;
     const proof = this.jobs.proofOf(row, rules);
     const merge = this.jobs.mergeOf(row);
+    const pull = this.jobs.pullOf(row.id);
     const nobody = merge ? null : this.reviewers.nobody(row, rules);
     const escalation = readEscalation(row);
     return {
       ...task,
       ...(proof && { verification: proof }),
       ...(merge && { merge }),
+      ...(pull && { pull_request: pull }),
       ...(nobody && { no_reviewer: nobody }),
       ...(row.caused_by_key && { caused_by: row.caused_by_key }),
       ...(row.shelved && { shelved: true }),
@@ -2271,10 +2298,10 @@ export class Kanban {
     if (settings.reviewer_rule !== 'different_agent') {
       throw new ApiError(403, `This project wants someone else to review every task. Submit ${key} with submit_for_review.`, { reviewer_rule: settings.reviewer_rule });
     }
-    if (row.status !== 'review' && (settings.verification || settings.merge_queue)) {
+    if (row.status !== 'review' && (settings.verification || landsLater(settings))) {
       throw new ApiError(409, `Submit ${key} with submit_for_review (with its commit): the runner checks it before it can be done.`);
     }
-    if (settings.merge_queue) throw new ApiError(409, `${key} is done once it's accepted and the runner has merged it.`);
+    if (landsLater(settings)) throw new ApiError(409, `${key} is done once it's accepted and ${settings.pull_requests ? 'its pull request is merged' : 'the runner has merged it'}.`);
     this.assertProven(row);
   }
 
@@ -2508,7 +2535,7 @@ export class Kanban {
       if (row.needs_review) throw new ApiError(403, `The Director asked to review ${key} themselves. Leave it for them.`);
       this.reviewers.assertAgent(key, row.project_id, this.latestSubmitter(row), agent);
       if (!this.jobs.reviewable(row, settings)) {
-        throw new ApiError(409, this.jobs.mergeOf(row) ? `${key} is already accepted: the runner is merging it.` : `The runner is still verifying ${key}: it comes up for review once it passes.`);
+        throw new ApiError(409, this.jobs.landingNote(row, key) ?? `The runner is still verifying ${key}: it comes up for review once it passes.`);
       }
     }
     if (!force && row.review_assignee && row.review_assignee.toLowerCase() !== agent.toLowerCase()) {
@@ -2555,7 +2582,7 @@ export class Kanban {
     }
     const head = (handoff.commit && (await git.resolve(handoff.commit))) || (handoff.branch && (await git.resolve(handoff.branch)));
     if (!head) throw new ApiError(404, `Handoff commit/branch not found in ${settings.repo_source === 'runner' ? "the runner's repo" : settings.repo_path}`);
-    let baseRef = handoff.diff_base?.ref ?? (await git.baseRef(settings.base_branch));
+    let baseRef = handoff.diff_base?.ref ?? (await this.baseOf(git, settings));
     let base = handoff.diff_base?.sha ?? (await git.mergeBase(baseRef, head));
     if (base === head && (await git.resolve(`${head}^`))) {
       baseRef = `${head.slice(0, 10)}^`;
@@ -3028,7 +3055,7 @@ export class Kanban {
   async checkHandoff(row, handoff) {
     const settings = this.settingsFor(row.project_id);
     const git = this.repoFor(row.project_id);
-    const proven = settings.verification || settings.merge_queue;
+    const proven = settings.verification || landsLater(settings);
     if (!git || !proven) delete handoff.no_code;
     const stays = `${taskKey(row)} stays ${row.status === 'in_progress' ? 'in progress' : `in ${row.status}`}.`;
     if (git && proven && !handoff.commit && !handoff.branch && !handoff.no_code) {
@@ -3072,10 +3099,10 @@ export class Kanban {
       } else warnings.push(`Branch "${handoff.branch}" doesn't exist in the project repo.`);
     }
     if (!head) return { warnings, learned, unlisted };
-    if (settings.verification || settings.merge_queue) learned.commit_sha = head;
-    let baseRef = await git.baseRef(settings.base_branch);
+    if (settings.verification || landsLater(settings)) learned.commit_sha = head;
+    let baseRef = await this.baseOf(git, settings);
     let base = await git.mergeBase(baseRef, head);
-    if (settings.merge_queue && base === head) {
+    if (landsLater(settings) && base === head) {
       warnings.push(`${head.slice(0, 10)} is already on ${baseRef}. Work on the task's own branch (see workspace in the briefing), so it only lands once it's accepted.`);
     }
     // Already merged into the base: fall back to the commit's own changes.
@@ -3234,10 +3261,12 @@ export class Kanban {
       const round = Math.max(1, this.reviewRound(fresh.id));
       const handoff = fresh.handoff ? JSON.parse(fresh.handoff) : {};
       let changes = {};
-      if (verdict === 'accept' && settings.merge_queue && handoff.commit_sha) {
-        // Accepted, but not done: the runner still has to land it (see finishMerged).
-        merging = true;
-        this.jobs.requestMerge(fresh, handoff, actor);
+      if (verdict === 'accept' && landsLater(settings) && handoff.commit_sha) {
+        // Accepted, but not done: it still has to land (see finishMerged). With its pull request open already, that is up to the git host.
+        const note = role === 'director' && this.jobs.mergeOf(fresh)?.state === 'open' && this.jobs.landingNote(fresh, key);
+        if (note) throw new ApiError(409, `${note}. Merge it there, or move ${key} to Done yourself.`);
+        merging = settings.pull_requests ? 'pull_request' : true;
+        this.jobs.requestLanding(fresh, handoff, actor);
         this.q('UPDATE tasks SET rework = 0, review_assignee = NULL, review_claimed_at = NULL, updated_at = ? WHERE id = ?').run(ts, fresh.id);
       } else if (verdict === 'accept') {
         const stamps = statusTimestamps(fresh, 'done', ts);
@@ -3256,7 +3285,7 @@ export class Kanban {
         who: this.reviewers.record(fresh.project_id, actor, role),
         ...(settings.reviewer_rule !== 'different_agent' && { rule: settings.reviewer_rule }),
         ...(limitReached && { review_limit_reached: true, max_review_rounds: maxRounds }),
-        ...(merging && { merging: true }),
+        ...(merging && { merging }),
         feedback: feedback.slice(0, 5000),
         changes,
       });
@@ -3342,6 +3371,18 @@ export class Kanban {
     this.log(row.project_id, row.id, taskKey(row), 'runner', 'merged', { sha: handoff.merged.sha, accepted_by: handoff.merged.accepted_by, changes: { status: [row.status, 'done'] } });
   }
 
+  // Someone fixed what kept a pull request from being opened (a login, say) and doesn't want to wait for the next try.
+  retryPullRequest(ref, actor, { role = 'agent' } = {}) {
+    if (role !== 'director') throw directorOnly('try a pull request again');
+    const task = this.tx(() => {
+      const row = this.taskRow(ref);
+      this.jobs.retryNow(row, taskKey(row));
+      return this.formatTask(row);
+    });
+    this.emit('task.updated', task.project, task.key, { actor });
+    return task;
+  }
+
   // Agents can't finish work the runner hasn't proven, whatever the feedback says. The Director can.
   assertProven(row) {
     const key = taskKey(row);
@@ -3358,7 +3399,7 @@ export class Kanban {
       );
     }
     if (this.jobs.unseen(row, settings)) throw new ApiError(409, `${key} can't be accepted yet: no runner has looked at its commit. It comes up for review once one has.`);
-    if (settings.merge_queue && row.handoff && !JSON.parse(row.handoff).commit_sha && !JSON.parse(row.handoff).no_code) {
+    if (landsLater(settings) && row.handoff && !JSON.parse(row.handoff).commit_sha && !JSON.parse(row.handoff).no_code) {
       throw new ApiError(409, `${key} names no commit to merge. Send it back (verdict "changes") and ask for one.`);
     }
   }
@@ -3375,7 +3416,8 @@ export class Kanban {
       throw new ApiError(409, `${key} is already being reviewed by ${row.review_assignee}`, { review_assignee: row.review_assignee });
     }
     if (row.needs_review) throw new ApiError(403, `The Director asked to review ${key} themselves. Leave it for them.`);
-    if (this.jobs.mergeOf(row)) throw new ApiError(409, `${key} is already accepted: the runner is merging it.`);
+    const landing = this.jobs.landingNote(row, key);
+    if (landing) throw new ApiError(409, landing);
     if (verdict === 'accept') this.assertProven(row);
     if (verdict !== 'accept' || feedback) return;
     const unticked = readCriteria(row.criteria).filter((c) => c.owner !== 'human' && !c.done).map((c) => c.text);
@@ -3441,7 +3483,9 @@ export class Kanban {
     const rows = this.q(`${TASK_SELECT} WHERE t.project_id = ? AND ${NOT_EPIC_SQL} AND t.status <> 'done' ORDER BY t.id`).all(project.id);
     for (const row of rows) {
       const t = this.formatTask(row);
-      if (t.status === 'review' && (!peer || row.needs_review || t.no_reviewer)) {
+      if (t.merge?.problem) {
+        items.push({ kind: 'pull_request', since: t.updated_at, task: t.key, title: t.title, problem: t.merge.problem, fix: t.merge.fix ?? null, retry_at: t.merge.retry_at ?? null });
+      } else if (t.status === 'review' && !t.merge && (!peer || row.needs_review || t.no_reviewer)) {
         items.push({
           kind: 'review',
           since: t.handoff?.submitted_at ?? t.updated_at,
@@ -4554,7 +4598,7 @@ export class Kanban {
       run_id: row?.run_id ?? null,
       spent: row?.started_at ? this.scores.spentOnLoop(project.id, row.started_at) : { tokens: 0, cached_tokens: 0, cost_usd: 0, turns: 0 },
       seen: row ? JSON.parse(row.seen) : {},
-      ...((settings.verification || settings.merge_queue) && { runner: { online: Boolean(this.jobs.online(project.key)), pending: this.jobs.pending(project.id) } }),
+      ...((settings.verification || landsLater(settings)) && { runner: { online: Boolean(this.jobs.online(project.key)), pending: this.jobs.pending(project.id) } }),
       board_summary: this.boardSummary(project.id),
     };
   }
@@ -5019,10 +5063,11 @@ export class Kanban {
       } else if (row.status === 'review') {
         const settings = readSettings(project);
         const job = this.jobs.mergeOf(row) ?? this.jobs.proofOf(row, settings);
-        if (['queued', 'running'].includes(job?.state) || this.jobs.unseen(row, settings)) {
+        if (job?.state === 'open') add(key, `is waiting for its pull request to be merged (${job.url})`);
+        else if (['queued', 'running'].includes(job?.state) || this.jobs.unseen(row, settings)) {
           if (job?.waits_for) continue; // The task it waits for speaks for itself.
-          if (!offline) return null;
-          add(key, noRunner);
+          if (!offline && !job?.problem) return null;
+          add(key, offline ? noRunner : `has no pull request yet: ${job.problem}`);
         } else if (row.needs_review) add(key, 'is waiting for the Director to review it');
         else {
           const why = this.reviewers.lacking(project.id, this.latestSubmitter(row), settings.reviewer_rule);

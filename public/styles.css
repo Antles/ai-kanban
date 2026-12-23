@@ -867,7 +867,7 @@ button.chip-setup, button.chip-blocked { border: 0; font-family: inherit; cursor
 body:not([data-role='admin']) #project-settings,
 body[data-role='viewer'] :is(#capture-link, .add-btn, .quick-add, [data-top-action], .comment-form, .list-add, .add-row, #loop-form, [data-loop-action], [data-lesson], .question-form .btn),
 body[data-role='viewer'] button:is([data-action='quick-add'], [data-action^='new-'], [data-action^='edit-'], [data-action^='delete-'], [data-action^='remove-'], [data-action$='-sprint'],
-  [data-action='accept'], [data-action='request-changes'], [data-action='send-back'], [data-action='attach'], [data-action='clear-checkpoint'], [data-action='extract-criteria'], [data-action='recheck-context'], [data-action='toggle-owner'], [data-action='toggle-ms']) { display: none; }
+  [data-action='accept'], [data-action='request-changes'], [data-action='send-back'], [data-action='retry-pull'], [data-action='attach'], [data-action='clear-checkpoint'], [data-action='extract-criteria'], [data-action='recheck-context'], [data-action='toggle-owner'], [data-action='toggle-ms']) { display: none; }
 
 /* ------------------------------------------------------------------ mobile */
 
@@ -1178,6 +1178,10 @@ body[data-role='viewer'] button:is([data-action='quick-add'], [data-action^='new
 .warn { color: var(--warning-text); font-weight: var(--weight-medium); margin-left: var(--space-1); }
 .no-reviewer { display: flex; align-items: flex-start; gap: var(--space-2); color: var(--warning-text); }
 .no-reviewer svg { flex: none; margin-top: 2px; }
+.pull-trouble { display: flex; align-items: flex-start; gap: var(--space-2); }
+.handoff-section > .pull-trouble { margin-top: var(--space-3); }
+.pull-trouble > svg { flex: none; margin-top: 2px; color: var(--warning-text); }
+.pull-trouble p { margin: 0 0 var(--space-2); overflow-wrap: anywhere; }
 .prev-feedback { font-size: var(--text-md); color: var(--text-2); }
 .prev-feedback summary { cursor: pointer; }
 .prev-feedback .markdown { margin-top: var(--space-2); padding-left: var(--space-3); border-left: 3px solid var(--border-strong); }

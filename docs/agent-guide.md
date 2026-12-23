@@ -112,7 +112,10 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    `no_code: true`. A task shows up for review once its commit has passed; reviewers judge what checks can't: does
    it do what was asked, and do the tests test it. With `merge_queue`, don't merge yourself: accepting a task queues
    the merge, and it's done once the merge has passed the checks. If it conflicts, the task comes back: merge the base
-   branch into yours, resolve, and submit again.
+   branch into yours, resolve, and submit again. With `pull_requests`, never push and never open one yourself: the
+   runner pushes accepted work and opens or updates the task's pull request. The task then stays in review with
+   `merge.state: "open"`; that needs nothing from you. If it comes back because someone else pushed to its branch, the
+   comment says what to fetch and merge. `merge.problem` is about the runner's login or the host, not about your work.
 14. **Lessons.** Briefings may carry `lessons`: rules that earlier reviews taught. Follow them. When you send work back for
    something that would apply to other tasks too, pass it as `lesson`: one short, general sentence. When you file a bug that
    finished work caused, name that task in `caused_by`.
@@ -167,6 +170,7 @@ Each project may set these (`GET /api/projects/:key` shows them). A project with
 | checks       | Project setting `[{name, command, required?, required_when_paths?}]`: commands to run before submitting, listed in the briefing. `required_when_paths` globs are matched against your handoff `files`. |
 | verification | Project setting: `true` has a runner on the human's machine prove each submission (rule 13). Needs `repo_path` and a required check. The task's `verification.state` says where it stands: `queued`, `running`, `passed`, `failed`, `missing` or `not_needed`. `waits_for_runner: true` means no runner that has the code has looked at the commit yet. |
 | merge_queue  | Project setting: `true` has the runner merge accepted work into the base branch, one task at a time, testing each merge first. Needs `repo_path`. |
+| pull_requests | Project setting, off by default: `"github"` has the runner push accepted work to `kanban/<key>` on the repo's `origin` and open a pull request, or update the one the task has. Never with `merge_queue`. The Director turns it on. The task shows it as `pull_request: {number, url, state, branch, head_sha}`. |
 | setup_command | Project setting: what the runner runs in a clean checkout before the checks, e.g. `npm ci`. |
 | brief_sections | Project setting `[{title?, match: {labels?, epic?, type?}, body}]`: extra standing rules appended to `agent_brief` in the briefings of matching tasks (the briefing's `brief_sections` names the ones that applied). |
 | protected_paths | Project setting `[{glob, unlock_label?}]`: files no task may change unless it has the unlocking label (`tests/golden/**` unlocked by `golden-change`). Touching one is flagged on submit. In a hands-off project they are open: a change is listed in the handoff's `protected_changes`, not flagged. |
@@ -311,6 +315,7 @@ curl -s -X POST "$BASE/api/tasks/APP-12/release" "${H[@]}" \
 | GET    | `/api/projects/:key/decisions?tag=&q=` | Recorded decisions, newest first |
 | GET    | `/api/projects/:key/decisions/:id` | One decision (`D-003` or `3`) |
 | POST   | `/api/tasks/:key/review` | Verdict `{verdict: "accept"\|"changes", feedback?, agent?}` (feedback required for changes, and to accept past open issues). The Director's; in a hands-off project, any agent's that didn't submit the task (rule 10). Otherwise agents get 403 |
+| POST   | `/api/tasks/:key/pull-request/retry` | Director only: try again now to open the pull request that `merge.problem` is about |
 | GET    | `/api/projects/:key/review` | Tasks in review with handoffs, criteria, attachments, review history and `reviewer` |
 | GET/POST | `/api/tasks/:key/attachments` | List / upload: raw file as the body, its `Content-Type`, `?filename=`. Images, mp4/webm/mov, text, JSON; 20 MB max |
 | GET/DELETE | `/api/attachments/:id` | Download / delete an attachment. Delete, for agents: 403 on another agent's task, and on a task in review or done (Director only) |

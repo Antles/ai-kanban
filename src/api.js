@@ -207,6 +207,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
     kanban.checkPrerequisites(ctx.params.ref, ctx.body, as(ctx), { role: ctx.role }),
   );
   router.post('/api/tasks/:ref/submit', (ctx) => kanban.submitForReview(ctx.params.ref, ctx.body, as(ctx), { role: ctx.role }));
+  router.post('/api/tasks/:ref/pull-request/retry', (ctx) => kanban.retryPullRequest(ctx.params.ref, as(ctx), { role: ctx.role }));
   router.post('/api/tasks/:ref/review', (ctx) => kanban.reviewTask(ctx.params.ref, ctx.body, as(ctx), { role: ctx.role }));
   router.get('/api/tasks/:ref/comments', (ctx) => kanban.listComments(ctx.params.ref));
   router.post('/api/tasks/:ref/comments', (ctx) => created(ctx, kanban.addComment(ctx.params.ref, ctx.body, as(ctx))));

@@ -89,6 +89,7 @@ export const ROUTES = {
   'POST /api/tasks/:ref/prerequisites': row('member', 'hands-off', 'no'),
   'POST /api/tasks/:ref/submit': row('member', 'own', 'no'),
   'POST /api/tasks/:ref/review': row('member', 'hands-off', 'no'),
+  'POST /api/tasks/:ref/pull-request/retry': row('member', 'no', 'no'),
   'GET /api/tasks/:ref/comments': row('viewer', 'yes', 'no'),
   'POST /api/tasks/:ref/comments': row('member', 'yes', 'no'),
   'GET /api/tasks/:ref/questions': row('viewer', 'yes', 'no'),

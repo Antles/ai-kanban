@@ -11,7 +11,8 @@
 // scripts/repos.js). The runner asks the board for questions, so nothing has to be able to reach this machine.
 //
 // It runs the commands in your project settings and the code your agents wrote, as you. Give it the same
-// trust you'd give the agents. It never pushes, and it never touches your uncommitted work.
+// trust you'd give the agents. It never touches your uncommitted work. It pushes only for a project with pull requests switched on:
+// accepted work, to the task's own branch on "origin", never with force and never to the base branch.
 //
 // Zero dependencies: Node >= 22 built-ins only.
 import { execFile, spawn } from 'node:child_process';
@@ -22,12 +23,18 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { GitReader } from '../src/git.js';
 import { ReadRefused, answerRead } from '../src/repo-reads.js';
 import { signedHeaders } from '../src/runner-auth.js';
+import { HOSTS, HostTrouble } from './git-hosts.js';
 import { loadRepos, parseRepo } from './repos.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUTPUT_KEEP = 64 * 1024;
 const HEARTBEAT_MS = 20_000;
 const LOCK_STALE_MS = 10 * 60_000;
+// For what git does over the network: long, for a big repo on a slow line. The first question gets less, to notice a host that is gone.
+const NETWORK_MS = 30 * 60_000;
+const FIRST_MS = 60_000;
+// The only kind of branch it ever pushes to (taskBranch in src/pull-request.js).
+const TASK_BRANCH = /^kanban\/[a-z][a-z0-9]*-\d+$/;
 // Questions about the repos answered at a time: each is a git process.
 const READS_AT_ONCE = 6;
 // Files that hold tests, to tell the reviewer when a change removes some.
@@ -64,6 +71,8 @@ export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env,
     concurrency: 1,
     repos: {}, // project → folder: from --repo here, with those in reposFile once they are loaded
     reposFile: get('KANBAN_REPOS_FILE'),
+    // Logins for pull requests, when not the git host's own program's. They stay here.
+    hosts: { github: { token: get('KANBAN_GITHUB_TOKEN'), url: get('KANBAN_GITHUB_URL') } },
     enable: false,
     once: false,
     untilLoopEnds: false,
@@ -101,14 +110,14 @@ export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env,
 export class GitFailure extends Error {}
 
 // Runs git without hooks, signing or prompts, so nothing in the repo's config runs or waits for a person.
-export function git(cwd, args, { allowFail = false, env = {} } = {}) {
+export function git(cwd, args, { allowFail = false, env = {}, timeout = 0 } = {}) {
   return new Promise((resolve, reject) => {
     execFile(
       'git',
       ['-C', cwd, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args],
-      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', ...env } },
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', ...env } },
       (err, stdout, stderr) => {
-        const out = { ok: !err, stdout: stdout.trimEnd(), stderr: String(stderr).trim() };
+        const out = { ok: !err, code: err ? err.code : 0, stdout: stdout.trimEnd(), stderr: `${String(stderr).trim()}${err?.killed ? `\nIt took longer than ${timeout / 1000} seconds.` : ''}`.trim() };
         if (err && !allowFail) reject(new GitFailure(`git ${args[0]} failed: ${out.stderr || out.stdout || err.message}`));
         else resolve(out);
       },
@@ -313,6 +322,12 @@ async function tidy(job, mergedSha) {
   }
 }
 
+// The author of the runner's own commits is whoever commits in this repo; without an identity, the runner.
+async function committer(repo) {
+  const known = (await git(repo, ['config', 'user.email'], { allowFail: true })).ok;
+  return known ? {} : { GIT_AUTHOR_NAME: 'AI Kanban', GIT_AUTHOR_EMAIL: 'runner@ai-kanban.local', GIT_COMMITTER_NAME: 'AI Kanban', GIT_COMMITTER_EMAIL: 'runner@ai-kanban.local' };
+}
+
 async function merge(job, opts, log) {
   const repo = job.repo_path;
   if (!(await revParse(repo, job.commit))) return { status: 'failed', checks: [], message: `Commit ${job.commit} isn't in ${repo}.` };
@@ -324,10 +339,7 @@ async function merge(job, opts, log) {
     return withCheckout(repo, baseSha, opts.workDir, 'merge', async (dir) => {
       let mergedSha = baseSha;
       if (!already) {
-        // The author of the merge is whoever commits in this repo; without an identity, the runner.
-        const known = (await git(repo, ['config', 'user.email'], { allowFail: true })).ok;
-        const who = known ? {} : { GIT_AUTHOR_NAME: 'AI Kanban', GIT_AUTHOR_EMAIL: 'runner@ai-kanban.local', GIT_COMMITTER_NAME: 'AI Kanban', GIT_COMMITTER_EMAIL: 'runner@ai-kanban.local' };
-        const out = await git(dir, ['merge', '--no-ff', '--no-edit', '-m', `Merge ${job.task.key}: ${job.task.title}`, job.commit], { allowFail: true, env: who });
+        const out = await git(dir, ['merge', '--no-ff', '--no-edit', '-m', `Merge ${job.task.key}: ${job.task.title}`, job.commit], { allowFail: true, env: await committer(repo) });
         if (!out.ok) {
           const conflicts = (await git(dir, ['diff', '--name-only', '--diff-filter=U'], { allowFail: true })).stdout.split('\n').filter(Boolean);
           if (conflicts.length) return { status: 'failed', checks: [], conflicts, base_sha: baseSha };
@@ -352,24 +364,171 @@ async function merge(job, opts, log) {
   });
 }
 
+// ---------------------------------------------------------------- pull requests
+
+const isAncestor = async (repo, a, b) => (await git(repo, ['merge-base', '--is-ancestor', a, b], { allowFail: true })).ok;
+const treeOf = async (repo, commit) => (await git(repo, ['rev-parse', `${commit}^{tree}`])).stdout;
+
+// Files that conflict when the work is merged into the base branch. None too when git is too old to say (before 2.38): then the git host does.
+async function conflictsWith(repo, base, commit) {
+  const out = await git(repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', base, commit], { allowFail: true });
+  return out.code === 1 ? out.stdout.split('\n').slice(1).filter(Boolean) : [];
+}
+
+// git over the network, for one host: with its login, never asking anyone, and saying what to do when it is refused.
+function overNetwork(repo, host) {
+  const env = { ...host.gitEnv, ...(process.env.GIT_SSH_COMMAND ? {} : { GIT_SSH_COMMAND: 'ssh -oBatchMode=yes -oConnectTimeout=20' }) };
+  return async (args, timeout = NETWORK_MS) => {
+    const out = await git(repo, args, { allowFail: true, env, timeout });
+    if (out.ok) return out;
+    const said = (out.stderr || out.stdout).split('\n').filter((l) => l.trim() && !/^(hint|To |Everything)/.test(l)).slice(-12).join('\n');
+    const login = /authentication failed|could not read (username|password)|permission denied|access denied|write access|returned error: 40[13]|host key verification|repository .*not found/i.test(said);
+    throw Object.assign(
+      new HostTrouble(
+        `git ${args[0]} was refused by ${host.label}: ${said || `exit code ${out.code}`}`,
+        login
+          ? `Check that this works in the repo's folder on the machine that runs the runner: \`git ls-remote origin\`. The login also needs to be allowed to push to ${host.repo}.`
+          : `Try it by hand in the repo's folder on the machine that runs the runner: \`git fetch origin\`.`,
+      ),
+      { said },
+    );
+  };
+}
+
+// The push skips the hooks (they are the person's own, and can take long or ask something), one of which sends the files of Git LFS.
+async function pushLargeFiles(repo, head, net) {
+  const uses = await git(repo, ['grep', '-q', 'filter=lfs', head, '--', ':(glob)**/.gitattributes'], { allowFail: true });
+  if (!uses.ok) return;
+  if (!(await git(repo, ['lfs', 'version'], { allowFail: true })).ok) throw new HostTrouble('This repo keeps files in Git LFS, which this machine lacks', 'Install it on the machine that runs the runner: https://git-lfs.com');
+  await net(['lfs', 'push', 'origin', head]);
+}
+
+// What to push so that the branch ends with exactly the accepted files, without force. {head}, or {foreign: true} when somebody else
+// pushed to the branch and their work would be lost.
+async function headFor(job, tip, who) {
+  const repo = job.repo_path;
+  const { commit } = job;
+  if (!tip || (await isAncestor(repo, tip, commit))) return { head: commit };
+  const contained = await isAncestor(repo, commit, tip);
+  if (contained && (await treeOf(repo, tip)) === (await treeOf(repo, commit))) return { head: tip };
+  if (job.pull_request.ours.includes(tip)) {
+    // The agent rewrote its commits (or went back to an older one) since the last round. One more commit joins the two.
+    const message = `Merge the last round of ${job.task.key}\n\nIts commits were rewritten. The files are those of ${commit}.`;
+    const out = await git(repo, ['commit-tree', await treeOf(repo, commit), '-p', tip, ...(contained ? [] : ['-p', commit]), '-m', message], { env: who });
+    return { head: out.stdout };
+  }
+  // Someone added to the accepted work, on the git host: that stays.
+  const ours = (await Promise.all(job.pull_request.ours.map(async (sha) => !(await revParse(repo, sha)) || (await isAncestor(repo, sha, commit))))).every(Boolean);
+  return contained && ours ? { head: tip } : { foreign: true };
+}
+
+// Replaces what the board wrote in the text of a pull request, and leaves the rest. null when somebody took the board's part out.
+export function updatedBody(now, ours) {
+  const [start, end] = [ours.split('\n', 1)[0], ours.slice(ours.lastIndexOf('\n') + 1)];
+  const [from, to] = [now.indexOf(start), now.lastIndexOf(end)];
+  return from === -1 || to < from ? null : `${now.slice(0, from)}${ours}${now.slice(to + end.length)}`;
+}
+
+async function pullRequest(job, opts, log) {
+  const repo = job.repo_path;
+  const { host: kind, branch, title, body, ours } = job.pull_request;
+  if (!(await revParse(repo, job.commit))) return { status: 'failed', checks: [], message: `Commit ${job.commit} isn't in ${repo}.` };
+  if (!Object.hasOwn(HOSTS, kind)) throw new HostTrouble(`This runner doesn't know the git host "${kind}"`, 'Update AI Kanban on the machine that runs the runner.');
+  const remote = await git(repo, ['remote', 'get-url', '--push', 'origin'], { allowFail: true });
+  if (!remote.ok) throw new HostTrouble('The repo has no remote called "origin", so there is nowhere to push', "In the repo's folder on the machine that runs the runner: `git remote add origin <address>`.");
+  const host = await HOSTS[kind].connect(remote.stdout, opts.hosts?.[kind]);
+  opts.secrets?.push(...host.secrets);
+  const net = overNetwork(repo, host);
+
+  const about = await host.about();
+  if (!about.canPush) throw new HostTrouble(`This login may read ${host.repo}, but not push to it`, `Give it write access on ${host.label}, or sign the runner in as someone who has it.`);
+  const base = job.base_branch ?? about.base;
+  if (!TASK_BRANCH.test(branch) || branch === base || branch === about.base) throw new HostTrouble(`Refused to push to ${branch}: the runner only pushes to a task's own branch`);
+  const tips = Object.fromEntries((await net(['ls-remote', '--heads', 'origin', `refs/heads/${base}`, `refs/heads/${branch}`], FIRST_MS)).stdout.split('\n').filter(Boolean).map((l) => l.split('\t').reverse()));
+  const [baseTip, tip] = [tips[`refs/heads/${base}`], tips[`refs/heads/${branch}`]];
+  if (!baseTip) throw new HostTrouble(`${host.repo} has no branch ${base} on ${host.label}`, `Push it there once, or set another base branch in Project settings.`);
+  // Also brings origin/<base> up to date, which is what new work starts from.
+  await net(['fetch', '-q', '--no-tags', '--no-recurse-submodules', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`, ...(tip ? [`refs/heads/${branch}`] : [])]);
+  if (await isAncestor(repo, job.commit, baseTip)) {
+    log(`already on ${base}`);
+    return { status: 'passed', checks: [], merged_sha: baseTip, base_sha: baseTip };
+  }
+  const conflicts = await conflictsWith(repo, baseTip, job.commit);
+  if (conflicts.length) return { status: 'failed', checks: [], conflicts, base_sha: baseTip };
+
+  const { head, foreign } = await headFor({ ...job, pull_request: { ours } }, tip, await committer(repo));
+  if (foreign) {
+    return {
+      status: 'failed',
+      checks: [],
+      message: `Accepted, but someone else has pushed to \`${branch}\` on ${host.label}, and that isn't in your work. Run \`git fetch origin ${branch}\`, merge \`FETCH_HEAD\` into your branch, check the result, commit, and submit again.`,
+    };
+  }
+  if (head !== tip) {
+    // Cancelled in the meantime (sent back, or pull requests switched off): then nothing leaves this machine.
+    await opts.confirm?.();
+    if (opts.signal?.aborted) return { status: 'retry', checks: [], message: 'The runner was stopped.' };
+    await pushLargeFiles(repo, head, net);
+    try {
+      await net(['push', '--porcelain', '--no-verify', '--no-follow-tags', '--no-signed', '--recurse-submodules=no', 'origin', `${head}:refs/heads/${branch}`]);
+    } catch (err) {
+      // The git host looked at the files and won't have them: only the agent can change that.
+      if (/push protection|cannot contain secrets|GH001|exceeds .* file size limit/i.test(err.said ?? '')) {
+        return { status: 'failed', checks: [], message: `Accepted, but ${host.label} refuses these commits:\n\n\`\`\`\n${err.said.replaceAll('```', "'''")}\n\`\`\`\n\nTake it out of the commits themselves (rewrite them), and submit again.` };
+      }
+      throw err;
+    }
+    log(`pushed ${head.slice(0, 10)} to ${branch} on ${host.label}`);
+  }
+  const pushed = { head_sha: head };
+  try {
+    const known = await host.find(branch);
+    const open = known.find((p) => p.state === 'open');
+    let pull = null;
+    if (open) {
+      const text = updatedBody(open.body, body);
+      pull = text === null || text === open.body ? open : await host.update(open.number, { body: text });
+    } else {
+      const closed = known.find((p) => p.state === 'closed');
+      // One that was closed is opened again if the host still can.
+      if (closed) pull = await host.update(closed.number, { body: updatedBody(closed.body, body) ?? undefined, reopen: true }).catch((err) => (log(`couldn't reopen ${closed.number}: ${err.message}`), null));
+      pull ??= { ...(await host.create({ branch, base, title, body })), created: true };
+    }
+    log(`${pull.created ? 'opened' : 'updated'} pull request ${pull.number}`);
+    return { status: 'passed', checks: [], base_sha: baseTip, pull_request: { ...pushed, number: pull.number, url: pull.url, created: pull.created === true } };
+  } catch (err) {
+    throw Object.assign(err, { pushed });
+  }
+}
+
 // Does one job and returns what to report. Trouble of the runner's own is a "retry", never a verdict on the work.
 export async function runJob(job, opts, log = () => {}) {
   const listed = opts.repos?.[job.project];
-  // The board isn't told where a listed project is.
-  const report = (result) => (listed && result.message ? { ...result, message: result.message.replaceAll(listed, 'the repo') } : result);
+  opts = { ...opts, secrets: [] };
+  // The board isn't told where a listed project is, nor any login: git can repeat one that is part of an address.
+  const report = (result) => {
+    if (!result.message) return result;
+    let message = listed ? result.message.replaceAll(listed, 'the repo') : result.message;
+    for (const secret of opts.secrets) message = message.replaceAll(secret, '***');
+    return { ...result, message: message.replace(/(https?:\/\/)[^/@\s]+@/g, '$1***@') };
+  };
   try {
-    if (listed) job = { ...job, repo_path: listed, base_branch: await new GitReader(listed).baseRef(job.base_branch) };
+    if (listed) job = { ...job, repo_path: listed, base_branch: job.kind === 'pull_request' ? job.base_branch : await new GitReader(listed).baseRef(job.base_branch) };
     else if (job.repo_source === 'runner') return { status: 'retry', checks: [], message: `This runner has no folder for ${job.project}.` };
     if (!job.repo_path || !fs.existsSync(job.repo_path)) return report({ status: 'retry', checks: [], message: `The runner can't see ${job.repo_path ?? 'a repo_path'}.` });
     if (job.kind === 'verify') return report(await verify(job, opts, log));
     if (job.kind === 'merge') return report(await merge(job, opts, log));
+    if (job.kind === 'pull_request') return report(await pullRequest(job, opts, log));
     return report(await checkBase(job, opts, log));
   } catch (err) {
-    return report({ status: 'retry', checks: [], message: err.message.slice(0, 2000) });
+    return report({ status: 'retry', checks: [], message: err.message.slice(0, 2000), ...(err.fix && { fix: err.fix }), ...(err.pushed && { pull_request: err.pushed }) });
   }
 }
 
 // ---------------------------------------------------------------- client
+
+// The kinds of job it can do, which it tells the board.
+const DOING = { verify: 'verifying', merge: 'merging', base: 'checking', pull_request: 'opening a pull request for' };
 
 export function runnerClient(opts, fetchFn = fetch) {
   const call = async (method, apiPath, body, extra = {}, signal) => {
@@ -391,7 +550,7 @@ export function runnerClient(opts, fetchFn = fetch) {
   return {
     call,
     claim: (waitSeconds) =>
-      call('POST', '/api/runner/claim', { projects: opts.projects, ...(repos.length && { repos }), wait_seconds: waitSeconds }, {}, opts.signal).then((r) => r.job),
+      call('POST', '/api/runner/claim', { kinds: Object.keys(DOING), projects: opts.projects, ...(repos.length && { repos }), wait_seconds: waitSeconds }, {}, opts.signal).then((r) => r.job),
     claimReads: (waitSeconds) => call('POST', '/api/runner/reads/claim', { projects: repos, wait_seconds: waitSeconds }, {}, opts.signal),
     // Not opts.signal, which is why it is leaving. A board that can't be reached finds out by itself.
     leaveReads: () => call('POST', '/api/runner/reads/claim', { projects: repos, leaving: true }, {}, AbortSignal.timeout(3000)).catch(() => {}),
@@ -404,15 +563,15 @@ export function runnerClient(opts, fetchFn = fetch) {
     // Without a required check there's nothing to verify, so such a project gets the merge queue alone.
     enable: async (key, extra = {}) => {
       const at = `/api/projects/${encodeURIComponent(key)}`;
-      const { checks, repo_path: onBoard } = await call('GET', at);
+      const { checks, repo_path: onBoard, pull_requests: pulls } = await call('GET', at);
       const verification = checks.some((c) => c.required || c.required_when_paths?.length);
-      return call('PATCH', at, { merge_queue: true, verification, ...(!onBoard && opts.repos?.[key] && { repo_source: 'runner' }), ...extra }, { 'X-Role': 'director', ...(opts.directorKey && { 'X-Director-Key': opts.directorKey }) });
+      return call('PATCH', at, { ...(!pulls && { merge_queue: true }), verification, ...(!onBoard && opts.repos?.[key] && { repo_source: 'runner' }), ...extra }, { 'X-Role': 'director', ...(opts.directorKey && { 'X-Director-Key': opts.directorKey }) });
     },
   };
 }
 
 export const enabledMessage = (project) =>
-  `${project.key}: merge queue on${project.verification ? ' and submissions verified' : '. It has no required checks, so nothing is run on its work: add some in its settings to have it verified'} (${project.repo_source === 'runner' ? 'its code is read through the runner that has it' : `repo ${project.repo_path}`})`;
+  `${project.key}: ${project.pull_requests ? 'accepted work becomes a pull request' : 'merge queue on'}${project.verification ? ' and submissions verified' : '. It has no required checks, so nothing is run on its work: add some in its settings to have it verified'} (${project.repo_source === 'runner' ? 'its code is read through the runner that has it' : `repo ${project.repo_path}`})`;
 
 const LOOP_OVER = new Set(['completed', 'stopped', 'idle']);
 const sleep = (ms, signal) =>
@@ -503,21 +662,21 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
       sawLoop = true;
       const label = job.kind === 'base' ? `${job.project} ${job.base_branch}` : job.task.key;
       const say = (line) => log(`${label}: ${line}`);
-      say(`${{ verify: 'verifying', merge: 'merging', base: 'checking' }[job.kind]} ${job.commit?.slice(0, 10) ?? job.base_branch}`);
+      say(`${DOING[job.kind]} ${job.commit?.slice(0, 10) ?? job.base_branch}`);
       const stop = new AbortController();
       const onAbort = () => stop.abort();
       opts.signal?.addEventListener('abort', onAbort, { once: true });
       // The board takes a job back when it's cancelled (the agent resubmitted): stop working on it.
       let dropped = false;
-      const beat = setInterval(() => {
+      const confirm = () =>
         client.heartbeat(job.id).catch((err) => {
           if (err.status === 409) {
             dropped = true;
             stop.abort();
           }
         });
-      }, HEARTBEAT_MS);
-      let result = await runJob(job, { ...opts, signal: stop.signal }, say);
+      const beat = setInterval(confirm, HEARTBEAT_MS);
+      let result = await runJob(job, { ...opts, signal: stop.signal, confirm }, say);
       clearInterval(beat);
       opts.signal?.removeEventListener('abort', onAbort);
       if (dropped) {
@@ -525,7 +684,7 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
         continue;
       }
       // A run cut short by a shutdown says nothing about the work, unless it had already landed.
-      if (opts.signal?.aborted && !result.merged_sha) result = { status: 'retry', checks: [], message: 'The runner was stopped.' };
+      if (opts.signal?.aborted && !result.merged_sha && !result.pull_request) result = { status: 'retry', checks: [], message: 'The runner was stopped.' };
       for (let attempt = 1; ; attempt++) {
         try {
           const out = await client.finish(job.id, result);
@@ -583,7 +742,9 @@ Options:
   --until-loop-ends        Exit when the named projects' loops are over
   --once                   Do what's queued now and exit
 
-It reads KANBAN_* values from this repo's .env when they aren't set. It never pushes.
+It reads KANBAN_* values from this repo's .env when they aren't set. It pushes only for projects with pull requests switched on: accepted
+work, to a branch of its own on "origin". For that it uses the login of gh (gh auth login), or $KANBAN_GITHUB_TOKEN. For a GitHub
+Enterprise server, set $KANBAN_GITHUB_URL too.
 `);
 }
 

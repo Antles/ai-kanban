@@ -116,6 +116,13 @@ const projectSettingsProps = {
     description: 'The host runner proves each submission: it runs the required checks on the exact commit in a clean checkout, and agents cannot review or finish work without a pass. 400 without repo_path and a check that is required',
   },
   merge_queue: { type: 'boolean', default: false, description: 'Accepted work stays in review until the runner has merged it into the base branch, tested as merged, one task at a time. 400 without repo_path' },
+  pull_requests: {
+    type: 'string',
+    nullable: true,
+    enum: ['github', null],
+    default: null,
+    description: "The runner pushes accepted work to kanban/<key> on the repo's origin and opens a pull request there, or updates the task's. Never with force, never to the base branch. The task stays in review until it is merged. 400 together with merge_queue, or without repo_path. The host's login stays on the runner's machine",
+  },
   setup_command: { type: 'string', nullable: true, description: 'Run by the runner in each clean checkout before the checks, e.g. npm ci' },
   stale_claim_hours: { type: 'number', default: 24, description: 'Flag in_progress tasks idle this long (0 = off); the claim is kept' },
   claim_ttl_minutes: { type: 'number', default: 0, description: 'Auto-release inactive claims, review locks, and pinned rework after this many minutes (0 = off)' },
@@ -282,8 +289,31 @@ export function buildOpenApi(baseUrl) {
             },
             merge: {
               type: 'object',
-              description: 'Only with merge_queue, once accepted',
-              properties: { state: { type: 'string', enum: ['queued', 'running', 'merged'] }, sha: { type: 'string' }, accepted_by: { type: 'string' }, waits_for: { type: 'string' } },
+              description: 'Only with merge_queue or pull_requests, once accepted',
+              properties: {
+                state: { type: 'string', enum: ['queued', 'running', 'open', 'merged'], description: 'open: its pull request is' },
+                via: { type: 'string', enum: ['pull_request'], description: 'Only with pull_requests' },
+                sha: { type: 'string' },
+                accepted_by: { type: 'string' },
+                waits_for: { type: 'string' },
+                problem: { type: 'string', description: 'Why there is no pull request yet: the login, the network or the host. The work stays accepted' },
+                fix: { type: 'string', description: 'What to do about it, in Markdown' },
+                retry_at: { type: 'string', format: 'date-time', description: 'When the runner tries again' },
+              },
+            },
+            pull_request: {
+              type: 'object',
+              description: 'The last pull request of this task. Stays when the work is sent back',
+              properties: {
+                host: { type: 'string', enum: ['github'] },
+                number: { type: 'integer' },
+                url: { type: 'string' },
+                state: { type: 'string', enum: ['open', 'closed', 'merged'] },
+                branch: { type: 'string' },
+                head_sha: { type: 'string' },
+                opened_at: { type: 'string', format: 'date-time' },
+                updated_at: { type: 'string', format: 'date-time' },
+              },
             },
             caused_by: { type: 'string', description: 'For a bug: the finished task that caused it' },
             shelved: { type: 'boolean', description: 'A loop gave up on it after new plans did not help; moving it to todo tries again' },
@@ -876,7 +906,7 @@ export function buildOpenApi(baseUrl) {
         get: { summary: 'Whether a runner is connected, its queue and recent results', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/runner/claim': {
-        post: { summary: 'Runner only: take the next check or merge job; supports wait_seconds. On a team board it takes a runner token (Authorization: Bearer kbr_...). On a personal board with RUNNER_KEY set, requests must be signed (src/runner-auth.js), else 403', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Runner only: take the next job: a check, a merge or a pull request; supports wait_seconds. kinds lists the ones it can do (without it, no pull requests). On a team board it takes a runner token (Authorization: Bearer kbr_...). On a personal board with RUNNER_KEY set, requests must be signed (src/runner-auth.js), else 403', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/runner/reads/claim': {
         post: {
@@ -895,7 +925,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/runner/jobs/{id}/finish': {
         parameters: [runId],
-        post: { summary: 'Runner only: report a job\'s result', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Runner only: report a job\'s result: {status: passed|failed|retry, message?, checks?}. For a pull request also {pull_request: {number, url, head_sha, created}}, and with retry a fix that a person can follow', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/tasks/{ref}/heartbeat': {
         parameters: [taskRef],
@@ -1265,13 +1295,21 @@ export function buildOpenApi(baseUrl) {
           responses: { 200: json(ref('Task')), ...errors, 403: json(ref('Error'), 'Not yours to review') },
         },
       },
+      '/api/tasks/{ref}/pull-request/retry': {
+        parameters: [taskRef],
+        post: {
+          summary: 'Director only: try again now to open the pull request of accepted work (merge.problem), instead of at merge.retry_at',
+          parameters: [{ $ref: '#/components/parameters/role' }],
+          responses: { 200: json(ref('Task')), ...errors, 409: json(ref('Error'), 'No pull request is waiting to be tried again') },
+        },
+      },
       '/api/projects/{key}/inbox': {
         parameters: [projectKey],
         get: {
           summary: 'Everything waiting on the human, oldest first (the Director inbox)',
           description:
             'Items: question (open questions), review (tasks in review, with the Director\'s unticked criteria; with hands_off, only those marked needs_review), prerequisite ' +
-            '(unticked prerequisites blocking work), gate (tasks assigned to the Director that nothing blocks), stale (claims with no recent activity).',
+            '(unticked prerequisites blocking work), gate (tasks assigned to the Director that nothing blocks), stale (claims with no recent activity), pull_request (accepted work that the runner can\'t push, with problem and fix).',
           parameters: [queryParam('me', 'The board user\'s name: tasks assigned to it also count as gates')],
           responses: {
             200: json({
@@ -1283,7 +1321,7 @@ export function buildOpenApi(baseUrl) {
                   items: {
                     type: 'object',
                     properties: {
-                      kind: { type: 'string', enum: ['question', 'review', 'prerequisite', 'gate', 'stale'] },
+                      kind: { type: 'string', enum: ['question', 'review', 'prerequisite', 'gate', 'stale', 'pull_request'] },
                       since: { type: 'string', format: 'date-time' },
                       task: { type: 'string' },
                       title: { type: 'string' },

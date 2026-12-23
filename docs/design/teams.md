@@ -241,7 +241,11 @@ thing team mode exists to stop.
   copying it around would be a git host of our own. So a project worked on from several machines needs a git host to merge:
   accepted work becomes a pull request (KB-78, KB-79). A project with no git host merges into the local base branch, as
   today, always on the same runner.
-- **Pushing is off** until an admin turns it on for a project. The git host's credentials stay on the runner's machine.
+- **Pushing is off** until an admin turns it on for a project (`pull_requests`). The board says whether; the machine says where: the
+  runner pushes to the `origin` its owner set, to the task's own branch only (`kanban/app-12`), never with force. The git host's
+  login stays on the runner's machine and is sent to that host only.
+- **An accepted task with an open pull request stays in Review** until it is merged on the git host. Trouble there (a missing login, a
+  host that is down) never sends work back: the runner keeps trying, and the task says how to fix it.
 
 ## 9. Who may use what
 
@@ -334,6 +338,7 @@ compares it with this section.
 | `POST /api/tasks/:ref/prerequisites` | member | hands-off | no | |
 | `POST /api/tasks/:ref/submit` | member | own | no | |
 | `POST /api/tasks/:ref/review` | member | hands-off | no | The reviewer rule applies |
+| `POST /api/tasks/:ref/pull-request/retry` | member | no | no | Doesn't wait for the runner's next try (KB-78) |
 | `GET /api/tasks/:ref/comments` | viewer | yes | no | |
 | `POST /api/tasks/:ref/comments` | member | yes | no | |
 | `GET /api/tasks/:ref/questions` | viewer | yes | no | |

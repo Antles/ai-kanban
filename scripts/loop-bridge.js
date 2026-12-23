@@ -361,7 +361,7 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
     }
   }
   const textOnly = specs.filter((s) => s.protocol === 'text' && (s.roles ?? ['implement']).includes('implement'));
-  if (textOnly.length && !project.merge_queue) {
+  if (textOnly.length && !project.merge_queue && !project.pull_requests) {
     throw new Error(`${textOnly.map((s) => s.label).join(', ')} can only implement tasks in a folder of its own, which needs the merge queue on ${opts.project}. Add --enable to switch it on.`);
   }
   if (opts.start) {
@@ -376,7 +376,7 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
 
   const stop = new AbortController();
   let runner = null;
-  if ((project.verification || project.merge_queue || project.repo_source === 'runner') && !opts.noRunner && !opts.dryRun && !(await board('GET', `${at}/runner`)).online) {
+  if ((project.verification || project.merge_queue || project.pull_requests || project.repo_source === 'runner') && !opts.noRunner && !opts.dryRun && !(await board('GET', `${at}/runner`)).online) {
     log('runner', 'none is running, so the bridge runs one');
     runner = runRunner({ ...runnerOpts, signal: stop.signal }, { log: (line) => log('runner', line) }).catch((err) => log('runner', `stopped: ${err.message}`));
   }
