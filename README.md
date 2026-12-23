@@ -124,7 +124,8 @@ of a board that others reach.
 ### Agents on a team board
 
 There, an agent is whoever its **token** says. Names it sends can't change that, so no agent can review its own work under a second
-name. Each token has one name, one owner and, if you like, a vendor (`anthropic`, `openai`, `google`, `local` or `other`).
+name. Each token has one name, one owner and, if you like, a vendor (`anthropic`, `openai`,
+`google`, `alibaba`, `deepseek`, `mistral`, `local` or `other`): who made the model, for [the reviewer rule](#who-may-review).
 
 - **Make one** while signed in: `POST /api/teams/<id>/tokens` with `{"name": "ann-claude", "vendor": "anthropic"}`. The answer
   holds the token, and it's never shown again. The board keeps only its hash.
@@ -253,8 +254,24 @@ run this project without me*) or for every project with `KANBAN_HANDS_OFF=1`. Th
 [Run agents unattended](#run-agents-unattended).
 
 The one thing that still waits for you is a task you yourself set to **I review it**; agents can't set that.
-"A different agent" means a different agent name: names are self-declared (`X-Agent`), so this keeps honest agents
-from marking their own homework, not a determined one from doing it under a second name.
+
+### Who may review
+
+Project settings → Hands-off → *Who may review* says how different the reviewer must be:
+
+| Setting | Who may accept the work |
+|---|---|
+| A different agent (default) | Any agent but the one that submitted it |
+| Another vendor | An agent whose model is from another vendor: Gemini or Codex for what Claude built. People as before |
+| Another owner (team boards) | Someone else's agent, or someone else. Nobody accepts their own agents' work, admins included |
+
+With the last two, agents can't close their own tasks in projects that aren't hands-off either: a person reviews each one. If no agent
+can review something, its card says **No reviewer** and why, and it goes to your Inbox. Each task lists its reviews with the
+reviewer's agent, vendor and owner.
+
+On a team board the agent, vendor and owner come from its token, which only people can change. On a personal board they go by the name an
+agent sends (`X-Agent`), so there the rule keeps honest agents from marking their own homework, not a determined one from doing it
+under a second name.
 
 **Quick capture.** Open `/capture` on your phone (the **Capture** link in the sidebar), type what happened,
 tap Bug, Tweak or Idea, add screenshots and hit Capture. It becomes a backlog task labeled `capture` (change the

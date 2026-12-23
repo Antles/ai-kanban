@@ -102,6 +102,14 @@ const projectSettingsProps = {
       'The project runs without the Director: holders get 403 moving their own task to done (they submit), any agent that did not submit a task may post its review verdict, ' +
       'questions never park a task, agents may tick prerequisites, and protected_paths are open to agents (changes are noted in handoff.protected_changes). Unset, it follows the server HANDS_OFF environment variable',
   },
+  reviewer_rule: {
+    type: 'string',
+    enum: ['different_agent', 'different_vendor', 'different_owner'],
+    default: 'different_agent',
+    description:
+      "Who may review: any agent but the one that did the work, an agent from another vendor, or (team boards) someone else's agent or someone else. With the last two agents can't close their own tasks anywhere, " +
+      "and with different_owner a person can't accept their own agents' work. On a team board the vendor and owner are the token's",
+  },
   verification: {
     type: 'boolean',
     default: false,
@@ -248,6 +256,7 @@ export function buildOpenApi(baseUrl) {
             pending_prerequisites: { type: 'array', items: { type: 'string' }, description: 'Unticked prerequisites' },
             missing_fields: { type: 'array', items: { type: 'string' }, description: 'Only present when the task lacks fields its project requires; "estimate" also when its estimate is outside allowed_estimates' },
             last_activity_at: { type: 'string', format: 'date-time', description: 'Latest activity on the task' },
+            no_reviewer: { type: 'string', description: 'Only on a task in review that no agent can review as things are (reviewer_rule, the loop\'s participants, the team\'s tokens): why, and what would help' },
             stale_claim: {
               type: 'object',
               properties: { idle: { type: 'string', example: '2 days' }, since: { type: 'string', format: 'date-time' } },
@@ -398,14 +407,14 @@ export function buildOpenApi(baseUrl) {
                       review: {
                         type: 'object',
                         nullable: true,
-                        properties: { verdict: { type: 'string' }, by: { type: 'string' }, at: { type: 'string' }, feedback: { type: 'string', nullable: true } },
+                        properties: { verdict: { type: 'string' }, by: { type: 'string' }, agent: { type: 'string' }, vendor: { type: 'string', nullable: true }, owner: { type: 'string', nullable: true }, person: { type: 'boolean' }, at: { type: 'string' }, feedback: { type: 'string', nullable: true } },
                       },
                     },
                   },
                 },
                 decisions: { type: 'array', items: ref('Decision'), description: 'Briefings only: up to 10 decisions tagged with the task\'s labels or epic' },
                 checks: { type: 'array', items: { type: 'object' }, description: 'Briefings only: the project checks to run and report' },
-                reviews: { type: 'array', items: { type: 'object' }, description: 'Submissions and verdicts, oldest first' },
+                reviews: { type: 'array', items: { type: 'object' }, description: 'Submissions and verdicts, oldest first: {event, round, by, agent, vendor, owner, at} as they were then, or person: true for a person. rule: the reviewer_rule, if it was not the default' },
                 activity: { type: 'array', items: ref('Activity') },
               },
             },

@@ -1147,6 +1147,8 @@ button.chip-setup, button.chip-blocked { border: 0; font-family: inherit; cursor
 .review-title a:hover { color: var(--accent-text); }
 .round { font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 18px; padding: 0 var(--space-2); border-radius: var(--radius-full); color: var(--warning-text); background: color-mix(in srgb, var(--warning) 15%, transparent); }
 .warn { color: var(--warning-text); font-weight: var(--weight-medium); margin-left: var(--space-1); }
+.no-reviewer { display: flex; align-items: flex-start; gap: var(--space-2); color: var(--warning-text); }
+.no-reviewer svg { flex: none; margin-top: 2px; }
 .prev-feedback { font-size: var(--text-md); color: var(--text-2); }
 .prev-feedback summary { cursor: pointer; }
 .prev-feedback .markdown { margin-top: var(--space-2); padding-left: var(--space-3); border-left: 3px solid var(--border-strong); }

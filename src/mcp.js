@@ -561,7 +561,7 @@ const TOOLS = [
     name: 'review_task',
     description:
       'Your verdict on work another agent submitted (hands_off projects; otherwise 403). Check it first: handoff, criteria evidence, the diff, verify steps, checks. ' +
-      'accept moves it to done; changes returns it to its agent as rework. 403 on work you submitted or a needs_review task. Accepting past a flagged handoff or unticked criteria needs feedback saying why (400).',
+      'accept moves it to done; changes returns it to its agent as rework. 403 on work you submitted, a needs_review task, or if reviewer_rule wants another vendor or owner. Accepting past a flagged handoff or unticked criteria needs feedback saying why (400).',
     inputSchema: schema(
       {
         task,

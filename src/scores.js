@@ -1,5 +1,6 @@
 // What each agent spends and how its work holds up: usage reports (from the bridge that runs the agent
 // CLIs), and a scoreboard worked out from the activity log, which the loop uses to decide who gets what.
+import { baseName } from './tokens.js';
 import { now, num, requireAgent, same, text } from './validate.js';
 
 // Below this many finished submissions of a kind of task, an agent's record says nothing yet.
@@ -78,6 +79,9 @@ export class Scores {
   }
 
   providerOf(projectId, agent) {
+    // On a team board, what a person said it is.
+    const token = this.q('SELECT t.vendor FROM tokens t JOIN projects p ON p.team_id = t.team_id WHERE p.id = ? AND t.name = ?').get(projectId, baseName(agent));
+    if (token?.vendor) return token.vendor;
     const loop = this.q('SELECT participants FROM project_loops WHERE project_id = ?').get(projectId);
     const seat = JSON.parse(loop?.participants ?? '[]').find((p) => same(p.agent, agent));
     if (seat?.provider) return seat.provider;

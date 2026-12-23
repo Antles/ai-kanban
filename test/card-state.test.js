@@ -10,6 +10,7 @@ test('the edge shows the first state that needs a human', () => {
   assert.equal(cardEdge(card({ stale_claim: {}, rework: true })), 'rework');
   assert.equal(cardEdge(card({ stale_claim: {}, rework: true, pending_prerequisites: ['Install Unity'] })), 'setup');
   assert.equal(cardEdge(card({ stale_claim: {}, rework: true, pending_prerequisites: ['x'], waiting_on_director: true })), 'waiting');
+  assert.equal(cardEdge(card({ status: 'review', no_reviewer: 'It can only be reviewed by ...' })), 'waiting');
 });
 
 test('cards blocked only by dependencies are quiet; claimable and attention cards are not', () => {

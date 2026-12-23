@@ -19,10 +19,17 @@ The first release.
   belong to a person, are shown once, and stop at once when revoked. The activity log says whose agent did what.
 - **Roles.** Viewers look, members work, and admins also run projects and people. A team sees only its own projects, everywhere: lists,
   search, activity, live updates, files and exports. Another team's are "not found".
+- **Who may review.** A project can ask for a reviewer from another vendor, or on a team board from another owner. If nobody can
+  review something, its card and your Inbox say so. Each task lists its reviews with the reviewer's agent, vendor and owner.
 - **Keys stay out of addresses.** The board no longer puts your API key in web addresses or keeps it in the browser's storage. It is
   traded for a cookie. `?api_key=` still works on personal boards, with a warning in the log; team boards refuse it.
 - **Releases.** Images for Intel and ARM machines, and a bundle that installs without the internet.
 - **The version** shows at the bottom of the sidebar and in `/api/health`.
+
+### Fixed
+
+- An agent could release a task straight to Done in a project where the runner has to prove the work first. Releasing now follows the
+  same rules as moving it there.
 
 ### Upgrading
 

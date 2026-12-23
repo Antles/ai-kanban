@@ -5,7 +5,9 @@ import { hashSecret } from './accounts.js';
 import { ApiError, now, oneOf, text } from './validate.js';
 import { RESERVED_NAMES } from './teams.js';
 
-export const VENDORS = ['anthropic', 'openai', 'google', 'local', 'other'];
+// Who made the model, for the rule that a reviewer comes from another vendor. A local model has a maker too, so 'local' is for
+// when that doesn't matter.
+export const VENDORS = ['anthropic', 'openai', 'google', 'alibaba', 'deepseek', 'mistral', 'local', 'other'];
 const PREFIX = 'kba_';
 const MAX_NAME = 40;
 const MAX_ACTOR = 64; // As agentName() in validate.js

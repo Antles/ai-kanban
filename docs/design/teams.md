@@ -106,7 +106,14 @@ member or admin.
 
 **The reviewer rule** (KB-74) compares tokens, not names. The project setting is `different_agent` (the default),
 `different_vendor` or `different_owner`. With `different_owner`, a person can't accept their own agents' work either,
-admins included: the point of that rule is a second pair of eyes.
+admins included: the point of that rule is a second pair of eyes. That covers every way to Done, not only the verdict.
+
+- The vendor and owner are the token's. What an agent reports about itself (usage, its seat in a loop) doesn't count. A token with no
+  vendor goes by its name (`ann-claude`), and if that says nothing either, the stricter rule refuses it and says why.
+- With either of the stricter rules every task needs a review, so an agent can't close its own outside hands-off.
+- The rule also covers the sign-off of a finished loop. A person can always end a loop: that accepts no work.
+- If no agent can review something, the task, its card, the review queue, the Inbox and the loop say so.
+- `different_owner` doesn't exist on a personal board, where every agent has the same owner.
 
 ## 4. How a request is identified
 

@@ -542,8 +542,29 @@ function fieldRulesHtml(project) {
   </details>`;
 }
 
+const REVIEWER_RULES = [
+  { value: 'different_agent', label: 'A different agent', hint: 'Anyone but the agent that did the work' },
+  { value: 'different_vendor', label: 'Another vendor', hint: 'Say, Gemini reviews what Claude built' },
+  { value: 'different_owner', label: 'Another owner', hint: "Someone else's agent, or someone else" },
+];
+
+function reviewerRuleMenu(value) {
+  return menuButton('reviewer-rule', {
+    label: 'Who may review',
+    // On a personal board every agent is yours.
+    options: REVIEWER_RULES.filter((r) => r.value !== 'different_owner' || state.auth?.mode === 'team'),
+    value,
+    onChange: (rule) => {
+      const trigger = $('[data-menu="reviewer-rule"]', els.modalRoot);
+      $('[name="reviewer_rule"]', els.modalRoot).value = rule;
+      trigger.outerHTML = reviewerRuleMenu(rule);
+    },
+  });
+}
+
 function reviewRulesHtml(project) {
-  return `<details class="settings-group" ${project.hands_off || project.claim_ttl_minutes || project.max_review_rounds ? 'open' : ''}>
+  const rule = project.reviewer_rule ?? 'different_agent';
+  return `<details class="settings-group" ${project.hands_off || project.claim_ttl_minutes || project.max_review_rounds || rule !== 'different_agent' ? 'open' : ''}>
     <summary>Hands-off &amp; autonomy</summary>
     <p class="muted small">Nothing waits for you. Agents submit their work instead of closing it, and a different agent checks it and
       accepts it or sends it back (<code>review_task</code>), flagged handoffs and <code>[director]</code> criteria included. Questions
@@ -552,6 +573,11 @@ function reviewRulesHtml(project) {
       “I review it” still waits for you.</p>
     <div class="setting-row">
       <label class="field check"><input type="checkbox" name="hands_off" ${project.hands_off ? 'checked' : ''}><span>Agents run this project without me</span></label>
+    </div>
+    <div class="setting-row">
+      <div class="field"><span>Who may review</span>${reviewerRuleMenu(rule)}<input type="hidden" name="reviewer_rule" value="${esc(rule)}"></div>
+      <p class="muted small grow">With another vendor or owner, someone else reviews every task, also when hands-off is off. The board tells you when
+        nobody can.</p>
     </div>
     <div class="setting-row">
       <label class="field"><span>Claim TTL (minutes, 0 = off)</span><input name="claim_ttl_minutes" type="number" min="0" step="1" value="${esc(project.claim_ttl_minutes ?? 0)}"></label>
@@ -679,6 +705,7 @@ function openProjectModal(project) {
               max_review_rounds: data.max_review_rounds === '' ? 0 : Number(data.max_review_rounds),
               capture_label: data.capture_label.trim() || null,
               hands_off: form.elements.hands_off.checked,
+              ...(data.reviewer_rule !== (project.reviewer_rule ?? 'different_agent') && { reviewer_rule: data.reviewer_rule }),
               // Only when changed: they need a repo and a required check, which other edits shouldn't trip over.
               ...(form.elements.verification.checked !== Boolean(project.verification) && { verification: form.elements.verification.checked }),
               ...(form.elements.merge_queue.checked !== Boolean(project.merge_queue) && { merge_queue: form.elements.merge_queue.checked }),
@@ -1139,6 +1166,7 @@ function cardHtml(t) {
         ${blockedChips(t)}
         ${t.rework ? '<span class="chip-rework" title="Review sent this back; it goes to its agent first">rework</span>' : ''}
         ${proofChip(t)}
+        ${t.no_reviewer ? `<span class="chip-waiting" title="${esc(t.no_reviewer)}">No reviewer</span>` : ''}
         ${t.shelved ? `<span class="chip-stale" title="The loop gave up on it: ${esc(t.escalation?.reason ?? 'it kept failing')}. Move it to To Do to try again.">shelved</span>` : ''}
         ${t.escalation?.state === 'open' && !t.shelved ? `<span class="chip-rework" title="It was ${esc(t.escalation.reason)}, so an agent rethinks it before anyone works on it again">replanning</span>` : ''}
         ${t.stale_claim ? `<span class="chip-stale" title="No activity for ${esc(t.stale_claim.idle)} (since ${esc(fullDate(t.stale_claim.since))}). The claim is kept.">stale ${esc(t.stale_claim.idle)}</span>` : ''}
@@ -1974,8 +2002,35 @@ function bindQuestionForms() {
   });
 }
 
+// Whose verdict or submission a review entry is: the agent's vendor and owner, as they were then. Entries from before this was
+// recorded have only a name.
+function identityHtml(r) {
+  if (r.person) return ' <span class="muted">(a person)</span>';
+  const facts = [r.vendor, r.owner && `${r.owner}'s agent`].filter(Boolean);
+  return facts.length ? ` <span class="muted">(${esc(facts.join(', '))})</span>` : '';
+}
+
+function reviewRecordHtml(t) {
+  if (!t.reviews?.length) return '';
+  const what = { submitted: 'submitted it', accepted: `accepted it`, changes_requested: 'asked for changes' };
+  const rules = { different_vendor: 'another vendor was required', different_owner: 'another owner was required' };
+  return `<section class="review-record"><div class="section-head"><h3>Reviews</h3></div>
+    ${t.no_reviewer ? `<p class="small no-reviewer">${icon('triangle-alert', { size: 14 })}<span>${esc(t.no_reviewer)}</span></p>` : ''}
+    <ol class="history">${t.reviews
+      .map((r) => `<li><span class="muted">Round ${r.round}</span> <b>${esc(r.by)}</b>${identityHtml(r)} ${what[r.event] ?? esc(r.event)}${rules[r.rule] ? ` <span class="muted">· ${rules[r.rule]}</span>` : ''}<time title="${fullDate(r.at)}">${ago(r.at)}</time></li>`)
+      .join('')}</ol></section>`;
+}
+
 function reviewRound(t) {
   return (t.reviews ?? []).filter((r) => r.event === 'submitted').length;
+}
+
+// Whether the signed-in person may accept it. Where the reviewer must have another owner, not for their own agents' work.
+function mineToAccept(t) {
+  const me = state.auth?.user?.username;
+  if (!me || state.projects.find((p) => p.key === t.project)?.reviewer_rule !== 'different_owner') return true;
+  const last = [...(t.reviews ?? [])].reverse().find((r) => r.event === 'submitted');
+  return (last?.person ? last.by : last?.owner) !== me;
 }
 
 function reviewActionsHtml(t) {
@@ -1995,7 +2050,7 @@ function reviewActionsHtml(t) {
             ? `<button class="btn" data-action="cancel-changes">Cancel</button>
                <button class="btn btn-warn" data-action="send-back">Send back${target ? ` to ${esc(target)}` : ''}</button>`
             : `<button class="btn" data-action="request-changes">Request changes</button>
-               <button class="btn btn-primary" data-action="accept">Accept</button>`
+               ${mineToAccept(t) ? '<button class="btn btn-primary" data-action="accept">Accept</button>' : ''}`
         }
       </div>
     </div>`;
@@ -2249,6 +2304,7 @@ function renderTaskModal(isNew) {
           ${epicSection}
           ${upstreamSection}
           ${relations ? `<section><div class="section-head"><h3>Relations</h3></div>${relations}</section>` : ''}
+          ${reviewRecordHtml(t)}
 
           <section>
             <div class="section-head"><h3>Comments${t.comments.length ? ` · ${t.comments.length}` : ''}</h3></div>
@@ -2351,7 +2407,8 @@ const propInput = (field, value, label) =>
 
 function propertiesHtml(t) {
   const isEpic = t.type === 'epic';
-  const peerReview = Boolean(state.projects.find((p) => p.key === t.project)?.hands_off);
+  const { hands_off: handsOff, reviewer_rule: rule } = state.projects.find((p) => p.key === t.project) ?? {};
+  const peerReview = Boolean(handsOff);
   const ghost = { variant: 'ghost' };
   const status = propRow(
     'status',
@@ -2454,7 +2511,7 @@ function propertiesHtml(t) {
             String(Boolean(t.needs_review)),
             { ...ghost, toValue: (v) => v === 'true' },
           ),
-          { hint: t.needs_review ? 'The agent must submit it for your review.' : peerReview ? 'The agent submits it; a different agent accepts it or sends it back.' : '' },
+          { hint: t.needs_review ? 'The agent must submit it for your review.' : peerReview ? `The agent submits it; ${{ different_vendor: 'an agent from another vendor', different_owner: "someone else's agent" }[rule] ?? 'a different agent'} accepts it or sends it back.` : '' },
         )}
       </div>
     </details>`;
@@ -3599,11 +3656,13 @@ function reviewCardHtml(t, index = 0) {
       <h3 class="review-title"><a href="#/${esc(t.key)}">${esc(t.title)}</a></h3>
       ${reviewFactsHtml(t, agentItems, done)}
       ${
-        t.reviewer === 'agent'
+        t.no_reviewer
+          ? `<p class="small no-reviewer">${icon('triangle-alert', { size: 14 })}<span>${esc(t.no_reviewer)}</span></p>`
+          : t.reviewer === 'agent'
           ? `<p class="muted small">${
-              t.review_assignee
-                ? `Currently being reviewed by <strong>${esc(t.review_assignee)}</strong>. You can accept it or send it back too.`
-                : 'Waiting for another agent to review it. You can accept it or send it back too.'
+              t.review_assignee ? `Currently being reviewed by <strong>${esc(t.review_assignee)}</strong>.` : 'Waiting for another agent to review it.'
+            } ${
+              mineToAccept(t) ? 'You can accept it or send it back too.' : "It's your own agent's work, so someone else has to accept it. You can send it back."
             }</p>`
           : ''
       }
@@ -3632,7 +3691,7 @@ function reviewCardHtml(t, index = 0) {
       })()}
       ${
         lastChanges
-          ? `<details class="prev-feedback"><summary>Round ${lastChanges.round} feedback${lastChanges.by ? ` from ${esc(lastChanges.by)}` : ''}</summary><div class="markdown">${markdown(lastChanges.feedback)}</div></details>`
+          ? `<details class="prev-feedback"><summary>Round ${lastChanges.round} feedback${lastChanges.by ? ` from ${esc(lastChanges.by)}${identityHtml(lastChanges)}` : ''}</summary><div class="markdown">${markdown(lastChanges.feedback)}</div></details>`
           : ''
       }
       </div>
@@ -3749,6 +3808,7 @@ function inboxItemHtml(item) {
     body = `<p class="muted small">From ${esc(item.submitted_by ?? 'an agent')}${item.warnings ? ` · <span class="warn">${item.warnings} warning${item.warnings === 1 ? '' : 's'}</span>` : ''}${
       item.director_items_open ? ` · ${item.director_items_open} item${item.director_items_open === 1 ? '' : 's'} for you to check` : ''
     }</p>
+      ${item.no_reviewer ? `<p class="small no-reviewer">${icon('triangle-alert', { size: 14 })}<span>${esc(item.no_reviewer)}</span></p>` : ''}
       ${item.criteria.some((c) => c.owner === 'human') ? criteriaHtml(t, { checkable: true, only: 'human' }) : ''}
       <div class="actions"><button class="btn" data-action="open-review">Open in Review</button></div>`;
   } else if (item.kind === 'prerequisite') {

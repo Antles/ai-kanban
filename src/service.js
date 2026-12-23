@@ -15,6 +15,7 @@ import { Teams } from './teams.js';
 import { currentCaller, wasCutOff } from './caller.js';
 import { Tokens, baseName } from './tokens.js';
 import { Access } from './access.js';
+import { REVIEWER_RULES, Reviewers } from './reviewers.js';
 
 export { ApiError };
 
@@ -534,6 +535,16 @@ SETTINGS.hands_off = {
   },
 };
 
+SETTINGS.reviewer_rule = {
+  // How different a reviewer must be from whoever did the work (reviewers.js).
+  default: 'different_agent',
+  norm(value, { kanban }) {
+    const rule = oneOf(value, REVIEWER_RULES, 'reviewer_rule');
+    if (rule === 'different_owner' && kanban.teams.mode() !== 'team') throw new ApiError(400, 'different_owner needs a team board: on a personal one every agent is yours');
+    return rule;
+  },
+};
+
 const idleFor = (ms) => {
   const h = ms / 3600000;
   const n = (count, unit) => `${count} ${unit}${count === 1 ? '' : 's'}`;
@@ -1045,6 +1056,7 @@ export class Kanban {
     this.teams = new Teams(this);
     this.tokens = new Tokens(this);
     this.access = new Access(this);
+    this.reviewers = new Reviewers(this, DIRECTOR_NAMES);
   }
 
   // ---------------------------------------------------------------- helpers
@@ -1538,11 +1550,13 @@ export class Kanban {
       idle > staleHours * 3600000;
     const proof = this.jobs.proofOf(row, rules);
     const merge = this.jobs.mergeOf(row);
+    const nobody = merge ? null : this.reviewers.nobody(row, rules);
     const escalation = readEscalation(row);
     return {
       ...task,
       ...(proof && { verification: proof }),
       ...(merge && { merge }),
+      ...(nobody && { no_reviewer: nobody }),
       ...(row.caused_by_key && { caused_by: row.caused_by_key }),
       ...(row.shelved && { shelved: true }),
       ...(escalation && { escalation: { state: escalation.state, reason: escalation.reason, plans: escalation.plans, failed_by: escalation.failed_by } }),
@@ -1721,7 +1735,7 @@ export class Kanban {
           branch: h.branch,
           submitted_by: h.submitted_by,
           submitted_at: h.submitted_at,
-          review: v ? { verdict: v.verdict, by: verdict.actor, at: verdict.created_at, feedback: clip(v.feedback) || null } : null,
+          review: v ? { verdict: v.verdict, by: verdict.actor, ...v.who, at: verdict.created_at, feedback: clip(v.feedback) || null } : null,
         };
       });
   }
@@ -2151,7 +2165,7 @@ export class Kanban {
     if (patch.status !== undefined) {
       const status = normStatus(patch.status);
       assertAgentStatusChange(row, status, actor, role, this.settingsFor(row.project_id).hands_off);
-      if (status === 'done' && row.status !== 'done' && role !== 'director') this.assertClosable(row);
+      this.assertClosable(row, status, actor, role);
       if (status !== row.status) {
         Object.assign(
           sets,
@@ -2186,9 +2200,16 @@ export class Kanban {
   // (dragging above an "urgent" card makes it urgent), since columns sort by priority.
   // Outside hands-off an agent closes its own work, but not past the runner: it submits first, and can
   // close it once it's verified. With a merge queue, done is the runner's to give.
-  assertClosable(row) {
+  // Every way to done but a verdict comes through here: an edit, a move and a release.
+  assertClosable(row, status, actor, role) {
+    if (status !== 'done' || row.status === 'done') return;
     const key = taskKey(row);
+    if (role === 'director') return this.reviewers.assertPerson(row, key, actor);
     const settings = this.settingsFor(row.project_id);
+    if (row.status === 'review' && this.reviewers.team()) throw new ApiError(403, `${key} is in review: a person in the team accepts it, not the agent that submitted it.`);
+    if (settings.reviewer_rule !== 'different_agent') {
+      throw new ApiError(403, `This project wants someone else to review every task. Submit ${key} with submit_for_review.`, { reviewer_rule: settings.reviewer_rule });
+    }
     if (row.status !== 'review' && (settings.verification || settings.merge_queue)) {
       throw new ApiError(409, `Submit ${key} with submit_for_review (with its commit): the runner checks it before it can be done.`);
     }
@@ -2207,7 +2228,7 @@ export class Kanban {
       const row = this.taskRow(ref);
       const status = input.status === undefined ? row.status : normStatus(input.status);
       assertAgentStatusChange(row, status, actor, role, this.settingsFor(row.project_id).hands_off);
-      if (status === 'done' && row.status !== 'done' && role !== 'director') this.assertClosable(row);
+      this.assertClosable(row, status, actor, role);
       if (status !== row.status) this.assertReady({ ...row, status }, role);
       const changes = {};
       let priority = row.priority;
@@ -2405,8 +2426,7 @@ export class Kanban {
       ).all(project.id);
       const pick = candidates.find((row) => {
         if (role !== 'director' && row.needs_review) return false;
-        const submitter = this.latestSubmitter(row);
-        if (role !== 'director' && submitter && this.oneAgent(submitter, name)) return false;
+        if (role !== 'director' && !this.reviewers.may(project.id, this.latestSubmitter(row), name)) return false;
         if (row.review_assignee && row.review_assignee.toLowerCase() !== name.toLowerCase()) return false;
         return role === 'director' || this.jobs.reviewable(row, settings);
       });
@@ -2425,10 +2445,7 @@ export class Kanban {
     if (role !== 'director') {
       if (!settings.hands_off) throw new ApiError(403, VERDICT_DIRECTOR_ONLY);
       if (row.needs_review) throw new ApiError(403, `The Director asked to review ${key} themselves. Leave it for them.`);
-      const submitter = this.latestSubmitter(row);
-      if (submitter && this.oneAgent(submitter, agent)) {
-        throw new ApiError(403, `${key} is your own work: its review is another agent's.`);
-      }
+      this.reviewers.assertAgent(key, row.project_id, this.latestSubmitter(row), agent);
       if (!this.jobs.reviewable(row, settings)) {
         throw new ApiError(409, this.jobs.mergeOf(row) ? `${key} is already accepted: the runner is merging it.` : `The runner is still verifying ${key}: it comes up for review once it passes.`);
       }
@@ -2458,6 +2475,7 @@ export class Kanban {
     return {
       ...b,
       reviewer: settings.hands_off && !row.needs_review ? 'agent' : 'director',
+      reviewer_rule: settings.reviewer_rule,
       review_round: round,
       ...(settings.max_review_rounds > 0 && { max_review_rounds: settings.max_review_rounds }),
       ...(diffStat && { diff_stat: diffStat }),
@@ -2745,6 +2763,7 @@ export class Kanban {
       // A plain release of a task that isn't ready (say, a field was cleared) returns it to backlog instead.
       if (!status && next === 'todo' && role !== 'director' && this.missingFields(row).length) next = 'backlog';
       assertAgentStatusChange({ ...row, assignee: name }, next, name, role, this.settingsFor(row.project_id).hands_off);
+      this.assertClosable(row, next, name, role);
       if (next !== row.status) this.assertReady({ ...row, status: next }, role);
       const ts = now();
       const stamps = statusTimestamps(row, next, ts);
@@ -2931,6 +2950,7 @@ export class Kanban {
       } else this.jobs.cancel(row.id);
       this.log(row.project_id, row.id, key, actor, 'submitted', {
         round: this.reviewRound(row.id) + 1,
+        who: this.reviewers.record(row.project_id, actor, role),
         summary: handoff.summary.slice(0, 300),
         ...(row.status !== 'review' && { changes: { status: [row.status, 'review'] } }),
       });
@@ -2943,8 +2963,8 @@ export class Kanban {
       ...task,
       ...(unchecked.length && { unchecked_criteria: unchecked }),
       ...(forDirector.length && { awaiting_director: forDirector }),
-      ...((task.handoff.warnings || task.handoff.violations) && {
-        warnings: [...(task.handoff.warnings ?? []), ...(task.handoff.violations ?? []).map((v) => v.message)],
+      ...((task.handoff.warnings || task.handoff.violations || task.no_reviewer) && {
+        warnings: [...(task.handoff.warnings ?? []), ...(task.handoff.violations ?? []).map((v) => v.message), ...(task.no_reviewer ? [task.no_reviewer] : [])],
       }),
     };
   }
@@ -3068,6 +3088,7 @@ export class Kanban {
       const lesson = text(input.lesson, 'lesson', { max: 400 }) || '';
       if (fresh.status !== 'review') throw new ApiError(409, `${key} is not in review (it's ${fresh.status})`);
       if (peer) this.assertPeerVerdict(fresh, verdict, feedback, actor);
+      else if (verdict === 'accept') this.reviewers.assertPerson(fresh, key, actor);
       const ts = now();
       const round = Math.max(1, this.reviewRound(fresh.id));
       const handoff = fresh.handoff ? JSON.parse(fresh.handoff) : {};
@@ -3091,6 +3112,8 @@ export class Kanban {
       this.log(fresh.project_id, fresh.id, key, actor, 'reviewed', {
         verdict: verdict === 'accept' ? 'accepted' : 'changes_requested',
         round,
+        who: this.reviewers.record(fresh.project_id, actor, role),
+        ...(settings.reviewer_rule !== 'different_agent' && { rule: settings.reviewer_rule }),
         ...(limitReached && { review_limit_reached: true, max_review_rounds: maxRounds }),
         ...(merging && { merging: true }),
         feedback: feedback.slice(0, 5000),
@@ -3205,10 +3228,7 @@ export class Kanban {
   assertPeerVerdict(row, verdict, feedback, actor) {
     const key = taskKey(row);
     const name = requireAgent(actor).toLowerCase();
-    const submitter = this.latestSubmitter(row);
-    if (submitter && this.oneAgent(submitter, name)) {
-      throw new ApiError(403, `${key} is your own work: its review is another agent's.`);
-    }
+    this.reviewers.assertAgent(key, row.project_id, this.latestSubmitter(row), name);
     if (row.review_assignee && row.review_assignee.toLowerCase() !== name) {
       throw new ApiError(409, `${key} is already being reviewed by ${row.review_assignee}`, { review_assignee: row.review_assignee });
     }
@@ -3239,8 +3259,8 @@ export class Kanban {
       .map((r) => {
         const d = JSON.parse(r.detail);
         return r.action === 'submitted'
-          ? { event: 'submitted', round: d.round, by: r.actor, summary: d.summary, at: r.created_at }
-          : { event: d.verdict, round: d.round, by: r.actor, feedback: d.feedback, at: r.created_at };
+          ? { event: 'submitted', round: d.round, by: r.actor, ...d.who, summary: d.summary, at: r.created_at }
+          : { event: d.verdict, round: d.round, by: r.actor, ...d.who, ...(d.rule && { rule: d.rule }), feedback: d.feedback, at: r.created_at };
       });
   }
 
@@ -3279,7 +3299,7 @@ export class Kanban {
     const rows = this.q(`${TASK_SELECT} WHERE t.project_id = ? AND ${NOT_EPIC_SQL} AND t.status <> 'done' ORDER BY t.id`).all(project.id);
     for (const row of rows) {
       const t = this.formatTask(row);
-      if (t.status === 'review' && (!peer || row.needs_review)) {
+      if (t.status === 'review' && (!peer || row.needs_review || t.no_reviewer)) {
         items.push({
           kind: 'review',
           since: t.handoff?.submitted_at ?? t.updated_at,
@@ -3289,6 +3309,7 @@ export class Kanban {
           criteria: t.criteria,
           director_items_open: t.criteria.filter((c) => c.owner === 'human' && !c.done).length,
           warnings: (t.handoff?.warnings?.length ?? 0) + (t.handoff?.violations?.length ?? 0),
+          ...(t.no_reviewer && { no_reviewer: t.no_reviewer }),
         });
       }
       if (!peer && t.pending_prerequisites.length) {
@@ -4630,6 +4651,7 @@ export class Kanban {
       if (role !== 'director' && this.oneAgent(proposal.proposed_by, name)) {
         throw new ApiError(403, `Another agent must verify completion of ${project.key}; you proposed it.`);
       }
+      if (role !== 'director') this.reviewers.assertAgent(`the completion of ${project.key}`, project.id, proposal.proposed_by, name);
       const ts = now();
       if (verdict === 'accept') {
         if (role !== 'director' && proposal.proof && proposal.proof.state !== 'passed') {
@@ -4824,7 +4846,7 @@ export class Kanban {
   // Why nobody in the loop can do anything, or null while somebody can (or is). Each reason says whether
   // planning could clear it: a blocker in the backlog, say, but not a runner that isn't running.
   stallReasons(project, participants, proposal) {
-    const has = (role, except) => !participants.length || participants.some((p) => p.roles.includes(role) && !(except && this.oneAgent(p.agent, except)));
+    const has = (role) => !participants.length || participants.some((p) => p.roles.includes(role));
     const member = (agent) => !participants.length || participants.some((p) => same(p.agent, agent) && p.roles.includes('implement'));
     const offline = !this.jobs.online(project.key);
     const noRunner = `needs the runner, and none is running (npm run runner -- ${project.key})`;
@@ -4834,8 +4856,11 @@ export class Kanban {
       if (proposal.proof && proposal.proof.state !== 'passed') {
         if (!offline) return null;
         add(null, `Completion ${noRunner}`);
-      } else if (has('review', proposal.proposed_by)) return null;
-      else add(null, `nobody but ${proposal.proposed_by} can verify the completion it proposed`);
+      } else {
+        const why = this.reviewers.lacking(project.id, proposal.proposed_by);
+        if (!why) return null;
+        add(null, `the completion ${why}`);
+      }
       return reasons;
     }
     const rows = this.q(`${TASK_SELECT} WHERE t.project_id = ? AND ${NOT_EPIC_SQL} AND t.status IN ('todo', 'in_progress', 'review') ORDER BY ${BOARD_ORDER_SQL}`).all(project.id);
@@ -4852,8 +4877,11 @@ export class Kanban {
           if (!offline) return null;
           add(key, noRunner);
         } else if (row.needs_review) add(key, 'is waiting for the Director to review it');
-        else if (has('review', this.latestSubmitter(row))) return null;
-        else add(key, `can only be reviewed by an agent other than ${this.latestSubmitter(row)}, and the loop has none`);
+        else {
+          const why = this.reviewers.lacking(project.id, this.latestSubmitter(row), settings.reviewer_rule);
+          if (!why) return null;
+          add(key, why);
+        }
       } else {
         const open = this.q(DEPENDENCIES_SQL).all(row.id).filter((d) => d.status !== 'done');
         const setup = JSON.parse(row.prerequisites).filter((p) => !p.done).map((p) => `"${p.text}"`);
@@ -4880,7 +4908,7 @@ export class Kanban {
     return participants.some(
       (p) =>
         p.roles.includes('review') &&
-        !this.oneAgent(p.agent, submitter) &&
+        this.reviewers.may(projectId, submitter, p.agent) &&
         ![null, provider].includes(this.scores.providerOf(projectId, p.agent)) &&
         Date.now() - Date.parse(seen[p.agent.toLowerCase()] ?? 0) < PREFERENCE_MS,
     );
@@ -4986,7 +5014,7 @@ export class Kanban {
         // 1. Verify pending completion proposal from another agent (once the runner has passed the base branch)
         const proposal = fresh.completion_proposal ? JSON.parse(fresh.completion_proposal) : null;
         const auditable = proposal && (!proposal.proof || proposal.proof.state === 'passed');
-        if (auditable && roles.includes('review') && !this.oneAgent(proposal.proposed_by, name)) {
+        if (auditable && roles.includes('review') && this.reviewers.may(project.id, proposal.proposed_by, name)) {
           const iteration = bump();
           return {
             _kind: 'verify_completion',
@@ -5004,8 +5032,7 @@ export class Kanban {
           ).all(project.id);
           const pick = reviewRows.find((r) => {
             if (r.needs_review || !matchesFilter(r)) return false;
-            const submitter = this.latestSubmitter(r);
-            if (submitter && this.oneAgent(submitter, name)) return false;
+            if (!this.reviewers.may(project.id, this.latestSubmitter(r), name)) return false;
             if (r.review_assignee && !same(r.review_assignee, name)) return false;
             return this.jobs.reviewable(r, settings) && !this.leaveReview(r, name, project.id, participants, seen);
           });
@@ -5106,6 +5133,10 @@ export class Kanban {
         } else if (summary.review > 0) {
           const checking = this.jobs.pending(project.id);
           reason = checking ? `Waiting for the runner to check ${checking} submission(s) or merge(s).` : `Waiting for another agent to review ${summary.review} task(s) in Review.`;
+          for (const r of this.q(`${TASK_SELECT} WHERE t.project_id = ? AND t.status = 'review' AND t.needs_review = 0 AND ${NOT_EPIC_SQL}`).all(project.id)) {
+            const why = this.jobs.mergeOf(r) ? null : this.reviewers.lacking(project.id, this.latestSubmitter(r), settings.reviewer_rule);
+            if (why) reason += ` ${taskKey(r)} ${why}.`;
+          }
         } else if (summary.in_progress > 0) {
           reason = `Waiting for ${summary.in_progress} in-progress task(s) to be submitted.`;
         } else if (summary.blocked_todo > 0) {
