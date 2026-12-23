@@ -1,0 +1,142 @@
+name: Release
+
+# A tag like v1.0.0 builds the images for Intel and ARM machines and the offline bundle, checks both with networking
+# off, pushes the images and leaves a draft release. The owner reads the draft and publishes it.
+# Run by hand, it does everything except the publishing: a rehearsal.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: The tag matches the version and the changelog
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - if: github.ref_type == 'tag'
+        run: node scripts/release.js verify-tag "$GITHUB_REF_NAME"
+
+  test:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  image:
+    name: Image for ${{ matrix.arch }}
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, os: ubuntu-latest }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node scripts/release.js images --arch ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.arch }}
+          path: dist/images
+          compression-level: 0
+
+  bundle:
+    name: Offline bundle
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          merge-multiple: true
+          path: dist/images
+      - run: node scripts/release.js bundle
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: |
+            dist/ai-kanban-*
+            dist/SHA256SUMS
+          compression-level: 0
+
+  offline:
+    name: Installs with networking off (${{ matrix.os }})
+    needs: bundle
+    strategy:
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - run: node scripts/release.js check
+
+  publish:
+    name: Push the images and draft the release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [test, offline]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          merge-multiple: true
+          path: dist/images
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      # The very images that were checked, not a new build.
+      - name: Push the images
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for arch in amd64 arm64; do
+            docker load -i "dist/images/ai-kanban-$version-$arch.tar.gz"
+            docker tag "ai-kanban:$version-$arch" "$image:$version-$arch"
+            docker push "$image:$version-$arch"
+          done
+          tags=(-t "$image:$version")
+          # A version like 1.1.0-rc.1 is for trying out, so it doesn't become latest.
+          [[ $version == *-* ]] || tags+=(-t "$image:latest")
+          docker buildx imagetools create "${tags[@]}" "$image:$version-amd64" "$image:$version-arm64"
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/release.js notes > notes.md
+          version=${GITHUB_REF_NAME#v}
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "AI Kanban $version" --notes-file notes.md \
+            "dist/ai-kanban-$version.tar.gz" "dist/ai-kanban-$version-contents.txt" dist/SHA256SUMS

@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -28,15 +29,16 @@ jobs:
       - run: npm run demo -- --exit
 
   image:
-    name: Docker image
+    name: Docker image and offline bundle
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t ai-kanban .
-      - name: It starts and answers
-        run: |
-          docker run -d --name board -p 127.0.0.1:8080:8080 ai-kanban
-          for i in $(seq 1 20); do curl -fsS http://127.0.0.1:8080/api/health && exit 0; sleep 1; done
-          docker logs board
-          exit 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      # The release's own steps, for this kind of machine only, so a change can't break the next release unseen.
+      - run: node scripts/release.js images --arch amd64
+      - run: node scripts/release.js bundle --arch amd64
+      - name: It installs, runs and upgrades with networking off
+        run: node scripts/release.js check

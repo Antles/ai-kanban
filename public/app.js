@@ -4615,6 +4615,7 @@ async function init() {
   setView(state.view);
   setActivityOpen(state.activityOpen);
   connectEvents();
+  api('/api/health').then((h) => ($('#version').textContent = h.version), () => {});
   await loadAuth();
   await loadProjects();
   await applyHash();

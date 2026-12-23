@@ -34,6 +34,20 @@ If it can take a prompt on the command line and edit files, it needs no code: tr
 3. Add its usage-limit message to a test if the shared patterns miss it.
 4. Say in the pull request which version you ran it with, and what one real turn printed.
 
+## Releasing
+
+Every change that people should know about adds a line to the newest entry in `CHANGELOG.md`, and says under **Upgrading** if
+anything needs doing. To release:
+
+1. Set `version` in `package.json` and make sure `CHANGELOG.md` has a `## <version>` entry with an `### Upgrading` part.
+2. Try it here (needs Docker, a few minutes): `npm run release -- images && npm run release -- bundle && npm run release -- check`.
+   The last one installs the bundle, upgrades it and uses it inside a container with networking off.
+3. Push the tag, `v<version>`. The Release workflow builds and checks both kinds of image and the bundle, pushes the images to
+   `ghcr.io` and leaves a **draft** release with the bundle, its contents and the checksums.
+4. Read the draft and publish it. The first time only, also make the `ai-kanban` package public in the repository's Packages.
+
+To rehearse without publishing, run the Release workflow by hand from the Actions tab.
+
 ## Where things are
 
 | Path | What |
@@ -43,6 +57,7 @@ If it can take a prompt on the command line and edit files, it needs no code: tr
 | `src/scores.js`, `src/lessons.js`, `src/loop-runs.js` | Scoreboard and routing, lessons, run reports |
 | `scripts/loop-bridge.js`, `scripts/loop-worker.js` | Runs agent CLIs one turn at a time |
 | `scripts/agents.js`, `scripts/text-protocol.js` | Which CLIs, and how the ones without MCP take part |
+| `scripts/release.js`, `release/`, `.github/workflows/release.yml` | Releases and the offline bundle |
 | `scripts/launch-gemini-loop.js`, `scripts/loop-agent-runner.js` | The visible side window (tmux or Terminal) |
 
 Report security problems privately through the repository's Security tab, not in an issue.

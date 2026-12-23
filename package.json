@@ -15,6 +15,7 @@
     "demo": "node --disable-warning=ExperimentalWarning scripts/demo.js",
     "admin": "node --disable-warning=ExperimentalWarning src/admin.js",
     "runner": "node scripts/runner.js",
+    "release": "node scripts/release.js",
     "loop": "node scripts/loop-bridge.js",
     "loop:agent": "node scripts/launch-gemini-loop.js",
     "loop:gemini": "node scripts/launch-gemini-loop.js",

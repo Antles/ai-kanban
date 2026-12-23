@@ -7,3 +7,4 @@ data/
 agents.json
 .DS_Store
 .no-repos/
+dist/

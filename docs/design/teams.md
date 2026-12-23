@@ -239,12 +239,12 @@ On a personal board everything stays open, with the Director rules as they are t
 | Route | Person | Agent | Runner | Notes |
 |---|---|---|---|---|
 | Static pages, `GET /llms.txt` | anyone | anyone | anyone | No board data |
-| `GET /api/health` | anyone | anyone | anyone | |
+| `GET /api/health` | anyone | anyone | anyone | Says it is up, and its version |
 | `GET /api/guide` | anyone | anyone | anyone | No board data |
 | `GET /api/openapi.json` | anyone | anyone | anyone | No board data |
 | `GET /api/auth` | anyone | anyone | anyone | Says how the caller is seen, and nothing about others |
 | `GET /api/meta` | viewer | yes | yes | |
-| `GET /api/board` | admin | no | no | Version and backup status. No project data |
+| `GET /api/board` | admin | no | no | Backup status. No project data |
 | `POST /api/board/backup` | admin | no | no | |
 | `GET /api/events` | viewer | yes | no | Only their teams' projects; ends when the credential does |
 | `POST /mcp` | no | yes | no | |

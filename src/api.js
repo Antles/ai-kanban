@@ -14,6 +14,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   ApiError,
 } from './service.js';
+import { VERSION } from './version.js';
 
 export function registerApi(router, kanban, { guide, openapi, directorLocked = false, backups = null }) {
   const created = (ctx, value) => {
@@ -23,7 +24,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   // Who is acting: an "agent" in the body (subagents share one X-Agent), else the X-Agent header.
   const as = (ctx) => (typeof ctx.body.agent === 'string' && ctx.body.agent.trim().slice(0, 64)) || ctx.actor;
 
-  router.get('/api/health', () => ({ ok: true }));
+  router.get('/api/health', () => ({ ok: true, version: VERSION }));
   // How this request is seen: the board UI uses it to ask for the Director key, or to say the board runs open.
   router.get('/api/auth', (ctx) => ({
     role: ctx.role,

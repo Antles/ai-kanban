@@ -66,6 +66,10 @@ rebuilds. To configure it, copy `.env.example` to `.env` and fill in what you ne
 The port is bound to `127.0.0.1` by default. To reach it from other machines, set `KANBAN_BIND=0.0.0.0` **and**
 `KANBAN_API_KEY`: without a key the board only answers requests addressed to `localhost`.
 
+**Without internet:** each release has a bundle, `ai-kanban-<version>.tar.gz`, with images for Intel and ARM machines, the runner
+and the docs. Unpack it and run `./install.sh`. [release/INSTALL.md](release/INSTALL.md) has the steps, also for upgrades.
+[CHANGELOG.md](CHANGELOG.md) says what changed in each version.
+
 **Without Docker:** `npm start` (Node ≥ 22.13, no `npm install` needed). Tests: `npm test`. It reads these
 variables instead:
 
@@ -427,6 +431,7 @@ src/lessons.js   lessons from reviews src/loop-runs.js  run reports
 scripts/runner.js    runs checks and merges on your machine
 scripts/loop-bridge.js   runs agent CLIs (scripts/agents.js lists them)
 scripts/demo.js  a whole loop with pretend agents
+scripts/release.js   builds and checks a release   release/   what the offline bundle adds
 public/          web UI (vanilla JS); capture.html is the phone page at /capture
 docs/agent-guide.md  served at /api/guide
 docs/design-system.md  UI tokens and rules, for contributors

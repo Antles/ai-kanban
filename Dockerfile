@@ -1,5 +1,8 @@
 FROM node:24-alpine
 
+LABEL org.opencontainers.image.source=https://github.com/Antles/ai-kanban \
+      org.opencontainers.image.licenses=MIT
+
 WORKDIR /app
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \

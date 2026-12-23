@@ -1,6 +1,7 @@
 // Minimal stateless MCP server over Streamable HTTP (JSON responses only).
 // Every tool maps 1:1 onto a Kanban service method, same as the REST API.
 import { STATUSES, PRIORITIES, TYPES, MILESTONE_STATUSES, SPRINT_STATUSES, LOOP_STATUSES, ApiError } from './service.js';
+import { VERSION } from './version.js';
 
 const SUPPORTED_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 // A tool returning { [CONTENT]: [...] } supplies raw MCP content blocks (e.g. an image) instead of JSON text.
@@ -935,7 +936,7 @@ async function handleMessage(msg, kanban, actor, signal) {
       return reply({
         protocolVersion: SUPPORTED_VERSIONS.includes(requested) ? requested : SUPPORTED_VERSIONS[0],
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: 'ai-kanban', version: '1.0.0' },
+        serverInfo: { name: 'ai-kanban', version: VERSION },
         instructions: INSTRUCTIONS,
       });
     }

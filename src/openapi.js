@@ -1,3 +1,4 @@
+import { VERSION } from './version.js';
 import {
   STATUSES,
   PRIORITIES,
@@ -187,7 +188,7 @@ export function buildOpenApi(baseUrl) {
     openapi: '3.0.3',
     info: {
       title: 'AI Kanban API',
-      version: '1.0.0',
+      version: VERSION,
       description:
         'Task board for AI agents. Identify yourself with the X-Agent header on every request. ' +
         `Read ${baseUrl}/api/guide for the recommended agent workflow.`,
