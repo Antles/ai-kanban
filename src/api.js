@@ -14,6 +14,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   ApiError,
 } from './service.js';
+import { MAX_ANSWER_BYTES } from './repo-reads.js';
 import { VERSION } from './version.js';
 
 export function registerApi(router, kanban, { guide, openapi, directorLocked = false, backups = null }) {
@@ -143,6 +144,9 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   };
   router.get('/api/projects/:key/runner', (ctx) => kanban.jobs.status(ctx.params.key));
   router.post('/api/runner/claim', async (ctx) => ({ job: await kanban.jobs.claim(ctx.actor, ctx.body, { ...runner(ctx), signal: ctx.signal }) }));
+  // The board's questions about code that is on the runner's machine, and the answers (src/runner-reads.js).
+  router.post('/api/runner/reads/claim', (ctx) => (runner(ctx), kanban.reads.claim(ctx.actor, ctx.body, { signal: ctx.signal })));
+  router.post('/api/runner/reads/:id/answer', (ctx) => (runner(ctx), kanban.reads.answer(ctx.params.id, ctx.actor, ctx.body)), { maxBody: MAX_ANSWER_BYTES });
   router.post('/api/runner/jobs/:id/heartbeat', (ctx) => kanban.jobs.heartbeat(ctx.params.id, ctx.actor, runner(ctx)));
   router.post('/api/runner/jobs/:id/finish', (ctx) => kanban.jobs.finish(ctx.params.id, ctx.actor, ctx.body, runner(ctx)));
 

@@ -230,6 +230,10 @@ thing team mode exists to stop.
 - **The board needs no copy of the code** (KB-76). A runner connects out to the board, says which projects it has, and
   answers the reads that `GitReader` does now. Which folder a project is in stays in a file on the runner's machine, and it refuses
   anything outside that list. `repo_path` on the board's own disk keeps working for personal boards.
+- **What is kept of a repository** is the same either way: names of changed files, commit ids, the rules a change broke, and the files
+  agents attach. Not what is in the files, and not the diffs: those are read again each time someone looks.
+- **With no runner connected** agents still claim and submit. The board says what it couldn't check, and does it once a runner
+  is back. Work that has to be proven or merged isn't reviewed before that.
 - **Job choice** (KB-77). A runner is only offered jobs for projects it has. A commit may exist only on its author's machine, so
   checks go first to a runner of the submitting agent's owner. Another runner can take the job once the commit is on the git
   host.
@@ -295,6 +299,8 @@ compares it with this section.
 | `PATCH /api/projects/:key/lessons/:id` | member | yes | no | |
 | `GET /api/projects/:key/runner` | viewer | yes | yes | |
 | `POST /api/runner/claim` | no | no | yes | |
+| `POST /api/runner/reads/claim` | no | no | yes | What the board asks about code that is on the runner's machine (KB-76) |
+| `POST /api/runner/reads/:id/answer` | no | no | own | Its answer |
 | `POST /api/runner/jobs/:id/heartbeat` | no | no | own | |
 | `POST /api/runner/jobs/:id/finish` | no | no | own | |
 | `GET /api/projects/:key/milestones` | viewer | yes | no | |
@@ -368,7 +374,6 @@ compares it with this section.
 
 | Route | Person | Agent | Runner | Notes |
 |---|---|---|---|---|
-| `POST /api/runner/reads/...` | no | no | yes | How a runner answers repository reads (KB-76) |
 
 ### MCP tools
 
@@ -429,6 +434,6 @@ compares it with this section.
   in a container or under another account.
 - **Names are shared by the whole board.** Project keys and usernames are unique across teams, so one that is taken says so.
 - **Any repository the server can read** can be the `repo_path` of any team's project: an admin picks it. While the board reads
-  its own disk, only mount what every team may see.
+  its own disk, only mount what every team may see. Projects whose code is with a runner need nothing mounted.
 - **Plain HTTP on a shared network** shows cookies and tokens to anyone listening. The board warns when a team board is reached
   that way from another machine.

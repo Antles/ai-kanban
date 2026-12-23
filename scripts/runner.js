@@ -7,6 +7,9 @@
 //   npm run runner -- APP              one project
 //   npm run runner -- APP --enable     also switch verification and the merge queue on for it
 //
+// A board that doesn't have the code itself reads it through here: list the projects and their folders in repos.json (see
+// scripts/repos.js). The runner asks the board for questions, so nothing has to be able to reach this machine.
+//
 // It runs the commands in your project settings and the code your agents wrote, as you. Give it the same
 // trust you'd give the agents. It never pushes, and it never touches your uncommitted work.
 //
@@ -16,12 +19,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { GitReader } from '../src/git.js';
+import { ReadRefused, answerRead } from '../src/repo-reads.js';
 import { signedHeaders } from '../src/runner-auth.js';
+import { loadRepos, parseRepo } from './repos.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUTPUT_KEEP = 64 * 1024;
 const HEARTBEAT_MS = 20_000;
 const LOCK_STALE_MS = 10 * 60_000;
+// Questions about the repos answered at a time: each is a git process.
+const READS_AT_ONCE = 6;
 // Files that hold tests, to tell the reviewer when a change removes some.
 const TEST_FILE = /(^|\/)(tests?|__tests__|specs?|e2e)\/|(^|[./_-])(test|spec)\.[a-z]+$|(^|\/)test_[^/]+\.py$|_test\.(go|py|rb|exs?)$/i;
 
@@ -53,6 +61,8 @@ export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env,
     workDir: path.join(os.homedir(), '.cache', 'ai-kanban', 'runner'),
     checkTimeoutMinutes: 20,
     concurrency: 1,
+    repos: {}, // project → folder: from --repo here, with those in reposFile once they are loaded
+    reposFile: get('KANBAN_REPOS_FILE'),
     enable: false,
     once: false,
     untilLoopEnds: false,
@@ -70,7 +80,11 @@ export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env,
     else if (arg === '--work-dir') opts.workDir = path.resolve(next());
     else if (arg === '--check-timeout') opts.checkTimeoutMinutes = Math.max(0.01, Number(next()) || 20);
     else if (arg === '--concurrency') opts.concurrency = Math.min(8, Math.max(1, Math.round(Number(next()) || 1)));
-    else if (arg === '--enable') opts.enable = true;
+    else if (arg === '--repos-file') opts.reposFile = path.resolve(next());
+    else if (arg === '--repo') {
+      const [key, dir] = parseRepo(next());
+      opts.repos[key] = dir;
+    } else if (arg === '--enable') opts.enable = true;
     else if (arg === '--once') opts.once = true;
     else if (arg === '--until-loop-ends') opts.untilLoopEnds = true;
     else if (!arg.startsWith('-')) opts.projects.push(arg.toUpperCase());
@@ -338,13 +352,18 @@ async function merge(job, opts, log) {
 
 // Does one job and returns what to report. Trouble of the runner's own is a "retry", never a verdict on the work.
 export async function runJob(job, opts, log = () => {}) {
+  const listed = opts.repos?.[job.project];
+  // The board isn't told where a listed project is.
+  const report = (result) => (listed && result.message ? { ...result, message: result.message.replaceAll(listed, 'the repo') } : result);
   try {
-    if (!job.repo_path || !fs.existsSync(job.repo_path)) return { status: 'retry', checks: [], message: `The runner can't see ${job.repo_path ?? 'a repo_path'}.` };
-    if (job.kind === 'verify') return await verify(job, opts, log);
-    if (job.kind === 'merge') return await merge(job, opts, log);
-    return await checkBase(job, opts, log);
+    if (listed) job = { ...job, repo_path: listed, base_branch: await new GitReader(listed).baseRef(job.base_branch) };
+    else if (job.repo_source === 'runner') return { status: 'retry', checks: [], message: `This runner has no folder for ${job.project}.` };
+    if (!job.repo_path || !fs.existsSync(job.repo_path)) return report({ status: 'retry', checks: [], message: `The runner can't see ${job.repo_path ?? 'a repo_path'}.` });
+    if (job.kind === 'verify') return report(await verify(job, opts, log));
+    if (job.kind === 'merge') return report(await merge(job, opts, log));
+    return report(await checkBase(job, opts, log));
   } catch (err) {
-    return { status: 'retry', checks: [], message: err.message.slice(0, 2000) };
+    return report({ status: 'retry', checks: [], message: err.message.slice(0, 2000) });
   }
 }
 
@@ -364,9 +383,15 @@ export function runnerClient(opts, fetchFn = fetch) {
     if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status });
     return data;
   };
+  const repos = Object.keys(opts.repos ?? {});
   return {
     call,
-    claim: (waitSeconds) => call('POST', '/api/runner/claim', { projects: opts.projects, wait_seconds: waitSeconds }, {}, opts.signal).then((r) => r.job),
+    claim: (waitSeconds) =>
+      call('POST', '/api/runner/claim', { projects: opts.projects, ...(repos.length && { repos }), wait_seconds: waitSeconds }, {}, opts.signal).then((r) => r.job),
+    claimReads: (waitSeconds) => call('POST', '/api/runner/reads/claim', { projects: repos, wait_seconds: waitSeconds }, {}, opts.signal),
+    // Not opts.signal, which is why it is leaving. A board that can't be reached finds out by itself.
+    leaveReads: () => call('POST', '/api/runner/reads/claim', { projects: repos, leaving: true }, {}, AbortSignal.timeout(3000)).catch(() => {}),
+    answerRead: (id, answer) => call('POST', `/api/runner/reads/${encodeURIComponent(id)}/answer`, answer),
     heartbeat: (id) => call('POST', `/api/runner/jobs/${id}/heartbeat`, {}),
     finish: (id, result) => call('POST', `/api/runner/jobs/${id}/finish`, result),
     project: (key) => call('GET', `/api/projects/${encodeURIComponent(key)}`),
@@ -374,15 +399,15 @@ export function runnerClient(opts, fetchFn = fetch) {
     // Without a required check there's nothing to verify, so such a project gets the merge queue alone.
     enable: async (key, extra = {}) => {
       const at = `/api/projects/${encodeURIComponent(key)}`;
-      const { checks } = await call('GET', at);
+      const { checks, repo_path: onBoard } = await call('GET', at);
       const verification = checks.some((c) => c.required || c.required_when_paths?.length);
-      return call('PATCH', at, { merge_queue: true, verification, ...extra }, { 'X-Role': 'director', ...(opts.directorKey && { 'X-Director-Key': opts.directorKey }) });
+      return call('PATCH', at, { merge_queue: true, verification, ...(!onBoard && opts.repos?.[key] && { repo_source: 'runner' }), ...extra }, { 'X-Role': 'director', ...(opts.directorKey && { 'X-Director-Key': opts.directorKey }) });
     },
   };
 }
 
 export const enabledMessage = (project) =>
-  `${project.key}: merge queue on${project.verification ? ' and submissions verified' : '. It has no required checks, so nothing is run on its work: add some in its settings to have it verified'} (repo ${project.repo_path})`;
+  `${project.key}: merge queue on${project.verification ? ' and submissions verified' : '. It has no required checks, so nothing is run on its work: add some in its settings to have it verified'} (${project.repo_source === 'runner' ? 'its code is read through the runner that has it' : `repo ${project.repo_path}`})`;
 
 const LOOP_OVER = new Set(['completed', 'stopped', 'idle']);
 const sleep = (ms, signal) =>
@@ -391,7 +416,56 @@ const sleep = (ms, signal) =>
     signal?.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true });
   });
 
-// Takes jobs until told to stop (opts.signal), or until there are none left (once), or the loops are over.
+// Answers what the board asks about the repos listed here, until told to stop. With once, until it has nothing more to ask.
+async function serveReads(opts, client, log) {
+  let trouble = 0;
+  const answering = new Set();
+  const told = new Set();
+  const answer = async ({ id, project, op, args }) => {
+    let out;
+    try {
+      const dir = Object.hasOwn(opts.repos, project) ? opts.repos[project] : null;
+      if (!dir) throw new ReadRefused(`This runner doesn't have ${project}`);
+      out = { result: await answerRead(dir, { op, args }) };
+    } catch (err) {
+      const refused = err instanceof ReadRefused;
+      if (!refused) log(`${project}: couldn't answer ${op}: ${err.message}`);
+      out = refused ? { error: err.message, refused } : { error: "git couldn't answer (the runner's output says why)" };
+    }
+    // One that comes too late isn't wanted any more.
+    await client.answerRead(id, out).catch((err) => err.status === 404 || log(`${project}: couldn't send an answer: ${err.message}`));
+  };
+  while (!opts.signal?.aborted) {
+    let out;
+    try {
+      out = await client.claimReads(opts.once ? 1 : (opts.waitSeconds ?? 25));
+      trouble = 0;
+    } catch (err) {
+      if (opts.signal?.aborted) return;
+      if (err.status >= 400 && err.status < 500) {
+        log(`The board refused to read through this runner: ${err.message}`);
+        return;
+      }
+      if (opts.once) throw err;
+      trouble++; // The jobs' side says that the board can't be reached.
+      await sleep(Math.min(30_000, 1000 * 2 ** Math.min(trouble, 5)), opts.signal);
+      continue;
+    }
+    for (const key of out.unknown ?? []) {
+      if (!told.has(key)) log(`The board has no project ${key}`);
+      told.add(key);
+    }
+    if (opts.once && !out.reads.length && !answering.size) return;
+    for (const read of out.reads) {
+      while (answering.size >= READS_AT_ONCE) await Promise.race(answering);
+      const one = answer(read).finally(() => answering.delete(one));
+      answering.add(one);
+    }
+  }
+}
+
+// Takes jobs until told to stop (opts.signal), or until there are none left (once), or the loops are over. Meanwhile, answers what the
+// board asks about the repos listed here.
 export async function runRunner(opts, { client = runnerClient(opts), log = (line) => console.log(line) } = {}) {
   let trouble = 0;
   let sawLoop = false;
@@ -462,7 +536,20 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
       }
     }
   };
-  await Promise.all(Array.from({ length: opts.concurrency ?? 1 }, worker));
+  if (!Object.keys(opts.repos ?? {}).length) return void (await Promise.all(Array.from({ length: opts.concurrency ?? 1 }, worker)));
+  // Work handed in while no runner was there gets its jobs from what the board reads first.
+  if (opts.once) await serveReads(opts, client, log);
+  const done = new AbortController();
+  const signal = opts.signal ? AbortSignal.any([opts.signal, done.signal]) : done.signal;
+  const reader = runnerClient({ ...opts, signal });
+  const reading = serveReads({ ...opts, once: false, signal }, reader, log);
+  try {
+    await Promise.all(Array.from({ length: opts.concurrency ?? 1 }, worker));
+  } finally {
+    done.abort();
+    await reading;
+    await reader.leaveReads();
+  }
 }
 
 function usage() {
@@ -471,9 +558,12 @@ function usage() {
 Usage:
   npm run runner -- [PROJECT ...] [options]
 
-Without a project it serves every project that has verification or the merge queue on.
+Without a project it serves the ones in repos.json, or every project that has verification or the merge queue on if there is none.
 
 Options:
+  --repo <PROJECT>=<dir>   Where a project's code is on this machine, for a board that doesn't have it. Repeat for more, or list
+                           them in repos.json (see repos.example.json). The board can read these projects only
+  --repos-file <path>      Another file than repos.json (default: $KANBAN_REPOS_FILE)
   --enable                 Switch verification and the merge queue on for the named projects first
   --url <url>              Board URL (default: $KANBAN_URL, or localhost on $KANBAN_PORT)
   --api-key <key>          Board API key (default: $KANBAN_API_KEY)
@@ -495,10 +585,12 @@ async function main() {
   if (opts.help) return usage();
   const stop = new AbortController();
   opts.signal = stop.signal;
+  opts.repos = await loadRepos({ file: opts.reposFile, flags: opts.repos, log: console.error });
   const client = runnerClient(opts);
   if (opts.enable) {
-    if (!opts.projects.length) throw new Error('--enable needs a project: npm run runner -- APP --enable');
-    for (const key of opts.projects) {
+    const named = opts.projects.length ? opts.projects : Object.keys(opts.repos);
+    if (!named.length) throw new Error('--enable needs a project: npm run runner -- APP --enable');
+    for (const key of named) {
       const project = await client.enable(key);
       console.log(enabledMessage(project));
     }
@@ -510,7 +602,7 @@ async function main() {
       stop.abort();
     });
   }
-  console.log(`Runner "${opts.name}" serving ${opts.projects.join(', ') || 'every project'} on ${opts.url}${opts.runnerKey ? ' (signed results)' : ''}`);
+  console.log(`Runner "${opts.name}" serving ${opts.projects.join(', ') || Object.keys(opts.repos).join(', ') || 'every project'} on ${opts.url}${opts.runnerKey ? ' (signed results)' : ''}`);
   await runRunner(opts, { client, log: (line) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${line}`) });
   process.exit(0);
 }

@@ -47,14 +47,14 @@ class Router {
     }
   }
 
-  // options.raw: pass the request body through as a Buffer (ctx.raw) instead of parsing JSON.
-  add(method, pattern, handler, { raw = false } = {}) {
+  // options.raw: pass the request body through as a Buffer (ctx.raw) instead of parsing JSON. options.maxBody: its size limit.
+  add(method, pattern, handler, { raw = false, maxBody = raw ? MAX_ATTACHMENT_BYTES : MAX_BODY_BYTES } = {}) {
     const keys = [];
     const source = pattern.replace(/:(\w+)/g, (_, key) => {
       keys.push(key);
       return '([^/]+)';
     });
-    this.routes.push({ name: `${method} ${pattern}`, method, re: new RegExp(`^${source}/?$`), keys, handler, raw });
+    this.routes.push({ name: `${method} ${pattern}`, method, re: new RegExp(`^${source}/?$`), keys, handler, raw, maxBody });
   }
 
   match(method, pathname) {
@@ -67,7 +67,7 @@ class Router {
         continue;
       }
       const params = Object.fromEntries(route.keys.map((k, i) => [k, decodeURIComponent(m[i + 1])]));
-      return { name: route.name, handler: route.handler, params, raw: route.raw };
+      return { name: route.name, handler: route.handler, params, raw: route.raw, maxBody: route.maxBody };
     }
     return { allowed };
   }
@@ -132,8 +132,8 @@ async function readBody(req, limit) {
   return Buffer.concat(chunks);
 }
 
-async function readText(req) {
-  return (await readBody(req, MAX_BODY_BYTES)).toString('utf8');
+async function readText(req, limit = MAX_BODY_BYTES) {
+  return (await readBody(req, limit)).toString('utf8');
 }
 
 function parseJson(raw) {
@@ -369,8 +369,8 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
       if (match.allowed.length) throw new ApiError(405, `Method not allowed. Use: ${match.allowed.join(', ')}`);
       throw new ApiError(404, `No route for ${req.method} ${pathname}. See ${baseUrl(req)}/api/guide`);
     }
-    const raw = match.raw ? await readBody(req, MAX_ATTACHMENT_BYTES) : undefined;
-    const bodyText = !match.raw && ['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method) ? await readText(req) : '';
+    const raw = match.raw ? await readBody(req, match.maxBody) : undefined;
+    const bodyText = !match.raw && ['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method) ? await readText(req, match.maxBody) : '';
     const body = parseJson(bodyText);
     if (body === null || typeof body !== 'object' || Array.isArray(body)) {
       throw new ApiError(400, 'Request body must be a JSON object');
@@ -426,6 +426,7 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
     close: async () => {
       clearInterval(outside);
       closing.abort();
+      kanban.reads.stop();
       hub.closeAll();
       await Promise.all([
         backups?.stop(),

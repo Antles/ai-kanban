@@ -26,7 +26,8 @@ services:
       - kanban-data:/data
       # Backups go to a volume of their own, or to a folder on this machine if you set KANBAN_BACKUPS to its path.
       - ${KANBAN_BACKUPS:-kanban-backups}:/backups
-      # Read-only view of your repos, for projects that set repo_path. Mounted at the same
+      # Read-only view of your repos, for projects that set repo_path. Not needed for projects whose code is read through
+      # a runner (README, "Code on another machine"). Mounted at the same
       # path as on your machine, so repo_path is the path you know. Set KANBAN_REPOS (e.g. in
       # .env) to the folder holding your repos, like /Users/you/Developer.
       - ${KANBAN_REPOS:-./.no-repos}:${KANBAN_REPOS:-/repos}:ro

@@ -24,6 +24,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { agentCommand, agentEnv, agentSpec, ensureMcp, keyFor, loadAgents, otherBoard, tokenVar } from './agents.js';
+import { loadRepos } from './repos.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER_PATH = path.join(HERE, 'loop-agent-runner.js');
@@ -612,10 +613,12 @@ export async function launchGeminiLoop(opts, { exec = execChild, fetchApi = apiJ
     projectInfo = null;
   }
 
-  // Resolve working directory: explicit --cwd > project's repo_path (if exists locally) > process.cwd().
+  // Resolve working directory: explicit --cwd > this machine's folder for it (repos.json) > project's repo_path (if exists locally) > process.cwd().
   let cwd = opts.cwd || process.cwd();
-  if (!opts.cwdExplicit && projectInfo?.repo_path && fs.existsSync(projectInfo.repo_path)) {
-    cwd = projectInfo.repo_path;
+  if (!opts.cwdExplicit) {
+    const listed = (await loadRepos({ file: process.env.KANBAN_REPOS_FILE, log: console.error }))[opts.project];
+    if (listed) cwd = listed;
+    else if (projectInfo?.repo_path && fs.existsSync(projectInfo.repo_path)) cwd = projectInfo.repo_path;
   }
   cwd = path.resolve(cwd);
 

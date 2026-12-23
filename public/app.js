@@ -462,9 +462,9 @@ const SETTING_EDITORS = {
     ],
     extra: (project) => `<div class="glossary-import">
       <label class="field grow"><span>Import from a CONTEXT.md-style file</span>
-        <textarea data-import="markdown" rows="3" placeholder="Paste **Term**: blocks with _Avoid_: lines${project.repo_path ? ', or import a repo file' : ''}"></textarea></label>
+        <textarea data-import="markdown" rows="3" placeholder="Paste **Term**: blocks with _Avoid_: lines${project.repo_path || project.repo_source === 'runner' ? ', or import a repo file' : ''}"></textarea></label>
       <div class="actions">
-        ${project.repo_path ? '<input data-import="path" value="CONTEXT.md" aria-label="Repo file" spellcheck="false">' : ''}
+        ${project.repo_path || project.repo_source === 'runner' ? '<input data-import="path" value="CONTEXT.md" aria-label="Repo file" spellcheck="false">' : ''}
         <button type="button" class="btn" data-action="import-glossary">Import (replaces the list)</button>
       </div>
     </div>`,
@@ -586,13 +586,42 @@ function reviewRulesHtml(project) {
   </details>`;
 }
 
+const REPO_SOURCES = [
+  { value: 'disk', label: "On this board's own disk" },
+  { value: 'runner', label: 'On another machine, read through its runner' },
+];
+
+function repoSourceMenu(value) {
+  return menuButton('repo-source', {
+    label: 'Where the code is',
+    options: REPO_SOURCES,
+    value,
+    onChange: (source) => {
+      const root = els.modalRoot;
+      $('[name="repo_source"]', root).value = source;
+      $('[data-menu="repo-source"]', root).outerHTML = repoSourceMenu(source);
+      for (const el of $$('[data-repo-source]', root)) el.hidden = el.dataset.repoSource !== source;
+      $('.repo-status', root).textContent = '';
+    },
+  });
+}
+
 function repoSettingsHtml(project) {
-  return `<details class="settings-group" ${project.repo_path ? 'open' : ''}>
+  const source = project.repo_source ?? 'disk';
+  const only = (which) => `data-repo-source="${which}"${which === source ? '' : ' hidden'}`;
+  return `<details class="settings-group" ${project.repo_path || source === 'runner' ? 'open' : ''}>
     <summary>Repository</summary>
     <p class="muted small">The project's git checkout, read-only. With it, submits are checked against git (commit exists, files changed,
       protected paths, task scope) and briefings warn when context docs changed after a task was written.</p>
     <div class="setting-row">
-      <label class="field grow"><span>Repo path (absolute)</span><input name="repo_path" value="${esc(project.repo_path ?? '')}" placeholder="/Users/you/Developer/my-app" spellcheck="false"></label>
+      <div class="field"><span>Where the code is</span>${repoSourceMenu(source)}<input type="hidden" name="repo_source" value="${esc(source)}"></div>
+    </div>
+    <p class="muted small" ${only('runner')}>Run <code>npm run runner -- --repo ${esc(project.key)}=~/path/to/the/code${location.origin === 'http://localhost:8080' ? '' : ` --url ${esc(location.origin)}`}</code> on the machine that has it, or list it
+      in <code>repos.json</code> there. It connects to this board, so nothing has to be able to reach that machine, and it
+      answers questions about that repo only. While it's away, agents can still claim and submit; the board says what it couldn't check,
+      and checks it once the runner is back.</p>
+    <div class="setting-row">
+      <label class="field grow" ${only('disk')}><span>Repo path (absolute)</span><input name="repo_path" value="${esc(project.repo_path ?? '')}" placeholder="/Users/you/Developer/my-app" spellcheck="false"></label>
       <label class="field"><span>Base branch</span><input name="base_branch" value="${esc(project.base_branch ?? '')}" placeholder="main" spellcheck="false"></label>
       <button type="button" class="btn" data-action="check-repo">Check</button>
     </div>
@@ -627,15 +656,20 @@ async function importGlossary(form, project) {
 async function checkRepo(form, key) {
   const out = $('.repo-status', form);
   const value = form.elements.repo_path.value.trim();
-  if (!value) {
+  const viaRunner = form.elements.repo_source.value === 'runner';
+  if (viaRunner && state.projects.find((p) => p.key === key)?.repo_source !== 'runner') {
+    out.textContent = 'Save first: a runner is only asked about projects whose code is with one.';
+    return;
+  }
+  if (!viaRunner && !value) {
     out.innerHTML = '';
     return;
   }
   out.textContent = 'Checking…';
-  const res = await attempt(api(`/api/projects/${key}/repo?path=${encodeURIComponent(value)}`));
+  const res = await attempt(api(`/api/projects/${key}/repo${viaRunner ? '' : `?path=${encodeURIComponent(value)}`}`));
   if (!res) return;
   out.innerHTML = res.ok
-    ? `<span class="ok">${icon('check', { size: 14 })} Git repo.</span> ${esc(res.base)} is at ${copyCode(res.base_head?.sha ?? '', (res.base_head?.sha ?? '').slice(0, 8))} “${esc(res.base_head?.subject ?? '')}”`
+    ? `<span class="ok">${icon('check', { size: 14 })} ${viaRunner ? 'A runner has it.' : 'Git repo.'}</span> ${esc(res.base)} is at ${copyCode(res.base_head?.sha ?? '', (res.base_head?.sha ?? '').slice(0, 8))} “${esc(res.base_head?.subject ?? '')}”`
     : `<span class="bad">${icon('x', { size: 14 })} ${esc(res.error)}</span>`;
 }
 
@@ -712,6 +746,7 @@ function openProjectModal(project) {
               ...((data.setup_command.trim() || null) !== (project.setup_command || null) && { setup_command: data.setup_command.trim() || null }),
               // Only re-validate the repo when it changed, so an unreachable path doesn't block other edits.
               ...((data.repo_path.trim() || null) !== project.repo_path && { repo_path: data.repo_path.trim() || null }),
+              ...(data.repo_source !== (project.repo_source ?? 'disk') && { repo_source: data.repo_source }),
               ...((data.base_branch.trim() || null) !== project.base_branch && { base_branch: data.base_branch.trim() || null }),
             },
           }),
@@ -736,7 +771,7 @@ function openProjectModal(project) {
       importGlossary(form, project);
     }
   });
-  if (project?.repo_path) checkRepo(form, project.key);
+  if (project?.repo_path || project?.repo_source === 'runner') checkRepo(form, project.key);
   const del = $('[data-action="delete-project"]', form);
   del?.addEventListener('click', () =>
     confirmClick(del, `Delete ${project.key} and all its tasks?`, async () => {
@@ -1195,6 +1230,7 @@ function proofState(t) {
   if (!proof || proof.state === 'not_needed') return null;
   if (proof.state === 'passed') return ['pass', 'proven', `The runner ran the checks on${on(proof)} in a clean checkout${proof.signed ? ', signed' : ''}`];
   if (proof.state === 'missing') return ['warn', 'not proven', 'The handoff names no commit the runner checked'];
+  if (proof.waits_for_runner) return ['muted', 'needs a runner', 'Submitted while no runner that has the code was connected. It is checked as soon as one is'];
   if (proof.waits_for) return ['muted', `waits for ${proof.waits_for}`, 'The base branch fails its checks; this is checked once that is fixed'];
   return ['muted', proof.state === 'running' ? 'checking' : 'check queued', `The runner checks${on(proof)} in a clean checkout`];
 }
@@ -1561,6 +1597,8 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `sent back${task}: ${a.detail.failed.length ? `${a.detail.failed.map(esc).join(', ')} failed` : esc(a.detail.message ?? 'it could not be checked')}${
         a.detail.claimed_passed?.length ? ` <span class="warn">(reported as passed)</span>` : ''
       }`;
+    case 'repo_checked':
+      return `did the checks${task ? ` on${task}` : ''} that were skipped${a.detail.violations ? `: ${a.detail.violations} rule${a.detail.violations === 1 ? '' : 's'} broken` : ''}`;
     case 'merge_failed':
       return `could not merge${task}: ${
         a.detail.conflicts?.length ? `conflicts in ${a.detail.conflicts.map((f) => `<code>${esc(f)}</code>`).join(', ')}` : a.detail.failed.length ? `${a.detail.failed.map(esc).join(', ')} failed` : esc(a.detail.message ?? 'it failed')
@@ -1777,10 +1815,11 @@ function missingContextChip(t, ref) {
 function repoInfoHtml(t) {
   const rows = [];
   if (t.repo) {
-    rows.push(`<dt>Repo</dt><dd>${copyCode(t.repo.path)}<span class="muted"> · ${esc(t.repo.base_branch ?? 'main')}${
+    rows.push(`<dt>Repo</dt><dd>${t.repo.path ? `${copyCode(t.repo.path)}<span class="muted"> · ` : '<span class="muted">read through a runner · '}${esc(t.repo.base_branch ?? 'main')}${
       t.repo.head ? ` @ ${copyCode(t.repo.head)}` : ''
     }</span></dd>`);
   }
+  if (t.repo_unavailable) rows.push(`<dt>Not checked</dt><dd class="warn">${esc(t.repo_unavailable)}</dd>`);
   if (t.protected_paths?.length) {
     rows.push(`<dt>Protected</dt><dd><ul class="protected-list">${t.protected_paths
       .map(

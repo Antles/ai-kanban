@@ -1,0 +1,4 @@
+{
+  "_about": "Copy to repos.json and list your projects and the folders they are in on this machine, then: npm run runner. For projects whose code is on this machine and not on the board's. The board can only ask about the projects listed here, and isn't told the folders. Keys starting with _ are ignored.",
+  "APP": "~/code/app"
+}

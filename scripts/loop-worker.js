@@ -86,7 +86,8 @@ export function runCli({ bin, args, env }, { cwd, timeoutMs }) {
 const dirty = async (dir) => fs.existsSync(dir) && (await git(dir, ['status', '--porcelain'])).stdout !== '';
 
 // The task's own worktree and branch, as the briefing's "workspace" describes it. Safe to repeat.
-export async function ensureWorkspace(repo, base, { path: dir, branch }) {
+export async function ensureWorkspace(repo, base, { path: inside, branch }) {
+  const dir = path.resolve(repo, inside); // Relative when the board doesn't know where the repo is.
   if (fs.existsSync(path.join(dir, '.git'))) return dir;
   const common = (await git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).stdout;
   const exclude = path.join(common, 'info', 'exclude');
@@ -241,7 +242,7 @@ export function createWorker(opts, spec, deps = {}) {
 
   async function runTurn(turn) {
     const { task } = turn;
-    const repo = task?.repo?.path ?? turn.repo_path ?? opts.cwd ?? process.cwd();
+    const repo = opts.repo ?? task?.repo?.path ?? turn.repo_path ?? opts.cwd ?? process.cwd();
     if (task?.workspace && !opts.dryRun) return turnIn(turn, await ensureWorkspace(repo, task.repo.base_branch, task.workspace), repo);
     // Planning and audits read the base branch as it is, in a checkout where a stray edit does no harm.
     if (spec.protocol === 'text' && !opts.dryRun) {

@@ -12,10 +12,12 @@ import { Scores, normProvider } from './scores.js';
 import { Lessons } from './lessons.js';
 import { LoopRuns } from './loop-runs.js';
 import { Teams } from './teams.js';
-import { currentCaller, wasCutOff } from './caller.js';
+import { currentCaller, detached, wasCutOff } from './caller.js';
 import { Tokens, baseName } from './tokens.js';
 import { Access } from './access.js';
 import { REVIEWER_RULES, Reviewers } from './reviewers.js';
+import { RunnerReads, RunnerRepo } from './runner-reads.js';
+import { MIME_BY_EXT, RepoUnavailable, findMedia, inTurns } from './repo-reads.js';
 
 export { ApiError };
 
@@ -49,20 +51,6 @@ export const ATTACHMENT_TYPES = [
   'application/json',
 ];
 export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
-// Types for files attached from the repo by path (submit media "repo:<path>"), by extension.
-const MIME_BY_EXT = {
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  gif: 'image/gif',
-  webp: 'image/webp',
-  mp4: 'video/mp4',
-  webm: 'video/webm',
-  mov: 'video/quicktime',
-  txt: 'text/plain',
-  log: 'text/plain',
-  json: 'application/json',
-};
 // Who may tick a criterion. "human" items are the Director's to verify (e.g. "readable on your phone").
 export const CRITERION_OWNERS = ['agent', 'human'];
 // Requests from the board UI are the Director (see resolveRole in server.js). Everything else (agents, MCP) is an agent.
@@ -380,6 +368,13 @@ SETTINGS.repo_path = {
   },
 };
 
+SETTINGS.repo_source = {
+  // Where the code is: "disk" is repo_path on the board's own disk, "runner" someone's machine, read through the runner there. Which
+  // folder it is in stays on that machine.
+  default: 'disk',
+  norm: (value) => oneOf(value, ['disk', 'runner'], 'repo_source'),
+};
+
 SETTINGS.base_branch = {
   // Where work merges; handoff diffs are taken from its merge base. Default: main, then master.
   default: null,
@@ -591,14 +586,17 @@ const sectionTitle = (sec) =>
 
 // The runner works on commits, so it needs to know the repo they're in.
 function assertRunnerSettings(settings) {
-  if ((settings.verification || settings.merge_queue) && !settings.repo_path) {
-    throw new ApiError(400, `${settings.merge_queue ? 'merge_queue' : 'verification'} needs repo_path: the runner checks out commits from the project's repo`);
+  if ((settings.verification || settings.merge_queue) && !hasRepo(settings)) {
+    throw new ApiError(400, `${settings.merge_queue ? 'merge_queue' : 'verification'} needs repo_path (or repo_source: "runner"): the runner checks out commits from the project's repo`);
   }
   // Without one the runner would have nothing to run, and "verified" would mean nothing.
   if (settings.verification && !settings.checks.some((c) => c.required || c.required_when_paths?.length)) {
     throw new ApiError(400, 'verification needs at least one check that is required (required: true, or required_when_paths): those are what the runner runs');
   }
 }
+
+// Whether the board can read the project's code, from its own disk or through a runner.
+const hasRepo = (settings) => settings.repo_source === 'runner' || Boolean(settings.repo_path);
 
 function readSettings(row) {
   const stored = JSON.parse(row.settings ?? '{}');
@@ -683,21 +681,26 @@ const pathUnlocked = (rule, labels, settings) => settings.hands_off || hasUnlock
 // Where a task is worked on when accepted work goes through the merge queue: its own branch, checked out in
 // its own folder, so agents working at the same time never touch each other's files. The folder is inside
 // the repo (some agents may only write there) and ignored through .git/info/exclude, not a commit.
+// repo: null when it's in the agent's own clone, wherever that is: then create finds the clone from where it is run.
 function taskWorkspace(repo, base, key) {
   const branch = `kanban/${key.toLowerCase()}`;
-  const dir = `${repo}/.kanban/worktrees/${key}`;
-  const git = `git -C ${shellQuote(repo)}`;
+  const inside = `.kanban/worktrees/${key}`;
+  const dir = repo ? `${repo}/${inside}` : inside;
+  // $TOP has to be in double quotes. What follows it is a task key, so there is nothing in it to escape.
+  const at = (rest) => (repo ? shellQuote(`${repo}${rest}`) : `"$TOP${rest}"`);
+  const git = `git -C ${at('')}`;
   const exclude = `"$(${git} rev-parse --path-format=absolute --git-common-dir)/info/exclude"`;
   return {
     branch,
     path: dir,
     create: [
+      ...(repo ? [] : ['TOP="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")"']),
       `mkdir -p "$(dirname ${exclude})"`,
       `{ grep -qxF .kanban/ ${exclude} 2>/dev/null || echo .kanban/ >> ${exclude}; }`,
       `${git} worktree prune`,
-      `{ [ -e ${shellQuote(`${dir}/.git`)} ] || ${git} worktree add ${shellQuote(dir)} ${shellQuote(branch)} 2>/dev/null || ${git} worktree add -b ${shellQuote(branch)} ${shellQuote(dir)} ${shellQuote(base)}; }`,
+      `{ [ -e ${at(`/${inside}/.git`)} ] || ${git} worktree add ${at(`/${inside}`)} ${shellQuote(branch)} 2>/dev/null || ${git} worktree add -b ${shellQuote(branch)} ${at(`/${inside}`)} ${shellQuote(base)}; }`,
     ].join(' && '),
-    rule: `Work only in ${dir}, on ${branch}: run create (safe to repeat; then setup, if there is one), edit and commit there, and submit that branch and commit. Never commit to ${base} or merge into it; the runner merges your work once it is accepted.`,
+    rule: `Work only in ${dir}${repo ? '' : ' of your own clone of the repo'}, on ${branch}: run create${repo ? '' : ' anywhere in the clone'} (safe to repeat; then setup, if there is one), edit and commit there, and submit that branch and commit. Never commit to ${base} or merge into it; the runner merges your work once it is accepted.`,
   };
 }
 
@@ -719,6 +722,16 @@ function driftStep(task, handsOff) {
       ? 'This is a hands-off project: decide it yourself, nothing here waits for the Director.'
       : 'If the drift changes what the Director asked for, ask_director instead of rewriting it.')
   );
+}
+
+// What the board can't tell about a task while nothing can read its code, in words, or null when there was nothing to look up.
+function skippedChecks(row, settings, ...more) {
+  const out = [
+    JSON.parse(row.context).some(contextPath) && 'whether its context files exist and have changed',
+    settings.reference_patterns.length && 'the rule IDs it cites',
+    ...more,
+  ].filter(Boolean);
+  return out.length > 2 ? `${out.slice(0, -1).join(', ')}, or ${out.at(-1)}` : out.join(' or ') || null;
 }
 
 function assertAgentNewChecklists(criteria, prerequisites) {
@@ -1057,6 +1070,9 @@ export class Kanban {
     this.tokens = new Tokens(this);
     this.access = new Access(this);
     this.reviewers = new Reviewers(this, DIRECTOR_NAMES);
+    this.reads = new RunnerReads(this);
+    this.finishing = new Set(); // projects whose skipped checks are being made up for
+    this.reads.onRunner = (projects) => this.catchUp(projects);
   }
 
   // ---------------------------------------------------------------- helpers
@@ -1103,6 +1119,11 @@ export class Kanban {
 
   // This and the other lookups by a caller's reference (taskRow, milestoneRow, sprintRow, attachmentRow, questionRow) are where
   // team boards keep teams apart: what is another team's isn't found.
+  hasProject(key) {
+    const row = this.q('SELECT id FROM projects WHERE key = ?').get(key);
+    return Boolean(row) && this.access.admits(row.id);
+  }
+
   projectRow(key) {
     const row = this.q('SELECT * FROM projects WHERE key = ?').get(String(key ?? '').trim().toUpperCase());
     if (!row || !this.access.admits(row.id)) throw new ApiError(404, `Project not found: ${key}`);
@@ -1211,6 +1232,8 @@ export class Kanban {
       return this.getProject(row.key);
     });
     this.emit('project.updated', project.key);
+    // Work handed in while its runner was away can be looked at now that the code is somewhere else.
+    if (patch.repo_source !== undefined || patch.repo_path !== undefined) this.catchUp([project.key]);
     return project;
   }
 
@@ -1259,9 +1282,11 @@ export class Kanban {
     return { ...updated, imported: parsed.length };
   }
 
-  // A read-only git reader for the project's repo_path, or null when it has none.
+  // What answers questions about the project's code (one per request), or null when the board can't read it. Through a runner,
+  // every answer can be a RepoUnavailable instead: whoever asks says what they skipped.
   repoFor(projectId) {
-    const { repo_path: repoPath } = this.settingsFor(projectId);
+    const { repo_path: repoPath, repo_source: source } = this.settingsFor(projectId);
+    if (source === 'runner') return new RunnerRepo(this.reads, this.q('SELECT key FROM projects WHERE id = ?').get(projectId).key);
     return repoPath ? new GitReader(repoPath) : null;
   }
 
@@ -1283,18 +1308,18 @@ export class Kanban {
     const row = this.taskRow(taskId);
     const settings = this.settingsFor(row.project_id);
     const previous = JSON.parse(row.context_baseline);
-    if (!settings.repo_path) return previous;
-    const git = new GitReader(settings.repo_path);
-    const rev = await git.baseRef(settings.base_branch);
-    const out = {};
-    for (const ref of JSON.parse(row.context)) {
-      const p = contextPath(ref);
-      if (!p) continue;
-      if (!reset && previous[p]) out[p] = previous[p];
-      else {
-        const sha = await git.lastCommit(p, rev);
-        if (sha) out[p] = sha;
-      }
+    const git = this.repoFor(row.project_id);
+    if (!git) return previous;
+    const paths = [...new Set(JSON.parse(row.context).map(contextPath).filter(Boolean))];
+    let out;
+    try {
+      const rev = await git.baseRef(settings.base_branch);
+      const found = await inTurns(paths, (p) => (!reset && previous[p] ? previous[p] : git.lastCommit(p, rev)));
+      out = Object.fromEntries(paths.map((p, i) => [p, found[i]]).filter(([, sha]) => sha));
+    } catch (err) {
+      // Without one, the task's creation is what its docs are compared with.
+      if (err instanceof RepoUnavailable) return previous;
+      throw err;
     }
     // The context may have been edited while git ran; only write if it's the one we looked at.
     this.q('UPDATE tasks SET context_baseline = ? WHERE id = ? AND context = ?').run(JSON.stringify(out), row.id, row.context);
@@ -1308,28 +1333,27 @@ export class Kanban {
     if (!git) return {};
     const rev = await git.baseRef(settings.base_branch);
     const baseline = JSON.parse(row.context_baseline);
-    const stale = [];
     const missingContext = [];
-    for (const ref of JSON.parse(row.context)) {
-      const p = contextPath(ref);
-      if (!p) continue;
+    const paths = JSON.parse(row.context).map(contextPath).filter(Boolean);
+    const looked = await inTurns(paths, async (p) => {
       if (!(await git.exists(rev, p))) {
         missingContext.push(p);
-        continue;
+        return null;
       }
       // A baseline commit the repo no longer has (rewritten history) can't be compared against, so
       // say so and fall back to the task's creation time rather than reporting nothing.
       const missing = Boolean(baseline[p]) && !(await git.resolve(baseline[p]));
       const commits = baseline[p] && !missing ? await git.commitsSince(baseline[p], p, rev) : await git.commitsAfter(row.created_at, p, rev);
-      if (commits.length || missing) {
-        stale.push({
-          path: p,
-          since: missing ? row.created_at : (baseline[p] ?? row.created_at),
-          commits_since: commits.slice(0, 20),
-          ...(missing && { baseline_missing: baseline[p] }),
-        });
-      }
-    }
+      if (!commits.length && !missing) return null;
+      return {
+        path: p,
+        since: missing ? row.created_at : (baseline[p] ?? row.created_at),
+        commits_since: commits.slice(0, 20),
+        ...(missing && { baseline_missing: baseline[p] }),
+      };
+    });
+    const stale = looked.filter(Boolean);
+    missingContext.sort((x, y) => paths.indexOf(x) - paths.indexOf(y));
     const references = [];
     const dangling = [];
     let referenceError = null;
@@ -1379,11 +1403,19 @@ export class Kanban {
   async planningWarnings(taskId) {
     const row = this.taskRow(taskId);
     const settings = this.settingsFor(row.project_id);
-    if (!settings.repo_path || row.type === 'epic') return [];
-    const git = new GitReader(settings.repo_path);
-    const insights = await this.repoInsights(row, git);
-    const base = await git.baseRef(settings.base_branch);
+    const git = this.repoFor(row.project_id);
+    if (!git || row.type === 'epic') return [];
     const out = [];
+    let insights = {};
+    let base = null;
+    try {
+      insights = await this.repoInsights(row, git);
+      base = await git.baseRef(settings.base_branch);
+    } catch (err) {
+      if (!(err instanceof RepoUnavailable)) throw err;
+      const skipped = skippedChecks(row, settings);
+      if (skipped) out.push(`${err.message}, so the board didn't check ${skipped}.`);
+    }
     for (const d of insights.dangling_references ?? []) {
       out.push(d.source_missing ? `${d.id}: its source ${d.source} isn't in the repo (reference_patterns).` : `${d.id} isn't in ${d.source} (reference_patterns).`);
     }
@@ -1410,10 +1442,19 @@ export class Kanban {
     const settings = this.settingsFor(row.project_id);
     const out = {};
     if (git) {
-      const base = await git.baseRef(settings.base_branch);
-      const head = await git.head(base);
-      out.repo = { path: settings.repo_path, base_branch: base, head: head ? head.sha.slice(0, 10) : null };
-      if (settings.merge_queue && row.type !== 'epic') out.workspace = { ...taskWorkspace(settings.repo_path, base, taskKey(row)), ...(settings.setup_command && { setup: settings.setup_command }) };
+      let base = settings.base_branch ?? 'main';
+      let head = null;
+      try {
+        base = await git.baseRef(settings.base_branch);
+        head = await git.head(base);
+      } catch (err) {
+        if (!(err instanceof RepoUnavailable)) throw err;
+        out.repo_unavailable = `${err.message}, so the board didn't check ${skippedChecks(row, settings, `where ${base} is now`)}. Check that yourself in your clone.`;
+      }
+      // Through a runner, the folder is that machine's own business: null means your own clone.
+      const folder = settings.repo_source === 'runner' ? null : settings.repo_path;
+      out.repo = { path: folder, base_branch: base, head: head ? head.sha.slice(0, 10) : null };
+      if (settings.merge_queue && row.type !== 'epic') out.workspace = { ...taskWorkspace(folder, base, taskKey(row)), ...(settings.setup_command && { setup: settings.setup_command }) };
     }
     if (settings.protected_paths.length) {
       const labels = JSON.parse(row.labels);
@@ -1433,11 +1474,16 @@ export class Kanban {
     const other = Object.keys(update).filter((f) => !DRIFT_FIELDS.includes(f));
     if (other.length) throw new ApiError(400, `update can't set ${other.join(', ')} here; it takes ${DRIFT_FIELDS.join(', ')}. Use update_task for the rest.`);
     const updating = Object.keys(update).length > 0;
-    const hasRepo = Boolean(this.settingsFor(row.project_id).repo_path);
-    if (!hasRepo && !note && !updating) {
+    if (!hasRepo(this.settingsFor(row.project_id)) && !note && !updating) {
       throw new ApiError(400, `${row.project_key} has no repo_path, so there is nothing to re-check. To record drift you found yourself, pass note and/or update`);
     }
-    const { stale_context: stale = [] } = await this.repoInsights(row);
+    let skipped = null;
+    const { stale_context: stale = [] } = await this.repoInsights(row).catch((err) => {
+      // What the agent found itself can still be written down.
+      if (!(err instanceof RepoUnavailable) || (!note && !updating)) throw err;
+      skipped = `${err.message}, so the docs still count as changed. Call recheck_context again once it is.`;
+      return {};
+    });
 
     // Git ran in between, so the claim may have moved. The update comes first: if it is refused, nothing is acknowledged.
     const before = this.taskRow(row.id);
@@ -1466,17 +1512,17 @@ export class Kanban {
     const task = await this.getTask(row.id);
     this.emit('task.updated', task.project, task.key);
     // What is still off (a missing file, a rule ID its doc lacks) comes back as warnings.
-    return withWarnings(task, updated ? (updated.warnings ?? []) : await this.planningWarnings(row.id));
+    return withWarnings(task, [...(skipped ? [skipped] : []), ...(updated ? (updated.warnings ?? []) : skipped ? [] : await this.planningWarnings(row.id))]);
   }
 
   // Reads one file from the project repo at the base branch (for rule-ID links in the UI).
   async repoFile(key, file) {
     const project = this.projectRow(key);
     const settings = readSettings(project);
-    if (!settings.repo_path) throw new ApiError(400, `${project.key} has no repo_path`);
+    const git = this.repoFor(project.id);
+    if (!git) throw new ApiError(400, `${project.key} has no repo_path`);
     const p = contextPath(String(file ?? ''));
     if (!p) throw new ApiError(400, 'path must be a file path inside the repo');
-    const git = new GitReader(settings.repo_path);
     const content = await git.showFile(await git.baseRef(settings.base_branch), p);
     if (content === null) throw new ApiError(404, `Not in the repo: ${p}`);
     return content;
@@ -1487,7 +1533,18 @@ export class Kanban {
     if (candidate !== undefined && role !== 'director') throw new ApiError(403, 'Only the Director can check a path before saving it');
     const project = this.projectRow(key);
     if (candidate !== undefined && !this.access.isAdmin(project.team_id)) throw new ApiError(403, 'Only an admin can check a path before saving it');
-    const { repo_path: saved, base_branch: base } = readSettings(project);
+    const { repo_path: saved, base_branch: base, repo_source: source } = readSettings(project);
+    if (source === 'runner' && candidate === undefined) {
+      const git = this.repoFor(project.id);
+      try {
+        await git.validate();
+        const baseRef = await git.baseRef(base);
+        return { repo_path: null, repo_source: source, ok: true, head: await git.head(), base: baseRef, base_head: await git.head(baseRef) };
+      } catch (err) {
+        if (!(err instanceof RepoUnavailable)) throw err;
+        return { repo_path: null, repo_source: source, ok: false, error: err.message };
+      }
+    }
     const repoPath = candidate ?? saved;
     if (!repoPath) return { repo_path: null, ok: false, error: 'No repo_path set' };
     const git = new GitReader(repoPath);
@@ -1744,7 +1801,10 @@ export class Kanban {
     const row = this.taskRow(ref);
     // One reader per request, so a query both need runs git once.
     const git = this.repoFor(row.project_id);
-    const insights = await this.repoInsights(row, git);
+    const insights = await this.repoInsights(row, git).catch((err) => {
+      if (err instanceof RepoUnavailable) return {}; // workspaceFor says so
+      throw err;
+    });
     const workspace = await this.workspaceFor(row, git);
     const upstream = this.upstreamFor(row.id);
     const epicInfo =
@@ -1789,7 +1849,7 @@ export class Kanban {
   async recordNewBaselines(tasks) {
     for (const t of tasks) {
       const row = this.taskRow(t.id);
-      if (row.context === '[]' || !this.settingsFor(row.project_id).repo_path) continue;
+      if (row.context === '[]' || !hasRepo(this.settingsFor(row.project_id))) continue;
       const stored = JSON.parse(row.context_baseline);
       if (JSON.parse(row.context).some((ref) => contextPath(ref) && !stored[contextPath(ref)])) await this.recordBaselines(row.id);
     }
@@ -2468,7 +2528,7 @@ export class Kanban {
     const settings = this.settingsFor(row.project_id);
     const round = Math.max(1, this.reviewRound(row.id));
     let diffStat = null;
-    if (settings.repo_path && b.handoff) {
+    if (hasRepo(settings) && b.handoff) {
       const diff = await this.taskDiff(b.key, { statOnly: true }).catch(() => null);
       if (diff?.stat) diffStat = diff.stat;
     }
@@ -2486,14 +2546,14 @@ export class Kanban {
   async taskDiff(ref, { statOnly = false, maxBytes = 65536 } = {}) {
     const row = this.taskRow(ref);
     const settings = this.settingsFor(row.project_id);
-    if (!settings.repo_path) throw new ApiError(400, `${row.project_key} has no repo_path`);
+    const git = this.repoFor(row.project_id);
+    if (!git) throw new ApiError(400, `${row.project_key} has no repo_path`);
     const handoff = row.handoff ? JSON.parse(row.handoff) : null;
     if (!handoff || (!handoff.commit && !handoff.branch)) {
       throw new ApiError(400, `${taskKey(row)} has no handoff commit or branch to diff`);
     }
-    const git = new GitReader(settings.repo_path);
     const head = (handoff.commit && (await git.resolve(handoff.commit))) || (handoff.branch && (await git.resolve(handoff.branch)));
-    if (!head) throw new ApiError(404, `Handoff commit/branch not found in ${settings.repo_path}`);
+    if (!head) throw new ApiError(404, `Handoff commit/branch not found in ${settings.repo_source === 'runner' ? "the runner's repo" : settings.repo_path}`);
     let baseRef = handoff.diff_base?.ref ?? (await git.baseRef(settings.base_branch));
     let base = handoff.diff_base?.sha ?? (await git.mergeBase(baseRef, head));
     if (base === head && (await git.resolve(`${head}^`))) {
@@ -2917,9 +2977,9 @@ export class Kanban {
     }
     const results = normCheckResults(input.checks);
     if (results.length) handoff.checks = results;
-    const repoMedia = this.readRepoMedia(before, handoff.media);
+    const { files: repoMedia, warnings: mediaWarnings } = await this.readRepoMedia(before, handoff.media);
     // Git runs before the transaction (it's asynchronous); the task is re-checked inside it.
-    const repoWarnings = await this.validateHandoff(before, handoff);
+    const repoWarnings = [...mediaWarnings, ...(await this.checkHandoff(before, handoff))];
     const task = this.tx(() => {
       const row = this.taskRow(before.id);
       const key = submittable(row);
@@ -2939,15 +2999,7 @@ export class Kanban {
         `UPDATE tasks SET status = 'review', handoff = ?, rework = 0, checkpoint = NULL, review_assignee = NULL, review_claimed_at = NULL, started_at = ?, completed_at = ?, updated_at = ? WHERE id = ?`,
       ).run(JSON.stringify(handoff), stamps.started_at, stamps.completed_at, handoff.submitted_at, row.id);
       if (row.status !== 'review') this.placeInColumn(row.project_id, 'review', row.id);
-      if (verification && handoff.commit_sha) {
-        const jobId = this.jobs.requestVerify(row, handoff, actor);
-        const known = this.q("SELECT * FROM runner_jobs WHERE id = ? AND status = 'passed'").get(jobId);
-        if (known) {
-          const { checks: ran, signed } = JSON.parse(known.result);
-          handoff.proof = { job_id: known.id, commit: known.commit_sha, at: known.finished_at, signed: signed === true, checks: ran.map(({ name, passed, duration_ms }) => ({ name, passed, duration_ms })) };
-          this.q('UPDATE tasks SET handoff = ? WHERE id = ?').run(JSON.stringify(handoff), row.id);
-        }
-      } else this.jobs.cancel(row.id);
+      this.requestProof(row, handoff, actor);
       this.log(row.project_id, row.id, key, actor, 'submitted', {
         round: this.reviewRound(row.id) + 1,
         who: this.reviewers.record(row.project_id, actor, role),
@@ -2969,70 +3021,89 @@ export class Kanban {
     };
   }
 
-  // Checks a handoff against the repo and the path rules, filling in what git can tell. Adds
-  // files (from the diff) when the agent left them out, diff_base, violations (locked protected
-  // paths touched, files outside the task's scope) and protected_changes (protected paths a hands-off
-  // project leaves open). Returns warnings.
-  async validateHandoff(row, handoff) {
+  // Compares a handoff with the project's repo: the commit exists, and the files are the ones it changed. A commit that isn't there is
+  // a 409, since nobody can review it. When no runner can look right now, the work goes in all the same: the handoff says what
+  // wasn't checked, and finishRepoChecks does it once there is one. Returns warnings, and fills in what it learned.
+  async checkHandoff(row, handoff) {
     const settings = this.settingsFor(row.project_id);
-    const git = settings.repo_path ? new GitReader(settings.repo_path) : null;
+    const git = this.repoFor(row.project_id);
+    const proven = settings.verification || settings.merge_queue;
+    if (!git || !proven) delete handoff.no_code;
+    const stays = `${taskKey(row)} stays ${row.status === 'in_progress' ? 'in progress' : `in ${row.status}`}.`;
+    if (git && proven && !handoff.commit && !handoff.branch && !handoff.no_code) {
+      throw new ApiError(409, `The runner checks a commit, and this handoff names none. Commit your work and pass commit (or no_code: true if the task changed no files). ${stays}`);
+    }
+    let found = { warnings: [], unlisted: [] };
+    if (git && (handoff.commit || handoff.branch)) {
+      try {
+        found = await this.compareWithRepo(handoff, git, settings);
+      } catch (err) {
+        if (!(err instanceof RepoUnavailable)) throw err;
+        const listed = handoff.files.length ? ' (the files you listed were)' : '';
+        handoff.repo_unchecked = `${err.message}, so the board didn't check that ${handoff.commit ? `commit ${handoff.commit}` : `branch "${handoff.branch}"`} exists, which files it changed, or whether those are protected or outside the task's scope${listed}. It will once the runner is back${proven ? ', and the work can only be accepted after that' : ''}.`;
+        found.warnings = [handoff.repo_unchecked];
+      }
+      if (found.missing) throw new ApiError(409, `${found.missing} ${stays}`, found.details);
+    }
+    Object.assign(handoff, found.learned);
+    this.flagPaths(row, handoff, settings, found.unlisted);
+    return found.warnings;
+  }
+
+  // {missing, details} when the repo doesn't have the work, else {learned, unlisted, warnings}: what the handoff should say, changed
+  // files the agent left out of its list, and what to tell it. Changes nothing itself.
+  async compareWithRepo(handoff, git, settings) {
     const warnings = [];
-    // Path rules run over every file the work touched: the listed files plus the diff, so an
-    // agent can't pass them by leaving a file out of its list.
-    let unlistedChanges = [];
-    if (!git) delete handoff.no_code;
-    if (git) {
-      // A handoff pointing at work the repo doesn't have can't be reviewed: it never reaches the Director.
-      const stays = `${taskKey(row)} stays ${row.status === 'in_progress' ? 'in progress' : `in ${row.status}`}.`;
-      let head = null;
-      if (handoff.commit) {
-        head = await git.resolve(handoff.commit);
-        if (!head) throw new ApiError(409, `Commit ${handoff.commit} doesn't exist in the project repo. Commit your work, or fix the SHA. ${stays}`, { commit: handoff.commit });
-      }
-      if (handoff.branch) {
-        if (await git.hasBranch(handoff.branch)) head ??= await git.resolve(handoff.branch);
-        else if (!head) {
-          throw new ApiError(409, `Branch "${handoff.branch}" doesn't exist in the project repo. Push or create it where repo_path points, or pass the commit. ${stays}`, {
-            branch: handoff.branch,
-          });
-        } else warnings.push(`Branch "${handoff.branch}" doesn't exist in the project repo.`);
-      }
-      if (settings.verification || settings.merge_queue) {
-        if (!head && !handoff.no_code) {
-          throw new ApiError(409, `The runner checks a commit, and this handoff names none. Commit your work and pass commit (or no_code: true if the task changed no files). ${stays}`);
-        }
-        if (head) handoff.commit_sha = head;
-      } else delete handoff.no_code;
-      if (head) {
-        let baseRef = await git.baseRef(settings.base_branch);
-        if (settings.merge_queue && (await git.mergeBase(baseRef, head)) === head) {
-          warnings.push(`${head.slice(0, 10)} is already on ${baseRef}. Work on the task's own branch (see workspace in the briefing), so it only lands once it's accepted.`);
-        }
-        let base = await git.mergeBase(baseRef, head);
-        // Already merged into the base: fall back to the commit's own changes.
-        if (base === head && (await git.resolve(`${head}^`))) {
-          baseRef = `${head.slice(0, 10)}^`;
-          base = await git.resolve(`${head}^`);
-        }
-        const diff = base ? await git.changedFiles(base, head) : null;
-        if (diff) {
-          handoff.diff_base = { ref: baseRef, sha: base };
-          if (!handoff.files.length) {
-            handoff.files = diff;
-            handoff.files_derived = true;
-          } else {
-            const listed = new Set(handoff.files);
-            const changed = new Set(diff);
-            const unlisted = diff.filter((f) => !listed.has(f));
-            const untouched = handoff.files.filter((f) => !changed.has(f));
-            if (unlisted.length) warnings.push(`Changed since ${baseRef} but missing from files: ${fileList(unlisted)}.`);
-            if (untouched.length) warnings.push(`Listed in files but not changed since ${baseRef}: ${fileList(untouched)}.`);
-            unlistedChanges = unlisted;
-          }
-        }
+    const learned = {};
+    let unlisted = [];
+    let head = null;
+    if (handoff.commit) {
+      head = await git.resolve(handoff.commit);
+      if (!head) return { missing: `Commit ${handoff.commit} doesn't exist in the project repo. Commit your work, or fix the SHA.`, details: { commit: handoff.commit } };
+    }
+    if (handoff.branch) {
+      if (await git.hasBranch(handoff.branch)) head ??= await git.resolve(handoff.branch);
+      else if (!head) {
+        return {
+          missing: `Branch "${handoff.branch}" doesn't exist in the project repo. Push or create it where ${settings.repo_source === 'runner' ? "the runner's clone is" : 'repo_path points'}, or pass the commit.`,
+          details: { branch: handoff.branch },
+        };
+      } else warnings.push(`Branch "${handoff.branch}" doesn't exist in the project repo.`);
+    }
+    if (!head) return { warnings, learned, unlisted };
+    if (settings.verification || settings.merge_queue) learned.commit_sha = head;
+    let baseRef = await git.baseRef(settings.base_branch);
+    let base = await git.mergeBase(baseRef, head);
+    if (settings.merge_queue && base === head) {
+      warnings.push(`${head.slice(0, 10)} is already on ${baseRef}. Work on the task's own branch (see workspace in the briefing), so it only lands once it's accepted.`);
+    }
+    // Already merged into the base: fall back to the commit's own changes.
+    if (base === head && (await git.resolve(`${head}^`))) {
+      baseRef = `${head.slice(0, 10)}^`;
+      base = await git.resolve(`${head}^`);
+    }
+    const diff = base ? await git.changedFiles(base, head) : null;
+    if (diff) {
+      learned.diff_base = { ref: baseRef, sha: base };
+      if (!handoff.files.length) {
+        learned.files = diff;
+        learned.files_derived = true;
+      } else {
+        const listed = new Set(handoff.files);
+        const changed = new Set(diff);
+        unlisted = diff.filter((f) => !listed.has(f));
+        const untouched = handoff.files.filter((f) => !changed.has(f));
+        if (unlisted.length) warnings.push(`Changed since ${baseRef} but missing from files: ${fileList(unlisted)}.`);
+        if (untouched.length) warnings.push(`Listed in files but not changed since ${baseRef}: ${fileList(untouched)}.`);
       }
     }
-    const touched = [...handoff.files, ...unlistedChanges];
+    return { warnings, learned, unlisted };
+  }
+
+  // Marks the handoff where the work touched a protected path or left the task's scope. The rules run over every file it touched, the
+  // listed ones and the diff's (unlisted), so an agent can't pass them by leaving a file out of its list.
+  flagPaths(row, handoff, settings, unlisted) {
+    const touched = [...handoff.files, ...unlisted];
     const labels = JSON.parse(row.labels);
     const violations = [];
     const opened = [];
@@ -3062,7 +3133,76 @@ export class Kanban {
     if (violations.length) handoff.violations = violations;
     // Allowed, so not a violation, but the reviewer should know these files were touched.
     if (opened.length) handoff.protected_changes = opened;
-    return warnings;
+  }
+
+  // Starts finishRepoChecks without waiting for it.
+  catchUp(projects) {
+    detached(() => this.finishRepoChecks(projects)).catch((err) => console.error(`Couldn't finish the checks that were skipped: ${err.message}`));
+  }
+
+  // Work handed in while nobody could read the code: checked now, as submitting would have. In review with a commit that doesn't exist
+  // after all, there is nothing to review, so it goes back.
+  async finishRepoChecks(projects) {
+    for (const key of projects.filter((p) => !this.finishing.has(p))) {
+      this.finishing.add(key);
+      try {
+        const waiting = this.q(
+          `SELECT t.id FROM tasks t JOIN projects p ON p.id = t.project_id
+           WHERE p.key = ? AND t.status = 'review' AND json_extract(t.handoff, '$.repo_unchecked') IS NOT NULL ORDER BY t.id`,
+        ).all(key);
+        for (const { id } of waiting) await this.finishRepoCheck(id);
+      } catch (err) {
+        if (!(err instanceof RepoUnavailable)) throw err; // Next time, then.
+      } finally {
+        this.finishing.delete(key);
+      }
+    }
+  }
+
+  async finishRepoCheck(id) {
+    const before = this.taskRow(id);
+    const { submitted_at: round } = JSON.parse(before.handoff);
+    const git = this.repoFor(before.project_id);
+    if (!git) return;
+    const found = await this.compareWithRepo(JSON.parse(before.handoff), git, this.settingsFor(before.project_id));
+    const moved = this.tx(() => {
+      const row = this.taskRow(id);
+      const handoff = row.handoff ? JSON.parse(row.handoff) : {};
+      if (row.status !== 'review' || !handoff.repo_unchecked || handoff.submitted_at !== round) return null;
+      const settings = this.settingsFor(row.project_id);
+      const key = taskKey(row);
+      const by = this.latestSubmitter(row);
+      if (found.missing) {
+        const { changes } = this.sendBack(row, { actor: 'runner', heading: 'Sent back by the runner', feedback: `${found.missing} Then submit again.` });
+        this.log(row.project_id, row.id, key, 'runner', 'verify_failed', { commit: handoff.commit ?? null, failed: [], message: found.missing, changes });
+        return 'task.moved';
+      }
+      const skipped = handoff.repo_unchecked;
+      delete handoff.repo_unchecked;
+      delete handoff.violations;
+      delete handoff.protected_changes;
+      Object.assign(handoff, found.learned);
+      this.flagPaths(row, handoff, settings, found.unlisted);
+      const checks = settings.verification ? [] : checkWarnings(settings.checks, handoff.checks ?? [], handoff.files);
+      handoff.warnings = [...new Set([...found.warnings, ...(handoff.warnings ?? []).filter((w) => w !== skipped), ...checks])];
+      if (!handoff.warnings.length) delete handoff.warnings;
+      this.q('UPDATE tasks SET handoff = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(handoff), now(), row.id);
+      this.requestProof(row, handoff, by);
+      this.log(row.project_id, row.id, key, 'runner', 'repo_checked', { commit: handoff.commit ?? handoff.branch, violations: handoff.violations?.length ?? 0 });
+      return 'task.updated';
+    });
+    if (moved) this.emit(moved, before.project_key, taskKey(before));
+  }
+
+  // Asks the runner to run the checks on submitted work, where the project wants that. In a tx.
+  requestProof(row, handoff, actor) {
+    if (!this.settingsFor(row.project_id).verification || !handoff.commit_sha) return this.jobs.cancel(row.id);
+    const jobId = this.jobs.requestVerify(row, handoff, actor);
+    const known = this.q("SELECT * FROM runner_jobs WHERE id = ? AND status = 'passed'").get(jobId);
+    if (!known) return;
+    const { checks: ran, signed } = JSON.parse(known.result);
+    handoff.proof = { job_id: known.id, commit: known.commit_sha, at: known.finished_at, signed: signed === true, checks: ran.map(({ name, passed, duration_ms }) => ({ name, passed, duration_ms })) };
+    this.q('UPDATE tasks SET handoff = ? WHERE id = ?').run(JSON.stringify(handoff), row.id);
   }
 
   // The verdict on a task in review. "accept" moves it to done. "changes" sends it
@@ -3216,6 +3356,7 @@ export class Kanban {
         { verification: proof },
       );
     }
+    if (this.jobs.unseen(row, settings)) throw new ApiError(409, `${key} can't be accepted yet: no runner has looked at its commit. It comes up for review once one has.`);
     if (settings.merge_queue && row.handoff && !JSON.parse(row.handoff).commit_sha && !JSON.parse(row.handoff).no_code) {
       throw new ApiError(409, `${key} names no commit to merge. Send it back (verdict "changes") and ask for one.`);
     }
@@ -3364,12 +3505,29 @@ export class Kanban {
 
   // Reads the handoff's "repo:<path>" media from the project's checkout (read-only), confined to it:
   // no absolute paths, no "..", and no symlink that resolves outside. Checked like an upload.
-  readRepoMedia(row, media) {
+  async readRepoMedia(row, media) {
     const wanted = media.filter((m) => /^repo:/i.test(m));
-    if (!wanted.length) return [];
-    const { repo_path: repoPath } = this.settingsFor(row.project_id);
+    if (!wanted.length) return { files: [], warnings: [] };
+    const { repo_path: repoPath, repo_source: source } = this.settingsFor(row.project_id);
+    const upload = `POST /api/tasks/${taskKey(row)}/attachments`;
+    if (source === 'runner') {
+      const git = this.repoFor(row.project_id);
+      const warnings = [];
+      const files = await inTurns(wanted, async (entry) => {
+        const rel = entry.slice(5).trim();
+        try {
+          const { data } = await git.media(rel);
+          return { entry, ...checkAttachment({ filename: path.basename(rel), mime: MIME_BY_EXT[path.extname(rel).slice(1).toLowerCase()], data: Buffer.from(data, 'base64') }, entry) };
+        } catch (err) {
+          if (!(err instanceof RepoUnavailable)) throw err;
+          warnings.push(`${entry} wasn't attached: ${err.message}. Upload it with ${upload}.`);
+          return null;
+        }
+      }, 1); // Each can be 20 MB.
+      return { files: files.filter(Boolean), warnings };
+    }
     if (!repoPath) {
-      throw new ApiError(400, `repo: media needs the project's repo_path, and ${row.project_key} has none. Upload with POST /api/tasks/${taskKey(row)}/attachments instead.`);
+      throw new ApiError(400, `repo: media needs the project's repo_path, and ${row.project_key} has none. Upload with ${upload} instead.`);
     }
     let root;
     try {
@@ -3377,25 +3535,13 @@ export class Kanban {
     } catch {
       throw new ApiError(400, `The project's repo_path isn't readable here: ${repoPath}`);
     }
-    return wanted.map((entry) => {
+    const files = wanted.map((entry) => {
       const rel = entry.slice(5).trim();
-      if (!rel || path.isAbsolute(rel) || rel.split(/[\\/]/).includes('..')) {
-        throw new ApiError(400, `${entry}: use a path inside the repo, relative to its top (no leading "/", no "..")`);
-      }
-      let real;
-      try {
-        real = fs.realpathSync(path.join(root, rel));
-      } catch {
-        throw new ApiError(400, `${entry}: no such file in the repo (${repoPath})`);
-      }
-      if (!real.startsWith(root + path.sep)) throw new ApiError(400, `${entry}: resolves outside the repo (a symlink?)`);
-      const stat = fs.statSync(real);
-      if (!stat.isFile()) throw new ApiError(400, `${entry}: not a file`);
-      const type = MIME_BY_EXT[path.extname(real).slice(1).toLowerCase()] ?? '';
-      if (stat.size > MAX_ATTACHMENT_BYTES) checkAttachment({ filename: rel, mime: type, data: { length: stat.size } });
-      const checked = checkAttachment({ filename: path.basename(rel), mime: type, data: fs.readFileSync(real) }, entry);
-      return { entry, ...checked };
+      const { file, type, size } = findMedia(root, rel, entry);
+      if (size > MAX_ATTACHMENT_BYTES) checkAttachment({ filename: rel, mime: type, data: { length: size } });
+      return { entry, ...checkAttachment({ filename: path.basename(rel), mime: type, data: fs.readFileSync(file) }, entry) };
     });
+    return { files, warnings: [] };
   }
 
   attachmentRow(id) {
@@ -4872,8 +5018,8 @@ export class Kanban {
       } else if (row.status === 'review') {
         const settings = readSettings(project);
         const job = this.jobs.mergeOf(row) ?? this.jobs.proofOf(row, settings);
-        if (['queued', 'running'].includes(job?.state)) {
-          if (job.waits_for) continue; // The task it waits for speaks for itself.
+        if (['queued', 'running'].includes(job?.state) || this.jobs.unseen(row, settings)) {
+          if (job?.waits_for) continue; // The task it waits for speaks for itself.
           if (!offline) return null;
           add(key, noRunner);
         } else if (row.needs_review) add(key, 'is waiting for the Director to review it');

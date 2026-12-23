@@ -11,6 +11,8 @@ const requests = new AsyncLocalStorage();
 export const withRequest = (request, fn) => requests.run(request, fn);
 // One /mcp request can call several tools, each with a rule of its own.
 export const withRule = (rule, fn) => requests.run({ ...requests.getStore(), rule }, fn);
+// For work a request sets off but doesn't wait for: it is the board's own, and outlives the request.
+export const detached = (fn) => requests.exit(fn);
 export const currentRequest = () => requests.getStore() ?? null;
 export const currentCaller = () => requests.getStore()?.caller ?? null;
 // Whether the current request's credential ended while it was being answered.

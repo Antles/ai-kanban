@@ -157,6 +157,7 @@ const REQUESTS = {
   'POST /api/projects/:key/usage': () => ({ body: { input_tokens: 5 } }),
   'POST /api/projects/:key/lessons': () => ({ body: { text: 'Test first' } }),
   'PATCH /api/projects/:key/lessons/:id': () => ({ id: 'L-1', body: { text: 'Test last' } }),
+  'POST /api/runner/reads/:id/answer': () => ({ id: 1 }),
   'POST /api/runner/jobs/:id/heartbeat': () => ({ id: 1 }),
   'POST /api/runner/jobs/:id/finish': () => ({ id: 1 }),
   'POST /api/projects/:key/milestones': () => ({ body: { name: 'M' } }),

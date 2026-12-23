@@ -122,6 +122,12 @@ const projectSettingsProps = {
   max_review_rounds: { type: 'integer', default: 0, description: 'Max review rejections before unassigning and flagging review_limit_reached (0 = unlimited)' },
   capture_label: { type: 'string', default: 'capture', description: 'Label quick captures from /capture get, and that triage looks for' },
   repo_path: { type: 'string', nullable: true, description: 'Absolute path of the top of the git checkout (read-only). 400 unless it is the top of a git repo inside the folder the server can see (KANBAN_REPOS in Docker)' },
+  repo_source: {
+    type: 'string',
+    enum: ['disk', 'runner'],
+    default: 'disk',
+    description: "Where the code is. disk: at repo_path, on the board's own disk. runner: on another machine, read through the runner there, which lists the project and its folder in its repos.json. repo_path isn't used then, and whatever says it needs repo_path works",
+  },
   base_branch: { type: 'string', nullable: true, description: 'Branch work merges into; default main, then master' },
   protected_paths: {
     type: 'array',
@@ -359,8 +365,9 @@ export function buildOpenApi(baseUrl) {
                 repo: {
                   type: 'object',
                   description: 'With repo_path: where to work',
-                  properties: { path: { type: 'string' }, base_branch: { type: 'string' }, head: { type: 'string', nullable: true, description: 'Head of the base branch (10-char SHA)' } },
+                  properties: { path: { type: 'string', nullable: true, description: 'null with repo_source "runner": work in your own clone' }, base_branch: { type: 'string' }, head: { type: 'string', nullable: true, description: 'Head of the base branch (10-char SHA)' } },
                 },
+                repo_unavailable: { type: 'string', description: 'Only with repo_source "runner", when no runner could answer: what the board did not check' },
                 protected_paths: {
                   type: 'array',
                   description: "The project's protected files; unlocked when this task has the unlock label or the project is hands_off",
@@ -869,6 +876,17 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/runner/claim': {
         post: { summary: 'Runner only: take the next check or merge job; supports wait_seconds. With RUNNER_KEY set, requests must be signed (src/runner-auth.js), else 403', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/runner/reads/claim': {
+        post: {
+          summary:
+            "Runner only: say which projects' code you have (projects), and take the board's questions about it: {reads: [{id, project, op, args}], unknown?: [projects this board doesn't have]}. Supports wait_seconds; while a request is open, or was seconds ago, those projects count as readable. leaving: true says you are stopping",
+          responses: { 200: json({ type: 'object' }), ...errors },
+        },
+      },
+      '/api/runner/reads/{id}/answer': {
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        post: { summary: 'Runner only: answer a question you took: {result}, or {error, refused?: true}. 404 once nobody waits for it, 400 if it is no answer to that question', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/runner/jobs/{id}/heartbeat': {
         parameters: [runId],

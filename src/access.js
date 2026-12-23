@@ -54,6 +54,8 @@ export const ROUTES = {
   'PATCH /api/projects/:key/lessons/:id': row('member', 'yes', 'no'),
   'GET /api/projects/:key/runner': row('viewer', 'yes', 'yes'),
   'POST /api/runner/claim': row('no', 'no', 'yes'),
+  'POST /api/runner/reads/claim': row('no', 'no', 'yes'),
+  'POST /api/runner/reads/:id/answer': row('no', 'no', 'own'),
   'POST /api/runner/jobs/:id/heartbeat': row('no', 'no', 'own'),
   'POST /api/runner/jobs/:id/finish': row('no', 'no', 'own'),
   'GET /api/projects/:key/milestones': row('viewer', 'yes', 'no'),

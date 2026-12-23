@@ -56,7 +56,7 @@ rebuilds. To configure it, copy `.env.example` to `.env` and fill in what you ne
 | `KANBAN_API_KEY` | *(off)* | When set, every API/MCP call needs `Authorization: Bearer <key>`. The board asks for it once in each browser, and again if you change it. Don't put it in an address (`?api_key=`): that still works, but ends up in logs. |
 | `KANBAN_DIRECTOR_KEY` | *(off)* | Your key for the Director role. When set, only requests carrying it (the board UI, once you enter it: click **Enter Director key** at the bottom of the sidebar) may tick your criteria and prerequisites, answer questions and record decisions; `X-Role: director` alone is treated as an agent. Don't give it to agents. When unset the board runs open and the sidebar shows **Open board**. |
 | `KANBAN_BIND`    | `127.0.0.1` | Host interface. `0.0.0.0` makes it reachable from your phone and other machines. |
-| `KANBAN_REPOS`   | *(none)* | A folder holding your repos (e.g. `/Users/you/Developer`), mounted read-only at the same path so projects can set `repo_path`. |
+| `KANBAN_REPOS`   | *(none)* | A folder holding your repos (e.g. `/Users/you/Developer`), mounted read-only at the same path so projects can set `repo_path`. Not needed for [code on another machine](#code-on-another-machine). |
 | `KANBAN_RUNNER_KEY` | *(off)* | Any long random string. When set, only runner results signed with it count as proof. See [Run agents unattended](#run-agents-unattended). |
 | `KANBAN_HANDS_OFF` | *(off)* | `1` makes every project hands-off unless you switch it off in its settings: agents review each other's work and nothing waits for you. See [Hands-off mode](#how-the-board-works). |
 | `KANBAN_BACKUP_HOURS` | `24` | Hours between backups. `0` turns them off. See [Backups](#backups). |
@@ -311,7 +311,8 @@ verdicts and unlock labels (unless the project is hands-off), a task's **I revie
 - **Brief sections**: extra standing rules for tasks matching labels, an epic or a type.
 - **Task fields**: fields a task needs before it can go to To Do (backlog captures may lack them), allowed estimates,
   and when a claim counts as stale.
-- **Repository** (`repo_path`, read-only; in Docker it must be under `KANBAN_REPOS`): a submit naming a commit the
+- **Repository** (`repo_path`, read-only; in Docker it must be under `KANBAN_REPOS`; or [on another
+  machine](#code-on-another-machine)): a submit naming a commit the
   repo doesn't have is refused, the changed files are derived or checked, and **protected paths** and files outside a
   task's **scope** are flagged in red. Briefings say where to work (path, base branch, head) and what's protected,
   warn when context docs changed or are missing, and link **rule IDs** (e.g. `R-AUTH-2`) to their line in the source
@@ -413,6 +414,33 @@ Turn it on for a project under Project settings → Repository, or with `npm run
 such as `npm ci` runs first in each clean checkout. Set `KANBAN_RUNNER_KEY` in `.env` for both the board and the runner, and
 only signed results count. That stops an agent from reporting its own work as proven. It doesn't stop one that runs as your
 user and goes looking for the key; for that, run the agents in a container or under another account.
+
+### Code on another machine
+
+A board on a server doesn't need a copy of your code. The runner on the machine that has it can answer the board's questions:
+does this commit exist, which files did it change, what does this doc say. On that machine:
+
+```bash
+npm run runner -- --repo APP=~/code/app --url https://board.example.com
+```
+
+and choose **On another machine** under Project settings → Repository (`repo_source: "runner"`), or add `--enable`, which also
+switches the merge queue on. For more projects, list them in `repos.json` ([`repos.example.json`](repos.example.json)); loops
+read that file too.
+
+- **Nothing connects to your machine.** The runner calls the board and keeps the request open.
+- **It answers for the listed projects only**, and only the questions in [`src/repo-reads.js`](src/repo-reads.js). It reads
+  with git, refuses paths outside the repo, and doesn't tell the board which folder a project is in. The one thing it reads
+  straight from the folder is a file an agent attaches with `repo:<path>`: images, video, `.txt`, `.log` and `.json`, committed
+  or not.
+- **Its other job runs commands.** With verification or the merge queue on, the runner runs the project's checks on that machine,
+  as you. Whoever can change the project's settings decides what those are.
+- **When it's away**, agents can still claim and submit. The board says which checks were skipped and does them once the
+  runner is back: a commit that doesn't exist is sent back then, and work that has to be proven or merged waits for it.
+
+**What the board stores** is the same as with a repo on its own disk. It keeps the names of changed files, commit ids, which
+rules a change broke, files agents attach, glossary entries you import, and the end of each check's output. It doesn't keep file
+contents or diffs. Those are read again each time you or an agent open them, and shown without being saved.
 
 ## API at a glance
 

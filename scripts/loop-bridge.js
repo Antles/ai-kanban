@@ -19,6 +19,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { agentEnv, ensureMcp, keyFor, loadAgents, parseAgentList } from './agents.js';
 import { boardApi, createWorker, killRunning } from './loop-worker.js';
+import { loadRepos } from './repos.js';
 import { enabledMessage, parseRunnerArgs, runRunner, runnerClient } from './runner.js';
 
 export function parseBridgeArgs(argv = process.argv.slice(2), env = process.env) {
@@ -339,9 +340,16 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
   const board = boardApi({ ...opts, apiKey: keyFor(specs[0].agent, opts.apiKey) }, 'loop-bridge');
   const at = `/api/projects/${encodeURIComponent(opts.project)}`;
   const env = parseRunnerArgs([]);
-  const runnerOpts = { ...env, url: opts.url, apiKey: opts.apiKey || env.apiKey, projects: [opts.project], name: `runner-${opts.project.toLowerCase()}`, ...opts.runner };
+  // Where the code is on this machine, when the board doesn't have it (repos.json).
+  const repos = opts.repos ?? (await loadRepos({ file: env.reposFile, log: (line) => log('bridge', line) }));
+  const mine = Object.hasOwn(repos, opts.project) ? { [opts.project]: repos[opts.project] } : {};
+  const runnerOpts = { ...env, repos: mine, url: opts.url, apiKey: opts.apiKey || env.apiKey, projects: [opts.project], name: `runner-${opts.project.toLowerCase()}`, ...opts.runner };
   if (opts.enable) log('bridge', enabledMessage(await runnerClient(runnerOpts).enable(opts.project, { hands_off: true })));
   const project = await board('GET', at);
+  if (project.repo_source === 'runner' && !mine[opts.project]) {
+    throw new Error(`${opts.project}'s code isn't on the board: say where it is on this machine, in repos.json (see repos.example.json).`);
+  }
+  opts = { ...opts, repo: mine[opts.project] ?? null };
   if (!opts.dryRun) {
     for (const [i, spec] of specs.entries()) {
       const mcp = await ensureMcp(spec, { board: opts.url, apiKey: opts.apiKey }, exec).catch((err) => ({ status: 'warning', message: err.message }));
@@ -368,7 +376,7 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
 
   const stop = new AbortController();
   let runner = null;
-  if ((project.verification || project.merge_queue) && !opts.noRunner && !opts.dryRun && !(await board('GET', `${at}/runner`)).online) {
+  if ((project.verification || project.merge_queue || project.repo_source === 'runner') && !opts.noRunner && !opts.dryRun && !(await board('GET', `${at}/runner`)).online) {
     log('runner', 'none is running, so the bridge runs one');
     runner = runRunner({ ...runnerOpts, signal: stop.signal }, { log: (line) => log('runner', line) }).catch((err) => log('runner', `stopped: ${err.message}`));
   }
@@ -406,7 +414,7 @@ Options:
   --turn-timeout <min>       Minutes one turn may take (default: 90)
   --retry-minutes <n>        How long an agent out of usage rests before it tries again (default: 30, then doubling)
   --no-runner                Don't run checks and merges here, even if no runner is up
-  --cwd <dir>                Where agents work outside a task's own folder (default: the project's repo)
+  --cwd <dir>                Where agents work outside a task's own folder (default: the project's repo, from its settings or repos.json)
 
 Without --agents: Claude Code and Antigravity, as before.
   --url <url>                Board URL (default: $KANBAN_URL or http://localhost:8080)

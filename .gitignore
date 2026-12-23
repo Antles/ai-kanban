@@ -5,6 +5,7 @@ data/
 *.db-wal
 .env
 agents.json
+repos.json
 .DS_Store
 .no-repos/
 dist/

@@ -5,7 +5,6 @@
 // The board never runs a command and never writes to a repo. It hands out jobs, records what the runner
 // found as proof, and moves the task on: verified work goes to a reviewer, failed work goes back to its
 // agent with the output, and accepted work is done once it is on the base branch.
-import { GitReader } from './git.js';
 import { matchesAny } from './glob.js';
 import { ApiError, csv, list, now, num, obj, oneOf, requireAgent, same, text } from './validate.js';
 
@@ -109,6 +108,8 @@ export class RunnerJobs {
     const handoff = JSON.parse(row.handoff);
     if (handoff.no_code) return { state: 'not_needed' };
     if (handoff.proof && handoff.proof.commit === handoff.commit_sha) return { state: 'passed', ...handoff.proof };
+    // Handed in while no runner could look: its checks are queued once one has found the commit.
+    if (handoff.repo_unchecked) return { state: 'queued', commit: handoff.commit ?? null, waits_for_runner: true };
     const job = handoff.commit_sha ? this.latest(row.id, 'verify', handoff.commit_sha) : null;
     if (!job) return { state: 'missing' };
     return { state: job.status, commit: job.commit_sha, job_id: job.id, attempts: job.attempts, ...this.waiting(job) };
@@ -130,9 +131,14 @@ export class RunnerJobs {
     return fix.status === 'done' ? {} : { waits_for: `${fix.project_key}-${fix.number}` };
   }
 
+  // Whether work that has to go through the runner was handed in while none was there, and still waits for one to look at it.
+  unseen(row, settings) {
+    return Boolean((settings.verification || settings.merge_queue) && row.handoff && JSON.parse(row.handoff).repo_unchecked);
+  }
+
   // Whether a reviewer can start: the runner is done with it, and it isn't already accepted and merging.
   reviewable(row, settings) {
-    if (this.mergeOf(row)) return false;
+    if (this.mergeOf(row) || this.unseen(row, settings)) return false;
     const proof = this.proofOf(row, settings);
     return !proof || !['queued', 'running'].includes(proof.state);
   }
@@ -150,25 +156,31 @@ export class RunnerJobs {
   // dependent tasks) and one at a time per project, so each is tested on top of the one before.
   async claim(runnerName, input = {}, { signed = false, signal } = {}) {
     const runner = requireAgent(runnerName);
-    const projects = csv(input.projects).map((p) => this.kanban.projectRow(p).key);
+    // The projects whose code it has a folder for: only such a runner can work on one that says its code is with a runner. They are also
+    // all it serves, unless it names others.
+    const repos = csv(input.repos).map((p) => p.toUpperCase()).filter((p) => this.kanban.hasProject(p));
+    const named = csv(input.projects).map((p) => this.kanban.projectRow(p).key);
+    const projects = named.length ? named : repos;
+    const none = !projects.length && csv(input.repos).length > 0; // It has a list, but of another board's projects.
     const deadline = Date.now() + num(input.wait_seconds, 'wait_seconds', { max: 60, fallback: 0 }) * 1000;
     while (true) {
       if (signal?.aborted) return null;
       const moved = [];
       const id = this.kanban.tx(() => {
-        this.touch(runner, projects, signed);
+        if (!none) this.touch(runner, projects, signed);
         moved.push(...this.reapExpired());
         this.sweep();
         const ids = projects.map((p) => this.kanban.projectRow(p).id);
-        const job = this.q(
-          `SELECT j.id FROM runner_jobs j LEFT JOIN tasks w ON w.id = j.waits_for_id
+        const job = !none && this.q(
+          `SELECT j.id FROM runner_jobs j JOIN projects p ON p.id = j.project_id LEFT JOIN tasks w ON w.id = j.waits_for_id
            WHERE j.status = 'queued' AND (j.not_before IS NULL OR j.not_before <= ?)
              AND (w.id IS NULL OR w.status = 'done' OR w.shelved = 1)
+             AND (COALESCE(json_extract(p.settings, '$.repo_source'), 'disk') <> 'runner' OR p.key IN (SELECT value FROM json_each(?)))
              AND NOT (j.kind = 'merge' AND EXISTS (
                SELECT 1 FROM runner_jobs m WHERE m.project_id = j.project_id AND m.kind = 'merge' AND m.status = 'running'))
              ${ids.length ? `AND j.project_id IN (${ids.map(() => '?').join(', ')})` : ''}
            ORDER BY (j.kind = 'merge') DESC, j.id LIMIT 1`,
-        ).get(now(), ...ids);
+        ).get(now(), JSON.stringify(repos), ...ids);
         if (!job) return null;
         const ts = now();
         this.q("UPDATE runner_jobs SET status = 'running', runner = ?, attempts = attempts + 1, heartbeat_at = ?, not_before = NULL WHERE id = ?").run(runner, ts, job.id);
@@ -196,8 +208,10 @@ export class RunnerJobs {
       kind: job.kind,
       project: job.project_key,
       task: task ? { key: `${task.project_key}-${task.number}`, title: task.title } : null,
-      repo_path: settings.repo_path,
-      base_branch: settings.repo_path ? await new GitReader(settings.repo_path).baseRef(settings.base_branch) : settings.base_branch,
+      // null: in the folder the runner has for it, where it also looks up the base branch.
+      repo_path: settings.repo_source === 'runner' ? null : settings.repo_path,
+      repo_source: settings.repo_source,
+      base_branch: settings.repo_source === 'disk' && settings.repo_path ? await this.kanban.repoFor(job.project_id).baseRef(settings.base_branch) : settings.base_branch,
       commit: job.commit_sha,
       checks: JSON.parse(job.checks),
       setup_command: settings.setup_command,
@@ -441,8 +455,10 @@ export class RunnerJobs {
 
   // ------------------------------------------------------------------ status
 
-  // Whether a runner that serves this project has been heard from lately.
+  // The runner that serves this project and has been heard from lately, if there is one. Where the code is with a runner, only one that
+  // has it counts.
   online(projectKey) {
+    if (this.kanban.settingsFor(this.kanban.projectRow(projectKey).id).repo_source === 'runner' && !this.kanban.reads.connected(projectKey)) return undefined;
     const cutoff = Date.now() - ONLINE_MS;
     return this.q('SELECT * FROM runners ORDER BY last_seen_at DESC')
       .all()

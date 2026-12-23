@@ -109,8 +109,9 @@ const projectSettings = {
   repo_path: {
     type: ['string', 'null'],
     description:
-      'Absolute path of the project\'s git checkout, read-only. Must be a git repo, inside the folder the server can see (KANBAN_REPOS in Docker). Enables the repo-aware checks.',
+      'Absolute path of the project\'s git checkout, read-only, inside the folder the server can see (KANBAN_REPOS in Docker). Enables the repo-aware checks.',
   },
+  repo_source: { enum: ['disk', 'runner'], description: 'runner: the code is on a machine whose runner lists it, not at repo_path' },
   base_branch: { type: ['string', 'null'], description: 'Branch work merges into (default: main, then master)' },
   protected_paths: {
     type: ['array', 'null'],
@@ -389,7 +390,7 @@ const TOOLS = [
       'Nothing available: {task: null, reasons: [{key, title, why}]}, your parked tasks first, then why each of the top 5 To Do cards isn\'t yours; report that to the human instead of guessing. ' +
       'held: your other in_progress tasks; claim_task one to resume it. ' +
       'The task is a full briefing: description, criteria, context, comments (review feedback), questions and answers, attachments, upstream (what its dependencies handed over), ' +
-      'repo {path, base_branch, head}, protected_paths (don\'t touch unless unlocked), stale_context, missing_context and dangling_references (these need the project\'s repo_path), decisions and agent_brief. Read all of it (context_drift first) before starting.',
+      'repo {path (null: your own clone), base_branch, head}, protected_paths (don\'t touch unless unlocked), stale_context, missing_context and dangling_references (these need the project\'s repo_path), decisions and agent_brief. Read all of it (context_drift first) before starting.',
     inputSchema: schema(
       {
         project,
