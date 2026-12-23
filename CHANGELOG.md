@@ -26,7 +26,7 @@ The first release.
   review something, its card and your Inbox say so. Each task lists its reviews with the reviewer's agent, vendor and owner.
 - **Several machines.** Everyone on a team can run the checks on their own machine. Each job goes to one machine that has the project and the
   commit, the agent's owner's first. If a machine goes away, another takes over. Results say which machine they came from and whose it is.
-- **Pull requests.** Accepted work can become a pull request on GitHub, with the summary, the evidence for each criterion, the review and
+- **Pull requests.** Accepted work can become a pull request on GitHub, or a merge request on GitLab, with the summary, the evidence for each criterion, the review and
   the checks. Another round updates the same one. Off until you turn it on, per project. The runner pushes to a branch per task, never to the
   base branch and never with force, and the login never leaves its machine. If it can't push, the task says how to fix that.
 - **The board needs no copy of the code.** A project's code can stay on your machine: the runner there answers the board's questions

@@ -13,7 +13,7 @@
 import crypto from 'node:crypto';
 import { detached } from './caller.js';
 import { matchesAny } from './glob.js';
-import { GIT_HOSTS, landsLater, pullRequestText, taskBranch } from './pull-request.js';
+import { gitHost, landsLater, pullRequestText, taskBranch } from './pull-request.js';
 import { ApiError, csv, list, now, num, obj, oneOf, requireAgent, same, text } from './validate.js';
 
 export const JOB_KINDS = ['verify', 'merge', 'base', 'pull_request'];
@@ -175,7 +175,7 @@ export class RunnerJobs {
       "SELECT * FROM runner_jobs WHERE task_id = ? AND kind IN ('merge', 'pull_request') AND commit_sha = ? AND status IN ('queued', 'running') ORDER BY id DESC LIMIT 1",
     ).get(row.id, handoff.commit_sha);
     if (!job) return null;
-    return { state: job.status, commit: job.commit_sha, job_id: job.id, accepted_by: job.requested_by, ...this.waiting(job), ...(job.kind === 'pull_request' && { via: 'pull_request' }), ...this.trouble(job) };
+    return { state: job.status, commit: job.commit_sha, job_id: job.id, accepted_by: job.requested_by, ...this.waiting(job), ...(job.kind === 'pull_request' && { via: 'pull_request', host: this.kanban.settingsFor(row.project_id).pull_requests ?? 'github' }), ...this.trouble(job) };
   }
 
   // Why accepted work isn't merged or in a pull request yet, how to fix that, and when it is tried again. Only what needs a person.
@@ -188,8 +188,9 @@ export class RunnerJobs {
   landingNote(row, key) {
     const merge = this.mergeOf(row);
     if (!merge) return null;
-    if (merge.state === 'open') return `${key} is already accepted: its pull request is open (${merge.url})`;
-    return `${key} is already accepted: the runner is ${merge.via === 'pull_request' ? 'opening its pull request' : 'merging it'}.`;
+    const { pull } = gitHost(merge.host);
+    if (merge.state === 'open') return `${key} is already accepted: its ${pull} is open (${merge.url})`;
+    return `${key} is already accepted: the runner is ${merge.via === 'pull_request' ? `opening its ${pull}` : 'merging it'}.`;
   }
 
   // The task's pull request, whatever became of the work since. A new round updates it.
@@ -563,7 +564,7 @@ export class RunnerJobs {
       const notBefore = new Date(Date.now() + Math.min(RETRY_BASE_MS * 2 ** Math.min(job.attempts - 1, 10), RETRY_MAX_MS)).toISOString();
       if (pulls && result.message && result.message !== readJson(job.result, null)?.message) {
         const row = this.kanban.taskRow(job.task_id);
-        this.kanban.log(row.project_id, row.id, `${row.project_key}-${row.number}`, 'runner', 'pull_request_failed', { message: result.message.slice(0, 500), ...(result.fix && { fix: result.fix }), ...from(result) });
+        this.kanban.log(row.project_id, row.id, `${row.project_key}-${row.number}`, 'runner', 'pull_request_failed', { host: this.kanban.settingsFor(row.project_id).pull_requests, message: result.message.slice(0, 500), ...(result.fix && { fix: result.fix }), ...from(result) });
       }
       this.requeue(job, { notBefore, result: JSON.stringify(result) });
       return { status: 'queued', next: `retry after ${notBefore}`, ...(pulls && { task: this.keyOf(job) }) };
@@ -609,10 +610,11 @@ export class RunnerJobs {
     }
     if (status === 'passed' && pulls && !result.merged_sha) {
       const { number, url, head_sha: head, created } = result.pull_request;
-      handoff.pull_request = { host: this.kanban.settingsFor(row.project_id).pull_requests, number, url, head_sha: head, at: ts, accepted_by: job.requested_by, ...from(result) };
+      const host = this.kanban.settingsFor(row.project_id).pull_requests;
+      handoff.pull_request = { host, number, url, head_sha: head, at: ts, accepted_by: job.requested_by, ...from(result) };
       this.q('UPDATE tasks SET handoff = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(handoff), ts, row.id);
-      this.kanban.log(row.project_id, row.id, key, 'runner', created ? 'pull_request_opened' : 'pull_request_updated', { number, url, commit: head, ...from(result) });
-      return { status, task: key, next: `pull request ${number}` };
+      this.kanban.log(row.project_id, row.id, key, 'runner', created ? 'pull_request_opened' : 'pull_request_updated', { host, number, url, commit: head, ...from(result) });
+      return { status, task: key, next: `${gitHost(host).pull} ${number}` };
     }
     if (status === 'passed') {
       handoff.merged = { sha: result.merged_sha, base_sha: result.base_sha, at: ts, accepted_by: job.requested_by, ...from(result), checks: proof.checks, signed: proof.signed };
@@ -646,7 +648,7 @@ export class RunnerJobs {
       const base = this.kanban.settingsFor(row.project_id).base_branch?.replace(/^origin\//, '');
       const how = job.kind === 'pull_request' ? `Run \`git fetch origin\`, merge ${base ? `\`origin/${base}\`` : "origin's base branch"} into your branch` : 'Merge the base branch into your branch';
       lines.push(
-        `Accepted, but it doesn't merge${job.kind === 'pull_request' ? ` with the base branch on ${GIT_HOSTS[this.kanban.settingsFor(row.project_id).pull_requests] ?? 'the git host'}` : ''}: conflicts in ${result.conflicts.map((f) => `\`${f}\``).join(', ')}. ` +
+        `Accepted, but it doesn't merge${job.kind === 'pull_request' ? ` with the base branch on ${gitHost(this.kanban.settingsFor(row.project_id).pull_requests).label}` : ''}: conflicts in ${result.conflicts.map((f) => `\`${f}\``).join(', ')}. ` +
           `${how}, resolve them, rerun the checks, commit, and submit again.`,
       );
     }

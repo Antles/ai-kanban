@@ -249,7 +249,8 @@ thing team mode exists to stop.
   one machine and the base branch on another, the work stays accepted, and the task and the Inbox say what to do.
 - **Pushing is off** until an admin turns it on for a project (`pull_requests`). The board says whether; the machine says where: the
   runner pushes to the `origin` its owner set, to the task's own branch only (`kanban/app-12`), never with force. The git host's
-  login stays on the runner's machine and is sent to that host only.
+  login stays on the runner's machine and is sent to that host only. Its certificate is always checked; a company's own authority is
+  named on that machine (KB-79).
 - **An accepted task with an open pull request stays in Review** until it is merged on the git host. Trouble there (a missing login, a
   host that is down) never sends work back: the runner keeps trying, and the task says how to fix it.
 

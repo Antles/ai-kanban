@@ -119,9 +119,9 @@ const projectSettingsProps = {
   pull_requests: {
     type: 'string',
     nullable: true,
-    enum: ['github', null],
+    enum: ['github', 'gitlab', null],
     default: null,
-    description: "The runner pushes accepted work to kanban/<key> on the repo's origin and opens a pull request there, or updates the task's. Never with force, never to the base branch. The task stays in review until it is merged. 400 together with merge_queue, or without repo_path. The host's login stays on the runner's machine",
+    description: "The runner pushes accepted work to kanban/<key> on the repo's origin and opens a pull request (on GitLab, a merge request) there, or updates the task's. Never with force, never to the base branch. The task stays in review until it is merged. 400 together with merge_queue, or without repo_path. The host's login stays on the runner's machine",
   },
   setup_command: { type: 'string', nullable: true, description: 'Run by the runner in each clean checkout before the checks, e.g. npm ci' },
   stale_claim_hours: { type: 'number', default: 24, description: 'Flag in_progress tasks idle this long (0 = off); the claim is kept' },
@@ -311,7 +311,7 @@ export function buildOpenApi(baseUrl) {
               type: 'object',
               description: 'The last pull request of this task. Stays when the work is sent back',
               properties: {
-                host: { type: 'string', enum: ['github'] },
+                host: { type: 'string', enum: ['github', 'gitlab'] },
                 number: { type: 'integer' },
                 url: { type: 'string' },
                 state: { type: 'string', enum: ['open', 'closed', 'merged'] },

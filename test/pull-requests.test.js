@@ -192,6 +192,17 @@ test('text from agents can’t notify people or close issues on the host', () =>
   assert.equal(quiet('Closes https://github.com/acme/app/issues/12.'), 'Closes `https://github.com/acme/app/issues/12.`');
   assert.equal(quiet('run `npm i @types/node` and\n```js\n@decorator // #1\n```'), 'run `npm i @types/node` and\n```js\n@decorator // #1\n```');
   assert.equal(quiet('a <!-- /ai-kanban --> b `<!-- x`'), 'a  b `<! -- x`');
+  // Orders for GitLab, at the start of a line however it is reached. Seen on a real one: "/merge" in a description merges.
+  assert.equal(quiet('Done.\n/merge\r\n  /close\nsee /docs'), 'Done.\n<!-- -->/merge\n  <!-- -->/close\nsee /docs');
+  for (const text of ['/merge', '  /merge', '<!-- x -->/merge', '<!-- x -->  /merge', 'a\r/merge', 'a\u2028/merge', 'a ``` b\n\n/merge\n\n``` c', 'a\n\n    ```\n/merge\n    ```', '~~~\nx\n~~~\n/merge', '```\nx\n```\n/merge']) {
+    assert.doesNotMatch(quiet(text), /^\/merge/m, JSON.stringify(text));
+  }
+  assert.equal(quiet('```sh\n/usr/bin/env node # @x\n```'), '```sh\n/usr/bin/env node # @x\n```');
+  // A block that is left open would make text of the next one's code.
+  assert.equal(quiet('a\n```\nx'), 'a\n```\nx\n```');
+  assert.equal(quiet('a\n~~~~js'), 'a\n~~~~js\n~~~~');
+  assert.equal(quiet('Fixes APP-12, implements: issue WEB-3, uses UTF-8'), 'Fixes APP<!-- -->-12, implements: issue WEB<!-- -->-3, uses UTF-8');
+  assert.equal(quiet('Closes https://git.lan/a/b/-/work_items/4'), 'Closes `https://git.lan/a/b/-/work_items/4`');
   const task = {
     key: 'A-1',
     title: 'Two\nlines',
@@ -216,8 +227,10 @@ test('addresses of repositories, and who gets to see the login', () => {
   assert.equal(at('ssh://git@ghe.example.com:2222/acme/app'), 'ssh ghe.example.com acme/app');
   for (const url of ['/srv/app.git', '../app', 'C:\\app', 'file:///srv/app', '', '-oProxyCommand=x:acme/app', 'ssh://-oProxyCommand=x/acme/app']) assert.equal(parseRemote(url), null, url);
   const opts = parseRunnerArgs([], { KANBAN_GITHUB_TOKEN: 't' }, { KANBAN_GITHUB_URL: 'https://ghe.example.com' });
-  assert.deepEqual(opts.hosts.github, { token: 't', url: 'https://ghe.example.com' });
+  assert.deepEqual(opts.hosts.github, { token: 't', url: 'https://ghe.example.com', ca: '' });
   // Not the agents, and not the checks, which run what agents wrote.
-  assert.equal('KANBAN_GITHUB_TOKEN' in agentEnv({}, { KANBAN_GITHUB_TOKEN: 't' }), false);
-  assert.equal('KANBAN_GITHUB_TOKEN' in childEnv({ KANBAN_GITHUB_TOKEN: 't' }), false);
+  for (const name of ['KANBAN_GITHUB_TOKEN', 'KANBAN_GITLAB_TOKEN']) {
+    assert.equal(name in agentEnv({}, { [name]: 't' }), false);
+    assert.equal(name in childEnv({ [name]: 't' }), false);
+  }
 });

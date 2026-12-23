@@ -22,8 +22,9 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { GitReader } from '../src/git.js';
 import { ReadRefused, answerRead } from '../src/repo-reads.js';
+import { gitHost } from '../src/pull-request.js';
 import { signedHeaders } from '../src/runner-auth.js';
-import { HOSTS, HostTrouble } from './git-hosts.js';
+import { CERT_FIX, HOSTS, HostTrouble } from './git-hosts.js';
 import { loadRepos, parseRepo } from './repos.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -75,8 +76,8 @@ export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env,
     concurrency: 1,
     repos: {}, // project → folder: from --repo here, with those in reposFile once they are loaded
     reposFile: get('KANBAN_REPOS_FILE'),
-    // Logins for pull requests, when not the git host's own program's. They stay here.
-    hosts: { github: { token: get('KANBAN_GITHUB_TOKEN'), url: get('KANBAN_GITHUB_URL') } },
+    // Logins for pull requests, when not the git host's own program's. They stay here. ca: a company's own certificate authority.
+    hosts: Object.fromEntries(['github', 'gitlab'].map((h) => [h, { token: get(`KANBAN_${h.toUpperCase()}_TOKEN`), url: get(`KANBAN_${h.toUpperCase()}_URL`), ca: get('KANBAN_CA_FILE') }])),
     enable: false,
     once: false,
     untilLoopEnds: false,
@@ -293,7 +294,7 @@ async function lacking(job, opts, log) {
 async function fromHost(job, refs, opts) {
   const remote = await git(job.repo_path, ['remote', 'get-url', 'origin'], { allowFail: true });
   if (!remote.ok || !Object.hasOwn(HOSTS, job.git_host)) throw new Error('there is no git host to fetch from');
-  const host = await HOSTS[job.git_host].connect(remote.stdout, opts.hosts?.[job.git_host]);
+  const host = await HOSTS[job.git_host].connect(remote.stdout, { ...opts.hosts?.[job.git_host], dir: job.repo_path });
   opts.secrets?.push(...host.secrets);
   await overNetwork(job.repo_path, host)(['fetch', '-q', '--no-tags', '--no-recurse-submodules', 'origin', ...refs]);
 }
@@ -420,11 +421,15 @@ function overNetwork(repo, host) {
     const out = await git(repo, args, { allowFail: true, env, timeout });
     if (out.ok) return out;
     const said = (out.stderr || out.stdout).split('\n').filter((l) => l.trim() && !/^(hint|To |Everything)/.test(l)).slice(-12).join('\n');
-    const login = /authentication failed|could not read (username|password)|permission denied|access denied|write access|returned error: 40[13]|host key verification|repository .*not found/i.test(said);
+    const login = /authentication failed|could not read (username|password)|permission denied|access denied|write access|not allowed to|returned error: 40[13]|host key verification|repository .*not found/i.test(said);
     throw Object.assign(
       new HostTrouble(
         `git ${args[0]} was refused by ${host.label}: ${said || `exit code ${out.code}`}`,
-        login
+        /certificate|SSL/i.test(said)
+          ? CERT_FIX
+          : login && host.loginFix
+          ? `The login has to be allowed to push to ${host.repo}. ${host.loginFix}`
+          : login
           ? `Check that this works in the repo's folder on the machine that runs the runner: \`git ls-remote origin\`. The login also needs to be allowed to push to ${host.repo}.`
           : `Try it by hand in the repo's folder on the machine that runs the runner: \`git fetch origin\`.`,
       ),
@@ -473,7 +478,7 @@ async function pullRequest(job, opts, log) {
   if (!Object.hasOwn(HOSTS, kind)) throw new HostTrouble(`This runner doesn't know the git host "${kind}"`, 'Update AI Kanban on the machine that runs the runner.');
   const remote = await git(repo, ['remote', 'get-url', '--push', 'origin'], { allowFail: true });
   if (!remote.ok) throw new HostTrouble('The repo has no remote called "origin", so there is nowhere to push', "In the repo's folder on the machine that runs the runner: `git remote add origin <address>`.");
-  const host = await HOSTS[kind].connect(remote.stdout, opts.hosts?.[kind]);
+  const host = await HOSTS[kind].connect(remote.stdout, { ...opts.hosts?.[kind], dir: repo });
   opts.secrets?.push(...host.secrets);
   const net = overNetwork(repo, host);
 
@@ -509,8 +514,8 @@ async function pullRequest(job, opts, log) {
     try {
       await net(['push', '--porcelain', '--no-verify', '--no-follow-tags', '--no-signed', '--recurse-submodules=no', 'origin', `${head}:refs/heads/${branch}`]);
     } catch (err) {
-      // The git host looked at the files and won't have them: only the agent can change that.
-      if (/push protection|cannot contain secrets|GH001|exceeds .* file size limit/i.test(err.said ?? '')) {
+      // The git host looked at the commits and won't have them: only the agent can change that.
+      if (host.refuses.test(err.said ?? '')) {
         return { status: 'failed', checks: [], message: `Accepted, but ${host.label} refuses these commits:\n\n\`\`\`\n${err.said.replaceAll('```', "'''")}\n\`\`\`\n\nTake it out of the commits themselves (rewrite them), and submit again.` };
       }
       throw err;
@@ -531,7 +536,7 @@ async function pullRequest(job, opts, log) {
       if (closed) pull = await host.update(closed.number, { body: updatedBody(closed.body, body) ?? undefined, reopen: true }).catch((err) => (log(`couldn't reopen ${closed.number}: ${err.message}`), null));
       pull ??= { ...(await host.create({ branch, base, title, body })), created: true };
     }
-    log(`${pull.created ? 'opened' : 'updated'} pull request ${pull.number}`);
+    log(`${pull.created ? 'opened' : 'updated'} ${host.pull} ${pull.number}`);
     return { status: 'passed', checks: [], base_sha: baseTip, pull_request: { ...pushed, number: pull.number, url: pull.url, created: pull.created === true } };
   } catch (err) {
     throw Object.assign(err, { pushed });
@@ -624,7 +629,7 @@ export function runnerClient(opts, fetchFn = fetch) {
 }
 
 export const enabledMessage = (project) =>
-  `${project.key}: ${project.pull_requests ? 'accepted work becomes a pull request' : 'merge queue on'}${project.verification ? ' and submissions verified' : '. It has no required checks, so nothing is run on its work: add some in its settings to have it verified'} (${project.repo_source === 'runner' ? 'its code is read through the runner that has it' : `repo ${project.repo_path}`})`;
+  `${project.key}: ${project.pull_requests ? `accepted work becomes a ${gitHost(project.pull_requests).pull}` : 'merge queue on'}${project.verification ? ' and submissions verified' : '. It has no required checks, so nothing is run on its work: add some in its settings to have it verified'} (${project.repo_source === 'runner' ? 'its code is read through the runner that has it' : `repo ${project.repo_path}`})`;
 
 const LOOP_OVER = new Set(['completed', 'stopped', 'idle']);
 const sleep = (ms, signal) =>
@@ -802,8 +807,9 @@ Options:
   --once                   Do what's queued now and exit
 
 It reads KANBAN_* values from this repo's .env when they aren't set. It pushes only for projects with pull requests switched on: accepted
-work, to a branch of its own on "origin". For that it uses the login of gh (gh auth login), or $KANBAN_GITHUB_TOKEN. For a GitHub
-Enterprise server, set $KANBAN_GITHUB_URL too.
+work, to a branch of its own on "origin". On GitHub it uses the login of gh (gh auth login), or $KANBAN_GITHUB_TOKEN; on GitLab,
+$KANBAN_GITLAB_TOKEN. For a server of your own, set $KANBAN_GITHUB_URL or $KANBAN_GITLAB_URL too, and $KANBAN_CA_FILE if its certificate is from
+your company's own authority.
 `);
 }
 

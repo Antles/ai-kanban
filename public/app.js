@@ -616,6 +616,7 @@ const LANDINGS = [
   { value: 'none', label: 'It is done' },
   { value: 'merge', label: 'The runner merges it', hint: 'Into the base branch, tested first' },
   { value: 'github', label: 'It becomes a pull request on GitHub' },
+  { value: 'gitlab', label: 'It becomes a merge request on GitLab', hint: 'GitLab.com or your own server' },
 ];
 const landingOf = (project) => project.pull_requests ?? (project.merge_queue ? 'merge' : 'none');
 
@@ -660,10 +661,17 @@ function repoSettingsHtml(project) {
       <div class="field"><span>When work is accepted</span>${landingMenu(landing)}<input type="hidden" name="landing" value="${esc(landing)}"></div>
       <p class="muted small grow" ${after('none')}>Nothing is merged or pushed.</p>
       <p class="muted small grow" ${after('merge')}>One task at a time, on the runner's machine. Each merge has to pass the checks before it lands. Nothing is pushed.</p>
-      <p class="muted small grow" ${after('github')}>The runner pushes it to a branch of its own (<code>kanban/${esc(project.key.toLowerCase())}-12</code>) on the repo's
-        <code>origin</code>, never to the base branch and never with force. The pull request shows the summary, the evidence for each
-        criterion, the review and the checks, to everyone who can see that repository. It uses the login on the runner's machine
-        (<code>gh auth login</code>), which the board never sees.</p>
+${['github', 'gitlab']
+        .map(
+          (h) => `      <p class="muted small grow" ${after(h)}>The runner pushes it to a branch of its own (<code>kanban/${esc(project.key.toLowerCase())}-12</code>) on the repo's
+        <code>origin</code>, never to the base branch and never with force. The ${GIT_HOSTS[h].pull} shows the summary, the evidence for each
+        criterion, the review and the checks, to everyone who can see that repository. It uses ${
+          h === 'github'
+            ? 'the login on the runner’s machine (<code>gh auth login</code>)'
+            : 'an access token from the <code>.env</code> on the runner’s machine (<code>KANBAN_GITLAB_TOKEN</code>, and <code>KANBAN_GITLAB_URL</code> for your own server)'
+        }, which the board never sees.</p>`,
+        )
+        .join('\n')}
     </div>
     <div class="setting-row">
       <label class="field check"><input type="checkbox" name="verification" ${project.verification ? 'checked' : ''}><span>Prove work with the runner</span></label>
@@ -776,7 +784,7 @@ function openProjectModal(project) {
               ...(data.reviewer_rule !== (project.reviewer_rule ?? 'different_agent') && { reviewer_rule: data.reviewer_rule }),
               // Only when changed: they need a repo and a required check, which other edits shouldn't trip over.
               ...(form.elements.verification.checked !== Boolean(project.verification) && { verification: form.elements.verification.checked }),
-              ...(data.landing !== landingOf(project) && { merge_queue: data.landing === 'merge', pull_requests: data.landing === 'github' ? 'github' : null }),
+              ...(data.landing !== landingOf(project) && { merge_queue: data.landing === 'merge', pull_requests: GIT_HOSTS[data.landing] ? data.landing : null }),
               ...((data.setup_command.trim() || null) !== (project.setup_command || null) && { setup_command: data.setup_command.trim() || null }),
               // Only re-validate the repo when it changed, so an unreachable path doesn't block other edits.
               ...((data.repo_path.trim() || null) !== project.repo_path && { repo_path: data.repo_path.trim() || null }),
@@ -1253,8 +1261,14 @@ function cardHtml(t) {
     </article>`;
 }
 
-const GIT_HOSTS = { github: 'GitHub' };
-const pullLink = (p) => `<a href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">#${esc(p.number)}</a>`;
+const GIT_HOSTS = {
+  github: { label: 'GitHub', pull: 'pull request', mark: '#' },
+  gitlab: { label: 'GitLab', pull: 'merge request', mark: '!' },
+};
+// Activity from before GitLab doesn't say which it was.
+const gitHost = (p) => GIT_HOSTS[p.host ?? 'github'] ?? { label: 'the git host', pull: 'pull request', mark: '#' };
+const pullLink = (p) => `<a href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">${gitHost(p).mark}${esc(p.number)}</a>`;
+const capital = (s) => s[0].toUpperCase() + s.slice(1);
 
 // The machine a result came from, and whose it is. Only on a team board: one of your own needs no introduction.
 const machineOf = (r) => (r?.owner ? `${r.machine}, ${r.owner}'s machine` : '');
@@ -1266,9 +1280,10 @@ function proofState(t) {
   const on = (p) => (p.commit ? ` ${p.commit.slice(0, 8)}` : '');
   if (merge?.state === 'merged') return ['pass', 'merged', `Checked and merged as ${merge.sha.slice(0, 8)}${merge.owner ? ` on ${machineOf(merge)}` : ''}`];
   if (merge?.via === 'pull_request') {
-    if (merge.state === 'open') return ['pass', `pull request #${merge.number}`, `Accepted. It is done once its pull request is merged on ${GIT_HOSTS[merge.host] ?? 'the git host'}`];
-    if (merge.problem) return ['warn', 'no pull request yet', `Accepted, but: ${merge.problem}`];
-    return ['muted', 'opening pull request', 'Accepted; the runner pushes it and opens a pull request'];
+    const { label, pull, mark } = gitHost(merge);
+    if (merge.state === 'open') return ['pass', `${pull} ${mark}${merge.number}`, `Accepted. It is done once its ${pull} is merged on ${label}`];
+    if (merge.problem) return ['warn', `no ${pull} yet`, `Accepted, but: ${merge.problem}`];
+    return ['muted', `opening ${pull}`, `Accepted; the runner pushes it and opens a ${pull}`];
   }
   const elsewhere = (merge ?? proof)?.waits_for_machines;
   if (elsewhere) return ['muted', `waits for ${elsewhere.join(' or ')}`, 'No machine that is connected has this commit. It goes on once that one is back'];
@@ -1666,9 +1681,9 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       }`;
     case 'pull_request_opened':
     case 'pull_request_updated':
-      return `${a.action === 'pull_request_opened' ? 'opened' : 'updated'} pull request ${pullLink(a.detail)}${task ? ` for${task}` : ''}${on(a.detail)}`;
+      return `${a.action === 'pull_request_opened' ? 'opened' : 'updated'} ${gitHost(a.detail).pull} ${pullLink(a.detail)}${task ? ` for${task}` : ''}${on(a.detail)}`;
     case 'pull_request_failed':
-      return `couldn't open a pull request${task ? ` for${task}` : ''}${on(a.detail)}: ${esc(a.detail.message)}`;
+      return `couldn't open a ${gitHost(a.detail).pull}${task ? ` for${task}` : ''}${on(a.detail)}: ${esc(a.detail.message)}`;
     case 'waiting_on_base':
       return `holds${task} until the base branch is fixed in ${taskLink(a.detail.fix)}`;
     case 'merged':
@@ -1723,7 +1738,7 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `submitted${task} for review${a.detail.round > 1 ? ` (round ${a.detail.round})` : ''}: “${esc(a.detail.summary?.slice(0, 160))}”`;
     case 'reviewed':
       return a.detail.verdict === 'accepted'
-        ? `accepted${task} ${a.detail.merging ? `<span class="muted">${a.detail.merging === 'pull_request' ? 'to become a pull request' : 'to be merged by the runner'}</span>` : statusPill('done')}`
+        ? `accepted${task} ${a.detail.merging ? `<span class="muted">${a.detail.merging === 'pull_request' ? `to become a ${gitHost(a.detail).pull}` : 'to be merged by the runner'}</span>` : statusPill('done')}`
         : `requested changes${task ? ` on${task}` : ''}: “${esc(a.detail.feedback?.slice(0, 160))}”`;
     case 'review_claimed':
       return `started reviewing${task || ' it'}`;
@@ -2021,7 +2036,7 @@ function handoffHtml(t, { skipLead = false } = {}) {
           ? `<dl class="handoff-meta">
               ${h.branch ? `<dt>Branch</dt><dd>${copyCode(h.branch)}</dd>` : ''}
               ${h.commit ? `<dt>Commit</dt><dd>${copyCode(h.commit, h.commit.slice(0, 10))}</dd>` : ''}
-              ${t.pull_request ? `<dt>Pull request</dt><dd>${pullLink(t.pull_request)} <span class="muted">on ${GIT_HOSTS[t.pull_request.host] ?? esc(t.pull_request.host)}</span></dd>` : ''}
+              ${t.pull_request ? `<dt>${capital(gitHost(t.pull_request).pull)}</dt><dd>${pullLink(t.pull_request)} <span class="muted">on ${gitHost(t.pull_request).label}</span></dd>` : ''}
               ${h.merged ? `<dt>Merged</dt><dd>${copyCode(h.merged.sha, h.merged.sha.slice(0, 10))}${h.merged.accepted_by ? ` <span class="muted">accepted by ${esc(h.merged.accepted_by)}${h.merged.owner ? `, merged on ${esc(machineOf(h.merged))}` : ''}</span>` : ''}</dd>` : ''}
               ${h.test_changes?.length ? `<dt>Tests changed</dt><dd>${h.test_changes.map((c) => copyCode(c.file)).join(' ')}${h.test_changes.some((c) => c.deleted || c.removed > c.added) ? ' <span class="warn">fewer tests than before</span>' : ''}</dd>` : ''}
               ${files}
@@ -2142,10 +2157,10 @@ function mineToAccept(t) {
 }
 
 // What keeps accepted work from being merged or becoming a pull request, with what to do about it. Shared with the Inbox.
-function landingTroubleHtml({ problem, fix, retry_at: at }, pull) {
+function landingTroubleHtml({ problem, fix, retry_at: at, host }, pull) {
   const when = at && Date.parse(at) > Date.now() ? ` The runner tries again at ${new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.` : ' The runner tries again soon.';
   return `<div class="pull-trouble small">${icon('triangle-alert', { size: 14 })}<div>
-      <p><b>Accepted, but ${pull ? 'there is no pull request yet' : "it isn't merged yet"}.</b> ${inline(esc(problem))}</p>
+      <p><b>Accepted, but ${pull ? `there is no ${gitHost({ host }).pull} yet` : "it isn't merged yet"}.</b> ${inline(esc(problem))}</p>
       ${fix ? `<p>${inline(esc(fix))}</p>` : ''}
       <p class="muted">The work is safe on its branch.${when}</p>
       ${pull ? '<button type="button" class="btn small" data-action="retry-pull">Try again now</button>' : ''}</div></div>`;
@@ -2158,10 +2173,11 @@ function landingHtml(t) {
   const m = t.merge;
   if (m?.problem) return landingTroubleHtml(m, landsAsPull(t));
   if (!landsAsPull(t)) return '';
+  const { label, pull } = gitHost(m);
   const by = m.accepted_by ? `Accepted by ${esc(m.accepted_by)}` : 'Accepted';
   return m.state === 'open'
-    ? `<p class="small">${by}. Pull request ${pullLink(m)} is open on ${GIT_HOSTS[m.host] ?? 'the git host'}. Once it is merged there, move this to Done.</p>`
-    : `<p class="muted small">${by}. The runner is about to push it and open a pull request.</p>`;
+    ? `<p class="small">${by}. ${capital(pull)} ${pullLink(m)} is open on ${label}. Once it is merged there, move this to Done.</p>`
+    : `<p class="muted small">${by}. The runner is about to push it and open a ${pull}.</p>`;
 }
 
 async function retryPull(key) {
@@ -3940,7 +3956,7 @@ const INBOX_KINDS = {
   review: { label: 'Review', hint: 'Submitted work to accept or send back' },
   prerequisite: { label: 'Setup', hint: 'Agents can’t start until you do this' },
   gate: { label: 'Your task', hint: 'Assigned to you, and nothing blocks it any more' },
-  pull_request: { label: 'Pull request', hint: 'Accepted work that the runner can’t push' },
+  pull_request: { label: 'Pull request', on: { gitlab: 'Merge request' }, hint: 'Accepted work that the runner can’t push' },
   merge: { label: 'Merge', hint: 'Accepted work that no machine can merge' },
   stale: { label: 'Stale claim', hint: 'Claimed, but nothing has happened on it for a while' },
 };
@@ -3970,7 +3986,7 @@ function inboxItemHtml(item) {
     body = `<p class="muted small">${esc(item.assignee)} claimed it; no activity for ${esc(item.idle)}. The claim is kept.</p>`;
   }
   return `<article class="inbox-item kind-${item.kind}" data-key="${esc(item.task)}">
-    <header class="review-head"><span class="inbox-kind" title="${esc(kind.hint)}">${esc(kind.label)}</span>${taskLink(item.task)}
+    <header class="review-head"><span class="inbox-kind" title="${esc(kind.hint)}">${esc(kind.on?.[item.host] ?? kind.label)}</span>${taskLink(item.task)}
       <span class="inbox-title">${esc(item.title)}</span><span class="spacer"></span>
       <time class="muted small" title="${fullDate(item.since)}">${ago(item.since)}</time></header>
     ${body}
@@ -4308,7 +4324,7 @@ function runnerHtml(l, runner) {
     return `<div class="loop-banner"><span class="small"><strong>No runner is connected.</strong> Work waits until one checks it. Loops started with <code>npm run loop</code> bring their own; to start one by itself: ${team ? 'make it a token in Team settings, under Machines' : copyCode(cmd)}.</span></div>`;
   }
   const now = runner.queue.find((j) => j.status === 'running');
-  const what = { verify: 'checking', merge: 'merging', base: 'checking the base branch', pull_request: 'opening a pull request for' };
+  const what = { verify: 'checking', merge: 'merging', base: 'checking the base branch', pull_request: `opening a ${gitHost({ host: runner.pull_requests }).pull} for` };
   if (runner.machines.some((m) => m.owner)) {
     const busy = (m) => runner.queue.find((j) => j.status === 'running' && j.machine === m.name);
     const line = (m) => `<li><strong>${esc(m.name)}</strong> <span class="muted">(${esc(m.owner)})</span> ${

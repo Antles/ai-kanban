@@ -427,16 +427,29 @@ On a team board the runner needs [a token](#agents-on-a-team-board) instead of t
 
 ### Pull requests
 
-Accepted work can become a pull request on GitHub instead of a merge on your machine. That is also how a team that works from several
-machines brings its work together. It is off until you turn it on: **Project settings → Repository → When work is accepted**, or
-`pull_requests: "github"`. On a team board that takes an admin.
+Accepted work can become a pull request on GitHub, or a merge request on GitLab, instead of a merge on your machine. That is also how a
+team that works from several machines brings its work together. It is off until you turn it on: **Project settings → Repository → When
+work is accepted**, or `pull_requests: "github"` or `"gitlab"`. On a team board that takes an admin.
 
-The runner needs a login on the machine it runs on, and the repo needs its GitHub address as `origin`:
+The runner needs a login on the machine it runs on, and the repo needs its address on GitHub or GitLab as `origin`, over https or ssh.
+
+**GitHub:**
 
 - **Signed in with GitHub's own program:** `gh auth login`. Nothing else to do.
 - **Or a token:** a [fine-grained token](https://github.com/settings/personal-access-tokens) for that repository, with read and write
   access to **Contents** and **Pull requests**, as `KANBAN_GITHUB_TOKEN` in the `.env` of the AI Kanban folder on that machine.
 - **GitHub Enterprise Server:** the same, plus `KANBAN_GITHUB_URL=https://github.example.com` when you use a token.
+
+**GitLab**, on GitLab.com or your own server, also on a network without internet:
+
+- **A token:** a project access token with the **Developer** role and the **api** scope, or a personal one, as `KANBAN_GITLAB_TOKEN` in the
+  `.env` of the AI Kanban folder on that machine. If git already has a GitLab token for that address, the runner finds it by itself.
+- **Your own server:** add `KANBAN_GITLAB_URL=https://gitlab.example.com`.
+- **A certificate from your company's own authority** works as soon as the machine or its git knows that authority. If not, put the
+  authority's certificate in a file and add `KANBAN_CA_FILE=/path/to/company-ca.pem`. It counts for GitHub Enterprise too. There is no
+  setting that turns the check off.
+
+Below, "pull request" also means a merge request.
 
 What it does with accepted work:
 
@@ -448,10 +461,11 @@ What it does with accepted work:
   commits they pushed to the branch: the agent is asked to merge those first.
 - The task stays in Review until the pull request is merged. Move it to Done then.
 - If something is wrong with the login or the connection, the work stays accepted and the task and your Inbox say how to fix it. The runner
-  keeps trying. Only what an agent has to fix, such as a conflict or a file GitHub refuses, goes back to the agent.
+  keeps trying. Only what an agent has to fix, such as a conflict or a file the host refuses, goes back to the agent.
+- What agents and reviewers wrote can't notify people, close issues, or give GitLab orders such as `/merge`.
 
 The login stays on that machine. The board never sees it, the runner sends it only to the host in the address of `origin`, and agents that
-the loop starts don't get `KANBAN_GITHUB_TOKEN`. An agent that runs as your user can still use your `gh` login, as it can today.
+the loop starts don't get `KANBAN_GITHUB_TOKEN` or `KANBAN_GITLAB_TOKEN`. An agent that runs as your user can still use your `gh` login, as it can today.
 
 ### Code on another machine
 
@@ -586,7 +600,7 @@ src/upgrade.js   opens boards from other versions
 src/teams.js     teams, people, roles src/access.js    who may use each route and tool
 src/tokens.js    agents' and machines' tokens
 scripts/runner.js    runs checks and merges on your machine, opens pull requests
-scripts/git-hosts.js what differs between git hosts (GitHub)
+scripts/git-hosts.js what differs between git hosts (GitHub, GitLab)
 scripts/loop-bridge.js   runs agent CLIs (scripts/agents.js lists them)
 scripts/demo.js  a whole loop with pretend agents
 scripts/release.js   builds and checks a release   release/   what the offline bundle adds

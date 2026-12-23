@@ -1,6 +1,10 @@
 // Pull requests for accepted work: which git hosts there are, and what a pull request says. The board only writes the text. The
 // runner pushes and talks to the git host (scripts/git-hosts.js), with a login that stays on its machine.
-export const GIT_HOSTS = { github: 'GitHub' };
+export const GIT_HOSTS = {
+  github: { label: 'GitHub', pull: 'pull request' },
+  gitlab: { label: 'GitLab', pull: 'merge request' },
+};
+export const gitHost = (kind) => GIT_HOSTS[kind] ?? { label: 'the git host', pull: 'pull request' };
 
 // Whether accepted work still has to reach the base branch before it is done: merged by the runner, or through a pull request.
 export const landsLater = (settings) => Boolean(settings.merge_queue || settings.pull_requests);
@@ -8,38 +12,45 @@ export const landsLater = (settings) => Boolean(settings.merge_queue || settings
 // The one branch a task's work is pushed to. The runner refuses any other (TASK_BRANCH in scripts/runner.js).
 export const taskBranch = (key) => `kanban/${key.toLowerCase()}`;
 
-// GitHub takes 65,536 characters.
+// GitHub takes 65,536 characters, GitLab more.
 const MAX_BODY = 60_000;
 // Around what the board wrote, so that a new round replaces that and leaves what people added.
 export const BODY_START = '<!-- ai-kanban -->';
 export const BODY_END = '<!-- /ai-kanban -->';
 
-const CODE = /(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]+`)/;
+// Code, as git hosts see it: a block starts at the start of a line and may be left open. What only looks like one is not in here.
+const CODE = /^ {0,3}(`{3,}|~{3,})[^`\n]*(?:\n[\s\S]*?(?:^ {0,3}\1[`~]*[ \t]*$|(?![\s\S]))|(?![\s\S]))|`[^`\n]+`/gm;
 
-// Text that agents and reviewers wrote, made harmless on a git host: it notifies nobody (@name) and closes no issue (fixes #12).
-// Code is left as it is, since neither works in there.
+const harmless = (text) =>
+  text
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
+    .replace(/https?:\/\/[^\s<>()]+\/(?:issues|pull|merge_requests|work_items|epics)\/\d+[^\s<>()]*/g, '`$&`')
+    .replace(/(^|[^\w`])@(?=\w)/g, '$1@<!-- -->')
+    .replace(/([#!])(?=\d)/g, '$1<!-- -->')
+    .replace(/\bGH-(?=\d)/gi, '$&<!-- -->')
+    .replace(/\b((?:clos|fix|resolv|implement)[a-z]*:?\s+(?:issues?\s+)?[A-Z][A-Z0-9_]+)-(?=\d)/gi, '$1<!-- -->-')
+    .replace(/^(\s*)\/(?=[a-z])/gim, '$1<!-- -->/');
+
+// Text that agents and reviewers wrote, made harmless on a git host: it notifies nobody (@name), closes no issue (fixes #12, or APP-12 of a
+// tracker that is connected to it) and gives no orders (GitLab does what a line like "/merge" says). Code is left as it is, since none of
+// that works in there. A block that was left open is closed, or it would turn the code after it into text.
 export function quiet(markdown) {
-  return String(markdown ?? '')
-    .split(CODE)
-    .map((part, i) =>
-      i % 2
-        ? part.replaceAll('<!--', '<! --')
-        : part
-            .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
-            .replace(/https?:\/\/[^\s<>()]+\/(?:issues|pull|merge_requests)\/\d+[^\s<>()]*/g, '`$&`')
-            .replace(/(^|[^\w`])@(?=\w)/g, '$1@<!-- -->')
-            .replace(/([#!])(?=\d)/g, '$1<!-- -->')
-            .replace(/\bGH-(?=\d)/gi, '$&<!-- -->'),
-    )
-    .join('')
-    .trim();
+  const text = String(markdown ?? '').replace(/\r\n?|[\u2028\u2029]/g, '\n');
+  let [out, at] = ['', 0];
+  for (const code of text.matchAll(CODE)) {
+    const [all, fence] = code;
+    const open = fence && !(all.includes('\n') && new RegExp(`\\n {0,3}${fence}[\`~]*[ \\t]*$`).test(all));
+    out += harmless(text.slice(at, code.index)) + all.replaceAll('<!--', '<! --') + (open ? `\n${fence}` : '');
+    at = code.index + all.length;
+  }
+  return (out + harmless(text.slice(at))).trim();
 }
 
-// At most max characters, without leaving a code block open.
+// At most max characters, up to the end of a line, without leaving a code block open.
 function cut(value, max) {
   const s = String(value ?? '');
   if (s.length <= max) return s;
-  const part = s.slice(0, max);
+  const part = s.slice(0, Math.max(s.lastIndexOf('\n', max), max - 2000));
   const open = (part.match(/^\s*```/gm) ?? []).length % 2 ? '\n```' : '';
   return `${part.trimEnd()}${open}\n\n*Shortened: the rest is on the board.*`;
 }
@@ -61,17 +72,17 @@ export function pullRequestText(task) {
   const h = task.handoff ?? {};
   const submitted = task.reviews.findLast((r) => r.event === 'submitted');
   const accepted = task.reviews.findLast((r) => r.event === 'accepted');
-  const parts = [cut(quiet(h.summary), 20_000)];
+  const parts = [quiet(cut(h.summary, 20_000))];
   if (task.criteria.length) {
     const criteria = task.criteria.map((c) => {
-      const evidence = c.done && c.evidence ? `\n  ${indent(cut(quiet(c.evidence), 1500))}` : '';
+      const evidence = c.done && c.evidence ? `\n  ${indent(quiet(cut(c.evidence, 1500)))}` : '';
       return `- [${c.done ? 'x' : ' '}] ${quiet(oneLine(c.text, 1000))}${c.done ? '' : ' *(not met)*'}${evidence}`;
     });
     parts.push(`### Criteria and evidence\n\n${criteria.join('\n')}`);
   }
   const people = [];
   if (submitted) people.push(`- Built by ${who(submitted)}`);
-  if (accepted) people.push(`- Reviewed by ${who(accepted)}, who accepted it${accepted.round > 1 ? ` in round ${accepted.round}` : ''}${accepted.feedback ? `:\n\n  ${indent(cut(quiet(accepted.feedback), 4000))}` : ''}`);
+  if (accepted) people.push(`- Reviewed by ${who(accepted)}, who accepted it${accepted.round > 1 ? ` in round ${accepted.round}` : ''}${accepted.feedback ? `:\n\n  ${indent(quiet(cut(accepted.feedback, 4000)))}` : ''}`);
   if (people.length) parts.push(`### Who\n\n${people.join('\n')}`);
   const proven = Object.fromEntries((h.proof?.checks ?? []).map((c) => [c.name, c.duration_ms]));
   const checks = (h.checks ?? []).map((c) => {
@@ -79,7 +90,7 @@ export function pullRequestText(task) {
     return `| ${quiet(cell(c.name))} | ${c.passed ? 'Passed' : '**Failed**'}${took} | ${c.verified ? `${h.proof?.owner ? `${quiet(cell(h.proof.machine))}, ${h.proof.owner}'s machine` : 'The runner'}, on a clean checkout of ${String(h.commit_sha).slice(0, 10)}` : 'Reported by the agent, not run again'} |`;
   });
   parts.push(`### Checks\n\n${checks.length ? `| Check | Result | Seen by |\n|---|---|---|\n${checks.join('\n')}` : 'None were reported.'}`);
-  if (h.verify) parts.push(`### How to verify\n\n${cut(quiet(h.verify), 10_000)}`);
+  if (h.verify) parts.push(`### How to verify\n\n${quiet(cut(h.verify, 10_000))}`);
   const foot = `*Opened by AI Kanban for ${task.key}.*`;
   const body = cut(parts.filter(Boolean).join('\n\n'), MAX_BODY - 200);
   return { title: `${task.key}: ${oneLine(task.title, 200)}`, body: `${BODY_START}\n${body}\n\n${foot}\n${BODY_END}` };

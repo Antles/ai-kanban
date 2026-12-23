@@ -113,7 +113,7 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    it do what was asked, and do the tests test it. With `merge_queue`, don't merge yourself: accepting a task queues
    the merge, and it's done once the merge has passed the checks. If it conflicts, the task comes back: merge the base
    branch into yours, resolve, and submit again. With `pull_requests`, never push and never open one yourself: the
-   runner pushes accepted work and opens or updates the task's pull request. The task then stays in review with
+   runner pushes accepted work and opens or updates the task's pull request (on GitLab, a merge request). The task then stays in review with
    `merge.state: "open"`; that needs nothing from you. If it comes back because someone else pushed to its branch, the
    comment says what to fetch and merge. `merge.problem` is about the runner's login, the host or the machines, not about
    your work. With several machines, `waits_for_machines` names the ones that may have your commit and aren't connected:
@@ -172,7 +172,7 @@ Each project may set these (`GET /api/projects/:key` shows them). A project with
 | checks       | Project setting `[{name, command, required?, required_when_paths?}]`: commands to run before submitting, listed in the briefing. `required_when_paths` globs are matched against your handoff `files`. |
 | verification | Project setting: `true` has a runner on the human's machine prove each submission (rule 13). Needs `repo_path` and a required check. The task's `verification.state` says where it stands: `queued`, `running`, `passed`, `failed`, `missing` or `not_needed`. `waits_for_runner: true` means no runner that has the code has looked at the commit yet. |
 | merge_queue  | Project setting: `true` has the runner merge accepted work into the base branch, one task at a time, testing each merge first. Needs `repo_path`. |
-| pull_requests | Project setting, off by default: `"github"` has the runner push accepted work to `kanban/<key>` on the repo's `origin` and open a pull request, or update the one the task has. Never with `merge_queue`. The Director turns it on. The task shows it as `pull_request: {number, url, state, branch, head_sha}`. |
+| pull_requests | Project setting, off by default: `"github"` or `"gitlab"` has the runner push accepted work to `kanban/<key>` on the repo's `origin` and open a pull request (on GitLab, a merge request), or update the one the task has. Never with `merge_queue`. The Director turns it on. The task shows it as `pull_request: {host, number, url, state, branch, head_sha}`. |
 | setup_command | Project setting: what the runner runs in a clean checkout before the checks, e.g. `npm ci`. |
 | brief_sections | Project setting `[{title?, match: {labels?, epic?, type?}, body}]`: extra standing rules appended to `agent_brief` in the briefings of matching tasks (the briefing's `brief_sections` names the ones that applied). |
 | protected_paths | Project setting `[{glob, unlock_label?}]`: files no task may change unless it has the unlocking label (`tests/golden/**` unlocked by `golden-change`). Touching one is flagged on submit. In a hands-off project they are open: a change is listed in the handoff's `protected_changes`, not flagged. |

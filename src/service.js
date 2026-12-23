@@ -7,7 +7,7 @@ import { GitReader, GitError } from './git.js';
 import { parseGlossary, lintGlossary, glossaryWarning } from './glossary.js';
 import { matchAllSafe, REGEX_BUDGET_MS } from './safe-regex.js';
 import { ApiError, agentName, csv, flag, list, now, num, obj, oneOf, requireAgent, same, text } from './validate.js';
-import { GIT_HOSTS, landsLater, taskBranch } from './pull-request.js';
+import { GIT_HOSTS, gitHost, landsLater, taskBranch } from './pull-request.js';
 import { RunnerJobs } from './runner-jobs.js';
 import { Scores, normProvider } from './scores.js';
 import { Lessons } from './lessons.js';
@@ -714,7 +714,7 @@ function taskWorkspace(repo, base, key, host = null) {
       ...(host ? [`{ GIT_TERMINAL_PROMPT=0 ${git} fetch -q origin 2>/dev/null || true; }`] : []),
       `{ [ -e ${at(`/${inside}/.git`)} ] || ${git} worktree add ${at(`/${inside}`)} ${shellQuote(branch)} 2>/dev/null || ${git} worktree add ${host ? '--no-track ' : ''}-b ${shellQuote(branch)} ${at(`/${inside}`)} ${shellQuote(base)}; }`,
     ].join(' && '),
-    rule: `Work only in ${dir}${repo ? '' : ' of your own clone of the repo'}, on ${branch}: run create${repo ? '' : ' anywhere in the clone'} (safe to repeat; then setup, if there is one), edit and commit there, and submit that branch and commit. ${host ? `Never push, and never commit to ${base}: once your work is accepted, the runner pushes it and opens a pull request on ${GIT_HOSTS[host]}` : `Never commit to ${base} or merge into it; the runner merges your work once it is accepted`}.`,
+    rule: `Work only in ${dir}${repo ? '' : ' of your own clone of the repo'}, on ${branch}: run create${repo ? '' : ' anywhere in the clone'} (safe to repeat; then setup, if there is one), edit and commit there, and submit that branch and commit. ${host ? `Never push, and never commit to ${base}: once your work is accepted, the runner pushes it and opens a ${gitHost(host).pull} on ${gitHost(host).label}` : `Never commit to ${base} or merge into it; the runner merges your work once it is accepted`}.`,
   };
 }
 
@@ -2306,7 +2306,7 @@ export class Kanban {
     if (row.status !== 'review' && (settings.verification || landsLater(settings))) {
       throw new ApiError(409, `Submit ${key} with submit_for_review (with its commit): the runner checks it before it can be done.`);
     }
-    if (landsLater(settings)) throw new ApiError(409, `${key} is done once it's accepted and ${settings.pull_requests ? 'its pull request is merged' : 'the runner has merged it'}.`);
+    if (landsLater(settings)) throw new ApiError(409, `${key} is done once it's accepted and ${settings.pull_requests ? `its ${gitHost(settings.pull_requests).pull} is merged` : 'the runner has merged it'}.`);
     this.assertProven(row);
   }
 
@@ -3310,7 +3310,7 @@ export class Kanban {
         who: this.reviewers.record(fresh.project_id, actor, role),
         ...(settings.reviewer_rule !== 'different_agent' && { rule: settings.reviewer_rule }),
         ...(limitReached && { review_limit_reached: true, max_review_rounds: maxRounds }),
-        ...(merging && { merging }),
+        ...(merging && { merging }), ...(merging === 'pull_request' && { host: settings.pull_requests }),
         feedback: feedback.slice(0, 5000),
         changes,
       });
@@ -3509,7 +3509,7 @@ export class Kanban {
     for (const row of rows) {
       const t = this.formatTask(row);
       if (t.merge?.problem) {
-        items.push({ kind: t.merge.via ?? 'merge', since: t.updated_at, task: t.key, title: t.title, problem: t.merge.problem, fix: t.merge.fix ?? null, retry_at: t.merge.retry_at ?? null });
+        items.push({ kind: t.merge.via ?? 'merge', ...(t.merge.host && { host: t.merge.host }), since: t.updated_at, task: t.key, title: t.title, problem: t.merge.problem, fix: t.merge.fix ?? null, retry_at: t.merge.retry_at ?? null });
       } else if (t.status === 'review' && !t.merge && (!peer || row.needs_review || t.no_reviewer)) {
         items.push({
           kind: 'review',
@@ -5092,12 +5092,12 @@ export class Kanban {
       } else if (row.status === 'review') {
         const settings = readSettings(project);
         const job = this.jobs.mergeOf(row) ?? this.jobs.proofOf(row, settings);
-        if (job?.state === 'open') add(key, `is waiting for its pull request to be merged (${job.url})`);
+        if (job?.state === 'open') add(key, `is waiting for its ${gitHost(job.host).pull} to be merged (${job.url})`);
         else if (['queued', 'running'].includes(job?.state) || this.jobs.unseen(row, settings)) {
           if (job?.waits_for) continue; // The task it waits for speaks for itself.
           if (!offline && !job?.problem && !job?.waits_for_machines) return null;
           if (offline) add(key, noRunner);
-          else if (job.problem) add(key, `is accepted, but ${job.via ? 'has no pull request' : "isn't merged"} yet: ${job.problem}`);
+          else if (job.problem) add(key, `is accepted, but ${job.via ? `has no ${gitHost(job.host).pull}` : "isn't merged"} yet: ${job.problem}`);
           else add(key, `waits for ${job.waits_for_machines.join(' or ')}: no machine that is connected has its commit`);
         } else if (row.needs_review) add(key, 'is waiting for the Director to review it');
         else {
