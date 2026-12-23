@@ -10,6 +10,7 @@ import { registerApi } from './api.js';
 import { handleMcp } from './mcp.js';
 import { buildOpenApi } from './openapi.js';
 import { verifySignature } from './runner-auth.js';
+import { Backups } from './backups.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -70,9 +71,16 @@ function sendJson(res, status, value) {
   res.end(body);
 }
 
+// Another process held the database for longer than its busy_timeout.
+const SQLITE_BUSY = 5;
+
 function sendError(res, err) {
   if (res.headersSent) return res.end();
   if (err instanceof ApiError) return sendJson(res, err.status, { error: err.message, ...err.extra });
+  if (err.errcode === SQLITE_BUSY) {
+    res.setHeader('retry-after', '5');
+    return sendJson(res, 503, { error: 'The board is busy, likely because a backup is being restored. Nothing was saved; try again in a few seconds.' });
+  }
   console.error(err);
   sendJson(res, 500, { error: 'Internal server error' });
 }
@@ -194,7 +202,11 @@ function serveStatic(req, res, pathname) {
   fs.createReadStream(file).pipe(res);
 }
 
-export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', runnerKey = '' } = {}) {
+// How often to look for changes made to the database from outside this process (a restore, by src/admin.js).
+const OUTSIDE_CHANGE_MS = 1000;
+
+// backups: {dir, everyHours, keep} (see src/backups.js); without it, or in memory, none are made.
+export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', runnerKey = '', backups: backupOptions = null, log = () => {} } = {}) {
   const closing = new AbortController();
   const goneSignal = (res) => AbortSignal.any([closing.signal, clientGone(res)]);
   const db = openDb(dbPath);
@@ -203,10 +215,24 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
     onChange: (event) => hub.publish(event),
     waitForChange: (project, timeoutMs, signal) => hub.waitForChange(project, timeoutMs, signal),
   });
+  const onFile = dbPath !== ':memory:';
+  const backups =
+    onFile && backupOptions ? new Backups({ ...backupOptions, dbPath, log, onChange: () => hub.publish({ type: 'board.backup', project: null }) }) : null;
+  // SQLite's own counter of commits by other connections. The board's pages reload when it moves.
+  const dataVersion = db.prepare('PRAGMA data_version');
+  let seenVersion = dataVersion.get().data_version;
+  const outside =
+    onFile &&
+    setInterval(() => {
+      const { data_version: version } = dataVersion.get();
+      if (version === seenVersion) return;
+      seenVersion = version;
+      hub.publish({ type: 'board.replaced', project: null });
+    }, OUTSIDE_CHANGE_MS).unref();
   const guideTemplate = fs.readFileSync(GUIDE_PATH, 'utf8');
   const guide = (base) => guideTemplate.replaceAll('{{BASE_URL}}', base);
   const router = new Router();
-  registerApi(router, kanban, { guide, openapi: buildOpenApi, directorLocked: Boolean(directorKey) });
+  registerApi(router, kanban, { guide, openapi: buildOpenApi, directorLocked: Boolean(directorKey), backups });
 
   const authorized = (req, url) => {
     if (!apiKey) return true;
@@ -291,15 +317,19 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
   return {
     server,
     kanban,
-    close: () =>
-      new Promise((resolve) => {
-        closing.abort();
-        hub.closeAll();
-        server.close(() => {
-          db.close();
-          resolve();
-        });
-        server.closeAllConnections();
-      }),
+    backups,
+    close: async () => {
+      clearInterval(outside);
+      closing.abort();
+      hub.closeAll();
+      await Promise.all([
+        backups?.stop(),
+        new Promise((resolve) => {
+          server.close(resolve);
+          server.closeAllConnections();
+        }),
+      ]);
+      db.close();
+    },
   };
 }

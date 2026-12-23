@@ -15,7 +15,7 @@ import {
   ApiError,
 } from './service.js';
 
-export function registerApi(router, kanban, { guide, openapi, directorLocked = false }) {
+export function registerApi(router, kanban, { guide, openapi, directorLocked = false, backups = null }) {
   const created = (ctx, value) => {
     ctx.status = 201;
     return value;
@@ -50,6 +50,25 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
     attachment_types: ATTACHMENT_TYPES,
     max_attachment_bytes: MAX_ATTACHMENT_BYTES,
   }));
+
+  // The board itself: its backups. The folder is a path on the server, so agents don't get to see it.
+  const director = (ctx, what) => {
+    if (ctx.role !== 'director') throw new ApiError(403, `Only the Director can ${what}`);
+  };
+  router.get('/api/board', (ctx) => {
+    director(ctx, "see the board's backups");
+    return { backups: backups?.status() ?? null };
+  });
+  router.post('/api/board/backup', async (ctx) => {
+    director(ctx, 'back the board up');
+    if (!backups) throw new ApiError(409, 'This board keeps nothing on disk, so there is nothing to back up');
+    try {
+      const { name, at, reason, bytes } = await backups.run('manual');
+      return created(ctx, { name, at, reason, bytes });
+    } catch (err) {
+      throw new ApiError(500, `The backup failed: ${err.message}`);
+    }
+  });
 
   // Projects
   router.get('/api/projects', () => kanban.listProjects());

@@ -1,21 +1,24 @@
 import { createApp } from './server.js';
+import { readConfig } from './config.js';
 
 const port = Number(process.env.PORT) || 8080;
 // Localhost unless told otherwise; the Docker image sets HOST=0.0.0.0 and Compose publishes it on 127.0.0.1.
 const host = process.env.HOST || '127.0.0.1';
-const dbPath = process.env.DB_PATH || './data/kanban.db';
+const { dbPath, backups } = readConfig();
 
-const app = createApp({ dbPath, apiKey: process.env.API_KEY || '', directorKey: process.env.DIRECTOR_KEY || '', runnerKey: process.env.RUNNER_KEY || '' });
+const app = createApp({ dbPath, apiKey: process.env.API_KEY || '', directorKey: process.env.DIRECTOR_KEY || '', runnerKey: process.env.RUNNER_KEY || '', backups, log: console.log });
 
 app.server.listen(port, host, () => {
   console.log(`AI Kanban listening on http://localhost:${port}`);
   console.log(`  database: ${dbPath}`);
+  console.log(`  backups:  ${backups.everyHours > 0 ? `every ${backups.everyHours} h to ${backups.dir}, the last ${backups.keep} kept` : 'off (BACKUP_HOURS=0)'}`);
   console.log(`  auth:     ${process.env.API_KEY ? 'API key required' : 'open (set API_KEY to require a key)'}`);
   console.log(`  director: ${process.env.DIRECTOR_KEY ? 'Director key required' : 'open: any client may act as the Director (set DIRECTOR_KEY)'}`);
   console.log(`  runner:   ${process.env.RUNNER_KEY ? 'results must be signed with the runner key' : 'open: results are accepted unsigned (set RUNNER_KEY)'}`);
   if (['1', 'true', 'yes', 'on'].includes(String(process.env.HANDS_OFF ?? '').trim().toLowerCase())) {
     console.log('  hands-off: on by default. Agents review each other and nothing waits for the Director (HANDS_OFF)');
   }
+  app.backups?.start();
 });
 
 let closing = false;

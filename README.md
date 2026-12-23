@@ -59,6 +59,9 @@ rebuilds. To configure it, copy `.env.example` to `.env` and fill in what you ne
 | `KANBAN_REPOS`   | *(none)* | A folder holding your repos (e.g. `/Users/you/Developer`), mounted read-only at the same path so projects can set `repo_path`. |
 | `KANBAN_RUNNER_KEY` | *(off)* | Any long random string. When set, only runner results signed with it count as proof. See [Run agents unattended](#run-agents-unattended). |
 | `KANBAN_HANDS_OFF` | *(off)* | `1` makes every project hands-off unless you switch it off in its settings: agents review each other's work and nothing waits for you. See [Hands-off mode](#how-the-board-works). |
+| `KANBAN_BACKUP_HOURS` | `24` | Hours between backups. `0` turns them off. See [Backups](#backups). |
+| `KANBAN_BACKUP_KEEP` | `7` | How many scheduled backups to keep. |
+| `KANBAN_BACKUPS` | *(a Docker volume)* | A folder on this machine to put them in instead. |
 
 The port is bound to `127.0.0.1` by default. To reach it from other machines, set `KANBAN_BIND=0.0.0.0` **and**
 `KANBAN_API_KEY`: without a key the board only answers requests addressed to `localhost`.
@@ -75,6 +78,9 @@ variables instead:
 | `DIRECTOR_KEY`   | *(off)* | Same as `KANBAN_DIRECTOR_KEY` above |
 | `RUNNER_KEY`     | *(off)* | Same as `KANBAN_RUNNER_KEY` above |
 | `HANDS_OFF`      | *(off)* | Same as `KANBAN_HANDS_OFF` above |
+| `BACKUP_HOURS`   | `24`    | Same as `KANBAN_BACKUP_HOURS` above |
+| `BACKUP_KEEP`    | `7`     | Same as `KANBAN_BACKUP_KEEP` above |
+| `BACKUP_DIR`     | `backups` beside the database | Folder for the backups |
 
 Both ways also read `DIRECTOR_NAMES` (default `director,human`): assignee names that mean you. A task assigned to
 one of them shows up in your Inbox as a step you have to take. The name in the board's name box counts too.
@@ -379,6 +385,7 @@ GET    /api/sprints/:id                    PATCH /api/sprints/:id     DELETE /ap
 GET    /api/projects/:key/milestones       POST /api/projects/:key/milestones
 GET    /api/milestones/:id                 PATCH /api/milestones/:id  DELETE /api/milestones/:id
 GET    /api/activity                       GET  /api/events  (Server-Sent Events)
+GET    /api/board                          POST /api/board/backup  (backups; Director only)
 POST   /mcp                                (Model Context Protocol)
 ```
 
@@ -386,10 +393,25 @@ Full details: `/api/guide` (Markdown for agents) and `/api/openapi.json`.
 
 ## Backups
 
-```bash
-docker compose exec kanban node -e "require('node:sqlite'); new (require('node:sqlite').DatabaseSync)('/data/kanban.db').exec(\"VACUUM INTO '/data/backup.db'\")"
-docker compose cp kanban:/data/backup.db ./kanban-backup.db
-```
+The board backs itself up every 24 hours if something changed, and keeps the last 7. A backup is one file with
+everything in it, attachments included. Each is opened and checked in full before it counts. If
+one fails, the sidebar says so. To see the last one, open the command palette (`⌘K`) and pick **Backups**.
+
+| | Docker | `npm start` |
+|---|---|---|
+| Back up now | `docker compose exec kanban node src/admin.js backup` | `npm run admin -- backup` |
+| List them | `docker compose exec kanban node src/admin.js backups` | `npm run admin -- backups` |
+| **Restore the last one** | `docker compose exec kanban node src/admin.js restore latest` | `npm run admin -- restore latest` |
+| Restore a certain one | `... restore <name from the list>` | `... restore <name or file>` |
+| Restore a file from this machine | `docker compose exec -T kanban node src/admin.js restore - < board.db` | `npm run admin -- restore board.db` |
+
+**Restoring** works while the board is running, and saves the current board first, so you can undo it: the command prints how.
+Backups you make yourself are never removed; the scheduled ones and the copies restores make are, past the limit. If the board
+won't start at all, run the same command in a container of its own: `docker compose run --rm kanban node src/admin.js restore latest`.
+
+**Keep a copy on another machine.** A backup on the same disk is lost with it. Set `KANBAN_BACKUPS` in `.env` to a folder that is
+itself copied elsewhere, or copy them out: `docker compose cp kanban:/backups ./kanban-backups`. They hold everything on the
+board, so treat them as you would the board. Each is a full copy: 7 backups of a 1 GB board take 7 GB.
 
 ## Layout
 
@@ -399,6 +421,7 @@ src/api.js       REST routes          src/mcp.js      MCP tools
 src/server.js    HTTP, auth, static   src/db.js       SQLite schema + migrations
 src/git.js       read-only git reader src/glob.js     path globs
 src/glossary.js  glossary parse + lint
+src/backups.js   backups and restore    src/admin.js   the operator's commands
 src/runner-jobs.js   proof and merge queue        src/scores.js     scoreboard, budgets
 src/lessons.js   lessons from reviews src/loop-runs.js  run reports
 scripts/runner.js    runs checks and merges on your machine

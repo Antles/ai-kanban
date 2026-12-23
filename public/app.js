@@ -39,6 +39,7 @@ const state = {
   me: store.get('kanban.me', 'human'),
   apiKey: store.get('kanban.apiKey', ''),
   directorKey: store.get('kanban.directorKey', ''),
+  backups: null, // GET /api/board: when the board was last backed up, or why that failed
   auth: null, // GET /api/auth: how the server sees this board (Director or agent, locked or open)
   q: '',
   assignee: '',
@@ -106,6 +107,7 @@ const els = {
   captureLink: $('#capture-link'),
   me: $('#me'),
   directorMode: $('#director-mode'),
+  backupAlert: $('#backup-alert'),
   themeToggle: $('#theme-toggle'),
   live: $('#live'),
   activity: $('#activity'),
@@ -2507,6 +2509,7 @@ function paletteCommands() {
       },
     });
   }
+  cmds.push({ group: 'Help', label: 'Backups', icon: icon('copy', { size: 14 }), run: openBackupsModal });
   cmds.push({ group: 'Help', label: 'Keyboard shortcuts', shortcut: '?', icon: icon('settings', { size: 14 }), run: openShortcutSheet });
   for (const p of state.projects.filter((x) => x.key !== state.projectKey)) {
     cmds.push({
@@ -4327,6 +4330,16 @@ const reloadProjects = debounce(async () => {
 }, 150);
 
 function onServerChange(event) {
+  if (event.type === 'board.backup') return loadBackups();
+  // The whole board changed underneath us: a backup was restored.
+  if (event.type === 'board.replaced') {
+    reloadProjects();
+    refreshBoard();
+    refreshActivity();
+    refreshTask();
+    loadBackups();
+    return;
+  }
   if (event.type.startsWith('project.')) reloadProjects();
   if (event.project !== state.projectKey) return;
   if (event.task && event.type !== 'task.deleted') state.flash.add(event.task);
@@ -4425,6 +4438,7 @@ function openDirectorKeyModal() {
     else if (key) toast('Signed in as the Director');
     refreshBoard();
     loadInbox();
+    loadBackups();
   };
   form.addEventListener('click', (e) => {
     if (e.target.closest('[data-action="close"]')) closeModal();
@@ -4433,6 +4447,50 @@ function openDirectorKeyModal() {
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     setKey(new FormData(form).get('key').trim());
+  });
+}
+
+// ----------------------------------------------------------------- backups
+
+// Quiet while backups work. When one fails, the sidebar says so until one succeeds.
+async function loadBackups() {
+  const backups = await api('/api/board').then((b) => b.backups, () => null);
+  const failedBefore = state.backups?.failure?.at;
+  state.backups = backups;
+  const failure = state.backups?.failure;
+  els.backupAlert.hidden = !failure;
+  // The dialog says it itself, and asking for one there already answers with the error.
+  if (failure && failure.at !== failedBefore && !$('.backups', els.modalRoot)) toast('The last backup failed', 'error', { action: { label: 'Details', run: openBackupsModal } });
+}
+
+const megabytes = (bytes) => `${Math.max(1, Math.round(bytes / 1024 / 1024)).toLocaleString()} MB`;
+
+function openBackupsModal() {
+  const b = state.backups;
+  const last = b?.last;
+  const schedule = !b
+    ? '<p>This board keeps nothing on disk, or you need the Director key to see its backups.</p>'
+    : `${b.failure ? `<p class="warn">The last backup failed ${esc(ago(b.failure.at))}: ${esc(b.failure.error)}</p>` : ''}
+       <p>${last ? `Last backup: <time title="${fullDate(last.at)}">${esc(ago(last.at))}</time>, ${megabytes(last.bytes)}.` : 'There is no backup yet.'}
+         ${b.enabled ? `The board makes one every ${b.every_hours} hours if something changed, and keeps the last ${b.keep}.` : 'Scheduled backups are off (<code>BACKUP_HOURS=0</code>).'}</p>
+       <p class="muted small">${b.count ? `${b.count} backup${b.count === 1 ? '' : 's'}, ${megabytes(b.bytes)} in all, in` : 'They go to'} <code data-copy="${esc(b.dir)}" title="Click to copy">${esc(b.dir)}</code>. Copy them to another machine too: a backup on the same disk is lost with it.</p>
+       <p class="muted small">To put one back, run <code data-copy="npm run admin -- restore latest" title="Click to copy">npm run admin -- restore latest</code>, or with Docker
+         <code data-copy="docker compose exec kanban node src/admin.js restore latest" title="Click to copy">docker compose exec kanban node src/admin.js restore latest</code>.</p>`;
+  openModal(`
+    <div class="modal backups" role="dialog" aria-label="Backups">
+      <div class="modal-head"><h2>Backups</h2></div>
+      <div class="modal-body">${schedule}
+        <div class="actions"><button type="button" class="btn" data-close>Close</button>
+          ${b ? '<button type="button" class="btn btn-primary" data-action="backup-now" autofocus>Back up now</button>' : ''}</div>
+      </div>
+    </div>`);
+  $('[data-action="backup-now"]', els.modalRoot)?.addEventListener('click', async (e) => {
+    e.target.disabled = true;
+    e.target.textContent = 'Backing up…';
+    const made = await attempt(api('/api/board/backup', { method: 'POST' }));
+    if (made) toast(`Backed up: ${megabytes(made.bytes)}`);
+    await loadBackups();
+    if ($('[data-action="backup-now"]', els.modalRoot)) openBackupsModal();
   });
 }
 
@@ -4452,6 +4510,7 @@ function renderThemeToggle() {
 
 function bindTopbar() {
   els.directorMode.addEventListener('click', openDirectorKeyModal);
+  els.backupAlert.addEventListener('click', openBackupsModal);
   renderThemeToggle();
   els.themeToggle.addEventListener('click', () => {
     window.kanbanTheme?.set((THEMES[window.kanbanTheme.get()] ?? THEMES.system).next);
@@ -4559,6 +4618,7 @@ async function init() {
   await loadAuth();
   await loadProjects();
   await applyHash();
+  loadBackups();
 }
 
 init();

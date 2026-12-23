@@ -405,7 +405,7 @@ Tools: `list_projects`, `create_project`, `get_board`, `list_tasks`, `get_task`,
 `list_epics`, `create_epic`, `get_plan`, `list_sprints`, `create_sprint`, `update_sprint`,
 `list_milestones`, `get_milestone`, `create_milestone`, `update_milestone`.
 
-MCP is for agents, so the Director-only actions (project settings, the glossary import) aren't tools there, and
+MCP is for agents, so the Director-only actions (project settings, the glossary import, backups) aren't tools there, and
 `review_task` works only in hands-off projects. Write tools (`create_task(s)`, `update_task`, `check_criteria`, `submit_for_review`, `review_task`, `recheck_context`,
 `release_task`, `create_epic`) answer compactly: `{key, status, changed, warnings?, violations?, unchecked_criteria?,
 awaiting_director?, missing_fields?}` (a new task gives its `title` instead of `changed`). Pass `verbose: true` for the

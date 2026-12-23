@@ -568,6 +568,15 @@ export function buildOpenApi(baseUrl) {
           responses: { 200: { description: '{role, director_key_required, director_key_accepted?}' } },
         },
       },
+      '/api/board': {
+        get: {
+          summary: "The board's backups: schedule, the last one, and why the last try failed (Director only)",
+          responses: { 200: { description: '{backups: {enabled, every_hours, keep, dir, running, last, count, bytes, next_at, failure}}; backups is null for a board in memory' }, ...errors },
+        },
+      },
+      '/api/board/backup': {
+        post: { summary: 'Back the board up now (Director only). Backups made this way are never removed', responses: { 201: { description: '{name, at, reason, bytes}' }, ...errors } },
+      },
       '/api/meta': { get: { summary: 'Allowed statuses, priorities and types', responses: { 200: json({ type: 'object' }) } } },
       '/api/projects': {
         get: { summary: 'List projects', responses: { 200: json({ type: 'array', items: ref('Project') }) } },

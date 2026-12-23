@@ -4,7 +4,9 @@ WORKDIR /app
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=8080 \
-    DB_PATH=/data/kanban.db
+    DB_PATH=/data/kanban.db \
+    BACKUP_DIR=/backups \
+    NODE_OPTIONS=--disable-warning=ExperimentalWarning
 
 # No npm dependencies: the server uses only Node built-ins (http, sqlite).
 # git is used read-only, for projects that set repo_path.
@@ -14,12 +16,12 @@ COPY src ./src
 COPY public ./public
 COPY docs ./docs
 
-RUN mkdir -p /data && chown node:node /data
+RUN mkdir -p /data /backups && chown node:node /data /backups
 USER node
-VOLUME /data
+VOLUME /data /backups
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
   CMD wget -qO- http://127.0.0.1:8080/api/health >/dev/null || exit 1
 
-CMD ["node", "--disable-warning=ExperimentalWarning", "src/index.js"]
+CMD ["node", "src/index.js"]

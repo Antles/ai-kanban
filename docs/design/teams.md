@@ -244,6 +244,8 @@ On a personal board everything stays open, with the Director rules as they are t
 | `GET /api/openapi.json` | anyone | anyone | anyone | No board data |
 | `GET /api/auth` | anyone | anyone | anyone | Says how the caller is seen, and nothing about others |
 | `GET /api/meta` | viewer | yes | yes | |
+| `GET /api/board` | admin | no | no | Version and backup status. No project data |
+| `POST /api/board/backup` | admin | no | no | |
 | `GET /api/events` | viewer | yes | no | Only their teams' projects; ends when the credential does |
 | `POST /mcp` | no | yes | no | |
 | `GET /api/projects` | viewer | yes | yes | Only their teams' |
@@ -346,7 +348,6 @@ On a personal board everything stays open, with the Director rules as they are t
 | `POST /api/tokens/:id/replace` | member | no | no | Own only |
 | `PATCH`, `DELETE /api/tokens/:id` | member | no | no | Own, or any as an admin. Request limits are admin only |
 | `GET /api/teams/:id/log` | admin | no | no | |
-| `GET /api/board` | admin | no | no | Version and backup status. No project data |
 | `POST /api/runner/reads/...` | no | no | yes | How a runner answers repository reads (KB-76) |
 
 ### MCP tools
