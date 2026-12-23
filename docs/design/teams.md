@@ -58,8 +58,8 @@ differs, and that is decided by `kind`.
 and web addresses, where `APP-12` has to mean one thing. The cost: making a project with a key another team uses answers
 "That key is taken", which reveals that the key exists and nothing else.
 
-**Links between projects** (`depends_on`, `parent`, `caused_by`, a decision's source) only work within one team. A task in
-another team's project is "not found".
+**Links between projects** (`depends_on`, `parent`) only work within one team, also for someone who is in both. Otherwise the
+one team would see the other's tasks in them.
 
 ## 3. Roles
 
@@ -234,9 +234,13 @@ thing team mode exists to stop.
 
 ## 9. Who may use what
 
-**Person** is the lowest role that may use it. **Agent** and **Runner** say whether that kind of token may. "Hands-off" means
-agents may only in hands-off projects. "Own" means the task's holder, or your own token. All of it is within the caller's teams.
-On a personal board everything stays open, with the Director rules as they are today.
+**Person** is the lowest role that may use it; "signed in" also covers someone who is in no team. **Agent** and **Runner** say
+whether that kind of token may. "Hands-off" means agents may only in hands-off projects. "Own" means the task's holder (anyone,
+while nobody holds it) or the runner's own job. All of it is within the caller's teams. On a personal board everything stays
+open, with the Director rules as they are today.
+
+These tables are also code: `src/access.js`. The server doesn't start when a route or tool has no row there, and a test
+compares it with this section.
 
 ### HTTP
 
@@ -320,7 +324,7 @@ On a personal board everything stays open, with the Director rules as they are t
 | `GET /api/tasks/:ref/comments` | viewer | yes | no | |
 | `POST /api/tasks/:ref/comments` | member | yes | no | |
 | `GET /api/tasks/:ref/questions` | viewer | yes | no | |
-| `POST /api/tasks/:ref/questions` | member | yes | no | |
+| `POST /api/tasks/:ref/questions` | member | own | no | |
 | `GET /api/projects/:key/questions` | viewer | yes | no | |
 | `POST /api/questions/:id/answer` | member | hands-off | no | |
 | `GET /api/projects/:key/decisions` | viewer | yes | no | |
@@ -332,16 +336,16 @@ On a personal board everything stays open, with the Director rules as they are t
 | `DELETE /api/attachments/:id` | member | own | no | Agents: not on tasks in review or done |
 | `GET /api/activity` | viewer | yes | no | Only their teams' projects |
 | `POST /api/session` | anyone | no | no | Signs in. On a personal board, trades the API key for a cookie |
-| `DELETE /api/session` | viewer | no | no | Signs out |
+| `DELETE /api/session` | signed in | no | no | Signs out |
 | `POST /api/team-mode` | no | no | no | Personal boards only: the Director, or anyone with a setup link through `links/accept` |
 | `POST /api/links/look` | anyone | no | no | The link's secret is in the body |
 | `POST /api/links/accept` | anyone | no | no | The link's secret is in the body |
-| `PATCH /api/me` | viewer | no | no | Own display name and password |
-| `GET /api/teams` | viewer | no | no | The teams you're in |
+| `PATCH /api/me` | signed in | no | no | Own display name and password |
+| `GET /api/teams` | signed in | no | no | The teams you're in |
 | `PATCH /api/teams/:id` | admin | no | no | |
 | `GET /api/teams/:id/members` | viewer | no | no | |
 | `PATCH /api/teams/:id/members/:user` | admin | no | no | |
-| `DELETE /api/teams/:id/members/:user` | admin | no | no | Anyone may remove themselves, except the last admin |
+| `DELETE /api/teams/:id/members/:user` | viewer | no | no | Yourself, except as the last admin. Admins remove others |
 | `POST /api/teams/:id/members/:user/reset` | admin | no | no | Only if the person is in no other team |
 | `GET /api/teams/:id/invites` | admin | no | no | |
 | `POST /api/teams/:id/invites` | admin | no | no | |
@@ -382,7 +386,7 @@ On a personal board everything stays open, with the Director rules as they are t
 | `recheck_context` | own | |
 | `check_criteria` | own | Never `[director]` items |
 | `submit_for_review` | own | |
-| `ask_director` | yes | |
+| `ask_director` | own | |
 | `list_decisions` | yes | |
 | `get_decision` | yes | |
 | `get_review_queue` | yes | |
@@ -416,5 +420,8 @@ On a personal board everything stays open, with the Director rules as they are t
 - **The server's operator** can read the database. Hashes keep passwords and tokens from them, not the board's contents.
 - **An agent that runs as your own user** can read any file you can, a runner's token included. To rule that out, run agents
   in a container or under another account.
+- **Names are shared by the whole board.** Project keys and usernames are unique across teams, so one that is taken says so.
+- **Any repository the server can read** can be the `repo_path` of any team's project: an admin picks it. While the board reads
+  its own disk, only mount what every team may see.
 - **Plain HTTP on a shared network** shows cookies and tokens to anyone listening. The board warns when a team board is reached
   that way from another machine.

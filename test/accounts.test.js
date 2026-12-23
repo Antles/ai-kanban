@@ -215,7 +215,7 @@ test('signing out, being removed and changing a password end sessions at once, l
   assert.equal((await bob.call('GET', '/api/projects')).status, 401);
   // Signing in again gets them their account, and nothing of the board's.
   assert.equal((await bob.call('POST', '/api/session', { username: 'bob', password: 'a new password' })).status, 201);
-  for (const route of ['/api/projects', '/api/projects/APP/board', '/api/tasks', '/api/search?q=x']) assert.equal((await bob.call('GET', route)).status, 403, route);
+  for (const route of ['/api/projects', '/api/projects/APP/board', '/api/tasks', '/api/tasks?q=x']) assert.equal((await bob.call('GET', route)).status, 403, route);
   assert.equal((await stream(s, bob)).status, 403);
   assert.deepEqual((await bob.call('GET', '/api/teams')).body, []);
   assert.equal((await bob.call('POST', '/api/links/accept', { secret: (await ann.call('POST', '/api/teams/1/invites', {})).body.secret })).status, 201);

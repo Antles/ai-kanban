@@ -14,6 +14,7 @@ import { LoopRuns } from './loop-runs.js';
 import { Teams } from './teams.js';
 import { currentCaller, wasCutOff } from './caller.js';
 import { Tokens, baseName } from './tokens.js';
+import { Access } from './access.js';
 
 export { ApiError };
 
@@ -1043,6 +1044,7 @@ export class Kanban {
     this.runs = new LoopRuns(this);
     this.teams = new Teams(this);
     this.tokens = new Tokens(this);
+    this.access = new Access(this);
   }
 
   // ---------------------------------------------------------------- helpers
@@ -1071,8 +1073,9 @@ export class Kanban {
     }
   }
 
-  emit(type, project, task = null, extra = {}) {
-    this.onChange({ type, project, task, ...extra });
+  // team: whose it is, for who may hear of it. Only a project that is gone by now needs it given.
+  emit(type, project, task = null, extra = {}, team = this.q('SELECT team_id FROM projects WHERE key = ?').get(project)?.team_id ?? null) {
+    this.onChange({ type, project, task, ...extra }, team);
   }
 
   log(projectId, taskId, key, actor, action, detail = {}) {
@@ -1086,9 +1089,11 @@ export class Kanban {
 
   // --------------------------------------------------------------- projects
 
+  // This and the other lookups by a caller's reference (taskRow, milestoneRow, sprintRow, attachmentRow, questionRow) are where
+  // team boards keep teams apart: what is another team's isn't found.
   projectRow(key) {
     const row = this.q('SELECT * FROM projects WHERE key = ?').get(String(key ?? '').trim().toUpperCase());
-    if (!row) throw new ApiError(404, `Project not found: ${key}`);
+    if (!row || !this.access.admits(row.id)) throw new ApiError(404, `Project not found: ${key}`);
     return row;
   }
 
@@ -1111,7 +1116,7 @@ export class Kanban {
   }
 
   listProjects() {
-    return this.q('SELECT * FROM projects ORDER BY name COLLATE NOCASE').all().map((r) => this.formatProject(r));
+    return this.db.prepare(`SELECT * FROM projects WHERE ${this.access.within('team_id')} ORDER BY name COLLATE NOCASE`).all().map((r) => this.formatProject(r));
   }
 
   getProject(key) {
@@ -1134,8 +1139,10 @@ export class Kanban {
     }
   }
 
-  // `team` is the id of the team that will own it. Not part of the input: callers don't get to pick one freely.
+  // On a team board input.team says which team will own it, if the caller is an admin of several. `team` is for callers inside
+  // the board; a personal board's input doesn't get to pick.
   async createProject(input, actor, { team } = {}) {
+    const teamId = this.access.limited ? this.access.teamForNewProject(input.team) : this.teams.forNewProject(team);
     if (input.repo_path) await this.assertRepoPath(input.repo_path);
     const key = String(input.key ?? '').trim().toUpperCase();
     if (!/^[A-Z][A-Z0-9]{1,9}$/.test(key)) {
@@ -1153,7 +1160,7 @@ export class Kanban {
       const ts = now();
       const { lastInsertRowid } = this.q(
         'INSERT INTO projects (team_id, key, name, description, agent_brief, settings, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      ).run(this.teams.forNewProject(team), key, name, description, brief, JSON.stringify(settings), ts, ts);
+      ).run(teamId, key, name, description, brief, JSON.stringify(settings), ts, ts);
       this.log(Number(lastInsertRowid), null, null, actor, 'project_created', { name });
       return this.getProject(key);
     });
@@ -1163,6 +1170,7 @@ export class Kanban {
 
   async updateProject(key, patch, actor, { role = 'agent' } = {}) {
     if (role !== 'director') throw directorOnly('change project settings');
+    this.projectRow(key);
     if (patch.repo_path) await this.assertRepoPath(patch.repo_path);
     const project = this.tx(() => {
       const row = this.projectRow(key);
@@ -1466,6 +1474,7 @@ export class Kanban {
   async repoStatus(key, { path: candidate } = {}, { role = 'agent' } = {}) {
     if (candidate !== undefined && role !== 'director') throw new ApiError(403, 'Only the Director can check a path before saving it');
     const project = this.projectRow(key);
+    if (candidate !== undefined && !this.access.isAdmin(project.team_id)) throw new ApiError(403, 'Only an admin can check a path before saving it');
     const { repo_path: saved, base_branch: base } = readSettings(project);
     const repoPath = candidate ?? saved;
     if (!repoPath) return { repo_path: null, ok: false, error: 'No repo_path set' };
@@ -1488,7 +1497,7 @@ export class Kanban {
     if (role !== 'director') throw directorOnly('delete a project');
     const row = this.projectRow(key);
     this.tx(() => this.q('DELETE FROM projects WHERE id = ?').run(row.id));
-    this.emit('project.deleted', row.key);
+    this.emit('project.deleted', row.key, null, {}, row.team_id);
     return { deleted: row.key, by: actor };
   }
 
@@ -1503,7 +1512,7 @@ export class Kanban {
       const m = s.match(/^([A-Za-z][A-Za-z0-9]*)-(\d+)$/);
       if (m) row = this.q(`${TASK_SELECT} WHERE p.key = ? AND t.number = ?`).get(m[1].toUpperCase(), Number(m[2]));
     }
-    if (!row) throw new ApiError(404, `Task not found: ${s || '(empty)'}`);
+    if (!row || !this.access.admits(row.project_id)) throw new ApiError(404, `Task not found: ${s || '(empty)'}`);
     return row;
   }
 
@@ -1595,7 +1604,7 @@ export class Kanban {
   }
 
   listTasks(f = {}) {
-    const where = ['1 = 1'];
+    const where = [this.access.within('p.team_id')];
     const params = [];
     const inList = (column, values) => {
       where.push(`${column} IN (${values.map(() => '?').join(', ')})`);
@@ -1849,6 +1858,7 @@ export class Kanban {
     const projectRef = input.project ?? parent?.project_key;
     if (!projectRef) throw new ApiError(400, 'project is required (e.g. "APP")');
     const project = this.projectRow(projectRef);
+    if (parent) this.assertSameTeam(project.id, parent);
     const milestone = input.milestone ? this.milestoneRow(input.milestone, project.id) : null;
     const estimate = normEstimate(input.estimate) ?? null;
     const rules = this.settingsFor(project.id);
@@ -2711,6 +2721,9 @@ export class Kanban {
   releaseTask(ref, agent, { status, force = false, checkpoint, out_of_usage: outOfUsage = false, role = 'agent' } = {}) {
     const name = agentName(agent);
     const note = checkpoint === undefined ? undefined : makeCheckpoint(checkpoint, name ?? 'anonymous');
+    // On a team board people take over from an agent that went quiet, or its token is revoked. Claims also run out by themselves.
+    const mayForce = role === 'director' || !this.access.limited;
+    if (force && !mayForce) throw new ApiError(403, "Only the task's holder can release it, or a person in the team");
     const task = this.tx(() => {
       const row = this.taskRow(ref);
       const key = taskKey(row);
@@ -2724,7 +2737,7 @@ export class Kanban {
         return this.formatTask(this.taskRow(row.id));
       }
       if (row.assignee && row.assignee !== name && !force && role !== 'director') {
-        throw new ApiError(409, `${key} is claimed by ${row.assignee}, not ${name ?? 'you'}. Only its holder releases it; if ${row.assignee} abandoned it, pass force: true.`, {
+        throw new ApiError(409, `${key} is claimed by ${row.assignee}, not ${name ?? 'you'}. Only its holder releases it${mayForce ? `; if ${row.assignee} abandoned it, pass force: true` : ', or a person in the team'}.`, {
           assignee: row.assignee,
         });
       }
@@ -3367,7 +3380,7 @@ export class Kanban {
   attachmentRow(id) {
     const s = String(id ?? '').trim();
     const row = /^\d+$/.test(s) ? this.q('SELECT * FROM attachments WHERE id = ?').get(Number(s)) : undefined;
-    if (!row) throw new ApiError(404, `Attachment not found: ${s || '(empty)'}`);
+    if (!row || !this.access.admits(this.q('SELECT project_id FROM tasks WHERE id = ?').get(row.task_id).project_id)) throw new ApiError(404, `Attachment not found: ${s || '(empty)'}`);
     return row;
   }
 
@@ -3414,7 +3427,7 @@ export class Kanban {
 
   questionRows(where, ...params) {
     return this.q(
-      `SELECT q.*, p.key || '-' || t.number AS task_key, t.title AS task_title, d.number AS decision_number
+      `SELECT q.*, t.project_id, p.key || '-' || t.number AS task_key, t.title AS task_title, d.number AS decision_number
        FROM questions q JOIN tasks t ON t.id = q.task_id JOIN projects p ON p.id = t.project_id
        LEFT JOIN decisions d ON d.id = q.decision_id
        WHERE ${where} ORDER BY q.id`,
@@ -3478,7 +3491,7 @@ export class Kanban {
   questionRow(id) {
     const s = String(id ?? '').trim();
     const row = /^\d+$/.test(s) ? this.questionRows('q.id = ?', Number(s))[0] : undefined;
-    if (!row) throw new ApiError(404, `Question not found: ${s || '(empty)'}`);
+    if (!row || !this.access.admits(row.project_id)) throw new ApiError(404, `Question not found: ${s || '(empty)'}`);
     return row;
   }
 
@@ -3837,7 +3850,7 @@ export class Kanban {
   // --------------------------------------------------------------- activity
 
   listActivity(f = {}) {
-    const where = ['1 = 1'];
+    const where = [this.access.within('p.team_id')];
     const params = [];
     if (f.project) {
       where.push('a.project_id = ?');
@@ -3877,11 +3890,11 @@ export class Kanban {
     } else if (projectId !== null) {
       row = this.q('SELECT * FROM milestones WHERE project_id = ? AND name = ? COLLATE NOCASE').get(projectId, s);
     } else {
-      const matches = this.q('SELECT * FROM milestones WHERE name = ? COLLATE NOCASE').all(s);
+      const matches = this.q('SELECT * FROM milestones WHERE name = ? COLLATE NOCASE').all(s).filter((m) => this.access.sees(m.project_id));
       if (matches.length > 1) throw new ApiError(400, `Milestone name "${s}" exists in several projects; pass the project too`);
       row = matches[0];
     }
-    if (!row) throw new ApiError(404, `Milestone not found: ${s || '(empty)'}. Create it first (create_milestone) or list them (list_milestones).`);
+    if (!row || !this.access.admits(row.project_id)) throw new ApiError(404, `Milestone not found: ${s || '(empty)'}. Create it first (create_milestone) or list them (list_milestones).`);
     return row;
   }
 
@@ -4113,11 +4126,11 @@ export class Kanban {
     } else if (projectId !== null) {
       row = this.q('SELECT * FROM sprints WHERE project_id = ? AND name = ? COLLATE NOCASE').get(projectId, s);
     } else {
-      const matches = this.q('SELECT * FROM sprints WHERE name = ? COLLATE NOCASE').all(s);
+      const matches = this.q('SELECT * FROM sprints WHERE name = ? COLLATE NOCASE').all(s).filter((x) => this.access.sees(x.project_id));
       if (matches.length > 1) throw new ApiError(400, `Sprint name "${s}" exists in several projects; pass the project too`);
       row = matches[0];
     }
-    if (!row) throw new ApiError(404, `Sprint not found: ${s || '(empty)'}. List them with list_sprints or create one with create_sprint.`);
+    if (!row || !this.access.admits(row.project_id)) throw new ApiError(404, `Sprint not found: ${s || '(empty)'}. List them with list_sprints or create one with create_sprint.`);
     return row;
   }
 
@@ -4389,6 +4402,14 @@ export class Kanban {
     if (!readSettings(project).hands_off) throw directorOnly(what);
   }
 
+  // A loop needs hands-off. That is a project setting, so on a team board it takes an admin.
+  switchHandsOff(project, ts = now()) {
+    if (!this.access.isAdmin(project.team_id)) {
+      throw new ApiError(403, `A loop needs ${project.key} to be hands-off, and only an admin can switch that on: in the project's settings, or by starting the loop`);
+    }
+    this.q('UPDATE projects SET settings = ?, updated_at = ? WHERE id = ?').run(JSON.stringify({ ...JSON.parse(project.settings ?? '{}'), hands_off: true }), ts, project.id);
+  }
+
   startLoop(projectKey, input = {}, actor, { role = 'agent' } = {}) {
     const loop = this.tx(() => {
       const project = this.projectRow(projectKey);
@@ -4398,9 +4419,7 @@ export class Kanban {
       }
       // When the Director starts a loop, auto-enable hands_off unless explicitly opted out.
       if (role === 'director' && !settings.hands_off && input.enable_hands_off !== false) {
-        const stored = JSON.parse(project.settings ?? '{}');
-        stored.hands_off = true;
-        this.q('UPDATE projects SET settings = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(stored), now(), project.id);
+        this.switchHandsOff(project);
       }
       const existing = this.loopRow(project.id);
       const goal =
@@ -4456,9 +4475,7 @@ export class Kanban {
       const nextStatus = patch.status === undefined ? (existing?.status ?? 'idle') : oneOf(patch.status, LOOP_STATUSES, 'loop status');
       if (nextStatus === 'running' && !readSettings(project).hands_off) {
         if (role === 'director') {
-          const stored = JSON.parse(project.settings ?? '{}');
-          stored.hands_off = true;
-          this.q('UPDATE projects SET settings = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(stored), ts, project.id);
+          this.switchHandsOff(project, ts);
         } else {
           throw new ApiError(409, `${project.key} must have hands_off enabled to run a loop`);
         }
@@ -5277,8 +5294,19 @@ export class Kanban {
     ids.forEach((id, pos) => update.run(pos, id));
   }
 
+  // Links stay within a team, or the people of one would see the other's tasks in them.
+  assertSameTeam(projectId, other) {
+    if (other.project_id === projectId || this.access.teamOf(projectId).team_id === this.access.teamOf(other.project_id).team_id) return;
+    throw new ApiError(400, `${taskKey(other)} belongs to another team. Tasks can only be linked within one team`);
+  }
+
   setDependencies(taskId, refs) {
-    const ids = [...new Set(refs.map((r) => this.taskRow(r).id))];
+    const { project_id: projectId } = this.q('SELECT project_id FROM tasks WHERE id = ?').get(taskId);
+    const ids = [...new Set(refs.map((r) => {
+      const other = this.taskRow(r);
+      this.assertSameTeam(projectId, other);
+      return other.id;
+    }))];
     for (const depId of ids) {
       if (depId === taskId) throw new ApiError(400, 'A task cannot depend on itself');
       if (this.dependsOn(depId, taskId)) throw new ApiError(400, 'That dependency would create a cycle');
@@ -5307,6 +5335,7 @@ export class Kanban {
   resolveParent(taskId, ref) {
     if (ref === null || ref === '') return null;
     const parent = this.taskRow(ref);
+    this.assertSameTeam(this.q('SELECT project_id FROM tasks WHERE id = ?').get(taskId).project_id, parent);
     for (let id = parent.id; id !== null; ) {
       if (id === taskId) throw new ApiError(400, 'A task cannot be its own ancestor');
       id = this.q('SELECT parent_id FROM tasks WHERE id = ?').get(id)?.parent_id ?? null;

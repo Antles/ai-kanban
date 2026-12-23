@@ -644,13 +644,14 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/meta': { get: { summary: 'Allowed statuses, priorities and types', responses: { 200: json({ type: 'object' }) } } },
       '/api/projects': {
-        get: { summary: 'List projects', responses: { 200: json({ type: 'array', items: ref('Project') }) } },
+        get: { summary: "List projects (on a team board: your teams')", responses: { 200: json({ type: 'array', items: ref('Project') }) } },
         post: {
-          summary: 'Create project',
+          summary: 'Create project (on a team board: admins only)',
           requestBody: body({
             type: 'object',
             required: ['key'],
             properties: {
+              team: { type: 'integer', description: 'Team boards: the id of the team it is for. Only needed by an admin of several' },
               key: { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9]{1,9}$' },
               name: { type: 'string' },
               description: { type: 'string' },
@@ -665,14 +666,14 @@ export function buildOpenApi(baseUrl) {
         parameters: [projectKey],
         get: { summary: 'Get project', responses: { 200: json(ref('Project')), ...errors } },
         patch: {
-          summary: 'Update project (Director only; agents get 403 and may propose changes with ask_director)',
+          summary: 'Update project (Director only, on a team board admins only; agents get 403 and may propose changes with ask_director)',
           requestBody: body({
             type: 'object',
             properties: { name: { type: 'string' }, description: { type: 'string' }, agent_brief: { type: 'string' }, ...projectSettingsProps },
           }),
           responses: { 200: json(ref('Project')), ...errors },
         },
-        delete: { summary: 'Delete project and all its tasks (Director only)', responses: { 200: json({ type: 'object' }), ...errors } },
+        delete: { summary: 'Delete project and all its tasks (Director only, on a team board admins only)', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/import': {
         parameters: [projectKey],
@@ -1133,7 +1134,7 @@ export function buildOpenApi(baseUrl) {
         post: {
           summary: 'Unassign yourself (in_progress returns to todo unless status given)',
           description:
-            'Holder only: 409 when another agent holds it, unless force: true (to free an abandoned claim). status follows the move rules: in_progress and review are 409, done follows the same rules as a move, todo is 400 while a required field is missing. ' +
+            'Holder only: 409 when another agent holds it, unless force: true (to free an abandoned claim; on a team board only people may). status follows the move rules: in_progress and review are 409, done follows the same rules as a move, todo is 400 while a required field is missing. ' +
             'Without a status, an in_progress task that lacks a required field goes to backlog (with a warning) instead of todo.',
           parameters: [{ $ref: '#/components/parameters/agent' }],
           requestBody: body({

@@ -6,12 +6,13 @@ import { fileURLToPath } from 'node:url';
 import { openBoard } from './upgrade.js';
 import { Accounts, sameSecret } from './accounts.js';
 import { cookieName, readCookie, registerAccounts } from './accounts-api.js';
-import { OpenRequests, withCaller } from './caller.js';
+import { OpenRequests, withRequest } from './caller.js';
+import { ROUTES, TOOLS, assertComplete } from './access.js';
 import { actingAs } from './tokens.js';
 import { Kanban, ApiError, MAX_ATTACHMENT_BYTES } from './service.js';
 import { EventHub } from './events.js';
 import { registerApi } from './api.js';
-import { handleMcp } from './mcp.js';
+import { handleMcp, toolNames } from './mcp.js';
 import { buildOpenApi } from './openapi.js';
 import { verifySignature } from './runner-auth.js';
 import { Backups } from './backups.js';
@@ -21,8 +22,6 @@ const PUBLIC_DIR = path.join(ROOT, 'public');
 const GUIDE_PATH = path.join(ROOT, 'docs', 'agent-guide.md');
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const PUBLIC_API_PATHS = new Set(['/api/health', '/api/guide', '/api/openapi.json']);
-// On a team board also these, which are how someone gets in.
-const DOOR_PATHS = new Set([...PUBLIC_API_PATHS, '/api/auth', '/api/session', '/api/links/look', '/api/links/accept', '/api/team-mode']);
 // A link's secret is a credential of its own. The operator's setup link has to work before the board has any other.
 const LINK_PATHS = new Set(['/api/links/look', '/api/links/accept']);
 const IN_ADDRESS = "This board doesn't take keys in web addresses, because those end up in logs and in the browser's history";
@@ -55,7 +54,7 @@ class Router {
       keys.push(key);
       return '([^/]+)';
     });
-    this.routes.push({ method, re: new RegExp(`^${source}/?$`), keys, handler, raw });
+    this.routes.push({ name: `${method} ${pattern}`, method, re: new RegExp(`^${source}/?$`), keys, handler, raw });
   }
 
   match(method, pathname) {
@@ -68,7 +67,7 @@ class Router {
         continue;
       }
       const params = Object.fromEntries(route.keys.map((k, i) => [k, decodeURIComponent(m[i + 1])]));
-      return { handler: route.handler, params, raw: route.raw };
+      return { name: route.name, handler: route.handler, params, raw: route.raw };
     }
     return { allowed };
   }
@@ -173,8 +172,6 @@ function resolveRole(req, directorKey) {
   return String(req.headers['x-role'] ?? '').trim().toLowerCase() === 'director' ? 'director' : 'agent';
 }
 
-// Routes about the person themselves, which their role in a team doesn't limit.
-const ACCOUNT_PATHS = /^\/api\/(session|me|links\/\w+|teams(\/.*)?)$/;
 
 const AGENTS_NEED_TOKENS = 'This is a team board: /mcp takes agent tokens only. Send "Authorization: Bearer kba_...", from the person who runs you';
 
@@ -230,7 +227,7 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
   const db = openBoard(dbPath, { dir: backupOptions?.dir, keep: backupOptions?.keep, log });
   const hub = new EventHub();
   const kanban = new Kanban(db, {
-    onChange: (event) => hub.publish(event),
+    onChange: (event, team) => hub.publish(event, team),
     waitForChange: (project, timeoutMs, signal) => hub.waitForChange(project, timeoutMs, signal),
   });
   const onFile = dbPath !== ':memory:';
@@ -311,16 +308,16 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
     }
     if (!isApi) return serveStatic(req, res, pathname);
 
+    const match = pathname === '/mcp' ? { name: 'POST /mcp' } : pathname === '/api/events' ? { name: 'GET /api/events' } : router.match(req.method, pathname);
+    const rule = ROUTES[match.name];
     // On a team board the only names that count are the ones its credentials say.
     const caller = team && !PUBLIC_API_PATHS.has(pathname) ? callerOf(req) : null;
     const known = team ? null : authorized(req, url);
     if (team) {
       if (url.searchParams.has('api_key')) throw new ApiError(401, `${IN_ADDRESS}. ${signInMessage(req, url)}`);
-      if (!DOOR_PATHS.has(pathname)) {
-        if (!caller) throw new ApiError(401, pathname === '/mcp' ? AGENTS_NEED_TOKENS : signInMessage(req, url));
-        // Someone who was removed can still sign in: the account is theirs, the board isn't.
-        if (caller.kind === 'person' && !ACCOUNT_PATHS.test(pathname) && !kanban.teams.of(caller.user.id).length) throw new ApiError(403, "You're not in a team. Ask an admin for an invite");
-      }
+      if (pathname === '/mcp' && caller?.kind !== 'agent') throw new ApiError(401, AGENTS_NEED_TOKENS);
+      if (!caller && rule?.person !== 'anyone') throw new ApiError(401, signInMessage(req, url));
+      if (rule) kanban.access.door(rule, caller);
     } else if (!PUBLIC_API_PATHS.has(pathname) && !LINK_PATHS.has(pathname) && !known && !(pathname === '/api/session' && req.method === 'POST')) {
       throw new ApiError(401, 'Missing or invalid API key (send "Authorization: Bearer <key>")');
     }
@@ -333,10 +330,10 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
     };
     const ticket = open.begin(caller?.key ?? known?.session ?? null, res, alive);
     const signal = AbortSignal.any([goneSignal(res), ticket.signal]);
-    return withCaller(caller, ticket, () => answer(req, res, url, { team, caller, keySession: known?.session, ticket, signal }));
+    return withRequest({ team, caller, ticket, rule }, () => answer(req, res, url, { match, rule, team, caller, keySession: known?.session, ticket, signal }));
   }
 
-  async function answer(req, res, url, { team, caller, keySession, ticket, signal }) {
+  async function answer(req, res, url, { match, rule, team, caller, keySession, ticket, signal }) {
     const { pathname } = url;
     // Its credential ended while it waited.
     const assertOpen = () => {
@@ -348,7 +345,6 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
         res.writeHead(405, { allow: 'POST' });
         return res.end();
       }
-      if (team && caller.kind !== 'agent') throw new ApiError(401, AGENTS_NEED_TOKENS);
       const body = await readJson(req);
       assertOpen();
       const [status, payload] = await handleMcp(body, kanban, team ? caller.name : resolveActor(req, null, url), {
@@ -364,10 +360,11 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
     }
 
     if (pathname === '/api/events') {
-      return hub.subscribe(req, res, url.searchParams.get('project'), { signal, alive: ticket.alive });
+      const project = url.searchParams.get('project');
+      if (team && project) kanban.projectRow(project);
+      return hub.subscribe(req, res, project, { signal, alive: ticket.alive, ...(team && { sees: (id) => kanban.access.roleIn(id, caller) !== null }) });
     }
 
-    const match = router.match(req.method, pathname);
     if (!match.handler) {
       if (match.allowed.length) throw new ApiError(405, `Method not allowed. Use: ${match.allowed.join(', ')}`);
       throw new ApiError(404, `No route for ${req.method} ${pathname}. See ${baseUrl(req)}/api/guide`);
@@ -388,6 +385,7 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
       headers: req.headers,
       body,
       raw,
+      rule,
       caller,
       keySession,
       actor: team ? (caller?.name ?? caller?.user.username ?? 'anonymous') : resolveActor(req, body, url),
@@ -400,10 +398,6 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
       type: null,
       responseHeaders: {},
     };
-    if (team && pathname.startsWith('/api/runner/')) throw new ApiError(403, "Runners can't connect to a team board yet");
-    if (caller?.kind === 'person' && ctx.role !== 'director' && !['GET', 'HEAD'].includes(req.method) && !ACCOUNT_PATHS.test(pathname)) {
-      throw new ApiError(403, "Viewers can look at everything and change nothing. An admin can make you a member");
-    }
     const result = await match.handler(ctx);
     assertOpen();
     if (ctx.type) {
@@ -414,7 +408,11 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
     return sendJson(res, ctx.status, result);
   }
 
-  // Members and admins have the Director's powers.
+  // A new route or tool is closed until access.js says who it is for.
+  assertComplete('route', ROUTES, ['GET /api/events', 'POST /mcp', ...router.routes.map((r) => r.name)]);
+  assertComplete('tool', TOOLS, toolNames());
+
+  // Members and admins have the Director's powers, in the teams where they are that (access.js).
   const personRole = (caller) => (caller?.kind === 'person' && kanban.teams.of(caller.user.id).some((t) => t.role !== 'viewer') ? 'director' : 'agent');
 
   const server = http.createServer((req, res) => {

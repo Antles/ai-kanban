@@ -5,8 +5,9 @@ export class EventHub {
     this.waiters = new Set();
   }
 
-  // signal: ends the stream when it aborts. alive(): is what it was opened with still good?
-  subscribe(req, res, project, { signal, alive = () => true } = {}) {
+  // signal: ends the stream when it aborts. alive(): is what it was opened with still good? sees(team): whether whoever opened
+  // it may hear of that team's projects now.
+  subscribe(req, res, project, { signal, alive = () => true, sees = () => true } = {}) {
     res.writeHead(200, {
       'content-type': 'text/event-stream',
       'cache-control': 'no-cache',
@@ -23,7 +24,7 @@ export class EventHub {
       forget();
       res.end();
     };
-    const client = { res, end, project: project ? project.toUpperCase() : null };
+    const client = { res, end, sees, project: project ? project.toUpperCase() : null };
     const ping = setInterval(() => (alive() ? res.write(': ping\n\n') : end()), 25000);
     this.clients.add(client);
     req.on('close', forget);
@@ -53,11 +54,12 @@ export class EventHub {
     });
   }
 
-  publish(event) {
+  // team: the one the event's project belongs to. Events of no project are for everyone.
+  publish(event, team = null) {
     const stamped = { ...event, at: new Date().toISOString() };
     const payload = `event: change\ndata: ${JSON.stringify(stamped)}\n\n`;
     for (const client of this.clients) {
-      if (!client.project || !event.project || client.project === event.project) client.res.write(payload);
+      if (!event.project || ((!client.project || client.project === event.project) && client.sees(team))) client.res.write(payload);
     }
     for (const waiter of [...this.waiters]) {
       if (!waiter.project || !event.project || waiter.project === event.project) waiter.done(stamped);

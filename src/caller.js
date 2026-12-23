@@ -1,12 +1,17 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 // Who is making the current request, for the parts of the service that record it (the activity log) without every
-// method having to pass it on. On a personal board it is empty: names are whatever the caller says.
+// method having to pass it on, and for what they may see (access.js). On a personal board there is no caller: names are
+// whatever the request says.
 //   {kind: 'person', key, user, session}   a signed-in person
 //   {kind: 'agent', key, name, user, ...}  an agent's token; user is its owner
 const requests = new AsyncLocalStorage();
 
-export const withCaller = (caller, ticket, fn) => requests.run({ caller, ticket }, fn);
+// request: {team, caller, ticket, rule}. team: whether this is a team board. rule: the route's row in access.js.
+export const withRequest = (request, fn) => requests.run(request, fn);
+// One /mcp request can call several tools, each with a rule of its own.
+export const withRule = (rule, fn) => requests.run({ ...requests.getStore(), rule }, fn);
+export const currentRequest = () => requests.getStore() ?? null;
 export const currentCaller = () => requests.getStore()?.caller ?? null;
 // Whether the current request's credential ended while it was being answered.
 export const wasCutOff = () => requests.getStore()?.ticket?.signal.aborted ?? false;

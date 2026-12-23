@@ -1,6 +1,7 @@
 // The routes for signing in, teams and people. Thin, like api.js: the rules are in accounts.js and teams.js.
 import { ApiError } from './validate.js';
 import { SESSION_MAX_MS } from './accounts.js';
+import { enough } from './access.js';
 
 export const cookieName = (boardId) => `kanban_session_${boardId}`;
 
@@ -30,13 +31,14 @@ export function registerAccounts(router, accounts, { cookie, backup, apiKey = ''
     if (ctx.caller?.kind !== 'person') throw new ApiError(teams.mode() === 'team' ? 401 : 409, teams.mode() === 'team' ? 'Sign in first' : 'This is a personal board: it has no accounts');
     return ctx.caller;
   };
-  // Another team's id gets the same answer as one that doesn't exist.
-  const inTeam = (ctx, { admin = false } = {}) => {
+  // The door let them in for their role in some team (access.js); this is about the team asked for. Another team's id gets the
+  // same answer as one that doesn't exist.
+  const inTeam = (ctx, needed = ctx.rule.person) => {
     const me = person(ctx);
     const id = Number(ctx.params.id);
     const role = teams.roleOf(id, me.user.id);
     if (!role) throw new ApiError(404, `Team not found: ${ctx.params.id}`);
-    if (admin && role !== 'admin') throw new ApiError(403, "Only the team's admins can do that");
+    if (!enough(role, needed)) throw new ApiError(403, needed === 'admin' ? "Only the team's admins can do that" : "Viewers don't have agents");
     return { id, by: me.user.id, role };
   };
   // Links are put together by the page, which knows the address people reach the board at.
@@ -66,27 +68,27 @@ export function registerAccounts(router, accounts, { cookie, backup, apiKey = ''
   router.patch('/api/me', (ctx) => accounts.updateMe(person(ctx), ctx.body));
 
   router.get('/api/teams', (ctx) => teams.of(person(ctx).user.id).map(({ id, role }) => ({ ...teams.get(id), role })));
-  router.patch('/api/teams/:id', (ctx) => teams.rename(inTeam(ctx, { admin: true }).id, ctx.body));
+  router.patch('/api/teams/:id', (ctx) => teams.rename(inTeam(ctx).id, ctx.body));
   router.get('/api/teams/:id/members', (ctx) => teams.members(inTeam(ctx).id));
   router.patch('/api/teams/:id/members/:user', (ctx) => {
-    const { id, by } = inTeam(ctx, { admin: true });
+    const { id, by } = inTeam(ctx);
     return accounts.setRole(id, ctx.params.user, ctx.body.role, by);
   });
   router.delete('/api/teams/:id/members/:user', (ctx) => {
-    const { id, by } = inTeam(ctx, { admin: Number(ctx.params.user) !== ctx.caller?.user.id });
+    const { id, by } = inTeam(ctx, Number(ctx.params.user) === ctx.caller?.user.id ? 'viewer' : 'admin');
     return accounts.removeMember(id, ctx.params.user, by);
   });
   router.post('/api/teams/:id/members/:user/reset', (ctx) => {
-    const { id, by } = inTeam(ctx, { admin: true });
+    const { id, by } = inTeam(ctx);
     return created(ctx, accounts.resetLink(id, ctx.params.user, by));
   });
-  router.get('/api/teams/:id/invites', (ctx) => accounts.invites(inTeam(ctx, { admin: true }).id));
+  router.get('/api/teams/:id/invites', (ctx) => accounts.invites(inTeam(ctx).id));
   router.post('/api/teams/:id/invites', (ctx) => {
-    const { id, by } = inTeam(ctx, { admin: true });
+    const { id, by } = inTeam(ctx);
     return created(ctx, accounts.invite(id, ctx.body, by));
   });
   router.delete('/api/teams/:id/invites/:invite', (ctx) => {
-    const { id, by } = inTeam(ctx, { admin: true });
+    const { id, by } = inTeam(ctx);
     return accounts.cancelInvite(id, ctx.params.invite, by);
   });
 
@@ -102,7 +104,6 @@ export function registerAccounts(router, accounts, { cookie, backup, apiKey = ''
   };
   router.get('/api/teams/:id/tokens', (ctx) => {
     const { id, by, role } = inTeam(ctx);
-    if (role === 'viewer') throw new ApiError(403, "Viewers don't have agents");
     return { tokens: tokens.list(id, { owner: role === 'admin' ? null : by }), ...(role === 'admin' && { names_without_token: tokens.namesWithoutToken(id) }) };
   });
   router.post('/api/teams/:id/tokens', (ctx) => {
@@ -121,5 +122,5 @@ export function registerAccounts(router, accounts, { cookie, backup, apiKey = ''
     const { id, by } = ofToken(ctx);
     return tokens.revoke(id, by);
   });
-  router.get('/api/teams/:id/log', (ctx) => accounts.history(inTeam(ctx, { admin: true }).id));
+  router.get('/api/teams/:id/log', (ctx) => accounts.history(inTeam(ctx).id));
 }

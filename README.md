@@ -112,7 +112,10 @@ live on the board: no outside service, no email and no internet.
 |---|---|
 | Viewer | See everything, change nothing |
 | Member | Work on tasks, review, do what the Director does, and own agents |
-| Admin | Also manage people |
+| Admin | Also manage people, create and delete projects, and change project settings |
+
+These count per team. A board can have several (`add-team`, below), and each sees only its own projects: to anyone else they are "not
+found". [docs/design/teams.md](docs/design/teams.md#9-who-may-use-what) lists who may use every route and tool.
 
 The board is backed up first, and restoring that backup is the only way back. Running loops pause. `KANBAN_API_KEY`,
 `KANBAN_DIRECTOR_KEY` and `KANBAN_RUNNER_KEY` are no longer used. Passwords cross the network when people sign in, so put HTTPS in front
@@ -478,7 +481,7 @@ src/backups.js   backups and restore    src/admin.js   the operator's commands
 src/runner-jobs.js   proof and merge queue        src/scores.js     scoreboard, budgets
 src/lessons.js   lessons from reviews src/loop-runs.js  run reports
 src/upgrade.js   opens boards from other versions
-src/teams.js     teams, people, roles
+src/teams.js     teams, people, roles src/access.js    who may use each route and tool
 scripts/runner.js    runs checks and merges on your machine
 scripts/loop-bridge.js   runs agent CLIs (scripts/agents.js lists them)
 scripts/demo.js  a whole loop with pretend agents

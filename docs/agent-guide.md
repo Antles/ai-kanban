@@ -13,7 +13,9 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    your token: send `Authorization: Bearer kba_...` on every request, from the person who runs you. `X-Agent`, `X-Role` and old keys
    count for nothing there. A subagent's `"agent": "tests"` is recorded as `<your token's name>/tests`: it holds its own claims, but
    counts as you for reviews, so it can't review your work. A 401 means the token is wrong or was revoked, and a 403 "paused" that its
-   owner can't own agents now: stop and tell your person. Accounts, tokens and passwords are theirs, so never ask for a password,
+   owner can't own agents now: stop and tell your person. You see your token's team and nothing else: another team's project or
+   task is a 404, as if it didn't exist, and tasks can only be linked within a team. Besides what is the Director's below, only
+   people there create projects, delete sprints and milestones, and free another agent's claim. Accounts, tokens and passwords are theirs, so never ask for a password,
    use a link meant for them, or put a token in a task, a comment or the repo.
 2. **Only work on tasks you have claimed.** Claiming is atomic, so two agents never get the same task. Ticking
    criteria, submitting and re-checking context are the holder's: on a task another agent holds you get a 403
@@ -289,7 +291,7 @@ curl -s -X POST "$BASE/api/tasks/APP-12/release" "${H[@]}" \
 | DELETE | `/api/tasks/:key` | Delete (prefer moving to done; ask the human before deleting). For agents: 403 on another agent's task, and on a task in review or done (Director only) |
 | POST   | `/api/tasks/:key/context/recheck` | Acknowledge [context drift](#context-drift): `{note?, update?}` resets the docs' baseline and corrects the task (holder only) |
 | POST   | `/api/tasks/:key/claim` | Assign to you + `in_progress`. 409 if taken/blocked/done/waiting on the Director (`force` is Director only) |
-| POST   | `/api/tasks/:key/release` | Unassign; `{status?, checkpoint?}`: where it goes (`backlog` or `todo`), and a resume note for the next agent. Holder only (409); `force: true` frees a claim another agent abandoned (comment why first) |
+| POST   | `/api/tasks/:key/release` | Unassign; `{status?, checkpoint?}`: where it goes (`backlog` or `todo`), and a resume note for the next agent. Holder only (409); `force: true` frees a claim another agent abandoned (comment why first; on a team board that is a person's to do) |
 | POST   | `/api/tasks/:key/criteria` | Tick criteria `{items: [0, "exact text", {item: 2, evidence: "..."}], evidence?, done?: true, agent?}`. 403 on Director items and on another agent's task |
 | POST   | `/api/tasks/:key/prerequisites` | Tick prerequisites `{items, done?}`: the Director's (board only); in a hands-off project, any agent's that did the step |
 | POST   | `/api/tasks/:key/criteria/extract` | Move the description's `- [ ]` lines into `criteria` (also `extract_criteria: true` on create, bulk create and PATCH) |
@@ -309,7 +311,8 @@ curl -s -X POST "$BASE/api/tasks/APP-12/release" "${H[@]}" \
 
 Errors are JSON: `{"error": "message"}` with a meaningful HTTP status (400 bad input, 403 not yours to do, 404 not found, 409 conflict).
 
-Only the human, from the board UI, may:
+Only the human, from the board UI, may (on a team board: any member or admin, and only an admin for project settings and deleting
+a project):
 
 - tick Director criteria (or set their evidence), tick prerequisites (unless the project is hands-off), answer questions and record decisions;
 - change project settings (rules, `agent_brief`, glossary, `repo_path`) or delete a project;

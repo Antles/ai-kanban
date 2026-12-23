@@ -2,6 +2,8 @@
 // Every tool maps 1:1 onto a Kanban service method, same as the REST API.
 import { STATUSES, PRIORITIES, TYPES, MILESTONE_STATUSES, SPRINT_STATUSES, LOOP_STATUSES, ApiError } from './service.js';
 import { VERSION } from './version.js';
+import { TOOLS as ACCESS } from './access.js';
+import { currentRequest, withRule } from './caller.js';
 
 const SUPPORTED_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 // A tool returning { [CONTENT]: [...] } supplies raw MCP content blocks (e.g. an image) instead of JSON text.
@@ -921,6 +923,8 @@ Can't finish? add_comment why, then release_task with a checkpoint. Follow-ups: 
 Warnings never block: fix them.
 Details: GET /api/guide.`;
 
+export const toolNames = () => TOOLS.map((t) => t.name);
+
 const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message } });
 
 async function handleMessage(msg, kanban, actor, signal, nameFor) {
@@ -943,14 +947,16 @@ async function handleMessage(msg, kanban, actor, signal, nameFor) {
     case 'ping':
       return reply({});
     case 'tools/list':
-      return reply({ tools: TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) });
+      // On a team board, without the tools no agent there may use.
+      return reply({ tools: TOOLS.filter((t) => !currentRequest()?.team || ACCESS[t.name].agent !== 'no').map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) });
     case 'tools/call': {
       const tool = TOOLS.find((t) => t.name === msg.params?.name);
       if (!tool) return rpcError(msg.id, -32602, `Unknown tool: ${msg.params?.name}`);
       try {
+        if (currentRequest()?.team && ACCESS[tool.name].agent === 'no') throw new ApiError(403, 'Only people can do that on a team board, not agents');
         const args = msg.params.arguments ?? {};
         if (nameFor && args.agent !== undefined) args.agent = nameFor(args.agent);
-        const result = await tool.run(kanban, args, actor, signal);
+        const result = await withRule(ACCESS[tool.name], () => tool.run(kanban, args, actor, signal));
         return reply({ content: result?.[CONTENT] ?? [{ type: 'text', text: JSON.stringify(result) }] });
       } catch (err) {
         if (!(err instanceof ApiError)) throw err;

@@ -237,6 +237,8 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
       'content-length': file.size,
       'content-disposition': `inline; filename="${encodeURIComponent(file.filename)}"`,
       'cache-control': 'private, max-age=31536000, immutable',
+      // Whoever signs in next in this browser may not be allowed to see what it kept.
+      vary: 'Cookie, Authorization',
       'x-content-type-options': 'nosniff',
       'content-security-policy': "default-src 'none'; img-src 'self'; media-src 'self'; sandbox",
     };
