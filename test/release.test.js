@@ -118,6 +118,9 @@ case "$*" in
   inspect*working_dir*) [ -n "$OLD" ] && echo "$OLD" || exit 1 ;;
   inspect*project*) echo elsewhere ;;
   'compose port'*) echo 127.0.0.1:8123 ;;
+  inspect*RestartCount*) echo "\${RESTARTS:-0}" ;;
+  'compose exec'*) [ -z "$RESTARTS" ] ;;
+  'compose logs'*) echo 'last used by a newer version' ;;
 esac
 `, { mode: 0o755 });
   const install = (args = [], env = {}) => {
@@ -149,6 +152,12 @@ esac
 
   // From its own folder it just starts again.
   assert.equal(install([], { OLD: dir }).code, 0);
+
+  // One that can't start is stopped, and its own words say why.
+  const stuck = install([], { OLD: dir, RESTARTS: '3' });
+  assert.equal(stuck.code, 1);
+  assert.match(stuck.text, /last used by a newer version.*doesn't start, so it was stopped/s);
+  assert.match(stuck.docker, /^compose stop$/m);
 
   fs.appendFileSync(path.join(dir, 'images', `ai-kanban-${VERSION}-arm64.tar.gz`), 'x');
   const damaged = install();

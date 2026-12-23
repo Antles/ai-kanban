@@ -21,6 +21,8 @@ DB_PATH=/tmp/dev.db PORT=8081 npm run dev   # a board of your own, restarted whe
   can't drift apart. A public method that writes opens exactly one `this.tx(...)`; helpers never open one.
 - **Tool descriptions are paid for on every agent turn.** `test/tool-descriptions.test.js` caps their size.
 - **The UI uses the tokens** in [docs/design-system.md](docs/design-system.md); tests fail on raw colors and sizes.
+- **A migration that has shipped never changes.** Append a new one to `src/db.js`. Upgrades run them all in one transaction, after a
+  backup, and `test/safe-upgrade.test.js` tries them on a board from every published version.
 - **Every behavior has a test.** Bug fixes start with a test that fails.
 
 ## Adding an agent CLI
@@ -42,9 +44,11 @@ anything needs doing. To release:
 1. Set `version` in `package.json` and make sure `CHANGELOG.md` has a `## <version>` entry with an `### Upgrading` part.
 2. Try it here (needs Docker, a few minutes): `npm run release -- images && npm run release -- bundle && npm run release -- check`.
    The last one installs the bundle, upgrades it and uses it inside a container with networking off.
-3. Push the tag, `v<version>`. The Release workflow builds and checks both kinds of image and the bundle, pushes the images to
+3. If the version before this one has no saved board in `test/boards`, make it from a checkout of its tag:
+   `node scripts/saved-board.js <checkout> test/boards/v<version>.db.gz`. The tests upgrade every saved board, and fail if one is missing.
+4. Push the tag, `v<version>`. The Release workflow builds and checks both kinds of image and the bundle, pushes the images to
    `ghcr.io` and leaves a **draft** release with the bundle, its contents and the checksums.
-4. Read the draft and publish it. The first time only, also make the `ai-kanban` package public in the repository's Packages.
+5. Read the draft and publish it. The first time only, also make the `ai-kanban` package public in the repository's Packages.
 
 To rehearse without publishing, run the Release workflow by hand from the Actions tab.
 

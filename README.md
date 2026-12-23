@@ -417,6 +417,16 @@ won't start at all, run the same command in a container of its own: `docker comp
 itself copied elsewhere, or copy them out: `docker compose cp kanban:/backups ./kanban-backups`. They hold everything on the
 board, so treat them as you would the board. Each is a full copy: 7 backups of a 1 GB board take 7 GB.
 
+## Upgrading, and going back
+
+Get the new version and start it: `git pull && docker compose up -d --build`, or `./install.sh --upgrade` from a new
+[bundle](release/INSTALL.md). If the new version stores things differently, it first makes a backup named
+`...-before-upgrade.db`, even with scheduled backups off, and the log says where it is. The upgrade then happens
+in full or not at all. If it fails, the board stops, your data is as it was, and the version you had before can still use it.
+
+To go back after an upgrade that worked, start the version you had before. It refuses the newer board without touching it, and prints
+the command that restores the copy from before the upgrade. What was done on the board since then is lost.
+
 ## Layout
 
 ```
@@ -428,6 +438,7 @@ src/glossary.js  glossary parse + lint
 src/backups.js   backups and restore    src/admin.js   the operator's commands
 src/runner-jobs.js   proof and merge queue        src/scores.js     scoreboard, budgets
 src/lessons.js   lessons from reviews src/loop-runs.js  run reports
+src/upgrade.js   opens boards from other versions
 src/teams.js     teams, people, roles
 scripts/runner.js    runs checks and merges on your machine
 scripts/loop-bridge.js   runs agent CLIs (scripts/agents.js lists them)

@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openDb } from './db.js';
+import { openBoard } from './upgrade.js';
 import { Kanban, ApiError, MAX_ATTACHMENT_BYTES } from './service.js';
 import { EventHub } from './events.js';
 import { registerApi } from './api.js';
@@ -209,7 +209,7 @@ const OUTSIDE_CHANGE_MS = 1000;
 export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', runnerKey = '', backups: backupOptions = null, log = () => {} } = {}) {
   const closing = new AbortController();
   const goneSignal = (res) => AbortSignal.any([closing.signal, clientGone(res)]);
-  const db = openDb(dbPath);
+  const db = openBoard(dbPath, { dir: backupOptions?.dir, keep: backupOptions?.keep, log });
   const hub = new EventHub();
   const kanban = new Kanban(db, {
     onChange: (event) => hub.publish(event),

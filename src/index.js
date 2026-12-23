@@ -1,12 +1,20 @@
 import { createApp } from './server.js';
 import { readConfig } from './config.js';
+import { BoardError } from './upgrade.js';
 
 const port = Number(process.env.PORT) || 8080;
 // Localhost unless told otherwise; the Docker image sets HOST=0.0.0.0 and Compose publishes it on 127.0.0.1.
 const host = process.env.HOST || '127.0.0.1';
 const { dbPath, backups } = readConfig();
 
-const app = createApp({ dbPath, apiKey: process.env.API_KEY || '', directorKey: process.env.DIRECTOR_KEY || '', runnerKey: process.env.RUNNER_KEY || '', backups, log: console.log });
+let app;
+try {
+  app = createApp({ dbPath, apiKey: process.env.API_KEY || '', directorKey: process.env.DIRECTOR_KEY || '', runnerKey: process.env.RUNNER_KEY || '', backups, log: console.log });
+} catch (err) {
+  if (!(err instanceof BoardError)) throw err;
+  console.error(err.message);
+  process.exit(1);
+}
 
 app.server.listen(port, host, () => {
   console.log(`AI Kanban listening on http://localhost:${port}`);

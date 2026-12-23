@@ -12,7 +12,7 @@ import { Worker } from 'node:worker_threads';
 import { MIGRATIONS, openDb } from './db.js';
 
 // Why a backup was made. Ones you make yourself are never removed; the others are, past the limit.
-export const BACKUP_REASONS = ['auto', 'manual', 'before-restore'];
+export const BACKUP_REASONS = ['auto', 'manual', 'before-restore', 'before-upgrade'];
 const NAME = /^kanban-(\d{4}-\d\d-\d\d)T(\d\d)-(\d\d)-(\d\d)-(\d{3})Z-(auto|manual|before-[a-z-]+)\.db$/;
 const PARTIAL = '.partial';
 const PARTIAL_STALE_MS = 6 * 3_600_000;
@@ -79,11 +79,11 @@ export function listBackups(dir) {
     .sort((a, b) => b.at.localeCompare(a.at));
 }
 
-// Removes the oldest past the limit: scheduled ones and safety copies are counted separately, so a day of
-// restores can't push out the daily backups.
+// Removes the oldest past the limit. Each kind is counted separately, so a day of restores can't push out the
+// daily backups or the copy from before an upgrade.
 export function pruneBackups(dir, keep) {
   const all = listBackups(dir);
-  const old = [all.filter((b) => b.reason === 'auto'), all.filter((b) => b.reason.startsWith('before-'))].flatMap((group) => group.slice(keep));
+  const old = BACKUP_REASONS.filter((reason) => reason !== 'manual').flatMap((reason) => all.filter((b) => b.reason === reason).slice(keep));
   for (const backup of old) fs.rmSync(backup.file, { force: true });
   return old.map((b) => b.name);
 }
@@ -204,7 +204,7 @@ export function findBackup(which, dir) {
     if (!fs.existsSync(which) && fs.existsSync(named)) return named;
     return which;
   }
-  // Not the copies made by restores: "latest" twice in a row should give the same board, not undo itself.
+  // Not the safety copies: "latest" twice in a row should give the same board, not undo itself.
   const [newest] = listBackups(dir).filter((b) => ['auto', 'manual'].includes(b.reason));
   if (!newest) throw new Error(`There are no backups in ${dir} yet`);
   return newest.file;
@@ -241,14 +241,14 @@ export function restoreBackup({ dbPath, dir, which = 'latest', keep = null }) {
         damaged = err.message;
       }
     }
-    const newer = current && current.version > MIGRATIONS.length;
+    const newer = Boolean(current && current.version > MIGRATIONS.length);
     if (newer && inUse(dbPath)) throw new Error('A newer version of the board is running. Stop it first, then restore.');
     const saved = current ? writeBackup({ dbPath, dir, reason: 'before-restore' }) : null;
     let moved = null;
     if (current && !newer) copyInto(dbPath, ready);
     else moved = swapIn(dbPath, ready);
     if (keep) pruneBackups(dir, keep);
-    return { from, ...found, saved: saved?.file ?? null, moved, damaged, restart: Boolean(damaged) };
+    return { from, ...found, saved: saved?.file ?? null, moved, damaged, newer, restart: Boolean(damaged) };
   } finally {
     removeDb(ready);
   }

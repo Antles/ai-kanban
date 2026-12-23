@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 // Each entry upgrades the schema by one version (tracked in PRAGMA user_version).
-// Append new migrations; never edit ones that have shipped.
+// Append new migrations; never edit ones that have shipped. They run in one transaction, so none may hold a BEGIN or COMMIT.
 export const MIGRATIONS = [
   `
   CREATE TABLE projects (
@@ -358,25 +358,59 @@ export const MIGRATIONS = [
   `,
 ];
 
-export function openDb(file) {
+// The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.
+export function versionOf(file) {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    return db.prepare('PRAGMA user_version').get().user_version;
+  } finally {
+    db.close();
+  }
+}
+
+export class NewerDatabaseError extends Error {
+  constructor(file, version) {
+    super(`${file} was last used by a newer version of AI Kanban: its database version is ${version}, and this one knows up to ${MIGRATIONS.length}.`);
+    this.version = version;
+  }
+}
+
+// Opens the board, bringing it up to this version. All of it or none: when a migration fails, the version it had
+// before can still use it. Upgrading a real board goes through openBoard (upgrade.js), which backs it up first.
+export function openDb(file, { migrations = MIGRATIONS } = {}) {
   const inMemory = file === ':memory:';
-  if (!inMemory) fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
-
-  const db = new DatabaseSync(file);
-  db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
-  if (!inMemory) db.exec('PRAGMA journal_mode = WAL;');
-
-  const { user_version: version } = db.prepare('PRAGMA user_version').get();
-  for (let v = version; v < MIGRATIONS.length; v++) {
-    db.exec('BEGIN');
-    try {
-      db.exec(MIGRATIONS[v]);
-      db.exec(`PRAGMA user_version = ${v + 1}`);
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
+  if (!inMemory) {
+    fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
+    if (fs.existsSync(file)) {
+      const version = versionOf(file);
+      if (version > migrations.length) throw new NewerDatabaseError(file, version);
     }
   }
-  return db;
+
+  const db = new DatabaseSync(file);
+  try {
+    db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+    if (!inMemory) db.exec('PRAGMA journal_mode = WAL;');
+    const version = () => db.prepare('PRAGMA user_version').get().user_version;
+    if (version() < migrations.length) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        // Read again: another process may have upgraded it while this one waited.
+        for (const sql of migrations.slice(version())) db.exec(sql);
+        if (version() < migrations.length) db.exec(`PRAGMA user_version = ${migrations.length}`);
+        db.exec('COMMIT');
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          // SQLite already rolled it back, as it does when the disk is full.
+        }
+        throw err;
+      }
+    }
+    return db;
+  } catch (err) {
+    db.close();
+    throw err;
+  }
 }

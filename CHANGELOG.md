@@ -11,14 +11,19 @@ The first release.
 
 - **Backups.** The board backs itself up every 24 hours if something changed, checks each copy and keeps the last 7. One command
   restores one. The sidebar says so when a backup fails.
+- **Safe upgrades.** The board is backed up before an upgrade changes how it stores things. A failed upgrade leaves everything as it
+  was, and a board that a newer version has used is refused instead of damaged.
 - **Releases.** Images for Intel and ARM machines, and a bundle that installs without the internet.
 - **The version** shows at the bottom of the sidebar and in `/api/health`.
 
 ### Upgrading
 
-From a copy of the repository made before this release: pull, then `docker compose up -d --build`. Your data stays. Two things to
+From a copy of the repository made before this release: pull, then `docker compose up -d --build`. Your data stays. Good to
 know:
 
 - Backups go to a new Docker volume, `kanban-backups`. Each is a full copy of the board, so with the default of 7, allow 7 times its
   size, or set `KANBAN_BACKUP_KEEP`.
+- The first start makes a backup named `...-before-upgrade.db`. The versions before this one don't have the restore command and
+  don't notice a newer board, so to go back to one of them, stop the board, put that file in place yourself, then start the old
+  version: `docker compose run --rm kanban sh -c 'rm -f /data/kanban.db-wal /data/kanban.db-shm && cp /backups/<file> /data/kanban.db'`
 - Nothing else needs doing.

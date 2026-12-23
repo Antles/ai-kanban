@@ -52,10 +52,17 @@ docker load -q -i "$image" >/dev/null
 docker tag "ai-kanban:$version-$arch" "ai-kanban:$version"
 docker compose up -d
 
+# A big board takes a while the first time: it is backed up before an upgrade.
 tries=0
 until docker compose exec -T kanban wget -qO- http://127.0.0.1:8080/api/health >/dev/null 2>&1; do
   tries=$((tries + 1))
-  [ "$tries" -lt 60 ] || die "It started, but didn't answer within a minute. See why: docker compose logs"
+  if [ "$(docker inspect --format '{{.RestartCount}}' ai-kanban 2>/dev/null || echo 0)" -gt 1 ]; then
+    docker compose stop >/dev/null 2>&1 || true
+    docker compose logs --no-log-prefix --tail 12 kanban >&2 || true
+    die "The board doesn't start, so it was stopped. The reason is above."
+  fi
+  [ "$tries" -ne 20 ] || say "Still waiting for it to answer..."
+  [ "$tries" -lt 600 ] || die "It started, but didn't answer within 10 minutes. See why: docker compose logs"
   sleep 1
 done
 address=$(docker compose port kanban 8080)
