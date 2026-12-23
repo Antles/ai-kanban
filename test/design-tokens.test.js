@@ -73,3 +73,10 @@ test('text is never dimmed with opacity: partial opacity only on drag ghosts, di
     }
   }
 });
+
+// It once hid the field that "+ Task" opens, so nobody could add the first task to an empty board.
+test('nothing hides the foot of a column while its new-task field is open', () => {
+  const hiding = [...css.matchAll(/^([^{}\n]*\.column-foot[^{}\n]*)\{[^}]*display:\s*none/gm)].map((m) => m[1].trim());
+  assert.ok(hiding.length > 0);
+  for (const rule of hiding) assert.match(rule, /:not\(:has\(\.quick-add\)\)/, rule);
+});

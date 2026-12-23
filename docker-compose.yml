@@ -6,7 +6,7 @@ services:
     restart: unless-stopped
     ports:
       # Bound to localhost only. To reach it from your phone or other machines, set
-      # KANBAN_BIND=0.0.0.0 and KANBAN_API_KEY (without a key it only answers on localhost).
+      # KANBAN_BIND=0.0.0.0 and KANBAN_API_KEY, or turn on team mode first: an open board doesn't keep other machines out.
       - "${KANBAN_BIND:-127.0.0.1}:${KANBAN_PORT:-8080}:8080"
     environment:
       API_KEY: ${KANBAN_API_KEY:-}

@@ -7,7 +7,7 @@ import { BoardError, openBoard } from './upgrade.js';
 import { Accounts, sameSecret } from './accounts.js';
 import { cookieName, readCookie, registerAccounts } from './accounts-api.js';
 import { OpenRequests, withRequest } from './caller.js';
-import { KeyLimit, LONG_KEY, SignInLimit, addressGroup, clientAddress, parseProxies } from './limits.js';
+import { KeyLimit, LONG_KEY, SignInLimit, addressGroup, callerAddress, clientAddress, parseProxies } from './limits.js';
 import { ROUTES, TOOLS, assertComplete } from './access.js';
 import { actingAs } from './tokens.js';
 import { Kanban, ApiError, MAX_ATTACHMENT_BYTES } from './service.js';
@@ -17,6 +17,7 @@ import { handleMcp, toolNames } from './mcp.js';
 import { buildOpenApi } from './openapi.js';
 import { verifySignature } from './runner-auth.js';
 import { Backups } from './backups.js';
+import { createHttps, readCertificate } from './tls.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -95,6 +96,7 @@ function sendError(res, err) {
   sendJson(res, 500, { error: 'Internal server error' });
 }
 
+const OPEN_TO_NETWORK = "This board has no sign-in yet, so it answers only on the machine it runs on. Turn on team mode there with: docker compose exec kanban node src/admin.js team-mode (without Docker: npm run admin -- team-mode). Then open the link it prints.";
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
 const hostname = (host) => String(host ?? '').replace(/:\d+$/, '').toLowerCase();
 
@@ -150,11 +152,11 @@ function parseJson(raw) {
 const readJson = async (req) => parseJson(await readText(req));
 
 function baseUrl(req) {
-  const proto = req.headers['x-forwarded-proto'] ?? 'http';
+  const proto = req.headers['x-forwarded-proto'] ?? (req.socket.encrypted ? 'https' : 'http');
   return `${proto}://${req.headers['x-forwarded-host'] ?? req.headers.host ?? 'localhost'}`;
 }
 
-// Whether the person's browser reached the board over HTTPS, usually through a proxy in front of it.
+// Whether the person's browser reached the board over HTTPS: its own, or that of a proxy in front of it.
 const isHttps = (req) => Boolean(req.socket.encrypted) || String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim() === 'https';
 
 function resolveActor(req, body, url) {
@@ -235,8 +237,11 @@ function readProxies(value) {
 
 // backups: {dir, everyHours, keep} (see src/backups.js); without it, or in memory, none are made.
 // trustedProxies: the addresses of the proxies in front of the board, whose X-Forwarded-For is believed (src/limits.js).
-export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', runnerKey = '', trustedProxies = '', backups: backupOptions = null, log = () => {} } = {}) {
+// tls: {cert, key}, two files. With them, app.secureServer answers the same requests over HTTPS (src/tls.js).
+export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', runnerKey = '', trustedProxies = '', tls = null, backups: backupOptions = null, log = () => {} } = {}) {
   const proxies = readProxies(trustedProxies);
+  const secure = Boolean(tls?.cert || tls?.key);
+  if (secure) readCertificate(tls); // a wrong one stops the start before the database is touched
   const closing = new AbortController();
   const goneSignal = (res) => AbortSignal.any([closing.signal, clientGone(res)]);
   const db = openBoard(dbPath, { dir: backupOptions?.dir, keep: backupOptions?.keep, log });
@@ -290,6 +295,11 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
 
   // The address wrong passwords and keys are counted for.
   let toldProxy = false;
+  // HTTPS and a proxy are for other machines. A program there can say it is calling "localhost", so the name it gives doesn't count.
+  const fromNetwork = (req) => {
+    const caller = callerAddress(req);
+    return Boolean(req.socket.encrypted) || (caller !== 'unknown' && proxies.has(caller));
+  };
   const addressOf = (req) => {
     if (!proxies.any && !toldProxy && req.headers['x-forwarded-for'] !== undefined) {
       toldProxy = true;
@@ -332,7 +342,13 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
     const isApi = pathname.startsWith('/api/') || pathname === '/mcp';
 
     const team = isApi && isTeam();
-    if (isApi) checkCaller(req, apiKey || team || LINK_PATHS.has(pathname));
+    if (isApi) {
+      // Before anybody can sign in, whoever sets up a server can still try its name (the health check tells nothing but the version) and
+      // open the link that turns team mode on.
+      const closed = apiKey || team || LINK_PATHS.has(pathname) || pathname === '/api/health';
+      if (!closed && fromNetwork(req)) throw new ApiError(403, OPEN_TO_NETWORK);
+      checkCaller(req, closed);
+    }
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       return res.end();
@@ -454,12 +470,15 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
   // Members and admins have the Director's powers, in the teams where they are that (access.js).
   const personRole = (caller) => (caller?.kind === 'person' && kanban.teams.of(caller.user.id).some((t) => t.role !== 'viewer') ? 'director' : 'agent');
 
-  const server = http.createServer((req, res) => {
+  const onRequest = (req, res) => {
     handle(req, res).catch((err) => sendError(res, err));
-  });
+  };
+  const server = http.createServer(onRequest);
+  const secureServer = secure && createHttps(tls, onRequest, { log });
 
   return {
     server,
+    secureServer,
     kanban,
     backups,
     limits: { signIns, keys },
@@ -470,10 +489,10 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
       hub.closeAll();
       await Promise.all([
         backups?.stop(),
-        new Promise((resolve) => {
-          server.close(resolve);
-          server.closeAllConnections();
-        }),
+        ...[server, secureServer].filter(Boolean).map((s) => new Promise((resolve) => {
+          s.close(resolve);
+          s.closeAllConnections();
+        })),
       ]);
       db.close();
     },

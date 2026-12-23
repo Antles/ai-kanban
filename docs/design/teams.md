@@ -471,5 +471,8 @@ compares it with this section.
   its own disk, only mount what every team may see. Projects whose code is with a runner need nothing mounted.
 - **A flood of requests without a token** is refused quickly, but not limited: that is for the proxy or firewall in front. Nor is there a request
   limit on a personal board, where names are only claims.
-- **Plain HTTP on a shared network** shows cookies and tokens to anyone listening. The board warns when a team board is reached
+- **An open board** (personal, no API key) goes by the name a request calls. That keeps web pages out, not programs on other machines, which can say
+  "localhost". So over HTTPS and through a named proxy, where other machines come in, it answers nothing but its version and one-time links until
+  team mode or an API key is on. Published over plain HTTP (`KANBAN_BIND=0.0.0.0`), it is open to the network.
+- **Plain HTTP on a shared network** shows cookies and tokens to anyone listening. With a certificate the board answers over HTTPS itself (`src/tls.js`). The board warns when a team board is reached
   that way from another machine.

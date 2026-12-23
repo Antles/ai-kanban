@@ -44,7 +44,7 @@ async function restore(which, { dbPath, backups }) {
     }
     const out = restoreBackup({ dbPath, dir: backups.dir, keep: backups.keep, which: incoming ?? which });
     console.log(`Restored ${incoming ? 'the file you sent' : out.from}: ${contents(out)}.`);
-    if (out.saved) console.log(`The board as it was is in ${out.saved}\nTo go back to it${out.newer ? ', run the newer version of AI Kanban, then' : ''}: restore ${path.basename(out.saved)}`);
+    if (out.saved) console.log(`The board as it was is in ${out.saved}\nTo go back to it${out.newer ? ', run the newer version of AI Kanban, then' : ''}:\n  npm run admin -- restore ${path.basename(out.saved)}\n  or with Docker: docker compose exec kanban node src/admin.js restore ${path.basename(out.saved)}`);
     if (out.moved) console.log(`The database that was there${out.damaged ? ' is damaged, so it' : ''} was moved to ${out.moved}`);
     if (out.returning.length) console.log(`Not on the board before this restore, and let in again by it: ${out.returning.map((r) => `${r.name} (${r.team})`).join(', ')}. Remove or revoke them if that's wrong`);
     if (out.restart) console.log('If the board is running, restart it now: it still has the old file open.');

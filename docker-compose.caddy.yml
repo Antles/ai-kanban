@@ -1,0 +1,35 @@
+# HTTPS for a board that the internet can reach: Caddy in front gets a certificate from Let's Encrypt for your domain and renews it
+# (docs/setup/cloud.md). In .env:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.caddy.yml
+#   KANBAN_DOMAIN=board.example.com
+services:
+  kanban:
+    environment:
+      # Caddy's address below, so that wrong passwords count for the person's address and not for Caddy's.
+      TRUSTED_PROXIES: ${KANBAN_FRONT:-172.30.84}.2
+    networks: [front]
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${KANBAN_DOMAIN:?Set KANBAN_DOMAIN in .env to the board's name, like board.example.com} --to kanban:8080
+    ports: ["80:80", "443:443", "443:443/udp"]
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      front:
+        ipv4_address: ${KANBAN_FRONT:-172.30.84}.2
+
+networks:
+  front:
+    ipam:
+      config:
+        # If this range is taken where you are, set KANBAN_FRONT in .env to the first three numbers of another.
+        - subnet: ${KANBAN_FRONT:-172.30.84}.0/24
+          gateway: ${KANBAN_FRONT:-172.30.84}.1
+          # Where Docker picks the board's address from, so that it never takes Caddy's.
+          ip_range: ${KANBAN_FRONT:-172.30.84}.128/25
+
+volumes:
+  caddy-data:
+  caddy-config:

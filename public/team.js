@@ -71,6 +71,11 @@ export function createTeamUi({ $, api, esc, toast, attempt, openModal, modalRoot
       <div class="actions"><button class="btn btn-primary">Sign out</button></div>`, signOut);
   }
 
+  // A board without a sign-in, opened from another machine.
+  function notReady(why) {
+    showGate(`<h1>This board isn’t ready yet</h1><p>${esc(why)}</p><div class="actions"><button class="btn btn-primary">Try again</button></div>`, () => location.reload());
+  }
+
   async function openLink(secret) {
     const link = await api('/api/links/look', { method: 'POST', body: { secret } }).catch((err) => ({ error: err.message }));
     const accept = async (body = {}) => {
@@ -162,5 +167,5 @@ export function createTeamUi({ $, api, esc, toast, attempt, openModal, modalRoot
     }
   }
 
-  return { signIn, noTeam, openLink, openTeamMode, openAccount, signOut, isOpen: () => !gate.hidden };
+  return { signIn, noTeam, notReady, openLink, openTeamMode, openAccount, signOut, isOpen: () => !gate.hidden };
 }

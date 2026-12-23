@@ -15,6 +15,8 @@ sha256sum -c SHA256SUMS        # on a Mac: shasum -a 256 -c SHA256SUMS
 
 ## Install
 
+For a team, follow [docs/setup/team-server.md](docs/setup/team-server.md) instead: it adds HTTPS, sign-in, backups and the first agent.
+
 ```bash
 tar xzf ai-kanban-*.tar.gz && cd ai-kanban-*/
 ./install.sh

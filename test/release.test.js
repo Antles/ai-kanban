@@ -165,3 +165,13 @@ esac
   assert.match(damaged.text, /damaged/);
   assert.doesNotMatch(damaged.docker, /load/);
 });
+
+test('behind Caddy, the board never gets the address that Caddy has', () => {
+  const file = fs.readFileSync(new URL('../docker-compose.caddy.yml', import.meta.url), 'utf8');
+  const at = (pattern) => pattern.exec(file)?.[1];
+  const caddy = at(/ipv4_address: \$\{KANBAN_FRONT:-172\.30\.84\}\.(\d+)/);
+  assert.equal(at(/TRUSTED_PROXIES: \$\{KANBAN_FRONT:-172\.30\.84\}\.(\d+)/), caddy, 'the board trusts Caddy, and only Caddy');
+  assert.match(file, /subnet: \$\{KANBAN_FRONT:-172\.30\.84\}\.0\/24/);
+  assert.equal(at(/ip_range: \$\{KANBAN_FRONT:-172\.30\.84\}\.(\d+\/\d+)/), '128/25', 'Docker picks the others from the upper half');
+  assert.ok(Number(caddy) < 128);
+});

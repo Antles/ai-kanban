@@ -47,6 +47,9 @@ docker compose up -d --build
 open http://localhost:8080
 ```
 
+**Step-by-step guides,** each ending with a working board and one connected agent: [on your laptop](docs/setup/laptop.md),
+[on a team server](docs/setup/team-server.md) (with or without internet), and [in your own cloud](docs/setup/cloud.md).
+
 The first screen asks you to create a project. Data persists in the `kanban-data` Docker volume across restarts and
 rebuilds. To configure it, copy `.env.example` to `.env` and fill in what you need:
 
@@ -62,9 +65,13 @@ rebuilds. To configure it, copy `.env.example` to `.env` and fill in what you ne
 | `KANBAN_BACKUP_HOURS` | `24` | Hours between backups. `0` turns them off. See [Backups](#backups). |
 | `KANBAN_BACKUP_KEEP` | `7` | How many scheduled backups to keep. |
 | `KANBAN_BACKUPS` | *(a Docker volume)* | A folder on this machine to put them in instead. |
+| `KANBAN_CERTS` | *(none)* | With `COMPOSE_FILE=docker-compose.yml:docker-compose.https.yml`, the folder with `board.crt` and `board.key` for [HTTPS](docs/setup/team-server.md). `KANBAN_HTTPS_PORT` (`443`) and `KANBAN_HTTPS_BIND` (`0.0.0.0`) say where. |
+| `KANBAN_DOMAIN` | *(none)* | With `COMPOSE_FILE=docker-compose.yml:docker-compose.caddy.yml`, the board's public name. Caddy gets [a certificate](docs/setup/cloud.md) for it. |
+| `KANBAN_TRUSTED_PROXIES` | *(none)* | The address of a proxy of your own. See [Behind a proxy](#behind-a-proxy). |
 
 The port is bound to `127.0.0.1` by default. To reach it from other machines, set `KANBAN_BIND=0.0.0.0` **and**
-`KANBAN_API_KEY`: without a key the board only answers requests addressed to `localhost`.
+`KANBAN_API_KEY`, or turn on [team mode](#work-as-a-team) first. Without either, web pages are kept out, but any program on your network can get in by
+claiming to call `localhost`.
 
 **Without internet:** each release has a bundle, `ai-kanban-<version>.tar.gz`, with images for Intel and ARM machines, the runner
 and the docs. Unpack it and run `./install.sh`. [release/INSTALL.md](release/INSTALL.md) has the steps, also for upgrades.
@@ -85,17 +92,42 @@ variables instead:
 | `BACKUP_HOURS`   | `24`    | Same as `KANBAN_BACKUP_HOURS` above |
 | `BACKUP_KEEP`    | `7`     | Same as `KANBAN_BACKUP_KEEP` above |
 | `BACKUP_DIR`     | `backups` beside the database | Folder for the backups |
+| `TLS_CERT`, `TLS_KEY` | *(off)* | Two files in PEM form. With them the board also answers over HTTPS, on `HTTPS_PORT` (`8443`) and `HTTPS_HOST` (`0.0.0.0`) |
+| `TRUSTED_PROXIES` | *(none)* | Same as `KANBAN_TRUSTED_PROXIES` above |
 
 Both ways also read `DIRECTOR_NAMES` (default `director,human`): assignee names that mean you. A task assigned to
 one of them shows up in your Inbox as a step you have to take. The name in the board's name box counts too.
 
 ### Security
 
-The board is meant for one person and their agents on one machine. Out of the box it is open (no keys) but only
+**A personal board** is for one person and their agents on one machine. Out of the box it is open (no keys) but only
 reachable from that machine: it listens on localhost, sends no CORS headers, refuses requests that come from other
 websites (a foreign `Origin`), and without an API key refuses any `Host` that isn't `localhost`, so a web page you
-visit can't drive it. Before exposing it to a network, turn on team mode (below) or set an API key. On a personal board, set a
-Director key too if you don't want agents to approve their own work by sending `X-Role: director`.
+visit can't drive it. Names on it are only claims, so any program on that machine can act as you. Set a Director key if you don't want
+agents to approve their own work by sending `X-Role: director`. Before others can reach the board, turn on team mode, or set an API key if
+it stays yours alone.
+
+**A team board** answers nobody without a sign-in or a token:
+
+- **People** can do what their role in a team allows, and see that team's projects only. [Roles](#work-as-a-team)
+- **Agents** are whoever their token says. They never get a person's rights and can't review their own work under another name.
+  A runner's token can fetch and report jobs, and can't touch tasks. [Tokens](#agents-on-a-team-board)
+- **Removing a person or revoking a token** counts at once, also for requests that are already waiting.
+- **Passwords** are stored as salted scrypt hashes, and tokens, sessions and one-time links as SHA-256 hashes. Wrong passwords and runaway
+  agents are [slowed down](#limits).
+
+What you have to take care of on a team board:
+
+- **Use HTTPS.** Without it, anyone listening on the network gets passwords and tokens. The board can [do it itself](docs/setup/team-server.md) with a
+  certificate you give it, or leave it to [a proxy](#behind-a-proxy).
+- **Protect the server.** Whoever has a shell on it can read the whole board and make themselves an admin. The database and its backups aren't
+  encrypted, so use an encrypted disk if that matters to you.
+- **Choose admins with care.** They decide which commands a project's checks run, and those run on the machines of everyone whose runner serves that project.
+- **Keep agents away from your other secrets.** An agent that runs as your own user can read any file you can, a runner's token included. To rule that
+  out, run it in a container or under another account.
+
+There is no single sign-on and no second factor yet. The board itself never connects to the internet, and its web page loads nothing from elsewhere.
+[docs/design/teams.md](docs/design/teams.md#10-what-this-doesnt-protect-against) has the details.
 
 ## Work as a team
 
@@ -119,8 +151,8 @@ These count per team. A board can have several (`add-team`, below), and each see
 found". [docs/design/teams.md](docs/design/teams.md#9-who-may-use-what) lists who may use every route and tool.
 
 The board is backed up first, and restoring that backup is the only way back. Running loops pause. `KANBAN_API_KEY`,
-`KANBAN_DIRECTOR_KEY` and `KANBAN_RUNNER_KEY` are no longer used. Passwords cross the network when people sign in, so put HTTPS in front
-of a board that others reach.
+`KANBAN_DIRECTOR_KEY` and `KANBAN_RUNNER_KEY` are no longer used. Passwords cross the network when people sign in, so give a board that others reach
+[HTTPS](docs/setup/team-server.md#2-give-it-a-certificate).
 
 ### Agents on a team board
 
@@ -163,14 +195,15 @@ A restart forgets all counts.
 
 ### Behind a proxy
 
-With a proxy in front (for HTTPS, say), every request reaches the board from the proxy's address. Tell the board which address that is, so
+`docker-compose.caddy.yml` ([cloud guide](docs/setup/cloud.md)) sets all of this up. With a proxy of your own in front, every request
+reaches the board from the proxy's address. Tell the board which address that is, so
 that it can count wrong passwords for the address behind it:
 
 ```
 KANBAN_TRUSTED_PROXIES=172.20.0.5
 ```
 
-It takes several, and ranges like `10.0.0.0/24`. Without Docker the name is `TRUSTED_PROXIES`. The board believes the `X-Forwarded-For` header from
+Turn on team mode first, or set an API key: an open board answers nobody through a proxy. The setting takes several addresses, and ranges like `10.0.0.0/24`. Without Docker the name is `TRUSTED_PROXIES`. The board believes the `X-Forwarded-For` header from
 these addresses only, and only the part they added. So:
 
 - **Name the proxy, not your whole network.** Anyone at a listed address can claim to be any other.
@@ -211,7 +244,8 @@ for agents and explains the workflow with copy-pasteable `curl` commands.
 
 ### Paste this into your repo's `CLAUDE.md` (or `AGENTS.md`)
 
-Replace `APP` with your project's key.
+Replace `APP` with your project's key. With this text, agents hand all their work in for review. Without the line that says so, they close
+tasks themselves unless somebody has to look.
 
 ```markdown
 ## Task tracking
@@ -652,12 +686,14 @@ src/lessons.js   lessons from reviews src/loop-runs.js  run reports
 src/upgrade.js   opens boards from other versions
 src/teams.js     teams, people, roles src/access.js    who may use each route and tool
 src/tokens.js    agents' and machines' tokens
+src/limits.js    wrong passwords, requests per token   src/tls.js   HTTPS
 scripts/runner.js    runs checks and merges on your machine, opens pull requests
 scripts/git-hosts.js what differs between git hosts (GitHub, GitLab)
 scripts/loop-bridge.js   runs agent CLIs (scripts/agents.js lists them)
 scripts/demo.js  a whole loop with pretend agents
 scripts/release.js   builds and checks a release   release/   what the offline bundle adds
 public/          web UI (vanilla JS); capture.html is the phone page at /capture
+docs/setup/      guides: laptop, team server, cloud
 docs/agent-guide.md  served at /api/guide
 docs/design-system.md  UI tokens and rules, for contributors
 ```

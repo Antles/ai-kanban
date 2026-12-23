@@ -256,7 +256,10 @@ curl -s -X POST "$BASE/api/tasks/APP-12/criteria" "${H[@]}" \
 #    Old tasks may still carry their checklist as "- [ ]" lines in the description. Convert it first:
 curl -s -X POST "$BASE/api/tasks/APP-12/criteria/extract" "${H[@]}"
 
-# 4a. Done → submit for review with a handoff. Attach screenshots first if the change is visible: with a repo_path,
+# 4a. Done → say what changed, then close it (rule 5):
+curl -s -X POST "$BASE/api/tasks/APP-12/comments" "${H[@]}" -d '{"body": "Done: coupon codes at checkout. Branch feat/coupons @ 9f3c2a1, tests pass."}'
+curl -s -X POST "$BASE/api/tasks/APP-12/move" "${H[@]}" -d '{"status": "done"}'
+#     If your human asked to review it, or that was a 403: submit it instead, with a handoff. Attach screenshots first if the change is visible: with a repo_path,
 #     write them into the repo (a gitignored folder is fine) and list them in media as "repo:<path>"; the board
 #     stores them as attachments. Otherwise upload them:
 curl -s -X POST "$BASE/api/tasks/APP-12/attachments?filename=coupon.png" -H "X-Agent: my-agent" \

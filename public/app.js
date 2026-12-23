@@ -42,6 +42,7 @@ const state = {
   me: store.get('kanban.me', 'human'),
   directorKey: store.get('kanban.directorKey', ''),
   backups: null, // GET /api/board: when the board was last backed up, or why that failed
+  refused: null, // why this board doesn't answer here at all: it has no sign-in yet
   auth: null, // GET /api/auth: how the server sees this board (Director or agent, locked or open)
   q: '',
   assignee: '',
@@ -235,7 +236,7 @@ async function api(path, { method = 'GET', body, raw } = {}) {
     else openApiKeyModal();
     throw new Error(state.auth?.mode === 'team' ? 'Sign in first' : 'An API key is required');
   }
-  if (!res.ok) throw new Error(data?.error ?? `${res.status} ${res.statusText}`);
+  if (!res.ok) throw Object.assign(new Error(data?.error ?? `${res.status} ${res.statusText}`), { status: res.status });
   return data;
 }
 
@@ -4733,7 +4734,10 @@ async function onSignedIn(user) {
 
 async function loadAuth() {
   // While the server restarts, what was known still holds.
-  state.auth = await api('/api/auth').catch(() => state.auth ?? null);
+  state.auth = await api('/api/auth').catch((err) => {
+    if (err.status === 403) state.refused = err.message;
+    return state.auth ?? null;
+  });
   renderDirectorMode();
 }
 
@@ -4993,6 +4997,7 @@ async function init() {
   await tradeSavedKey();
   await loadAuth();
   if (joinSecret(location.hash)) return openJoinLink();
+  if (!state.auth && state.refused) return teamUi.notReady(state.refused);
   if (needsSignIn()) return askToSignIn();
   if (state.auth?.user && !state.auth.user.teams.length) return teamUi.noTeam(state.auth.user);
   connectEvents();

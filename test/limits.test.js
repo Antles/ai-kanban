@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { hashPassword } from '../src/accounts.js';
+import { Accounts, hashPassword } from '../src/accounts.js';
 import { boardFetch } from '../scripts/board-fetch.js';
 import { boardApi } from '../scripts/loop-worker.js';
 import { runnerClient } from '../scripts/runner.js';
@@ -49,9 +49,9 @@ async function board(t, opts = {}) {
 }
 async function teamBoard(t, opts) {
   const b = await board(t, opts);
-  await b.s.director('POST', '/api/projects', { key: 'APP', hands_off: true });
-  const ann = b.from('10.0.0.1', { 'x-role': 'director' });
-  assert.equal((await ann.call('POST', '/api/team-mode', { username: 'ann', password: PASSWORD })).status, 201);
+  const ann = b.from('10.0.0.1');
+  assert.equal((await ann.call('POST', '/api/links/accept', { secret: new Accounts(b.s.app.kanban).setupLink().secret, username: 'ann', password: PASSWORD })).status, 201);
+  assert.equal((await ann.call('POST', '/api/projects', { key: 'APP', hands_off: true })).status, 201);
   const cheap = () => b.s.app.kanban.q('UPDATE users SET password_hash = ?').run(CHEAP);
   cheap();
   const member = async (username, address) => {
@@ -283,8 +283,9 @@ test('a short API key can’t be guessed quickly, and one old key sent forever p
 });
 
 test('the Director key is not to be guessed by an agent either, and with long keys nobody is ever paused', async (t) => {
-  const b = await board(t, { directorKey: 'letmein' });
-  const as = (key) => b.from('10.0.0.8').call('POST', '/api/projects', { key: `P${Math.random().toString(36).slice(2, 8)}` }, { 'x-director-key': key });
+  const apiKey = 'k'.repeat(40);
+  const b = await board(t, { directorKey: 'letmein', apiKey });
+  const as = (key) => b.from('10.0.0.8').call('POST', '/api/projects', { key: `P${Math.random().toString(36).slice(2, 8)}` }, { 'x-director-key': key, authorization: `Bearer ${apiKey}` });
   let res;
   for (let i = 0; i < 60; i++) if ((res = await as(`guess ${i}`)).status === 429) break;
   assert.deepEqual([res.status, res.after], [429, 2]);

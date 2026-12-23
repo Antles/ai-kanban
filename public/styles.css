@@ -578,7 +578,9 @@ input[type='checkbox'], input[type='radio'] { min-height: 0; accent-color: var(-
 .placeholder { height: 44px; border: var(--focus-ring) dashed color-mix(in srgb, var(--accent) 55%, transparent); border-radius: var(--radius-md); flex: none; }
 .empty-col { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); color: var(--text-3); font-size: var(--text-sm); text-align: center; padding: var(--space-4) var(--space-2); }
 .empty-col .status-icon { opacity: 0.8; }
-.column:has(.empty-col [data-action="quick-add"]) .column-foot { display: none; }
+/* An empty column has its button in the middle, so not a second one at the foot, where the field opens. */
+.column:has(.empty-col [data-action="quick-add"]):not(:has(.quick-add)) .column-foot { display: none; }
+.column:has(.quick-add) .empty-col [data-action="quick-add"] { display: none; }
 
 /* Empty views: an icon, one sentence, the next action. */
 .empty-view { display: flex; flex-direction: column; align-items: center; text-align: center; gap: var(--space-2); padding: var(--space-10) var(--space-6); border: var(--hairline) dashed var(--border-strong); border-radius: var(--radius-lg); color: var(--text-2); }

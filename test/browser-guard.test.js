@@ -57,9 +57,25 @@ test('without an API key only loopback Host names are served (DNS rebinding); wi
   assert.equal(rebound.status, 403);
   assert.match(rebound.body.error, /no API key, so it only answers on localhost.*evil\.example/);
   assert.equal((await raw(open, 'GET', '/api/projects', { host: '192.168.1.20:8080' })).status, 403);
+  assert.deepEqual(Object.keys((await raw(open, 'GET', '/api/health', { host: 'board.example.com' })).body), ['ok', 'version'], 'to try a server’s name before team mode is on');
+  assert.equal((await raw(open, 'GET', '/api/health', { host: 'board.example.com', origin: 'https://evil.example' })).status, 403);
 
   assert.equal((await raw(keyed, 'GET', '/api/projects', { host: '192.168.1.20:8080', authorization: 'Bearer k' })).status, 200);
   assert.equal((await raw(keyed, 'GET', '/api/projects', { host: '192.168.1.20:8080' })).status, 401, 'the key is still required');
+});
+
+test('an open board answers nobody through a proxy it was told of, whatever name they call; with an API key it does', async () => {
+  for (const [opts, status] of [[{ trustedProxies: '127.0.0.1' }, 403], [{ trustedProxies: '127.0.0.1', apiKey: 'k' }, 200], [{ trustedProxies: '10.0.0.9' }, 200]]) {
+    const s = await startServer(opts);
+    try {
+      const res = await raw(s, 'GET', '/api/projects', { host: 'localhost', 'x-role': 'director', ...(opts.apiKey && { authorization: 'Bearer k' }) });
+      assert.equal(res.status, status, JSON.stringify(opts));
+      if (status === 403) assert.match(res.body.error, /answers only on the machine it runs on/);
+      assert.equal((await raw(s, 'GET', '/api/health', { host: 'board.example.com' })).status, 200);
+    } finally {
+      await s.close();
+    }
+  }
 });
 
 test('behind a proxy, an Origin matching X-Forwarded-Host is the board itself', async () => {

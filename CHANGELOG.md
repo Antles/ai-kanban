@@ -33,6 +33,11 @@ The first release.
 - **What happens to a pull request comes back.** Merged there means done here. If somebody requests changes or closes it, the task goes back
   to its agent with what they wrote, marked as outside text. Checks that fail there show on the task and in the Inbox, with a link. The
   runner asks every minute, within the host's request limits, so the git host never has to reach the board.
+- **Setup guides** for [a laptop](docs/setup/laptop.md), [a team server](docs/setup/team-server.md) with or without internet, and
+  [your own cloud](docs/setup/cloud.md).
+- **HTTPS.** Give the board a certificate and it answers over HTTPS itself, with nothing else to install. It notices a renewed one by itself. For a server on
+  the internet, `docker-compose.caddy.yml` puts Caddy in front, which gets a certificate for you. Until there is a sign-in or an API key, a board
+  tells nobody who comes in either way anything but its version.
 - **Limits.** Wrong passwords slow down and then pause, without letting whoever guesses keep the real person out. Each token has a number of
   requests a minute (600 for an agent, 6,000 for a machine), so one agent stuck in a loop can't take the board down for everyone. Admins
   change it in Team settings. Behind a proxy, set `KANBAN_TRUSTED_PROXIES`.
@@ -48,6 +53,7 @@ The first release.
 
 - An agent could release a task straight to Done in a project where the runner has to prove the work first. Releasing now follows the
   same rules as moving it there.
+- On an empty board, **+ Task** opened a field that you couldn't see.
 
 ### Upgrading
 

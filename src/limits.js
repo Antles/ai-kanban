@@ -251,10 +251,13 @@ export function parseProxies(value) {
   return { any: entries.length > 0, has: (ip) => list.check(ip, kindOf(ip)) };
 }
 
+// Who is at the other end of the connection: a proxy, if there is one.
+export const callerAddress = (req) => bare(req.socket.remoteAddress) ?? 'unknown';
+
 // Where a request comes from. A proxy adds the address it was called from at the end of X-Forwarded-For; everything before that is
 // what the caller sent, and can be made up. So this reads from the end, only as long as the last one is a proxy we were told of.
 export function clientAddress(req, proxies) {
-  let ip = bare(req.socket.remoteAddress) ?? 'unknown';
+  let ip = callerAddress(req);
   const hops = String(req.headers['x-forwarded-for'] ?? '').split(',');
   while (ip !== 'unknown' && hops.length && proxies.has(ip)) {
     const before = bare(hops.pop());

@@ -1,0 +1,14 @@
+# HTTPS from the board itself, with a certificate you have (docs/setup/team-server.md). In .env:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.https.yml
+#   KANBAN_CERTS=/etc/ai-kanban/certs
+# The folder holds board.crt (the board's certificate first, then any intermediate ones) and board.key. The board runs as user 1000, which has to
+# be able to read both. Replace the files to renew: the board notices within a minute.
+services:
+  kanban:
+    environment:
+      TLS_CERT: /certs/board.crt
+      TLS_KEY: /certs/board.key
+    ports:
+      - "${KANBAN_HTTPS_BIND:-0.0.0.0}:${KANBAN_HTTPS_PORT:-443}:8443"
+    volumes:
+      - ${KANBAN_CERTS:?Set KANBAN_CERTS in .env to the folder with board.crt and board.key}:/certs:ro

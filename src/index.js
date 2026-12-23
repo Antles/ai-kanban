@@ -9,7 +9,7 @@ const { dbPath, backups } = readConfig();
 
 let app;
 try {
-  app = createApp({ dbPath, apiKey: process.env.API_KEY || '', directorKey: process.env.DIRECTOR_KEY || '', runnerKey: process.env.RUNNER_KEY || '', trustedProxies: process.env.TRUSTED_PROXIES || '', backups, log: console.log });
+  app = createApp({ dbPath, apiKey: process.env.API_KEY || '', directorKey: process.env.DIRECTOR_KEY || '', runnerKey: process.env.RUNNER_KEY || '', trustedProxies: process.env.TRUSTED_PROXIES || '', tls: { cert: process.env.TLS_CERT || '', key: process.env.TLS_KEY || '' }, backups, log: console.log });
 } catch (err) {
   if (!(err instanceof BoardError)) throw err;
   console.error(err.message);
@@ -34,6 +34,12 @@ app.server.listen(port, host, () => {
   }
   app.backups?.start();
 });
+
+// With a certificate, other machines come in here. Plain HTTP stays as it was, for this machine only unless HOST says otherwise.
+if (app.secureServer) {
+  const httpsPort = Number(process.env.HTTPS_PORT) || 8443;
+  app.secureServer.listen(httpsPort, process.env.HTTPS_HOST || '0.0.0.0', () => console.log(`HTTPS on port ${httpsPort}: ${app.secureServer.certificate()}`));
+}
 
 let closing = false;
 for (const signal of ['SIGINT', 'SIGTERM']) {
