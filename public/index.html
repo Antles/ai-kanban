@@ -10,6 +10,7 @@
     <script type="module" src="/app.js"></script>
   </head>
   <body>
+    <main class="gate" id="gate" hidden></main>
     <div class="app" id="app">
       <aside class="sidebar" id="sidebar" aria-label="Navigation">
         <div class="sidebar-head">
@@ -59,10 +60,11 @@
           <button id="project-settings" class="nav-item" type="button" title="Project settings">
             <svg class="icon" width="16" height="16" aria-hidden="true" focusable="false"><use href="/icons.svg#i-settings"/></svg><span class="nav-label">Project settings</span></button>
           <div class="sidebar-user">
-            <label class="me" title="Your name, recorded on changes you make">
+            <label class="me" id="me-field" title="Your name, recorded on changes you make">
               <span class="me-avatar" id="me-avatar" aria-hidden="true"></span>
               <input id="me" spellcheck="false" autocomplete="off" aria-label="Your name" />
             </label>
+            <button id="account" class="me account" type="button" title="Your account" hidden></button>
             <span id="live" class="live" title="Connecting…"></span>
             <button id="theme-toggle" class="icon-btn" type="button" aria-label="Theme"></button>
           </div>

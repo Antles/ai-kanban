@@ -94,8 +94,31 @@ one of them shows up in your Inbox as a step you have to take. The name in the b
 The board is meant for one person and their agents on one machine. Out of the box it is open (no keys) but only
 reachable from that machine: it listens on localhost, sends no CORS headers, refuses requests that come from other
 websites (a foreign `Origin`), and without an API key refuses any `Host` that isn't `localhost`, so a web page you
-visit can't drive it. Before exposing it to a network, set an API key. Set a Director key too if you don't want
-agents to approve their own work by sending `X-Role: director`.
+visit can't drive it. Before exposing it to a network, turn on team mode (below) or set an API key. On a personal board, set a
+Director key too if you don't want agents to approve their own work by sending `X-Role: director`.
+
+## Work as a team
+
+In **team mode** everyone signs in with their own account, and what they do is recorded under their username. Accounts
+live on the board: no outside service, no email and no internet.
+
+1. Click **Open board** (or **Director**) at the bottom of the sidebar, then **Turn on team mode**, and pick a username and password. You are
+   now the first admin. If you can't open the board as `localhost`, run this where the board runs and open the link it prints:
+   `docker compose exec kanban node src/admin.js team-mode`, or `npm run admin -- team-mode`.
+2. Click your team's name in the same place to open **People**, make an invite link and send it however you like. It works once, for 7 days.
+3. If someone forgets their password, make a reset link there.
+
+| Role | Can |
+|---|---|
+| Viewer | See everything, change nothing |
+| Member | Work on tasks, review, and do what the Director does |
+| Admin | Also manage people |
+
+The board is backed up first, and restoring that backup is the only way back. Running loops pause. `KANBAN_API_KEY`,
+`KANBAN_DIRECTOR_KEY` and `KANBAN_RUNNER_KEY` are no longer used. Passwords cross the network when people sign in, so put HTTPS in front
+of a board that others reach.
+
+From the server's shell, the same command also takes `teams`, `add-team <name>` and `reset-link <username>`.
 
 ## Connect your agents
 

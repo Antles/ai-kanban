@@ -13,6 +13,8 @@ The first release.
   restores one. The sidebar says so when a backup fails.
 - **Safe upgrades.** The board is backed up before an upgrade changes how it stores things. A failed upgrade leaves everything as it
   was, and a board that a newer version has used is refused instead of damaged.
+- **Team mode.** Turn a personal board into one where everyone signs in. Admins invite people and reset passwords with one-time links,
+  without email or the internet. A personal board works as before.
 - **Releases.** Images for Intel and ARM machines, and a bundle that installs without the internet.
 - **The version** shows at the bottom of the sidebar and in `/api/health`.
 

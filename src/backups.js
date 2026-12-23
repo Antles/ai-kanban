@@ -12,7 +12,7 @@ import { Worker } from 'node:worker_threads';
 import { MIGRATIONS, openDb } from './db.js';
 
 // Why a backup was made. Ones you make yourself are never removed; the others are, past the limit.
-export const BACKUP_REASONS = ['auto', 'manual', 'before-restore', 'before-upgrade'];
+export const BACKUP_REASONS = ['auto', 'manual', 'before-restore', 'before-upgrade', 'before-team-mode'];
 const NAME = /^kanban-(\d{4}-\d\d-\d\d)T(\d\d)-(\d\d)-(\d\d)-(\d{3})Z-(auto|manual|before-[a-z-]+)\.db$/;
 const PARTIAL = '.partial';
 const PARTIAL_STALE_MS = 6 * 3_600_000;
@@ -230,7 +230,10 @@ export function restoreBackup({ dbPath, dir, which = 'latest', keep = null }) {
   try {
     fs.copyFileSync(from, ready, fs.constants.COPYFILE_FICLONE);
     fs.chmodSync(ready, 0o600);
-    openDb(ready).close();
+    const db = openDb(ready);
+    // It must not bring back access that ended since: everyone signs in again, and old links stay dead.
+    db.exec("DELETE FROM sessions; UPDATE one_time_links SET cancelled_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE used_at IS NULL AND cancelled_at IS NULL");
+    db.close();
 
     let current = null;
     let damaged = null;

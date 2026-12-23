@@ -73,6 +73,10 @@ async function api(path, { method = 'GET', body, raw, type } = {}) {
   if (raw) headers['Content-Type'] = type;
   else if (body !== undefined) headers['Content-Type'] = 'application/json';
   const res = await fetch(path, { method, headers, body: raw ?? (body === undefined ? undefined : JSON.stringify(body)) });
+  if (res.status === 401 && (await fetch('/api/auth').then((r) => r.json(), () => null))?.mode === 'team') {
+    location.replace('/?next=capture');
+    throw new Error('Sign in first');
+  }
   if (res.status === 401) {
     els.keyForm.hidden = false;
     els.keyForm.elements.key.focus();

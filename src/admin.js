@@ -9,6 +9,9 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { readConfig } from './config.js';
 import { listBackups, restoreBackup, writeBackup } from './backups.js';
+import { Accounts } from './accounts.js';
+import { Kanban } from './service.js';
+import { openBoard } from './upgrade.js';
 
 const USAGE = `AI Kanban operator commands
 
@@ -16,6 +19,11 @@ const USAGE = `AI Kanban operator commands
   backups             List the backups
   restore <which>     Put a backup back. The current board is backed up first.
                       <which> is "latest", a name from the list, a file, or - to read the file from stdin
+
+  teams               List the teams and the people in them
+  team-mode           Make a link that turns this into a team board and makes you its first admin
+  add-team <name>     Add a team, and make a link for its first admin
+  reset-link <user>   Make a link that sets a new password, for anyone
 
 With npm:     npm run admin -- <command>
 With Docker:  docker compose exec kanban node src/admin.js <command>
@@ -44,7 +52,52 @@ async function restore(which, { dbPath, backups }) {
   }
 }
 
+// Opens the board the way the server does, runs fn on its accounts, and closes it.
+function withAccounts({ dbPath, backups }, fn) {
+  if (!fs.existsSync(dbPath)) throw new Error(`There is no board at ${dbPath}. Start it once first`);
+  const db = openBoard(dbPath, { ...backups, log: console.log });
+  try {
+    return fn(new Accounts(new Kanban(db)));
+  } finally {
+    db.close();
+  }
+}
+
+function showLink(what, { secret, expires_at: until }) {
+  console.log(`${what} It works once, until ${new Date(until).toLocaleString()}.
+
+  http://localhost:${process.env.PORT || 8080}/#/join/${secret}
+
+If you open the board at another address, put that in place of http://localhost:${process.env.PORT || 8080}.`);
+}
+
+function needsTeamMode({ teams }) {
+  if (teams.mode() !== 'team') throw new Error('This is a personal board. Turn on team mode first: team-mode');
+}
+
 const COMMANDS = {
+  teams: (_, config) =>
+    withAccounts(config, ({ teams }) => {
+      console.log(teams.mode() === 'team' ? 'Team board' : 'Personal board');
+      for (const team of teams.list()) {
+        console.log(`\n${team.name}: ${team.project_count} projects`);
+        for (const m of teams.members(team.id)) console.log(`  ${m.username}  ${m.role}`);
+      }
+    }),
+  'team-mode': (_, config) =>
+    withAccounts(config, (accounts) => showLink('Open this link to pick your username and password. That turns on team mode.', accounts.setupLink())),
+  'add-team': (words, config) =>
+    withAccounts(config, (accounts) => {
+      needsTeamMode(accounts);
+      const team = accounts.teams.create({ name: words.join(' ') });
+      showLink(`Added "${team.name}". Send this link to its first admin.`, accounts.invite(team.id, { role: 'admin' }));
+    }),
+  'reset-link': ([username], config) =>
+    withAccounts(config, (accounts) => {
+      needsTeamMode(accounts);
+      const user = accounts.teams.userByName(username ?? '');
+      showLink(`Send this link to ${user.username} to set a new password.`, accounts.resetLink(null, user.id));
+    }),
   backup(_, { dbPath, backups }) {
     const made = writeBackup({ dbPath, dir: backups.dir, reason: 'manual' });
     console.log(`${made.file}\n${megabytes(made.bytes)}, checked: ${contents(made)}.`);

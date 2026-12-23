@@ -327,27 +327,30 @@ On a personal board everything stays open, with the Director rules as they are t
 | `GET /api/attachments/:id` | viewer | yes | no | |
 | `DELETE /api/attachments/:id` | member | own | no | Agents: not on tasks in review or done |
 | `GET /api/activity` | viewer | yes | no | Only their teams' projects |
+| `POST /api/session` | anyone | no | no | Signs in. KB-84: on a personal board, trades the API key for a cookie |
+| `DELETE /api/session` | viewer | no | no | Signs out |
+| `POST /api/team-mode` | no | no | no | Personal boards only: the Director, or anyone with a setup link through `links/accept` |
+| `POST /api/links/look` | anyone | no | no | The link's secret is in the body |
+| `POST /api/links/accept` | anyone | no | no | The link's secret is in the body |
+| `PATCH /api/me` | viewer | no | no | Own display name and password |
+| `GET /api/teams` | viewer | no | no | The teams you're in |
+| `PATCH /api/teams/:id` | admin | no | no | |
+| `GET /api/teams/:id/members` | viewer | no | no | |
+| `PATCH /api/teams/:id/members/:user` | admin | no | no | |
+| `DELETE /api/teams/:id/members/:user` | admin | no | no | Anyone may remove themselves, except the last admin |
+| `POST /api/teams/:id/members/:user/reset` | admin | no | no | Only if the person is in no other team |
+| `GET /api/teams/:id/invites` | admin | no | no | |
+| `POST /api/teams/:id/invites` | admin | no | no | |
+| `DELETE /api/teams/:id/invites/:invite` | admin | no | no | |
+| `GET /api/teams/:id/log` | admin | no | no | |
 
 **New in this version.** The task that adds a route may adjust its shape, but not who may use it without changing this table.
 
 | Route | Person | Agent | Runner | Notes |
 |---|---|---|---|---|
-| `POST /api/session` | anyone | no | no | Signs in. On a personal board, trades the API key for a cookie |
-| `DELETE /api/session` | viewer | no | no | Signs out |
-| `POST /api/team-mode` | see note | no | no | Personal boards only: the Director, or a setup link |
-| `POST /api/links/look`, `POST /api/links/accept` | anyone | no | no | The link's secret is in the body |
-| `PATCH /api/me` | viewer | no | no | Own display name and password |
-| `GET /api/teams` | viewer | no | no | The teams you're in |
-| `PATCH /api/teams/:id` | admin | no | no | |
-| `GET /api/teams/:id/members` | viewer | no | no | |
-| `PATCH`, `DELETE /api/teams/:id/members/:user` | admin | no | no | Anyone may remove themselves, except the last admin |
-| `POST /api/teams/:id/members/:user/reset` | admin | no | no | Only if the person is in no other team |
-| `GET`, `POST /api/teams/:id/invites` | admin | no | no | |
-| `DELETE /api/teams/:id/invites/:id` | admin | no | no | |
 | `GET`, `POST /api/teams/:id/tokens` | member | no | no | You make your own. The list never holds a secret |
 | `POST /api/tokens/:id/replace` | member | no | no | Own only |
 | `PATCH`, `DELETE /api/tokens/:id` | member | no | no | Own, or any as an admin. Request limits are admin only |
-| `GET /api/teams/:id/log` | admin | no | no | |
 | `POST /api/runner/reads/...` | no | no | yes | How a runner answers repository reads (KB-76) |
 
 ### MCP tools

@@ -12,6 +12,7 @@ import { Scores, normProvider } from './scores.js';
 import { Lessons } from './lessons.js';
 import { LoopRuns } from './loop-runs.js';
 import { Teams } from './teams.js';
+import { currentCaller } from './caller.js';
 
 export { ApiError };
 
@@ -1068,8 +1069,8 @@ export class Kanban {
 
   log(projectId, taskId, key, actor, action, detail = {}) {
     this.q(
-      'INSERT INTO activity (project_id, task_id, task_key, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run(projectId, taskId, key, actor, action, JSON.stringify(detail), now());
+      'INSERT INTO activity (project_id, task_id, task_key, actor, action, detail, created_at, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(projectId, taskId, key, actor, action, JSON.stringify(detail), now(), currentCaller()?.user.id ?? null);
   }
 
   // --------------------------------------------------------------- projects

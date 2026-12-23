@@ -22,6 +22,12 @@ export class Teams {
     return this.q("SELECT value FROM board_settings WHERE key = 'mode'").get().value;
   }
 
+  // Random, made once. It names the board's cookie: browsers share cookies between ports, so two boards on one
+  // machine would otherwise sign each other out.
+  boardId() {
+    return this.q("SELECT value FROM board_settings WHERE key = 'board_id'").get().value;
+  }
+
   // ----------------------------------------------------------------- teams
 
   row(id) {
@@ -101,25 +107,38 @@ export class Teams {
     return row;
   }
 
+  userByName(username) {
+    const row = this.q('SELECT * FROM users WHERE username = ? COLLATE NOCASE').get(String(username).trim());
+    if (!row) throw new ApiError(404, `There is nobody called "${username}"`);
+    return row;
+  }
+
   // Never includes the password hash.
   formatUser(row) {
     return { id: row.id, username: row.username, display_name: row.display_name, disabled: Boolean(row.disabled_at), created_at: row.created_at };
   }
 
-  createUser(input = {}) {
+  checkNewUser(input = {}) {
     const username = text(input.username, 'username', { max: 40, required: true });
     // No slash: a subagent is recorded as token/name. No spaces: names stand in for people in text.
     if (!/^[\p{L}\p{N}][\p{L}\p{N}._-]*$/u.test(username)) {
       throw new ApiError(400, 'A username starts with a letter or digit and has only letters, digits, dots, dashes and underscores');
     }
     if (RESERVED_NAMES.includes(username.toLowerCase())) throw new ApiError(400, `"${username}" is a name the board uses itself. Pick another`);
-    const displayName = text(input.display_name, 'display_name', { max: 100 }) || username;
-    return this.kanban.tx(() => {
-      if (this.q('SELECT 1 FROM users WHERE username = ? COLLATE NOCASE').get(username)) throw new ApiError(409, `The username "${username}" is taken`);
-      const ts = now();
-      const { lastInsertRowid } = this.q('INSERT INTO users (username, display_name, created_at, updated_at) VALUES (?, ?, ?, ?)').run(username, displayName, ts, ts);
-      return this.formatUser(this.userRow(Number(lastInsertRowid)));
-    });
+    if (this.q('SELECT 1 FROM users WHERE username = ? COLLATE NOCASE').get(username)) throw new ApiError(409, `The username "${username}" is taken`);
+    return { username, displayName: text(input.display_name, 'display_name', { max: 100 }) || username };
+  }
+
+  // In a tx.
+  insertUser(input, passwordHash = null) {
+    const { username, displayName } = this.checkNewUser(input);
+    const ts = now();
+    const { lastInsertRowid } = this.q('INSERT INTO users (username, display_name, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(username, displayName, passwordHash, ts, ts);
+    return this.userRow(Number(lastInsertRowid));
+  }
+
+  createUser(input = {}) {
+    return this.kanban.tx(() => this.formatUser(this.insertUser(input)));
   }
 
   // ----------------------------------------------------------- memberships
@@ -146,19 +165,34 @@ export class Teams {
     if (!other) throw new ApiError(409, `That is the last admin of "${team.name}". Make someone else an admin first`);
   }
 
-  // Adds the person to the team, or changes the role they have in it.
-  setRole(teamId, userId, value) {
+  // The teams someone is in, with their role in each.
+  of(userId) {
+    return this.q('SELECT t.id, t.name, m.role FROM memberships m JOIN teams t ON t.id = m.team_id WHERE m.user_id = ? ORDER BY t.id').all(userId).map((r) => ({ ...r }));
+  }
+
+  // Adds the person to the team, or changes the role they have in it. In a tx.
+  putRole(team, user, value) {
     const role = oneOf(value, TEAM_ROLES, 'role');
+    if (role !== 'admin') this.assertAnotherAdmin(team, user.id);
+    const ts = now();
+    this.q(
+      `INSERT INTO memberships (team_id, user_id, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (team_id, user_id) DO UPDATE SET role = excluded.role, updated_at = excluded.updated_at`,
+    ).run(team.id, user.id, role, ts, ts);
+    return role;
+  }
+
+  // In a tx.
+  dropRole(team, user) {
+    if (!this.roleOf(team.id, user.id)) throw new ApiError(404, `${user.username} isn't in "${team.name}"`);
+    this.assertAnotherAdmin(team, user.id);
+    this.q('DELETE FROM memberships WHERE team_id = ? AND user_id = ?').run(team.id, user.id);
+  }
+
+  setRole(teamId, userId, value) {
     return this.kanban.tx(() => {
-      const team = this.row(teamId);
       const user = this.userRow(userId);
-      if (role !== 'admin') this.assertAnotherAdmin(team, user.id);
-      const ts = now();
-      this.q(
-        `INSERT INTO memberships (team_id, user_id, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (team_id, user_id) DO UPDATE SET role = excluded.role, updated_at = excluded.updated_at`,
-      ).run(team.id, user.id, role, ts, ts);
-      return { ...this.formatUser(user), role };
+      return { ...this.formatUser(user), role: this.putRole(this.row(teamId), user, value) };
     });
   }
 
@@ -166,9 +200,7 @@ export class Teams {
     return this.kanban.tx(() => {
       const team = this.row(teamId);
       const user = this.userRow(userId);
-      if (!this.roleOf(team.id, user.id)) throw new ApiError(404, `${user.username} isn't in "${team.name}"`);
-      this.assertAnotherAdmin(team, user.id);
-      this.q('DELETE FROM memberships WHERE team_id = ? AND user_id = ?').run(team.id, user.id);
+      this.dropRole(team, user);
       return { removed: user.username, team: team.name };
     });
   }

@@ -356,6 +356,45 @@ export const MIGRATIONS = [
   CREATE TRIGGER projects_team_on_update BEFORE UPDATE OF team_id ON projects WHEN NEW.team_id IS NULL
     BEGIN SELECT RAISE(ABORT, 'a project needs a team'); END;
   `,
+  // Signing in (docs/design/teams.md, section 5). Secrets are stored only as hashes.
+  `
+  CREATE TABLE sessions (
+    token_hash   TEXT PRIMARY KEY,
+    user_id      INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    created_at   TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    expires_at   TEXT NOT NULL
+  );
+  CREATE INDEX sessions_user ON sessions (user_id);
+
+  CREATE TABLE one_time_links (
+    id           INTEGER PRIMARY KEY,
+    kind         TEXT NOT NULL CHECK (kind IN ('invite', 'reset', 'setup')),
+    token_hash   TEXT NOT NULL UNIQUE,
+    team_id      INTEGER REFERENCES teams(id) ON DELETE CASCADE,
+    role         TEXT,
+    user_id      INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    created_by   INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at   TEXT NOT NULL,
+    expires_at   TEXT NOT NULL,
+    used_at      TEXT,
+    cancelled_at TEXT
+  );
+  CREATE INDEX one_time_links_team ON one_time_links (team_id, id);
+
+  -- What happened in a team outside its projects: invites, roles, tokens.
+  CREATE TABLE team_log (
+    id         INTEGER PRIMARY KEY,
+    team_id    INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    user_id    INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    action     TEXT NOT NULL,
+    detail     TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX team_log_team ON team_log (team_id, id);
+
+  ALTER TABLE activity ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;
+  `,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

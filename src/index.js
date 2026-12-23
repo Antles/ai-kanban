@@ -20,9 +20,15 @@ app.server.listen(port, host, () => {
   console.log(`AI Kanban listening on http://localhost:${port}`);
   console.log(`  database: ${dbPath}`);
   console.log(`  backups:  ${backups.everyHours > 0 ? `every ${backups.everyHours} h to ${backups.dir}, the last ${backups.keep} kept` : 'off (BACKUP_HOURS=0)'}`);
-  console.log(`  auth:     ${process.env.API_KEY ? 'API key required' : 'open (set API_KEY to require a key)'}`);
-  console.log(`  director: ${process.env.DIRECTOR_KEY ? 'Director key required' : 'open: any client may act as the Director (set DIRECTOR_KEY)'}`);
-  console.log(`  runner:   ${process.env.RUNNER_KEY ? 'results must be signed with the runner key' : 'open: results are accepted unsigned (set RUNNER_KEY)'}`);
+  if (app.kanban.teams.mode() === 'team') {
+    console.log('  team board: people sign in, and every request needs a sign-in');
+    const unused = ['API_KEY', 'DIRECTOR_KEY', 'RUNNER_KEY'].filter((name) => process.env[name]);
+    if (unused.length) console.log(`  not used on a team board: ${unused.join(', ')}`);
+  } else {
+    console.log(`  auth:     ${process.env.API_KEY ? 'API key required' : 'open (set API_KEY to require a key)'}`);
+    console.log(`  director: ${process.env.DIRECTOR_KEY ? 'Director key required' : 'open: any client may act as the Director (set DIRECTOR_KEY)'}`);
+    console.log(`  runner:   ${process.env.RUNNER_KEY ? 'results must be signed with the runner key' : 'open: results are accepted unsigned (set RUNNER_KEY)'}`);
+  }
   if (['1', 'true', 'yes', 'on'].includes(String(process.env.HANDS_OFF ?? '').trim().toLowerCase())) {
     console.log('  hands-off: on by default. Agents review each other and nothing waits for the Director (HANDS_OFF)');
   }

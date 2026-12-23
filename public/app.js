@@ -7,6 +7,7 @@ import { cardEdge, quietCard } from './card-state.js';
 import { menuButton, bindMenus, menuIsOpen, openMenu, openMenuAt, openPalette, paletteIsOpen, closeMenu } from './menu.js';
 import { fuzzyRank } from './fuzzy.js';
 import { fileChip, imageHtml } from './media.js';
+import { createTeamUi, joinSecret } from './team.js';
 
 const STATUS_NAMES = { backlog: 'Backlog', todo: 'To Do', in_progress: 'In Progress', review: 'Review', done: 'Done' };
 const STATUSES = Object.keys(STATUS_NAMES);
@@ -107,6 +108,7 @@ const els = {
   captureLink: $('#capture-link'),
   me: $('#me'),
   directorMode: $('#director-mode'),
+  account: $('#account'),
   backupAlert: $('#backup-alert'),
   themeToggle: $('#theme-toggle'),
   live: $('#live'),
@@ -224,11 +226,14 @@ async function api(path, { method = 'GET', body, raw } = {}) {
   else if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (state.apiKey) headers.Authorization = `Bearer ${state.apiKey}`;
   const res = await fetch(path, { method, headers, body: raw ?? (body === undefined ? undefined : JSON.stringify(body)) });
-  if (res.status === 401) {
-    openApiKeyModal();
-    throw new Error('An API key is required');
-  }
   const data = await res.json().catch(() => null);
+  if (res.status === 401 && path !== '/api/session') {
+    // Team mode may have been turned on, or this session ended, since the page loaded.
+    if (path !== '/api/auth') await loadAuth();
+    if (state.auth?.mode === 'team') askToSignIn();
+    else openApiKeyModal();
+    throw new Error(state.auth?.mode === 'team' ? 'Sign in first' : 'An API key is required');
+  }
   if (!res.ok) throw new Error(data?.error ?? `${res.status} ${res.statusText}`);
   return data;
 }
@@ -4311,7 +4316,17 @@ function connectEvents() {
   const url = `/api/events${state.apiKey ? `?api_key=${encodeURIComponent(state.apiKey)}` : ''}`;
   events = new EventSource(url);
   events.addEventListener('open', () => setLive(true));
-  events.addEventListener('error', () => setLive(false));
+  events.addEventListener('error', () => {
+    setLive(false);
+    // The board ends the stream when a session ends, so see whether this one did.
+    const refused = events.readyState === EventSource.CLOSED;
+    loadAuth().then(() => {
+      if (needsSignIn()) {
+        events.close();
+        askToSignIn();
+      } else if (refused && state.auth) setTimeout(connectEvents, 3000); // The browser only tries again by itself after a lost connection.
+    });
+  });
   events.addEventListener('change', (e) => onServerChange(JSON.parse(e.data)));
 }
 
@@ -4379,8 +4394,38 @@ function openApiKeyModal() {
 
 // ------------------------------------------------------------ Director key
 
+// ------------------------------------------------------------------ accounts
+
+const teamUi = createTeamUi({ $, api, menuButton, esc, avatar, ago, fullDate, toast, attempt, openModal, modalRoot: els.modalRoot, auth: () => state.auth, onSignedIn });
+teamUi.onRename(() => renderDirectorMode());
+const needsSignIn = () => state.auth?.mode === 'team' && !state.auth.user;
+
+function askToSignIn() {
+  if (!teamUi.isOpen()) teamUi.signIn(state.board ? { title: 'Sign in to go on' } : {});
+}
+
+// The secret leaves the address bar and the history before anything else happens.
+function openJoinLink() {
+  const secret = joinSecret(location.hash);
+  history.replaceState(null, '', '/');
+  return teamUi.openLink(secret);
+}
+
+// The same person coming back keeps what they were writing. Anyone else, or someone removed since, starts afresh.
+async function onSignedIn(user) {
+  if (new URLSearchParams(location.search).get('next') === 'capture') return location.replace('/capture');
+  if (!state.board || state.me !== user.username || !user.teams.length) return location.reload();
+  await loadAuth();
+  connectEvents();
+  reloadProjects();
+  refreshBoard();
+  refreshTask();
+  loadInbox();
+}
+
 async function loadAuth() {
-  state.auth = await api('/api/auth').catch(() => null);
+  // While the server restarts, what was known still holds.
+  state.auth = await api('/api/auth').catch(() => state.auth ?? null);
   renderDirectorMode();
 }
 
@@ -4391,6 +4436,19 @@ function renderDirectorMode() {
   const chip = els.directorMode;
   chip.hidden = !a;
   if (!a) return;
+  $('#me-field').hidden = a.mode === 'team';
+  els.account.hidden = !a.user;
+  if (a.mode === 'team') {
+    chip.hidden = !a.user;
+    if (!a.user) return;
+    state.me = a.user.username;
+    els.account.innerHTML = `${avatar(state.me)}<span class="nav-label">${esc(a.user.display_name)}</span>`;
+    chip.className = 'director-mode ok';
+    const [team, ...others] = a.user.teams;
+    chip.textContent = !team ? 'No team yet' : others.length ? `${others.length + 1} teams` : `${team.name} · ${team.role}`;
+    chip.title = 'The people in your team';
+    return;
+  }
   if (!a.director_key_required) {
     chip.className = 'director-mode open';
     chip.textContent = 'Open board';
@@ -4408,6 +4466,7 @@ function renderDirectorMode() {
 
 function openDirectorKeyModal() {
   const a = state.auth ?? {};
+  if (a.mode === 'team') return teamUi.openPeople();
   const open = !a.director_key_required;
   openModal(`
     <form class="modal" data-form="director-key">
@@ -4418,11 +4477,13 @@ function openDirectorKeyModal() {
             ? `<p>The server has no <code>DIRECTOR_KEY</code>, so the Director role is only the <code>X-Role: director</code> header.
                 Any client that can reach this board, agents included, can send it and tick your criteria, answer questions and tick prerequisites.</p>
                <p class="muted small">To lock it, start the server with <code>DIRECTOR_KEY</code> set (in Docker: <code>KANBAN_DIRECTOR_KEY</code> in <code>.env</code>), then enter the same key here. Don't give it to agents.</p>
-               <div class="actions"><button type="button" class="btn" data-action="close">OK</button></div>`
+               <p class="muted small">Working with other people? Team mode gives everyone an account and each agent its own token.</p>
+               <div class="actions"><button type="button" class="btn btn-ghost left" data-action="team-mode">Turn on team mode</button><button type="button" class="btn" data-action="close">OK</button></div>`
             : `<label class="field"><span>Director key</span><input name="key" type="password" autocomplete="off" value="" autofocus>
                  <small>The server's DIRECTOR_KEY. It's stored in this browser only and sent with your requests.</small></label>
                ${a.director_key_accepted === false ? '<p class="warn small">The saved key was rejected.</p>' : ''}
                <div class="actions">
+                 ${a.role === 'director' ? '<button type="button" class="btn btn-ghost left" data-action="team-mode">Turn on team mode</button>' : ''}
                  ${state.directorKey ? '<button type="button" class="btn btn-ghost" data-action="forget-director-key">Forget key</button>' : ''}
                  <button class="btn btn-primary">Save</button></div>`
         }
@@ -4443,6 +4504,7 @@ function openDirectorKeyModal() {
   form.addEventListener('click', (e) => {
     if (e.target.closest('[data-action="close"]')) closeModal();
     if (e.target.closest('[data-action="forget-director-key"]')) setKey('');
+    if (e.target.closest('[data-action="team-mode"]')) teamUi.openTeamMode();
   });
   form.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -4592,7 +4654,8 @@ function bindTopbar() {
     if (el) navigator.clipboard?.writeText(el.dataset.copy).then(() => toast(`Copied ${el.dataset.copy}`));
   });
 
-  window.addEventListener('hashchange', applyHash);
+  // A one-time link can be pasted into a tab that already shows the board.
+  window.addEventListener('hashchange', () => (joinSecret(location.hash) ? openJoinLink() : applyHash()));
   // Keep relative timestamps fresh.
   setInterval(() => {
     if (state.activityOpen) loadActivity();
@@ -4614,9 +4677,13 @@ async function init() {
   bindDisclosures();
   setView(state.view);
   setActivityOpen(state.activityOpen);
-  connectEvents();
+  els.account.addEventListener('click', teamUi.openAccount);
   api('/api/health').then((h) => ($('#version').textContent = h.version), () => {});
   await loadAuth();
+  if (joinSecret(location.hash)) return openJoinLink();
+  if (needsSignIn()) return askToSignIn();
+  if (state.auth?.user && !state.auth.user.teams.length) return teamUi.noTeam(state.auth.user);
+  connectEvents();
   await loadProjects();
   await applyHash();
   loadBackups();

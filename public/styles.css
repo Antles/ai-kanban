@@ -707,7 +707,20 @@ button.chip-setup, button.chip-blocked { border: 0; font-family: inherit; cursor
 .modal-head h2 { margin: 0; font-size: var(--text-lg); }
 .modal-head .spacer { flex: 1; }
 .modal-body { padding: var(--space-4) var(--space-5) var(--space-5); display: flex; flex-direction: column; gap: var(--space-4); }
-.backups .modal-body p { margin: 0; }
+.backups .modal-body p, .people .modal-body p, .team-mode .modal-body p, .gate p { margin: 0; }
+.stack { display: flex; flex-direction: column; gap: var(--space-3); }
+.field-row > .btn { align-self: flex-end; }
+.person-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.person { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) 0; border-bottom: var(--hairline) solid var(--border); }
+.person-name { flex: 1; min-width: 120px; overflow-wrap: anywhere; }
+.modal.people { width: min(100%, 560px); }
+.link-box { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3); border: var(--hairline) solid var(--accent); border-radius: var(--radius-md); background: var(--accent-weak); }
+.gate { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; overflow: auto; padding: var(--space-5); background: var(--bg); }
+.gate[hidden] { display: none; }
+.gate-card { width: 100%; max-width: 400px; display: flex; flex-direction: column; gap: var(--space-4); }
+.gate-card h1 { margin: 0; font-size: var(--text-xl); }
+.gate-error { color: var(--danger-text); }
+.account { border: 0; background: transparent; font: inherit; text-align: left; cursor: pointer; }
 .field { display: flex; flex-direction: column; gap: var(--space-1); }
 .field > span { font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--text-2); }
 .field small { color: var(--text-3); font-size: var(--text-xs); }

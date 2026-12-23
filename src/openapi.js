@@ -19,7 +19,9 @@ const errors = {
   404: json(ref('Error'), 'Not found'),
   409: json(ref('Error'), 'Conflict (already claimed, blocked, or exists)'),
 };
+const fields = (types, required) => ({ type: 'object', properties: Object.fromEntries(Object.entries(types).map(([name, type]) => [name, { type }])), ...(required && { required }) });
 const pathParam = (name, description) => ({ name, in: 'path', required: true, schema: { type: 'string' }, description });
+const teamId = pathParam('id', 'Team id');
 const queryParam = (name, description, schema = { type: 'string' }) => ({ name, in: 'query', schema, description });
 const taskRef = pathParam('ref', 'Task key like APP-12, or numeric id');
 // Acting as a named agent: subagents that share one X-Agent header pass the name they claimed with.
@@ -195,7 +197,7 @@ export function buildOpenApi(baseUrl) {
     },
     servers: [{ url: baseUrl }],
     components: {
-      securitySchemes: { bearer: { type: 'http', scheme: 'bearer', description: 'Only needed when the server sets API_KEY' } },
+      securitySchemes: { bearer: { type: 'http', scheme: 'bearer', description: 'Personal boards only, when the server sets API_KEY' }, session: { type: 'apiKey', in: 'cookie', name: 'kanban_session_<board id>', description: 'Team boards: what signing in gives a browser' } },
       parameters: {
         agent: { name: 'X-Agent', in: 'header', schema: { type: 'string' }, description: 'Your agent name (recorded as the actor)' },
         role: {
@@ -565,10 +567,53 @@ export function buildOpenApi(baseUrl) {
       '/api/guide': { get: { summary: 'Agent guide (Markdown)', responses: { 200: { description: 'Markdown' } } } },
       '/api/auth': {
         get: {
-          summary: 'How the server sees this request: role (agent or director) and whether the Director role needs a key',
-          responses: { 200: { description: '{role, director_key_required, director_key_accepted?}' } },
+          summary: 'How the server sees this request: personal or team board, who is signed in, the role (agent or director), and whether the Director role needs a key',
+          responses: { 200: { description: '{mode, user?: {id, username, display_name, teams}, role, director_key_required, director_key_accepted?}' } },
         },
       },
+      '/api/session': {
+        post: { summary: 'Sign in to a team board. Sets the session cookie', requestBody: body(fields({ username: 'string', password: 'string' }, ['username', 'password'])), responses: { 201: { description: '{user}' }, ...errors } },
+        delete: { summary: 'Sign out: the session and its live updates end at once', responses: { 200: { description: '{signed_out}' }, ...errors } },
+      },
+      '/api/team-mode': {
+        post: {
+          summary: 'Turn a personal board into a team board (Director only). Makes a backup, pauses running loops, and signs in the first admin',
+          requestBody: body(fields({ username: 'string', password: 'string', display_name: 'string' }, ['username', 'password'])),
+          responses: { 201: { description: '{user}' }, ...errors },
+        },
+      },
+      '/api/links/look': {
+        post: { summary: 'What a one-time link is for: {kind: invite|reset|setup, expires_at, team?, role?, username?}. 410 if it was used, was cancelled or has expired', requestBody: body(fields({ secret: 'string' }, ['secret'])), responses: { 200: { description: 'OK' }, ...errors } },
+      },
+      '/api/links/accept': {
+        post: {
+          summary: 'Use a one-time link, and sign in. A new person sends username and password; a reset takes a password; someone already signed in joins with their account',
+          requestBody: body(fields({ secret: 'string', username: 'string', password: 'string', display_name: 'string' }, ['secret'])),
+          responses: { 201: { description: '{user}' }, ...errors },
+        },
+      },
+      '/api/me': {
+        patch: { summary: 'Change your display name or password. A new password signs out your other devices', requestBody: body(fields({ display_name: 'string', password: 'string', current_password: 'string' })), responses: { 200: { description: 'The user' }, ...errors } },
+      },
+      '/api/teams': { get: { summary: 'The teams you are in, with your role', responses: { 200: json({ type: 'array', items: { type: 'object' } }), ...errors } } },
+      '/api/teams/{id}': { parameters: [teamId], patch: { summary: 'Rename a team (admins)', requestBody: body(fields({ name: 'string' }, ['name'])), responses: { 200: { description: 'The team' }, ...errors } } },
+      '/api/teams/{id}/members': { parameters: [teamId], get: { summary: 'The people in a team, with their roles', responses: { 200: json({ type: 'array', items: { type: 'object' } }), ...errors } } },
+      '/api/teams/{id}/members/{user}': {
+        parameters: [teamId, pathParam('user', 'User id')],
+        patch: { summary: 'Change a role: viewer, member or admin (admins). A team keeps at least one admin', requestBody: body(fields({ role: 'string' }, ['role'])), responses: { 200: { description: 'The user, with the role' }, ...errors } },
+        delete: { summary: 'Remove someone and end their sessions (admins, or yourself)', responses: { 200: { description: '{removed, team}' }, ...errors } },
+      },
+      '/api/teams/{id}/members/{user}/reset': {
+        parameters: [teamId, pathParam('user', 'User id')],
+        post: { summary: 'Make a one-time link that sets a new password (admins; not for someone who is in another team too)', responses: { 201: { description: '{id, secret, expires_at, username}. The secret is shown once' }, ...errors } },
+      },
+      '/api/teams/{id}/invites': {
+        parameters: [teamId],
+        get: { summary: 'Invites that can still be used (admins)', responses: { 200: json({ type: 'array', items: { type: 'object' } }), ...errors } },
+        post: { summary: 'Make a one-time invite link (admins). The page address is /#/join/<secret>', requestBody: body(fields({ role: 'string' })), responses: { 201: { description: '{id, secret, expires_at, team, role}. The secret is shown once' }, ...errors } },
+      },
+      '/api/teams/{id}/invites/{invite}': { parameters: [teamId, pathParam('invite', 'Invite id')], delete: { summary: 'Cancel an invite (admins)', responses: { 200: { description: '{cancelled}' }, ...errors } } },
+      '/api/teams/{id}/log': { parameters: [teamId], get: { summary: 'Who invited, joined, changed roles or was removed, newest first (admins)', responses: { 200: json({ type: 'array', items: { type: 'object' } }), ...errors } } },
       '/api/board': {
         get: {
           summary: "The board's backups: schedule, the last one, and why the last try failed (Director only)",

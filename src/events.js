@@ -5,7 +5,8 @@ export class EventHub {
     this.waiters = new Set();
   }
 
-  subscribe(req, res, project) {
+  // session: whose stream it is, so that signing out ends it. alive(): is that credential still good?
+  subscribe(req, res, project, { session = null, alive = () => true } = {}) {
     res.writeHead(200, {
       'content-type': 'text/event-stream',
       'cache-control': 'no-cache',
@@ -13,9 +14,9 @@ export class EventHub {
       'x-accel-buffering': 'no',
     });
     res.write('retry: 3000\n\n');
-    const client = { res, project: project ? project.toUpperCase() : null };
+    const client = { res, project: project ? project.toUpperCase() : null, session };
     this.clients.add(client);
-    const ping = setInterval(() => res.write(': ping\n\n'), 25000);
+    const ping = setInterval(() => (alive() ? res.write(': ping\n\n') : res.end()), 25000);
     req.on('close', () => {
       clearInterval(ping);
       this.clients.delete(client);
@@ -53,6 +54,10 @@ export class EventHub {
     for (const waiter of [...this.waiters]) {
       if (!waiter.project || !event.project || waiter.project === event.project) waiter.done(stamped);
     }
+  }
+
+  endSession(session) {
+    for (const client of this.clients) if (client.session === session) client.res.end();
   }
 
   closeAll() {

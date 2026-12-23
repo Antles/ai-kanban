@@ -37,9 +37,9 @@ async function fixture() {
 }
 
 test('/api/auth says how the request is seen, never the key', async () => {
-  assert.deepEqual((await spoof('GET', '/api/auth')).body, { role: 'agent', director_key_required: true });
-  assert.deepEqual((await guess('GET', '/api/auth')).body, { role: 'agent', director_key_required: true, director_key_accepted: false });
-  assert.deepEqual((await withKey('GET', '/api/auth')).body, { role: 'director', director_key_required: true, director_key_accepted: true });
+  assert.deepEqual((await spoof('GET', '/api/auth')).body, { mode: 'personal', role: 'agent', director_key_required: true });
+  assert.deepEqual((await guess('GET', '/api/auth')).body, { mode: 'personal', role: 'agent', director_key_required: true, director_key_accepted: false });
+  assert.deepEqual((await withKey('GET', '/api/auth')).body, { mode: 'personal', role: 'director', director_key_required: true, director_key_accepted: true });
 });
 
 test('X-Role: director without the key is an agent on every Director-only action', async () => {
@@ -110,7 +110,7 @@ test('MCP stays agent-only, even with the key', async () => {
 test('without a key configured the board runs open, as before', async () => {
   const open = await startServer();
   try {
-    assert.deepEqual((await open.call('GET', '/api/auth')).body, { role: 'agent', director_key_required: false });
+    assert.deepEqual((await open.call('GET', '/api/auth')).body, { mode: 'personal', role: 'agent', director_key_required: false });
     assert.equal((await open.director('GET', '/api/auth')).body.role, 'director');
     await open.director('POST', '/api/projects', { key: 'OP' });
     const t = await open.call('POST', '/api/tasks', { project: 'OP', title: 't', criteria: ['[director] ok'] });

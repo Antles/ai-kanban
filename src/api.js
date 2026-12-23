@@ -22,11 +22,14 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
     return value;
   };
   // Who is acting: an "agent" in the body (subagents share one X-Agent), else the X-Agent header.
-  const as = (ctx) => (typeof ctx.body.agent === 'string' && ctx.body.agent.trim().slice(0, 64)) || ctx.actor;
+  // A signed-in person is always themselves.
+  const as = (ctx) => (!ctx.caller && typeof ctx.body.agent === 'string' && ctx.body.agent.trim().slice(0, 64)) || ctx.actor;
 
   router.get('/api/health', () => ({ ok: true, version: VERSION }));
   // How this request is seen: the board UI uses it to ask for the Director key, or to say the board runs open.
   router.get('/api/auth', (ctx) => ({
+    mode: kanban.teams.mode(),
+    ...(ctx.caller && { user: { ...ctx.caller.user, teams: kanban.teams.of(ctx.caller.user.id) } }),
     role: ctx.role,
     director_key_required: directorLocked,
     ...(directorLocked && ctx.headers['x-director-key'] && { director_key_accepted: ctx.role === 'director' }),
