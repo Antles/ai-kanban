@@ -118,8 +118,8 @@ admins included: the point of that rule is a second pair of eyes.
 
 On a team board:
 
-- `X-Agent`, `X-Role`, `X-Director-Key`, `X-Api-Key`, `?actor=`, `?api_key=` and `actor` in a body count for nothing. A
-  request without a valid credential gets 401.
+- `X-Agent`, `X-Role`, `X-Director-Key`, `X-Api-Key`, `?actor=` and `actor` in a body count for nothing. A request without a
+  valid credential gets 401, and so does any request with `?api_key=` in its address.
 - `/mcp` takes agent tokens only, so an MCP call can never act as a person. That holds on personal boards today too.
 - **Subagents.** `agent: "reviewer"` sent with the token `ann-claude` is recorded as `ann-claude/reviewer`. For claims it is its
   own holder, as today. For reviews, everything before the slash is what counts, so it can't review `ann-claude`'s
@@ -331,7 +331,7 @@ On a personal board everything stays open, with the Director rules as they are t
 | `GET /api/attachments/:id` | viewer | yes | no | |
 | `DELETE /api/attachments/:id` | member | own | no | Agents: not on tasks in review or done |
 | `GET /api/activity` | viewer | yes | no | Only their teams' projects |
-| `POST /api/session` | anyone | no | no | Signs in. KB-84: on a personal board, trades the API key for a cookie |
+| `POST /api/session` | anyone | no | no | Signs in. On a personal board, trades the API key for a cookie |
 | `DELETE /api/session` | viewer | no | no | Signs out |
 | `POST /api/team-mode` | no | no | no | Personal boards only: the Director, or anyone with a setup link through `links/accept` |
 | `POST /api/links/look` | anyone | no | no | The link's secret is in the body |

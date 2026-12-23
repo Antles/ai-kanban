@@ -197,7 +197,7 @@ export function buildOpenApi(baseUrl) {
     },
     servers: [{ url: baseUrl }],
     components: {
-      securitySchemes: { bearer: { type: 'http', scheme: 'bearer', description: 'Personal boards only, when the server sets API_KEY' }, session: { type: 'apiKey', in: 'cookie', name: 'kanban_session_<board id>', description: 'Team boards: what signing in gives a browser' } },
+      securitySchemes: { bearer: { type: 'http', scheme: 'bearer', description: 'Team boards: an agent token (kba_...). Personal boards: the API key, when the server sets one' }, session: { type: 'apiKey', in: 'cookie', name: 'kanban_session_<board id>', description: 'What a browser gets from POST /api/session: by signing in to a team board, or for the API key of a personal board' } },
       parameters: {
         agent: { name: 'X-Agent', in: 'header', schema: { type: 'string' }, description: 'Your agent name (recorded as the actor)' },
         role: {
@@ -573,7 +573,7 @@ export function buildOpenApi(baseUrl) {
         },
       },
       '/api/session': {
-        post: { summary: 'Sign in to a team board. Sets the session cookie', requestBody: body(fields({ username: 'string', password: 'string' }, ['username', 'password'])), responses: { 201: { description: '{user}' }, ...errors } },
+        post: { summary: 'Sign in to a team board with username and password, or trade the API key of a personal board (api_key). Sets the session cookie', requestBody: body(fields({ username: 'string', password: 'string', api_key: 'string' })), responses: { 201: { description: '{user}, or {api_key: "accepted"}' }, ...errors } },
         delete: { summary: 'Sign out: the session and its live updates end at once', responses: { 200: { description: '{signed_out}' }, ...errors } },
       },
       '/api/team-mode': {
@@ -1368,7 +1368,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/attachments/{id}': {
         parameters: [pathParam('id', 'Attachment id')],
-        get: { summary: 'Download (browsers can pass ?api_key= since <img> sends no headers)', responses: { 200: { description: 'The file' }, ...errors } },
+        get: { summary: 'Download', responses: { 200: { description: 'The file' }, ...errors } },
         delete: {
           summary: "Delete an attachment. For agents: 403 on another agent's task, and on a task in review or done (Director only)",
           parameters: [{ $ref: '#/components/parameters/agent' }],

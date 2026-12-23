@@ -8,6 +8,7 @@ import { menuButton, bindMenus, menuIsOpen, openMenu, openMenuAt, openPalette, p
 import { fuzzyRank } from './fuzzy.js';
 import { fileChip, imageHtml } from './media.js';
 import { createTeamUi, joinSecret } from './team.js';
+import { sendKey, tradeSavedKey } from './key.js';
 
 const STATUS_NAMES = { backlog: 'Backlog', todo: 'To Do', in_progress: 'In Progress', review: 'Review', done: 'Done' };
 const STATUSES = Object.keys(STATUS_NAMES);
@@ -38,7 +39,6 @@ const state = {
   projectKey: null,
   board: null,
   me: store.get('kanban.me', 'human'),
-  apiKey: store.get('kanban.apiKey', ''),
   directorKey: store.get('kanban.directorKey', ''),
   backups: null, // GET /api/board: when the board was last backed up, or why that failed
   auth: null, // GET /api/auth: how the server sees this board (Director or agent, locked or open)
@@ -224,7 +224,6 @@ async function api(path, { method = 'GET', body, raw } = {}) {
   if (state.directorKey) headers['X-Director-Key'] = state.directorKey;
   if (raw) headers['Content-Type'] = raw.type;
   else if (body !== undefined) headers['Content-Type'] = 'application/json';
-  if (state.apiKey) headers.Authorization = `Bearer ${state.apiKey}`;
   const res = await fetch(path, { method, headers, body: raw ?? (body === undefined ? undefined : JSON.stringify(body)) });
   const data = await res.json().catch(() => null);
   if (res.status === 401 && path !== '/api/session') {
@@ -236,11 +235,6 @@ async function api(path, { method = 'GET', body, raw } = {}) {
   }
   if (!res.ok) throw new Error(data?.error ?? `${res.status} ${res.statusText}`);
   return data;
-}
-
-// <img>/<video> can't send headers, so the key rides in the query string.
-function fileUrl(url) {
-  return state.apiKey ? `${url}${url.includes('?') ? '&' : '?'}api_key=${encodeURIComponent(state.apiKey)}` : url;
 }
 
 async function uploadFiles(key, files) {
@@ -653,7 +647,7 @@ function openProjectModal(project) {
         ${projectForm(project)}
         ${
           editing
-            ? `<p class="muted small export-line">Snapshot for your repo: <a href="${fileUrl(`/api/projects/${encodeURIComponent(project.key)}/export.md`)}" target="_blank" rel="noopener">board as Markdown</a>
+            ? `<p class="muted small export-line">Snapshot for your repo: <a href="/api/projects/${encodeURIComponent(project.key)}/export.md" target="_blank" rel="noopener">board as Markdown</a>
                 (read-only; sync tasks back in with <code>POST /api/projects/${esc(project.key)}/import</code> or the MCP <code>import_tasks</code> tool, keyed on External ID).</p>`
             : ''
         }
@@ -1789,7 +1783,7 @@ const handoffMediaIds = (t) => new Set((t.handoff?.media ?? []).map(attachmentId
 
 // One attachment by its MIME type: images and videos as thumbnails with a caption, anything else as a chip.
 function attachmentHtml(a, { removable = false } = {}) {
-  const url = fileUrl(a.url);
+  const { url } = a;
   const remove = removable
     ? `<button class="icon-btn small" data-action="remove-attachment" aria-label="Remove ${esc(a.filename)}">${icon('x', { size: 14 })}</button>`
     : '';
@@ -1806,7 +1800,7 @@ function mediaHtml(ref, files = []) {
   const id = attachmentId(ref);
   if (id) {
     const a = files.find((f) => String(f.id) === id);
-    return a ? attachmentHtml(a) : `<figure class="attachment">${imageHtml(fileUrl(ref), `attachment ${id}`)}</figure>`;
+    return a ? attachmentHtml(a) : `<figure class="attachment">${imageHtml(ref, `attachment ${id}`)}</figure>`;
   }
   if (/^https?:\/\//.test(ref) && IMAGE_RE.test(ref)) return `<figure class="attachment">${imageHtml(ref, ref.split('/').pop())}</figure>`;
   return `<span class="media-ref">${refHtml(ref)}</span>`;
@@ -2138,7 +2132,7 @@ function renderTaskModal(isNew) {
             .map(
               (r) => `<details class="ref-id"><summary>${esc(r.id)} <span class="muted">${esc(r.source)}:${r.line}</span></summary>
                 <pre>${esc(r.excerpt)}</pre>
-                <a href="${fileUrl(`/api/projects/${encodeURIComponent(t.project)}/repo/file?path=${encodeURIComponent(r.source)}`)}" target="_blank" rel="noopener">Open ${esc(r.source)}</a></details>`,
+                <a href="/api/projects/${encodeURIComponent(t.project)}/repo/file?path=${encodeURIComponent(r.source)}" target="_blank" rel="noopener">Open ${esc(r.source)}</a></details>`,
             )
             .join('')}</div></section>`
       : '';
@@ -4164,7 +4158,7 @@ function runsHtml(runs) {
       .slice(0, 10)
       .map(
         (r) => `<li><span class="loop-status loop-status-${esc(r.status)}">${esc(r.status)}</span>
-          <a href="${fileUrl(r.report_url)}" target="_blank" rel="noopener">${esc(r.goal.split('\n')[0] || 'Run report')}</a>
+          <a href="${esc(r.report_url)}" target="_blank" rel="noopener">${esc(r.goal.split('\n')[0] || 'Run report')}</a>
           <span class="muted small">${minutes((r.active_ms ?? 0) / 60_000)} · <time title="${fullDate(r.started_at)}">${ago(r.started_at)}</time></span></li>`,
       )
       .join('')}</ul>
@@ -4316,8 +4310,7 @@ let events = null;
 
 function connectEvents() {
   events?.close();
-  const url = `/api/events${state.apiKey ? `?api_key=${encodeURIComponent(state.apiKey)}` : ''}`;
-  events = new EventSource(url);
+  events = new EventSource('/api/events');
   events.addEventListener('open', () => setLive(true));
   events.addEventListener('error', () => {
     setLive(false);
@@ -4380,15 +4373,19 @@ function openApiKeyModal() {
       <div class="modal-head"><h2>API key required</h2></div>
       <div class="modal-body">
         <label class="field"><span>API key</span><input name="key" type="password" autofocus autocomplete="off">
-          <small>This server was started with API_KEY. It's stored in this browser only.</small></label>
-        <div class="actions"><button class="btn btn-primary">Save</button></div>
+          <small>Whoever set up this board has it. You enter it once in each browser.</small></label>
+        <div class="actions"><button class="btn btn-primary">Open board</button></div>
       </div>
     </form>`);
   $('form', els.modalRoot).addEventListener('submit', async (e) => {
     e.preventDefault();
-    state.apiKey = new FormData(e.target).get('key').trim();
-    store.set('kanban.apiKey', state.apiKey);
+    const { ok, error } = await sendKey(new FormData(e.target).get('key').trim()).catch(() => ({ error: "Can't reach the board" }));
+    if (!ok) {
+      $('.gate-error', e.target)?.remove();
+      return $('.actions', e.target).insertAdjacentHTML('beforebegin', `<p class="gate-error" role="alert">${esc(error)}</p>`);
+    }
     closeModal();
+    await loadAuth();
     connectEvents();
     await loadProjects();
     await applyHash();
@@ -4682,6 +4679,7 @@ async function init() {
   setActivityOpen(state.activityOpen);
   els.account.addEventListener('click', teamUi.openAccount);
   api('/api/health').then((h) => ($('#version').textContent = h.version), () => {});
+  await tradeSavedKey();
   await loadAuth();
   if (joinSecret(location.hash)) return openJoinLink();
   if (needsSignIn()) return askToSignIn();

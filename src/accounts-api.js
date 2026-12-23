@@ -13,7 +13,8 @@ export function readCookie(header, name) {
 }
 
 // backup(): makes one before team mode changes the board.
-export function registerAccounts(router, accounts, { cookie, backup }) {
+// apiKey: the personal board's, if it has one.
+export function registerAccounts(router, accounts, { cookie, backup, apiKey = '' }) {
   const { teams, tokens } = accounts;
   const setCookie = (ctx, value) => {
     const parts = [`${cookie}=${value ?? ''}`, 'Path=/', 'HttpOnly', 'SameSite=Strict', `Max-Age=${value ? Math.floor(SESSION_MAX_MS / 1000) : 0}`];
@@ -44,9 +45,14 @@ export function registerAccounts(router, accounts, { cookie, backup }) {
     return value;
   };
 
-  router.post('/api/session', async (ctx) => created(ctx, signedIn(ctx, await accounts.signIn(ctx.body))));
+  router.post('/api/session', async (ctx) => {
+    if (ctx.body.api_key === undefined) return created(ctx, signedIn(ctx, await accounts.signIn(ctx.body)));
+    setCookie(ctx, accounts.openKeySession(ctx.body.api_key, apiKey));
+    return created(ctx, { api_key: 'accepted' });
+  });
   router.delete('/api/session', (ctx) => {
-    accounts.signOut(person(ctx).session);
+    const session = ctx.keySession ?? person(ctx).session;
+    accounts.signOut(session);
     setCookie(ctx, null);
     return { signed_out: true };
   });

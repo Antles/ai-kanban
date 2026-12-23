@@ -22,6 +22,8 @@ const LINK_LIFE_MS = { invite: 7 * DAY, reset: DAY, setup: HOUR };
 
 const secret = () => crypto.randomBytes(32).toString('base64url');
 export const hashSecret = (value) => crypto.createHash('sha256').update(String(value)).digest('hex');
+// Takes as long whichever part of it is wrong.
+export const sameSecret = (a, b) => crypto.timingSafeEqual(Buffer.from(hashSecret(String(a ?? ''))), Buffer.from(hashSecret(String(b))));
 const inFuture = (ms) => new Date(Date.now() + ms).toISOString();
 const clean = (password) => password.normalize('NFKC');
 
@@ -75,11 +77,34 @@ export class Accounts {
   // -------------------------------------------------------------- sessions
 
   // In a tx, or alone. Returns the secret for the cookie, which is stored nowhere.
-  openSession(userId) {
+  // A personal board's API key, traded for a cookie that says "knew the key". The key is part of what is hashed, so changing
+  // it ends these sessions, and nothing about the key is stored.
+  openKeySession(sent, apiKey) {
+    if (this.teams.mode() === 'team') throw new ApiError(409, 'This is a team board: sign in with your username and password');
+    if (!apiKey) throw new ApiError(409, "This board has no API key, so there is nothing to sign in to");
+    if (!sameSecret(sent, apiKey)) throw new ApiError(401, 'Wrong API key');
+    return this.kanban.tx(() => this.openSession(null, apiKey));
+  }
+
+  // The session a cookie from openKeySession stands for, or null.
+  keySession(value, apiKey) {
+    if (!value) return null;
+    const session = hashSecret(value + apiKey);
+    const row = this.q('SELECT last_seen_at FROM sessions WHERE token_hash = ? AND user_id IS NULL AND expires_at > ? AND last_seen_at > ?').get(session, now(), inFuture(-SESSION_IDLE_MS));
+    if (!row) return null;
+    this.seen(session, row.last_seen_at);
+    return session;
+  }
+
+  seen(session, last) {
+    if (Date.now() - Date.parse(last) > SEEN_EVERY_MS) this.q('UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?').run(now(), session);
+  }
+
+  openSession(userId, apiKey = '') {
     const value = secret();
     const ts = now();
     this.q('DELETE FROM sessions WHERE expires_at < ? OR last_seen_at < ?').run(ts, inFuture(-SESSION_IDLE_MS));
-    this.q('INSERT INTO sessions (token_hash, user_id, created_at, last_seen_at, expires_at) VALUES (?, ?, ?, ?, ?)').run(hashSecret(value), userId, ts, ts, inFuture(SESSION_MAX_MS));
+    this.q('INSERT INTO sessions (token_hash, user_id, created_at, last_seen_at, expires_at) VALUES (?, ?, ?, ?, ?)').run(hashSecret(value + apiKey), userId, ts, ts, inFuture(SESSION_MAX_MS));
     return value;
   }
 
@@ -92,7 +117,7 @@ export class Accounts {
        WHERE s.token_hash = ? AND s.expires_at > ? AND s.last_seen_at > ? AND u.disabled_at IS NULL`,
     ).get(session, now(), inFuture(-SESSION_IDLE_MS));
     if (!row) return null;
-    if (Date.now() - Date.parse(row.last_seen_at) > SEEN_EVERY_MS) this.q('UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?').run(now(), session);
+    this.seen(session, row.last_seen_at);
     return { kind: 'person', key: session, session, user: { id: row.id, username: row.username, display_name: row.display_name } };
   }
 
@@ -278,6 +303,7 @@ export class Accounts {
       const team = this.teams.row(this.q('SELECT MIN(id) AS id FROM teams').get().id);
       this.teams.putRole(team, user, 'admin');
       this.q("UPDATE board_settings SET value = 'team' WHERE key = 'mode'").run();
+      this.q('DELETE FROM sessions WHERE user_id IS NULL').run();
       for (const project of this.q("SELECT p.* FROM projects p JOIN project_loops l ON l.project_id = p.id WHERE l.status = 'running'").all()) {
         this.kanban.pauseLoop(project, 'Team mode was turned on. Give each agent its token, then resume.');
       }

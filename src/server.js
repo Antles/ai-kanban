@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openBoard } from './upgrade.js';
-import { Accounts } from './accounts.js';
+import { Accounts, sameSecret } from './accounts.js';
 import { cookieName, readCookie, registerAccounts } from './accounts-api.js';
 import { OpenRequests, withCaller } from './caller.js';
 import { actingAs } from './tokens.js';
@@ -25,6 +25,7 @@ const PUBLIC_API_PATHS = new Set(['/api/health', '/api/guide', '/api/openapi.jso
 const DOOR_PATHS = new Set([...PUBLIC_API_PATHS, '/api/auth', '/api/session', '/api/links/look', '/api/links/accept', '/api/team-mode']);
 // A link's secret is a credential of its own. The operator's setup link has to work before the board has any other.
 const LINK_PATHS = new Set(['/api/links/look', '/api/links/accept']);
+const IN_ADDRESS = "This board doesn't take keys in web addresses, because those end up in logs and in the browser's history";
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -160,12 +161,6 @@ function resolveActor(req, body, url) {
   return String(raw).trim().slice(0, 64) || 'anonymous';
 }
 
-const sameSecret = (a, b) => {
-  const x = crypto.createHash('sha256').update(String(a)).digest();
-  const y = crypto.createHash('sha256').update(String(b)).digest();
-  return crypto.timingSafeEqual(x, y);
-};
-
 // Only the human may tick Director-owned items, answer questions and tick prerequisites.
 // With a Director key configured, the role takes that key (X-Director-Key, sent by the board UI);
 // without one the board runs open and "X-Role: director" is enough. Agents (and every MCP call)
@@ -265,6 +260,7 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
   const cookie = cookieName(kanban.teams.boardId());
   registerAccounts(router, accounts, {
     cookie,
+    apiKey,
     backup: async () => {
       try {
         await backups?.run('before-team-mode');
@@ -276,10 +272,19 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
   // Restoring a backup can change the mode, so it is asked each time.
   const isTeam = () => kanban.teams.mode() === 'team';
 
+  // Whether a request to a personal board knows its API key: {} when it does, with the session if a cookie says so. Null when not.
+  let warned = false;
   const authorized = (req, url) => {
-    if (!apiKey) return true;
+    if (!apiKey) return {};
     const bearer = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '')?.[1];
-    return [bearer, req.headers['x-api-key'], url.searchParams.get('api_key')].includes(apiKey);
+    if ([bearer, req.headers['x-api-key']].some((key) => key !== undefined && sameSecret(key, apiKey))) return {};
+    const session = accounts.keySession(readCookie(req.headers.cookie, cookie), apiKey);
+    if (session) return { session };
+    // As before 1.0, for the scripts and bookmarks that still do it.
+    if (!url.searchParams.has('api_key') || !sameSecret(url.searchParams.get('api_key'), apiKey)) return null;
+    if (!warned) log(`Warning: a request to ${url.pathname} had the API key in its address (?api_key=), where logs and browsers keep it. Send "Authorization: Bearer <key>" instead: a later version will stop accepting this.`);
+    warned = true;
+    return {};
   };
 
   // Who is asking on a team board: an agent by its token, or a person by their sign-in. A token that doesn't work is an
@@ -308,28 +313,30 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
 
     // On a team board the only names that count are the ones its credentials say.
     const caller = team && !PUBLIC_API_PATHS.has(pathname) ? callerOf(req) : null;
+    const known = team ? null : authorized(req, url);
     if (team) {
+      if (url.searchParams.has('api_key')) throw new ApiError(401, `${IN_ADDRESS}. ${signInMessage(req, url)}`);
       if (!DOOR_PATHS.has(pathname)) {
         if (!caller) throw new ApiError(401, pathname === '/mcp' ? AGENTS_NEED_TOKENS : signInMessage(req, url));
         // Someone who was removed can still sign in: the account is theirs, the board isn't.
         if (caller.kind === 'person' && !ACCOUNT_PATHS.test(pathname) && !kanban.teams.of(caller.user.id).length) throw new ApiError(403, "You're not in a team. Ask an admin for an invite");
       }
-    } else if (!PUBLIC_API_PATHS.has(pathname) && !LINK_PATHS.has(pathname) && !authorized(req, url)) {
+    } else if (!PUBLIC_API_PATHS.has(pathname) && !LINK_PATHS.has(pathname) && !known && !(pathname === '/api/session' && req.method === 'POST')) {
       throw new ApiError(401, 'Missing or invalid API key (send "Authorization: Bearer <key>")');
     }
     const alive = () => {
       try {
-        return isTeam() === team && (!caller || callerOf(req)?.key === caller.key);
+        return isTeam() === team && (!caller || callerOf(req)?.key === caller.key) && (!known || authorized(req, url)?.session === known.session);
       } catch {
         return false;
       }
     };
-    const ticket = open.begin(caller?.key ?? null, res, alive);
+    const ticket = open.begin(caller?.key ?? known?.session ?? null, res, alive);
     const signal = AbortSignal.any([goneSignal(res), ticket.signal]);
-    return withCaller(caller, ticket, () => answer(req, res, url, { team, caller, ticket, signal }));
+    return withCaller(caller, ticket, () => answer(req, res, url, { team, caller, keySession: known?.session, ticket, signal }));
   }
 
-  async function answer(req, res, url, { team, caller, ticket, signal }) {
+  async function answer(req, res, url, { team, caller, keySession, ticket, signal }) {
     const { pathname } = url;
     // Its credential ended while it waited.
     const assertOpen = () => {
@@ -382,6 +389,7 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
       body,
       raw,
       caller,
+      keySession,
       actor: team ? (caller?.name ?? caller?.user.username ?? 'anonymous') : resolveActor(req, body, url),
       role: team ? personRole(caller) : resolveRole(req, directorKey),
       runner: !team && pathname.startsWith('/api/runner/') ? resolveRunner(req, runnerKey, pathname, bodyText) : null,

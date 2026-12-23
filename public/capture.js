@@ -2,6 +2,7 @@
 // the project's capture_label ("capture" by default), ready for you or an agent to triage on the board.
 import { icon, statusIcon, priorityIcon } from './icons.js';
 import { menuButton, bindMenus } from './menu.js';
+import { sendKey, tradeSavedKey } from './key.js';
 
 const KINDS = { bug: 'bug', tweak: 'task', idea: 'feature' };
 const STATUS_NAMES = { backlog: 'Backlog', todo: 'To Do', in_progress: 'In Progress', review: 'Review', done: 'Done' };
@@ -38,7 +39,6 @@ const els = {
 const state = {
   project: '',
   projects: [],
-  apiKey: store.get('kanban.apiKey', ''),
   files: [],
 };
 
@@ -69,7 +69,6 @@ async function api(path, { method = 'GET', body, raw, type } = {}) {
   // The board's Director key (same browser storage), when the server requires one.
   const directorKey = store.get('kanban.directorKey', '');
   if (directorKey) headers['X-Director-Key'] = directorKey;
-  if (state.apiKey) headers.Authorization = `Bearer ${state.apiKey}`;
   if (raw) headers['Content-Type'] = type;
   else if (body !== undefined) headers['Content-Type'] = 'application/json';
   const res = await fetch(path, { method, headers, body: raw ?? (body === undefined ? undefined : JSON.stringify(body)) });
@@ -246,14 +245,15 @@ function init() {
   form.elements.note.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) form.requestSubmit();
   });
-  els.keyForm.addEventListener('submit', (e) => {
+  els.keyForm.addEventListener('submit', async (e) => {
     e.preventDefault();
-    state.apiKey = els.keyForm.elements.key.value.trim();
-    store.set('kanban.apiKey', state.apiKey);
+    const { ok, error } = await sendKey(els.keyForm.elements.key.value.trim()).catch(() => ({ error: "Can't reach the board" }));
+    if (!ok) return toast(error, 'error');
+    els.keyForm.reset();
     els.keyForm.hidden = true;
     loadProjects();
   });
-  loadProjects();
+  tradeSavedKey().then(loadProjects);
 }
 
 init();

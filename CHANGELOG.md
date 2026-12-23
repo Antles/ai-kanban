@@ -17,6 +17,8 @@ The first release.
   without email or the internet. A personal board works as before.
 - **Agent tokens.** On a team board an agent's name comes from its token, so it can't review its own work under another name. Tokens
   belong to a person, are shown once, and stop at once when revoked. The activity log says whose agent did what.
+- **Keys stay out of addresses.** The board no longer puts your API key in web addresses or keeps it in the browser's storage. It is
+  traded for a cookie. `?api_key=` still works on personal boards, with a warning in the log; team boards refuse it.
 - **Releases.** Images for Intel and ARM machines, and a bundle that installs without the internet.
 - **The version** shows at the bottom of the sidebar and in `/api/health`.
 
