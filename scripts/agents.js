@@ -201,6 +201,14 @@ export function parseAgentList(value, agents) {
   return out;
 }
 
+// On a team board each agent has a token of its own: KANBAN_TOKEN_ANN_CLAUDE is for the agent "ann-claude". Without one
+// it uses the board's API key. The agent itself always finds what it got in KANBAN_API_KEY.
+export const tokenVar = (agent) => `KANBAN_TOKEN_${String(agent).toUpperCase().replace(/[^A-Z0-9]+/g, '_')}`;
+export const keyFor = (agent, apiKey = '', env = process.env) => env[tokenVar(agent)] || apiKey || '';
+
+// What a program we start may see of our environment: never another agent's token, or it could act as that agent.
+export const agentEnv = (env = {}, from = process.env) => ({ ...Object.fromEntries(Object.entries(from).filter(([name]) => !name.startsWith('KANBAN_TOKEN_'))), ...env });
+
 // The board's MCP server for CLIs that take it on the command line. The key stays in the environment.
 export const mcpConfig = ({ board, agent, apiKey }) =>
   JSON.stringify({
@@ -224,6 +232,7 @@ export function otherBoard(listed, board) {
 // The command that starts an agent, with everything filled in. mode is "headless" or "interactive".
 export function agentCommand(spec, mode, vars = {}) {
   const template = spec[mode];
+  const apiKey = keyFor(spec.agent, vars.apiKey);
   if (!template) throw new Error(`${spec.label} has no ${mode} mode`);
   const model = vars.model || spec.model || '';
   const values = {
@@ -234,12 +243,12 @@ export function agentCommand(spec, mode, vars = {}) {
     model,
     agent: spec.agent,
     board: vars.board ?? '',
-    mcp_config: mcpConfig({ board: vars.board ?? '', agent: spec.agent, apiKey: vars.apiKey }),
+    mcp_config: mcpConfig({ board: vars.board ?? '', agent: spec.agent, apiKey }),
   };
   const fill = (arg) => arg.replace(/\{(prompt|model|repo|project|agent|board|mcp_config)\}/g, (_, key) => values[key]);
-  const slots = { '{model_args}': model ? spec.model_args : [], '{codex_mcp}': codexMcp(vars.apiKey) };
+  const slots = { '{model_args}': model ? spec.model_args : [], '{codex_mcp}': codexMcp(apiKey) };
   const args = template.flatMap((arg) => slots[arg] ?? [arg]);
-  return { bin: spec.bin, args: args.map(fill), env: { ...(vars.apiKey && { KANBAN_API_KEY: vars.apiKey }), ...spec.env } };
+  return { bin: spec.bin, args: args.map(fill), env: { ...(apiKey && { KANBAN_API_KEY: apiKey }), ...spec.env } };
 }
 
 // Registers the kanban MCP server in the agent's own config, for CLIs that need that (mcp_add) and don't
@@ -255,8 +264,9 @@ export async function ensureMcp(spec, { board, apiKey = '' }, exec) {
   const other = otherBoard(listed, board);
   if (other) return { status: 'other_board', url: other };
   if (/^\W*kanban\b|"kanban"\s*:|\bkanban\b.*\/mcp/im.test(listed)) return { status: 'already_configured' };
+  const key = keyFor(spec.agent, apiKey);
   const args = spec.mcp_add.flatMap((a) => {
-    if (a === '{auth_header}') return apiKey ? ['--header', `Authorization: Bearer ${apiKey}`] : [];
+    if (a === '{auth_header}') return key ? ['--header', `Authorization: Bearer ${key}`] : [];
     return [a.replaceAll('{agent}', spec.agent).replaceAll('{board}', board)];
   });
   await exec(spec.bin, args);

@@ -12,7 +12,8 @@ import { Scores, normProvider } from './scores.js';
 import { Lessons } from './lessons.js';
 import { LoopRuns } from './loop-runs.js';
 import { Teams } from './teams.js';
-import { currentCaller } from './caller.js';
+import { currentCaller, wasCutOff } from './caller.js';
+import { Tokens, baseName } from './tokens.js';
 
 export { ApiError };
 
@@ -908,12 +909,16 @@ function statusTimestamps(prev, status, ts) {
   };
 }
 
+// Whose agent did it, for entries made with a token.
+const ACTIVITY_OWNER = 'CASE WHEN a.token_id IS NOT NULL THEN (SELECT username FROM users WHERE id = a.user_id) END AS owner';
+
 function formatActivity(row) {
   return {
     id: row.id,
     project: row.project_key,
     task: row.task_key,
     actor: row.actor,
+    ...(row.owner && { owner: row.owner }),
     action: row.action,
     detail: JSON.parse(row.detail),
     created_at: row.created_at,
@@ -1037,6 +1042,7 @@ export class Kanban {
     this.lessons = new Lessons(this);
     this.runs = new LoopRuns(this);
     this.teams = new Teams(this);
+    this.tokens = new Tokens(this);
   }
 
   // ---------------------------------------------------------------- helpers
@@ -1052,6 +1058,8 @@ export class Kanban {
 
   // Public mutating methods wrap their work in exactly one tx; helpers never open one.
   tx(fn) {
+    // A request can wait, or check a repo, before it writes. If its token was revoked by then, it no longer may.
+    if (wasCutOff()) throw new ApiError(401, 'Not saved: your access ended while this request was being answered');
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const result = fn();
@@ -1068,9 +1076,12 @@ export class Kanban {
   }
 
   log(projectId, taskId, key, actor, action, detail = {}) {
+    // What the board did by itself during someone's request ("system") isn't theirs.
+    const caller = currentCaller();
+    const who = caller && same(baseName(actor), caller.name ?? caller.user.username) ? caller : null;
     this.q(
-      'INSERT INTO activity (project_id, task_id, task_key, actor, action, detail, created_at, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-    ).run(projectId, taskId, key, actor, action, JSON.stringify(detail), now(), currentCaller()?.user.id ?? null);
+      'INSERT INTO activity (project_id, task_id, task_key, actor, action, detail, created_at, user_id, token_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(projectId, taskId, key, actor, action, JSON.stringify(detail), now(), who?.user.id ?? null, who?.token_id ?? null);
   }
 
   // --------------------------------------------------------------- projects
@@ -1739,7 +1750,7 @@ export class Kanban {
       reviews: this.reviewsFor(row.id),
       comments: this.commentsFor(row),
       activity: this.q(
-        `SELECT a.*, p.key AS project_key FROM activity a JOIN projects p ON p.id = a.project_id
+        `SELECT a.*, p.key AS project_key, ${ACTIVITY_OWNER} FROM activity a JOIN projects p ON p.id = a.project_id
          WHERE a.task_id = ? ORDER BY a.id DESC LIMIT 100`,
       )
         .all(row.id)
@@ -2385,7 +2396,7 @@ export class Kanban {
       const pick = candidates.find((row) => {
         if (role !== 'director' && row.needs_review) return false;
         const submitter = this.latestSubmitter(row);
-        if (role !== 'director' && submitter && submitter.toLowerCase() === name.toLowerCase()) return false;
+        if (role !== 'director' && submitter && this.oneAgent(submitter, name)) return false;
         if (row.review_assignee && row.review_assignee.toLowerCase() !== name.toLowerCase()) return false;
         return role === 'director' || this.jobs.reviewable(row, settings);
       });
@@ -2405,7 +2416,7 @@ export class Kanban {
       if (!settings.hands_off) throw new ApiError(403, VERDICT_DIRECTOR_ONLY);
       if (row.needs_review) throw new ApiError(403, `The Director asked to review ${key} themselves. Leave it for them.`);
       const submitter = this.latestSubmitter(row);
-      if (submitter && submitter.toLowerCase() === agent.toLowerCase()) {
+      if (submitter && this.oneAgent(submitter, agent)) {
         throw new ApiError(403, `${key} is your own work: its review is another agent's.`);
       }
       if (!this.jobs.reviewable(row, settings)) {
@@ -3182,7 +3193,7 @@ export class Kanban {
     const key = taskKey(row);
     const name = requireAgent(actor).toLowerCase();
     const submitter = this.latestSubmitter(row);
-    if (submitter && submitter.toLowerCase() === name) {
+    if (submitter && this.oneAgent(submitter, name)) {
       throw new ApiError(403, `${key} is your own work: its review is another agent's.`);
     }
     if (row.review_assignee && row.review_assignee.toLowerCase() !== name) {
@@ -3847,7 +3858,7 @@ export class Kanban {
     const limit = clampInt(f.limit, 1, 500, 50);
     return this.db
       .prepare(
-        `SELECT a.*, p.key AS project_key FROM activity a JOIN projects p ON p.id = a.project_id
+        `SELECT a.*, p.key AS project_key, ${ACTIVITY_OWNER} FROM activity a JOIN projects p ON p.id = a.project_id
          WHERE ${where.join(' AND ')} ORDER BY a.id DESC LIMIT ${limit}`,
       )
       .all(...params)
@@ -4599,7 +4610,7 @@ export class Kanban {
       }
       const proposal = row.completion_proposal ? JSON.parse(row.completion_proposal) : null;
       if (!proposal) throw new ApiError(409, `There is no pending completion proposal on ${project.key}`);
-      if (role !== 'director' && proposal.proposed_by.toLowerCase() === name.toLowerCase()) {
+      if (role !== 'director' && this.oneAgent(proposal.proposed_by, name)) {
         throw new ApiError(403, `Another agent must verify completion of ${project.key}; you proposed it.`);
       }
       const ts = now();
@@ -4626,6 +4637,26 @@ export class Kanban {
       actor: name,
     });
     return out;
+  }
+
+  // Whether two names are the same agent, for reviews. On a team board a subagent (token/name) is its token's agent.
+  oneAgent(a, b) {
+    return same(a, b) || (this.teams.mode() === 'team' && same(baseName(a), baseName(b)));
+  }
+
+  // In a tx. Hands back what a token's agent and its subagents hold in every project of the team, and the planning turn.
+  releaseAgent(teamId, name, note) {
+    const ts = now();
+    return this.q('SELECT * FROM projects WHERE team_id = ? ORDER BY id').all(teamId).flatMap((project) => {
+      const holders = this.q(
+        "SELECT assignee AS name FROM tasks WHERE project_id = ? AND status <> 'done' UNION SELECT review_assignee FROM tasks WHERE project_id = ? AND status <> 'done'",
+      ).all(project.id, project.id).filter((r) => r.name && same(baseName(r.name), name));
+      const loop = this.loopRow(project.id);
+      if (loop?.active_plan_agent && same(baseName(loop.active_plan_agent), name)) {
+        this.q('UPDATE project_loops SET active_plan_agent = NULL, active_plan_at = NULL, updated_at = ? WHERE project_id = ?').run(ts, project.id);
+      }
+      return holders.flatMap((h) => this.releaseAgentClaims(project, h.name, note, ts)).map((r) => ({ ...r, project: project.key }));
+    });
   }
 
   // Hands everything an agent holds in a project back to the board: in-progress work returns to To Do
@@ -4776,7 +4807,7 @@ export class Kanban {
   // Why nobody in the loop can do anything, or null while somebody can (or is). Each reason says whether
   // planning could clear it: a blocker in the backlog, say, but not a runner that isn't running.
   stallReasons(project, participants, proposal) {
-    const has = (role, except) => !participants.length || participants.some((p) => p.roles.includes(role) && !same(p.agent, except));
+    const has = (role, except) => !participants.length || participants.some((p) => p.roles.includes(role) && !(except && this.oneAgent(p.agent, except)));
     const member = (agent) => !participants.length || participants.some((p) => same(p.agent, agent) && p.roles.includes('implement'));
     const offline = !this.jobs.online(project.key);
     const noRunner = `needs the runner, and none is running (npm run runner -- ${project.key})`;
@@ -4832,7 +4863,7 @@ export class Kanban {
     return participants.some(
       (p) =>
         p.roles.includes('review') &&
-        !same(p.agent, submitter) &&
+        !this.oneAgent(p.agent, submitter) &&
         ![null, provider].includes(this.scores.providerOf(projectId, p.agent)) &&
         Date.now() - Date.parse(seen[p.agent.toLowerCase()] ?? 0) < PREFERENCE_MS,
     );
@@ -4938,7 +4969,7 @@ export class Kanban {
         // 1. Verify pending completion proposal from another agent (once the runner has passed the base branch)
         const proposal = fresh.completion_proposal ? JSON.parse(fresh.completion_proposal) : null;
         const auditable = proposal && (!proposal.proof || proposal.proof.state === 'passed');
-        if (auditable && roles.includes('review') && !same(proposal.proposed_by, name)) {
+        if (auditable && roles.includes('review') && !this.oneAgent(proposal.proposed_by, name)) {
           const iteration = bump();
           return {
             _kind: 'verify_completion',
@@ -4957,7 +4988,7 @@ export class Kanban {
           const pick = reviewRows.find((r) => {
             if (r.needs_review || !matchesFilter(r)) return false;
             const submitter = this.latestSubmitter(r);
-            if (submitter && same(submitter, name)) return false;
+            if (submitter && this.oneAgent(submitter, name)) return false;
             if (r.review_assignee && !same(r.review_assignee, name)) return false;
             return this.jobs.reviewable(r, settings) && !this.leaveReview(r, name, project.id, participants, seen);
           });

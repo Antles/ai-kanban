@@ -7,9 +7,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { startServer } from './helpers.js';
 import { runnerKit } from './runner-helpers.js';
-import { BUILTIN_AGENTS, agentCommand, agentSpec, ensureMcp, loadAgents, parseAgentList, parseOutput } from '../scripts/agents.js';
+import { BUILTIN_AGENTS, agentCommand, agentSpec, ensureMcp, loadAgents, parseAgentList, parseOutput, tokenVar } from '../scripts/agents.js';
 import { parseBridgeArgs, runAgents } from '../scripts/loop-bridge.js';
-import { createWorker, runCli } from '../scripts/loop-worker.js';
+import { launchGeminiLoop, parseLaunchArgs } from '../scripts/launch-gemini-loop.js';
+import { boardClient } from '../scripts/loop-agent-runner.js';
+import { boardApi, createWorker, runCli } from '../scripts/loop-worker.js';
 import { applyPlan, buildTextPrompt, parseReply } from '../scripts/text-protocol.js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kanban-agents-'));
@@ -52,6 +54,47 @@ test("the API key stays in the environment, not in the command line everyone can
   const config = JSON.parse(args[args.indexOf('--mcp-config') + 1]);
   assert.equal(config.mcpServers.kanban.headers['X-Agent'], 'claude');
   assert.equal(config.mcpServers.kanban.headers.Authorization, 'Bearer ${KANBAN_API_KEY}');
+});
+
+test('each agent gets its own token, and never sees another one', async (t) => {
+  assert.equal(tokenVar('ann-claude'), 'KANBAN_TOKEN_ANN_CLAUDE');
+  process.env.KANBAN_TOKEN_ANN_CLAUDE = 'token-of-ann';
+  process.env.KANBAN_TOKEN_BOB_CODEX = 'token-of-bob';
+  t.after(() => {
+    delete process.env.KANBAN_TOKEN_ANN_CLAUDE;
+    delete process.env.KANBAN_TOKEN_BOB_CODEX;
+  });
+  const vars = { prompt: 'p', board: 'http://b', apiKey: 'shared' };
+  const key = (kind, agent) => agentCommand({ ...agentSpec(kind, builtin), agent }, 'headless', vars).env.KANBAN_API_KEY;
+  assert.equal(key('claude', 'ann-claude'), 'token-of-ann');
+  assert.equal(key('codex', 'bob-codex'), 'token-of-bob');
+  assert.equal(key('claude', 'someone-else'), 'shared', 'without a token: the API key, as before');
+
+  // What a program started for Ann's agent really finds in its environment.
+  const { env } = agentCommand({ ...agentSpec('claude', builtin), agent: 'ann-claude' }, 'headless', vars);
+  const seen = await runCli({ bin: process.execPath, args: ['-e', 'console.log(JSON.stringify(process.env))'], env }, { cwd: os.tmpdir(), timeoutMs: 20_000 });
+  assert.equal(JSON.parse(seen.stdout).KANBAN_API_KEY, 'token-of-ann');
+  assert.equal(seen.stdout.includes('token-of-bob'), false);
+
+  // The bridge's own calls for an agent carry that agent's token.
+  const sent = [];
+  const fetchFn = async (url, req) => (sent.push(req.headers.Authorization), { ok: true, json: async () => ({}) });
+  await boardApi({ url: 'http://b', apiKey: 'shared' }, 'bob-codex', fetchFn)('GET', '/api/projects');
+  await boardApi({ url: 'http://b', apiKey: '' }, 'nobody', fetchFn)('GET', '/api/projects');
+  assert.deepEqual(sent, ['Bearer token-of-bob', undefined]);
+});
+
+test('the side window is told which token belongs to which agent, and a dry run never prints one', async () => {
+  const env = { KANBAN_TOKEN_ANTIGRAVITY: 'token-of-gemini' };
+  const plan = await launchGeminiLoop(parseLaunchArgs(['APP', '--dry-run'], {}), { env, fetchApi: async () => ({ status: 'running' }), exec: async () => ({ stdout: '' }) });
+  assert.deepEqual(plan.runnerConfig.keys, { antigravity: '<redacted>' });
+  assert.equal(JSON.stringify(plan).includes('token-of-gemini'), false);
+
+  const sent = [];
+  const fetchFn = async (url, req) => (sent.push(req.headers.Authorization), { ok: true, json: async () => ({ status: 'running' }) });
+  await boardClient({ boardUrl: 'http://b', project: 'APP', apiKey: '', keys: { antigravity: 'token-of-gemini' } }, fetchFn).status();
+  await boardClient({ boardUrl: 'http://b', project: 'APP', apiKey: 'shared' }, fetchFn).status();
+  assert.deepEqual(sent, ['Bearer token-of-gemini', 'Bearer shared']);
 });
 
 test('agents.json adds agents, extends built-ins and says what is wrong with a bad entry', () => {

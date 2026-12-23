@@ -56,16 +56,13 @@ export class Accounts {
   constructor(kanban, { onSessionEnd = () => {}, onTeamMode = () => {} } = {}) {
     this.kanban = kanban;
     this.teams = kanban.teams;
+    this.tokens = kanban.tokens;
     this.onSessionEnd = onSessionEnd;
     this.onTeamMode = onTeamMode;
   }
 
   q(sql) {
     return this.kanban.q(sql);
-  }
-
-  log(teamId, userId, action, detail = {}) {
-    this.q('INSERT INTO team_log (team_id, user_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)').run(teamId, userId, action, JSON.stringify(detail), now());
   }
 
   // Newest first. `by` is null for what the operator did from the server's shell.
@@ -96,7 +93,7 @@ export class Accounts {
     ).get(session, now(), inFuture(-SESSION_IDLE_MS));
     if (!row) return null;
     if (Date.now() - Date.parse(row.last_seen_at) > SEEN_EVERY_MS) this.q('UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?').run(now(), session);
-    return { kind: 'person', session, user: { id: row.id, username: row.username, display_name: row.display_name } };
+    return { kind: 'person', key: session, session, user: { id: row.id, username: row.username, display_name: row.display_name } };
   }
 
   // In a tx, or alone. Ends them all, or all but one.
@@ -164,7 +161,7 @@ export class Accounts {
     return this.kanban.tx(() => {
       const team = this.teams.row(teamId);
       const link = this.addLink('invite', { teamId: team.id, role, by });
-      this.log(team.id, by, 'invited', { role, invite: link.id });
+      this.teams.log(team.id, by, 'invited', { role, invite: link.id });
       return { ...link, team: team.name, role };
     });
   }
@@ -186,7 +183,7 @@ export class Accounts {
         "UPDATE one_time_links SET cancelled_at = ? WHERE id = ? AND team_id = ? AND kind = 'invite' AND used_at IS NULL AND cancelled_at IS NULL",
       ).run(now(), Number(id), team.id);
       if (!done.changes) throw new ApiError(404, 'There is no such open invite');
-      this.log(team.id, by, 'invite_cancelled', { invite: Number(id) });
+      this.teams.log(team.id, by, 'invite_cancelled', { invite: Number(id) });
       return { cancelled: Number(id) };
     });
   }
@@ -207,7 +204,7 @@ export class Accounts {
         if (this.teams.of(user.id).length > 1) {
           throw new ApiError(403, `${user.username} is in another team too, so no single team's admin can reset their password. The board's operator can: node src/admin.js reset-link ${user.username}`);
         }
-        this.log(team.id, by, 'reset_link_made', { user: user.username });
+        this.teams.log(team.id, by, 'reset_link_made', { user: user.username });
       }
       this.cancelResets(user.id); // Only the newest works.
       return { ...this.addLink('reset', { userId: user.id, by }), username: user.username };
@@ -258,7 +255,7 @@ export class Accounts {
       if (this.teams.roleOf(team.id, user.id)) throw new ApiError(409, `You're already in "${team.name}"`);
       this.teams.putRole(team, user, link.role);
       this.cancelResets(user.id); // One team's admin made them, and the account now opens this team too.
-      this.log(team.id, user.id, 'joined', { role: link.role, invite: link.id });
+      this.teams.log(team.id, user.id, 'joined', { role: link.role, invite: link.id });
       return { user: this.teams.formatUser(user), secret: caller ? null : this.openSession(user.id) };
     });
   }
@@ -284,7 +281,7 @@ export class Accounts {
       for (const project of this.q("SELECT p.* FROM projects p JOIN project_loops l ON l.project_id = p.id WHERE l.status = 'running'").all()) {
         this.kanban.pauseLoop(project, 'Team mode was turned on. Give each agent its token, then resume.');
       }
-      this.log(team.id, user.id, 'team_mode_on');
+      this.teams.log(team.id, user.id, 'team_mode_on');
       return { user: this.teams.formatUser(user), secret: this.openSession(user.id) };
     });
     this.onTeamMode();
@@ -294,25 +291,32 @@ export class Accounts {
   // ---------------------------------------------------------------- people
 
   setRole(teamId, userId, role, by = null) {
-    return this.kanban.tx(() => {
+    const out = this.kanban.tx(() => {
       const team = this.teams.row(teamId);
       const user = this.teams.userRow(userId);
       const from = this.teams.roleOf(team.id, user.id);
       if (!from) throw new ApiError(404, `${user.username} isn't in "${team.name}"`);
       const to = this.teams.putRole(team, user, role);
-      if (from !== to) this.log(team.id, by, 'role_changed', { user: user.username, from, to });
+      if (from !== to) this.teams.log(team.id, by, 'role_changed', { user: user.username, from, to });
       return { ...this.teams.formatUser(user), role: to };
     });
+    // A viewer's agents are paused: cut off what they are waiting for.
+    if (out.role === 'viewer') this.tokens.announce(this.tokens.active(teamId, userId).map((t) => t.id), []);
+    return out;
   }
 
   removeMember(teamId, userId, by = null) {
-    return this.kanban.tx(() => {
+    const { ended, released, ...out } = this.kanban.tx(() => {
       const team = this.teams.row(teamId);
       const user = this.teams.userRow(userId);
       this.teams.dropRole(team, user);
       this.endSessions(user.id);
-      this.log(team.id, by, by === user.id ? 'left' : 'removed', { user: user.username });
-      return { removed: user.username, team: team.name };
+      this.teams.log(team.id, by, by === user.id ? 'left' : 'removed', { user: user.username });
+      const tokens = this.tokens.active(team.id, user.id);
+      const back = tokens.flatMap((t) => this.tokens.end(t, `${user.username} is no longer in the team`, by));
+      return { removed: user.username, team: team.name, ended: tokens.map((t) => t.id), released: back };
     });
+    this.tokens.announce(ended, released);
+    return out;
   }
 }

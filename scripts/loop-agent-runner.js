@@ -12,7 +12,7 @@
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { USAGE_LIMIT_PATTERNS, findUsageLimit } from './agents.js';
+import { USAGE_LIMIT_PATTERNS, agentEnv, findUsageLimit } from './agents.js';
 import { buildKickoffPrompt, entryArgs, loopWindowTitle } from './launch-gemini-loop.js';
 
 export { USAGE_LIMIT_PATTERNS, findUsageLimit };
@@ -112,7 +112,9 @@ export function terminalScreen() {
 export function boardClient(cfg, fetchFn = fetch) {
   const base = `${cfg.boardUrl}/api/projects/${encodeURIComponent(cfg.project)}/loop`;
   const headers = { 'Content-Type': 'application/json', 'X-Agent': 'loop-supervisor' };
-  if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+  // On a team board it has no name of its own: it speaks with the token of an agent in this window.
+  const key = Object.values(cfg.keys ?? {})[0] ?? cfg.apiKey;
+  if (key) headers.Authorization = `Bearer ${key}`;
   const call = async (method, url, body) => {
     const res = await fetchFn(url, { method, headers, ...(body !== undefined && { body: JSON.stringify(body) }) });
     const data = await res.json().catch(() => ({}));
@@ -151,7 +153,7 @@ function resetTerminal() {
 }
 
 function spawnAgentCli(bin, args, { cwd, env }) {
-  return spawn(bin, args, { cwd, env: { ...process.env, ...env }, stdio: 'inherit' });
+  return spawn(bin, args, { cwd, env: agentEnv(env), stdio: 'inherit' });
 }
 
 // Signals the CLI and everything it started (MCP servers, a shell mid-command), which would otherwise
@@ -214,7 +216,8 @@ export async function runAgent(cfg, entry, prompt, deps = {}) {
     patterns,
   });
   const args = entryArgs(entry, prompt);
-  const env = { ...(cfg.apiKey && { KANBAN_API_KEY: cfg.apiKey }), ...entry.env };
+  const key = cfg.keys?.[entry.agent] ?? cfg.apiKey;
+  const env = { ...(key && { KANBAN_API_KEY: key }), ...entry.env };
   const marker = sessionMarker(entry);
   const read = async () => {
     const shown = await screen.read();

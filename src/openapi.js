@@ -472,7 +472,8 @@ export function buildOpenApi(baseUrl) {
             id: { type: 'integer' },
             project: { type: 'string' },
             task: { type: 'string', nullable: true },
-            actor: { type: 'string' },
+            actor: { type: 'string', description: 'Who did it. A subagent is "token/name"' },
+            owner: { type: 'string', description: "Whose agent it was: the username of the token's owner. Only on entries made with an agent token" },
             action: { type: 'string', example: 'submitted', description: 'created, updated, claimed, released, commented, submitted, reviewed, criteria_checked, attached, ...' },
             detail: { type: 'object' },
             created_at: { type: 'string' },
@@ -613,7 +614,25 @@ export function buildOpenApi(baseUrl) {
         post: { summary: 'Make a one-time invite link (admins). The page address is /#/join/<secret>', requestBody: body(fields({ role: 'string' })), responses: { 201: { description: '{id, secret, expires_at, team, role}. The secret is shown once' }, ...errors } },
       },
       '/api/teams/{id}/invites/{invite}': { parameters: [teamId, pathParam('invite', 'Invite id')], delete: { summary: 'Cancel an invite (admins)', responses: { 200: { description: '{cancelled}' }, ...errors } } },
-      '/api/teams/{id}/log': { parameters: [teamId], get: { summary: 'Who invited, joined, changed roles or was removed, newest first (admins)', responses: { 200: json({ type: 'array', items: { type: 'object' } }), ...errors } } },
+      '/api/teams/{id}/tokens': {
+        parameters: [teamId],
+        get: { summary: "Agent tokens: your own, or everyone's for admins. Never a secret", responses: { 200: { description: '{tokens: [{id, kind, name, vendor, owner, hint, created_at, last_used_at, revoked_at, paused}], names_without_token}. names_without_token (admins only): agents from before team mode' }, ...errors } },
+        post: {
+          summary: "Make a token for an agent of yours (members and admins). Only an admin can use a name that did work here before it had a token",
+          requestBody: body(fields({ name: 'string', vendor: 'string' }, ['name'])),
+          responses: { 201: { description: 'The token, with its secret in "token": the only time it is shown. vendor is anthropic, openai, google, local or other' }, ...errors },
+        },
+      },
+      '/api/tokens/{id}': {
+        parameters: [pathParam('id', 'Token id')],
+        patch: { summary: "Change a token's vendor (its owner, or an admin). The name never changes", requestBody: body(fields({ vendor: 'string' })), responses: { 200: { description: 'The token' }, ...errors } },
+        delete: { summary: 'Revoke a token (its owner, or an admin). It stops at once, waiting requests included, and its tasks go back to the board', responses: { 200: { description: 'The token, and "released": the task keys it held' }, ...errors } },
+      },
+      '/api/tokens/{id}/replace': {
+        parameters: [pathParam('id', 'Token id')],
+        post: { summary: 'Give an agent a new secret (its owner only). The old one stops at once; name, tasks and history stay', responses: { 200: { description: 'The token, with the new secret in "token"' }, ...errors } },
+      },
+      '/api/teams/{id}/log': { parameters: [teamId], get: { summary: 'Who invited, joined, changed roles, was removed, or made and revoked tokens, newest first (admins)', responses: { 200: json({ type: 'array', items: { type: 'object' } }), ...errors } } },
       '/api/board': {
         get: {
           summary: "The board's backups: schedule, the last one, and why the last try failed (Director only)",

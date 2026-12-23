@@ -23,7 +23,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { agentCommand, agentSpec, ensureMcp, loadAgents, otherBoard } from './agents.js';
+import { agentCommand, agentEnv, agentSpec, ensureMcp, keyFor, loadAgents, otherBoard, tokenVar } from './agents.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER_PATH = path.join(HERE, 'loop-agent-runner.js');
@@ -452,7 +452,7 @@ export function startJobRunner({ project, url, apiKey }) {
   const child = spawn(process.execPath, [JOB_RUNNER_PATH, project, '--url', url, '--name', `runner-${project.toLowerCase()}`, '--until-loop-ends'], {
     detached: true,
     stdio: ['ignore', out, out],
-    env: { ...process.env, ...(apiKey && { KANBAN_API_KEY: apiKey }) },
+    env: agentEnv(apiKey && { KANBAN_API_KEY: apiKey }),
   });
   child.on('error', () => {});
   child.unref();
@@ -471,7 +471,7 @@ function execChild(cmd, args, { cwd, env, stdin } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
       cwd,
-      env: { ...process.env, ...env },
+      env: agentEnv(env),
       stdio: [stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -492,7 +492,8 @@ function execChild(cmd, args, { cwd, env, stdin } = {}) {
 
 async function apiJson(opts, method, apiPath, body) {
   const headers = { 'Content-Type': 'application/json', 'X-Agent': opts.claudeAgent };
-  if (opts.apiKey) headers.Authorization = `Bearer ${opts.apiKey}`;
+  const key = [opts.claudeAgent, opts.agAgent, opts.codexAgent].map((agent) => agent && keyFor(agent)).find(Boolean) ?? opts.apiKey;
+  if (key) headers.Authorization = `Bearer ${key}`;
   const res = await fetch(`${opts.url}${apiPath}`, {
     method,
     headers,
@@ -520,7 +521,8 @@ export async function ensureAgyKanbanMcp(opts, exec = execChild) {
     return { status: 'already_configured' };
   }
   const args = ['mcp', 'add', '--header', `X-Agent: ${opts.agAgent}`];
-  if (opts.apiKey) args.push('--header', `Authorization: Bearer ${opts.apiKey}`);
+  const key = keyFor(opts.agAgent, opts.apiKey);
+  if (key) args.push('--header', `Authorization: Bearer ${key}`);
   args.push('kanban', mcpUrl);
   await exec(opts.agyBin, args);
   return { status: 'configured', url: mcpUrl, agent: opts.agAgent };
@@ -540,7 +542,7 @@ export async function ensureCodexKanbanMcp(opts, exec = execChild) {
   if (/^\s*kanban\b/im.test(existing) && !opts.reconfigureMcp) return { status: 'already_configured' };
   // Codex takes a bearer token from an environment variable; the supervisor sets KANBAN_API_KEY for it.
   const args = ['mcp', 'add', 'kanban', '--url', mcpUrl];
-  if (opts.apiKey) args.push('--bearer-token-env-var', 'KANBAN_API_KEY');
+  if (keyFor(opts.codexAgent, opts.apiKey)) args.push('--bearer-token-env-var', 'KANBAN_API_KEY');
   await exec(opts.codexBin, args);
   return { status: 'configured', url: mcpUrl, agent: opts.codexAgent };
 }
@@ -630,6 +632,8 @@ export async function launchGeminiLoop(opts, { exec = execChild, fetchApi = apiJ
     project: opts.project,
     boardUrl: opts.url,
     apiKey: opts.apiKey,
+    // The window doesn't get this shell's environment, so it is told which token belongs to which agent.
+    keys: Object.fromEntries(chain.map((c) => [c.agent, env[tokenVar(c.agent)]]).filter(([, key]) => key)),
     claudeAgent: opts.claudeAgent,
     cwd,
     goal: effectiveGoal,
@@ -665,7 +669,7 @@ export async function launchGeminiLoop(opts, { exec = execChild, fetchApi = apiJ
       prompt,
       terminal: terminalKind,
       ...(terminalKind === 'tmux' && { tmux: buildTmuxLaunch({ project: opts.project, scriptPath, cwd, layout: opts.layout, inTmux: Boolean(env.TMUX) }) }),
-      runnerConfig: { ...runnerConfig, apiKey: runnerConfig.apiKey ? '<redacted>' : '' },
+      runnerConfig: { ...runnerConfig, apiKey: runnerConfig.apiKey ? '<redacted>' : '', keys: Object.fromEntries(Object.keys(runnerConfig.keys).map((agent) => [agent, '<redacted>'])) },
       runnerScript,
       jxa,
     };

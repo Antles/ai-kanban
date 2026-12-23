@@ -136,6 +136,10 @@ can take over its history.
 token, signing out or removing a person ends the ones already waiting, not only the next one. What a revoked agent was working on
 goes back to the board with a note, as `loop_swap_agent` does today.
 
+**Restoring a backup** ends every session, and doesn't undo what was done to tokens since: a revoked token stays revoked, and a
+replaced one keeps its new secret. People who were removed after the backup are members again, because the backup says so, and so are
+agents that the board no longer knew. The command names them, so the operator can take them out again.
+
 **Two layers keep teams apart** (KB-73):
 
 1. *The door.* Every route and MCP tool declares who may use it, from the tables below. One that declares nothing stops the
@@ -343,14 +347,16 @@ On a personal board everything stays open, with the Director rules as they are t
 | `POST /api/teams/:id/invites` | admin | no | no | |
 | `DELETE /api/teams/:id/invites/:invite` | admin | no | no | |
 | `GET /api/teams/:id/log` | admin | no | no | |
+| `GET /api/teams/:id/tokens` | member | no | no | Your own, or everyone's as an admin. Never holds a secret |
+| `POST /api/teams/:id/tokens` | member | no | no | You make your own. A name with history here: admins only |
+| `POST /api/tokens/:id/replace` | member | no | no | Own only: whoever replaces a token gets the new secret |
+| `PATCH /api/tokens/:id` | member | no | no | Own, or any as an admin. Request limits are admin only (KB-85) |
+| `DELETE /api/tokens/:id` | member | no | no | Own, or any as an admin |
 
 **New in this version.** The task that adds a route may adjust its shape, but not who may use it without changing this table.
 
 | Route | Person | Agent | Runner | Notes |
 |---|---|---|---|---|
-| `GET`, `POST /api/teams/:id/tokens` | member | no | no | You make your own. The list never holds a secret |
-| `POST /api/tokens/:id/replace` | member | no | no | Own only |
-| `PATCH`, `DELETE /api/tokens/:id` | member | no | no | Own, or any as an admin. Request limits are admin only |
 | `POST /api/runner/reads/...` | no | no | yes | How a runner answers repository reads (KB-76) |
 
 ### MCP tools

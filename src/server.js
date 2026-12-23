@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { openBoard } from './upgrade.js';
 import { Accounts } from './accounts.js';
 import { cookieName, readCookie, registerAccounts } from './accounts-api.js';
-import { withCaller } from './caller.js';
+import { OpenRequests, withCaller } from './caller.js';
+import { actingAs } from './tokens.js';
 import { Kanban, ApiError, MAX_ATTACHMENT_BYTES } from './service.js';
 import { EventHub } from './events.js';
 import { registerApi } from './api.js';
@@ -180,10 +181,12 @@ function resolveRole(req, directorKey) {
 // Routes about the person themselves, which their role in a team doesn't limit.
 const ACCOUNT_PATHS = /^\/api\/(session|me|links\/\w+|teams(\/.*)?)$/;
 
+const AGENTS_NEED_TOKENS = 'This is a team board: /mcp takes agent tokens only. Send "Authorization: Bearer kba_...", from the person who runs you';
+
 // A key that worked before team mode deserves a better answer than "sign in".
 function signInMessage(req, url) {
   const key = req.headers.authorization || req.headers['x-api-key'] || url.searchParams.has('api_key') || req.headers['x-director-key'];
-  return key ? 'This is a team board now, so API keys and Director keys no longer work. People sign in; agents need a token from Settings' : 'Sign in first';
+  return key ? 'This is a team board now, so API keys and Director keys no longer work. People sign in; agents send their token' : 'Sign in first';
 }
 
 // Aborts when the client hangs up before its answer, so a long poll never hands work to someone who left.
@@ -250,12 +253,15 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
       hub.publish({ type: 'board.replaced', project: null });
       // A restore can bring back another mode, and it ends every session. Pages connect again if they still may.
       hub.closeAll();
+      open.endStale();
     }, OUTSIDE_CHANGE_MS).unref();
   const guideTemplate = fs.readFileSync(GUIDE_PATH, 'utf8');
   const guide = (base) => guideTemplate.replaceAll('{{BASE_URL}}', base);
   const router = new Router();
   registerApi(router, kanban, { guide, openapi: buildOpenApi, directorLocked: Boolean(directorKey), backups });
-  const accounts = new Accounts(kanban, { onSessionEnd: (session) => hub.endSession(session), onTeamMode: () => hub.closeAll() });
+  const open = new OpenRequests();
+  const accounts = new Accounts(kanban, { onSessionEnd: (session) => open.end((key) => key === session), onTeamMode: () => open.end(() => true) });
+  kanban.tokens.onEnd = (token) => open.end((key) => key === token);
   const cookie = cookieName(kanban.teams.boardId());
   registerAccounts(router, accounts, {
     cookie,
@@ -276,6 +282,13 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
     return [bearer, req.headers['x-api-key'], url.searchParams.get('api_key')].includes(apiKey);
   };
 
+  // Who is asking on a team board: an agent by its token, or a person by their sign-in. A token that doesn't work is an
+  // error, never a reason to try something else the request carries.
+  const callerOf = (req) => {
+    const token = /^Bearer\s+(kb[ar]_\S+)\s*$/i.exec(req.headers.authorization ?? '')?.[1];
+    return token ? kanban.tokens.callerFor(token) : accounts.callerFor(readCookie(req.headers.cookie, cookie));
+  };
+
   async function handle(req, res) {
     const url = new URL(req.url, 'http://localhost');
     const { pathname } = url;
@@ -294,30 +307,48 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
     if (!isApi) return serveStatic(req, res, pathname);
 
     // On a team board the only names that count are the ones its credentials say.
-    const caller = team ? accounts.callerFor(readCookie(req.headers.cookie, cookie)) : null;
+    const caller = team && !PUBLIC_API_PATHS.has(pathname) ? callerOf(req) : null;
     if (team) {
       if (!DOOR_PATHS.has(pathname)) {
-        if (!caller) throw new ApiError(401, signInMessage(req, url));
+        if (!caller) throw new ApiError(401, pathname === '/mcp' ? AGENTS_NEED_TOKENS : signInMessage(req, url));
         // Someone who was removed can still sign in: the account is theirs, the board isn't.
-        if (!ACCOUNT_PATHS.test(pathname) && !kanban.teams.of(caller.user.id).length) throw new ApiError(403, "You're not in a team. Ask an admin for an invite");
+        if (caller.kind === 'person' && !ACCOUNT_PATHS.test(pathname) && !kanban.teams.of(caller.user.id).length) throw new ApiError(403, "You're not in a team. Ask an admin for an invite");
       }
     } else if (!PUBLIC_API_PATHS.has(pathname) && !LINK_PATHS.has(pathname) && !authorized(req, url)) {
       throw new ApiError(401, 'Missing or invalid API key (send "Authorization: Bearer <key>")');
     }
-    return withCaller(caller, () => answer(req, res, url, { team, caller }));
+    const alive = () => {
+      try {
+        return isTeam() === team && (!caller || callerOf(req)?.key === caller.key);
+      } catch {
+        return false;
+      }
+    };
+    const ticket = open.begin(caller?.key ?? null, res, alive);
+    const signal = AbortSignal.any([goneSignal(res), ticket.signal]);
+    return withCaller(caller, ticket, () => answer(req, res, url, { team, caller, ticket, signal }));
   }
 
-  async function answer(req, res, url, { team, caller }) {
+  async function answer(req, res, url, { team, caller, ticket, signal }) {
     const { pathname } = url;
+    // Its credential ended while it waited.
+    const assertOpen = () => {
+      if (ticket.signal.aborted) throw new ApiError(401, caller?.kind === 'agent' ? `The token "${caller.name}" stopped working while this request waited` : 'This request was cut off: sign in, or send it again');
+    };
 
     if (pathname === '/mcp') {
       if (req.method !== 'POST') {
         res.writeHead(405, { allow: 'POST' });
         return res.end();
       }
-      if (team) throw new ApiError(401, 'On a team board /mcp takes agent tokens only');
+      if (team && caller.kind !== 'agent') throw new ApiError(401, AGENTS_NEED_TOKENS);
       const body = await readJson(req);
-      const [status, payload] = await handleMcp(body, kanban, resolveActor(req, null, url), { signal: goneSignal(res) });
+      assertOpen();
+      const [status, payload] = await handleMcp(body, kanban, team ? caller.name : resolveActor(req, null, url), {
+        signal,
+        ...(team && { nameFor: (sent) => actingAs(caller.name, sent) }),
+      });
+      assertOpen();
       if (payload === null) {
         res.writeHead(status);
         return res.end();
@@ -326,8 +357,7 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
     }
 
     if (pathname === '/api/events') {
-      const value = readCookie(req.headers.cookie, cookie);
-      return hub.subscribe(req, res, url.searchParams.get('project'), { session: caller?.session, alive: () => !team || accounts.callerFor(value) !== null });
+      return hub.subscribe(req, res, url.searchParams.get('project'), { signal, alive: ticket.alive });
     }
 
     const match = router.match(req.method, pathname);
@@ -341,8 +371,10 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
     if (body === null || typeof body !== 'object' || Array.isArray(body)) {
       throw new ApiError(400, 'Request body must be a JSON object');
     }
-    // A signed-in person is always themselves, whatever name the body gives.
-    if (team) delete body.agent;
+    assertOpen();
+    // On a team board a person is always themselves, whatever name the body gives, and an agent can only add a subagent's.
+    if (caller?.kind === 'agent' && body.agent !== undefined) body.agent = actingAs(caller.name, body.agent);
+    else if (team) delete body.agent;
     const ctx = {
       params: match.params,
       query: Object.fromEntries(url.searchParams),
@@ -350,20 +382,22 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
       body,
       raw,
       caller,
-      actor: team ? (caller?.user.username ?? 'anonymous') : resolveActor(req, body, url),
+      actor: team ? (caller?.name ?? caller?.user.username ?? 'anonymous') : resolveActor(req, body, url),
       role: team ? personRole(caller) : resolveRole(req, directorKey),
       runner: !team && pathname.startsWith('/api/runner/') ? resolveRunner(req, runnerKey, pathname, bodyText) : null,
       secure: isHttps(req),
-      signal: goneSignal(res),
+      signal,
       baseUrl: baseUrl(req),
       status: 200,
       type: null,
       responseHeaders: {},
     };
-    if (team && caller && ctx.role !== 'director' && !['GET', 'HEAD'].includes(req.method) && !ACCOUNT_PATHS.test(pathname)) {
+    if (team && pathname.startsWith('/api/runner/')) throw new ApiError(403, "Runners can't connect to a team board yet");
+    if (caller?.kind === 'person' && ctx.role !== 'director' && !['GET', 'HEAD'].includes(req.method) && !ACCOUNT_PATHS.test(pathname)) {
       throw new ApiError(403, "Viewers can look at everything and change nothing. An admin can make you a member");
     }
     const result = await match.handler(ctx);
+    assertOpen();
     if (ctx.type) {
       res.writeHead(ctx.status, { 'content-type': ctx.type, ...ctx.responseHeaders });
       return res.end(result);
@@ -373,7 +407,7 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
   }
 
   // Members and admins have the Director's powers.
-  const personRole = (caller) => (caller && kanban.teams.of(caller.user.id).some((t) => t.role !== 'viewer') ? 'director' : 'agent');
+  const personRole = (caller) => (caller?.kind === 'person' && kanban.teams.of(caller.user.id).some((t) => t.role !== 'viewer') ? 'director' : 'agent');
 
   const server = http.createServer((req, res) => {
     handle(req, res).catch((err) => sendError(res, err));

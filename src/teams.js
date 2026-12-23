@@ -28,6 +28,11 @@ export class Teams {
     return this.q("SELECT value FROM board_settings WHERE key = 'board_id'").get().value;
   }
 
+  // What happened in a team outside its projects. userId is null for the operator. In a tx.
+  log(teamId, userId, action, detail = {}) {
+    this.q('INSERT INTO team_log (team_id, user_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)').run(teamId, userId, action, JSON.stringify(detail), now());
+  }
+
   // ----------------------------------------------------------------- teams
 
   row(id) {
@@ -125,7 +130,7 @@ export class Teams {
       throw new ApiError(400, 'A username starts with a letter or digit and has only letters, digits, dots, dashes and underscores');
     }
     if (RESERVED_NAMES.includes(username.toLowerCase())) throw new ApiError(400, `"${username}" is a name the board uses itself. Pick another`);
-    if (this.q('SELECT 1 FROM users WHERE username = ? COLLATE NOCASE').get(username)) throw new ApiError(409, `The username "${username}" is taken`);
+    if (this.q('SELECT 1 FROM users WHERE username = ? COLLATE NOCASE').get(username) || this.q('SELECT 1 FROM tokens WHERE name = ?').get(username)) throw new ApiError(409, `The username "${username}" is taken`);
     return { username, displayName: text(input.display_name, 'display_name', { max: 100 }) || username };
   }
 

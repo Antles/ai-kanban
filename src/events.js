@@ -5,8 +5,8 @@ export class EventHub {
     this.waiters = new Set();
   }
 
-  // session: whose stream it is, so that signing out ends it. alive(): is that credential still good?
-  subscribe(req, res, project, { session = null, alive = () => true } = {}) {
+  // signal: ends the stream when it aborts. alive(): is what it was opened with still good?
+  subscribe(req, res, project, { signal, alive = () => true } = {}) {
     res.writeHead(200, {
       'content-type': 'text/event-stream',
       'cache-control': 'no-cache',
@@ -14,13 +14,21 @@ export class EventHub {
       'x-accel-buffering': 'no',
     });
     res.write('retry: 3000\n\n');
-    const client = { res, project: project ? project.toUpperCase() : null, session };
-    this.clients.add(client);
-    const ping = setInterval(() => (alive() ? res.write(': ping\n\n') : res.end()), 25000);
-    req.on('close', () => {
+    // Out of the list first: whatever is published before the connection is really gone must not be written to it.
+    const forget = () => {
       clearInterval(ping);
       this.clients.delete(client);
-    });
+    };
+    const end = () => {
+      forget();
+      res.end();
+    };
+    const client = { res, end, project: project ? project.toUpperCase() : null };
+    const ping = setInterval(() => (alive() ? res.write(': ping\n\n') : end()), 25000);
+    this.clients.add(client);
+    req.on('close', forget);
+    if (signal?.aborted) end();
+    else signal?.addEventListener('abort', end, { once: true });
   }
 
   // Resolves with the matching event as soon as one publishes, or null on timeout, close, or when signal
@@ -56,13 +64,8 @@ export class EventHub {
     }
   }
 
-  endSession(session) {
-    for (const client of this.clients) if (client.session === session) client.res.end();
-  }
-
   closeAll() {
-    for (const client of this.clients) client.res.end();
-    this.clients.clear();
+    for (const client of [...this.clients]) client.end();
     for (const waiter of [...this.waiters]) waiter.done(null);
   }
 }

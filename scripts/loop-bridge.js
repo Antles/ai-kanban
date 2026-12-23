@@ -17,7 +17,7 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { ensureMcp, loadAgents, parseAgentList } from './agents.js';
+import { agentEnv, ensureMcp, keyFor, loadAgents, parseAgentList } from './agents.js';
 import { boardApi, createWorker, killRunning } from './loop-worker.js';
 import { enabledMessage, parseRunnerArgs, runRunner, runnerClient } from './runner.js';
 
@@ -165,7 +165,7 @@ export function buildTurnPrompt(project, agentName, turn, boardUrl) {
 
 function execChild(cmd, args, { cwd, env } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(cmd, args, { cwd, env: agentEnv(env), stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => (stdout += d));
@@ -283,7 +283,8 @@ export function createAntigravityDriver(opts, log) {
 
 async function fetchNextTurn(opts, agentName) {
   const headers = { 'Content-Type': 'application/json', 'X-Agent': agentName };
-  if (opts.apiKey) headers.Authorization = `Bearer ${opts.apiKey}`;
+  const key = keyFor(agentName, opts.apiKey);
+  if (key) headers.Authorization = `Bearer ${key}`;
   const res = await fetch(`${opts.url}/api/projects/${encodeURIComponent(opts.project)}/loop/next`, {
     method: 'POST',
     headers,
@@ -334,7 +335,8 @@ export async function runAgentWorker(opts, driver, state, log) {
 export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new Date().toISOString().slice(11, 19)}] [${tag}] ${msg}`), state = {}, agents = loadAgents({ file: opts.agentsFile }), exec = execChild, deps = {} } = {}) {
   const specs = parseAgentList(opts.agents, agents);
   if (!specs.length) throw new Error('--agents needs at least one agent, e.g. --agents claude,codex');
-  const board = boardApi(opts, 'loop-bridge');
+  // On a team board the bridge has no name of its own: it speaks as the first of its agents.
+  const board = boardApi({ ...opts, apiKey: keyFor(specs[0].agent, opts.apiKey) }, 'loop-bridge');
   const at = `/api/projects/${encodeURIComponent(opts.project)}`;
   const env = parseRunnerArgs([]);
   const runnerOpts = { ...env, url: opts.url, apiKey: opts.apiKey || env.apiKey, projects: [opts.project], name: `runner-${opts.project.toLowerCase()}`, ...opts.runner };

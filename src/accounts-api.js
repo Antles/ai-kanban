@@ -14,7 +14,7 @@ export function readCookie(header, name) {
 
 // backup(): makes one before team mode changes the board.
 export function registerAccounts(router, accounts, { cookie, backup }) {
-  const { teams } = accounts;
+  const { teams, tokens } = accounts;
   const setCookie = (ctx, value) => {
     const parts = [`${cookie}=${value ?? ''}`, 'Path=/', 'HttpOnly', 'SameSite=Strict', `Max-Age=${value ? Math.floor(SESSION_MAX_MS / 1000) : 0}`];
     if (ctx.secure) parts.push('Secure');
@@ -25,6 +25,7 @@ export function registerAccounts(router, accounts, { cookie, backup }) {
     return { user: { ...user, teams: teams.of(user.id) } };
   };
   const person = (ctx) => {
+    if (ctx.caller?.kind === 'agent') throw new ApiError(403, 'Only people can do that, not agents');
     if (ctx.caller?.kind !== 'person') throw new ApiError(teams.mode() === 'team' ? 401 : 409, teams.mode() === 'team' ? 'Sign in first' : 'This is a personal board: it has no accounts');
     return ctx.caller;
   };
@@ -55,7 +56,7 @@ export function registerAccounts(router, accounts, { cookie, backup }) {
     return created(ctx, signedIn(ctx, await accounts.turnOn(ctx.body, { backup })));
   });
   router.post('/api/links/look', (ctx) => accounts.look(ctx.body.secret));
-  router.post('/api/links/accept', async (ctx) => created(ctx, signedIn(ctx, await accounts.accept(ctx.body, ctx.caller, { backup }))));
+  router.post('/api/links/accept', async (ctx) => created(ctx, signedIn(ctx, await accounts.accept(ctx.body, ctx.caller && person(ctx), { backup }))));
   router.patch('/api/me', (ctx) => accounts.updateMe(person(ctx), ctx.body));
 
   router.get('/api/teams', (ctx) => teams.of(person(ctx).user.id).map(({ id, role }) => ({ ...teams.get(id), role })));
@@ -81,6 +82,38 @@ export function registerAccounts(router, accounts, { cookie, backup }) {
   router.delete('/api/teams/:id/invites/:invite', (ctx) => {
     const { id, by } = inTeam(ctx, { admin: true });
     return accounts.cancelInvite(id, ctx.params.invite, by);
+  });
+
+  // A member sees and manages their own agents' tokens, an admin everyone's. Replacing one is always its owner's: whoever
+  // replaces a token gets the new secret, and could act as that agent.
+  const ofToken = (ctx, { own = false } = {}) => {
+    const row = tokens.row(ctx.params.id);
+    const me = person(ctx);
+    const role = teams.roleOf(row.team_id, me.user.id);
+    if (!role) throw new ApiError(404, `Token not found: ${ctx.params.id}`);
+    if (row.owner_id !== me.user.id && (own || role !== 'admin')) throw new ApiError(403, own ? `Only ${row.owner ?? 'its owner'} can replace this token. You can revoke it` : `This token is ${row.owner ?? 'someone else'}'s: only they or an admin can change it`);
+    return { id: row.id, by: me.user.id };
+  };
+  router.get('/api/teams/:id/tokens', (ctx) => {
+    const { id, by, role } = inTeam(ctx);
+    if (role === 'viewer') throw new ApiError(403, "Viewers don't have agents");
+    return { tokens: tokens.list(id, { owner: role === 'admin' ? null : by }), ...(role === 'admin' && { names_without_token: tokens.namesWithoutToken(id) }) };
+  });
+  router.post('/api/teams/:id/tokens', (ctx) => {
+    const { id, by } = inTeam(ctx);
+    return created(ctx, tokens.create(id, ctx.body, by));
+  });
+  router.post('/api/tokens/:id/replace', (ctx) => {
+    const { id, by } = ofToken(ctx, { own: true });
+    return tokens.replace(id, by);
+  });
+  router.patch('/api/tokens/:id', (ctx) => {
+    const { id, by } = ofToken(ctx);
+    return tokens.update(id, ctx.body, by);
+  });
+  router.delete('/api/tokens/:id', (ctx) => {
+    const { id, by } = ofToken(ctx);
+    return tokens.revoke(id, by);
   });
   router.get('/api/teams/:id/log', (ctx) => accounts.history(inTeam(ctx, { admin: true }).id));
 }

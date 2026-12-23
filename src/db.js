@@ -395,6 +395,28 @@ export const MIGRATIONS = [
 
   ALTER TABLE activity ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;
   `,
+  // An agent's or a runner's credential (docs/design/teams.md, section 4). A revoked one keeps its row, so nobody can
+  // take over its name and history.
+  `
+  CREATE TABLE tokens (
+    id           INTEGER PRIMARY KEY,
+    kind         TEXT NOT NULL CHECK (kind IN ('agent', 'runner')),
+    team_id      INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    owner_id     INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    name         TEXT NOT NULL COLLATE NOCASE,
+    vendor       TEXT,
+    token_hash   TEXT NOT NULL UNIQUE,
+    hint         TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    last_used_at TEXT,
+    revoked_at   TEXT,
+    UNIQUE (team_id, name)
+  );
+  CREATE INDEX tokens_owner ON tokens (owner_id);
+
+  ALTER TABLE activity ADD COLUMN token_id INTEGER REFERENCES tokens(id) ON DELETE SET NULL;
+  `,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

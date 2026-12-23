@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agentCommand, findUsageLimit, limitPatterns, parseOutput } from './agents.js';
+import { agentCommand, agentEnv, findUsageLimit, keyFor, limitPatterns, parseOutput } from './agents.js';
 import { restAfter } from './loop-agent-runner.js';
 import { git, withCheckout } from './runner.js';
 import { applyPlan, buildTextPrompt, parseReply } from './text-protocol.js';
@@ -17,10 +17,11 @@ const LOOP_OVER = new Set(['completed', 'stopped', 'idle', 'paused']);
 const realSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export function boardApi({ url, apiKey }, agent, fetchFn = fetch) {
+  const key = keyFor(agent, apiKey);
   return async (method, apiPath, body) => {
     const res = await fetchFn(`${url}${apiPath}`, {
       method,
-      headers: { 'Content-Type': 'application/json', 'X-Agent': agent, ...(apiKey && { Authorization: `Bearer ${apiKey}` }) },
+      headers: { 'Content-Type': 'application/json', 'X-Agent': agent, ...(key && { Authorization: `Bearer ${key}` }) },
       ...(body !== undefined && { body: JSON.stringify(body) }),
     });
     const data = await res.json().catch(() => ({}));
@@ -47,7 +48,7 @@ export function runCli({ bin, args, env }, { cwd, timeoutMs }) {
     let timedOut = false;
     let child;
     try {
-      child = spawn(bin, args, { cwd, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+      child = spawn(bin, args, { cwd, env: agentEnv(env), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     } catch (error) {
       resolve({ code: null, stdout, stderr: error.message, error });
       return;

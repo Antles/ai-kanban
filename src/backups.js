@@ -136,6 +136,35 @@ const tablesOf = (db, schema) =>
 const KEPT = 'attachments';
 
 // Replaces every row of the board with the backup's, in one transaction.
+// A restore must not undo a revoked token, nor bring back the old secret of a replaced one. People do get back the access
+// they had, and so do agents the board no longer knows: whoever restores decides that, so they are named. Only for a backup
+// of this same board. In a tx.
+function accessBefore(db) {
+  const boardId = (from) => db.prepare(`SELECT value FROM ${from}.board_settings WHERE key = 'board_id'`).get()?.value;
+  if (boardId('main') !== boardId('backup')) return { keepEnded() {}, returning: [] };
+  const kept = db.prepare('SELECT m.id, m.token_hash, m.hint, m.revoked_at FROM main.tokens m JOIN backup.tokens b ON b.id = m.id AND b.team_id = m.team_id AND b.name = m.name').all();
+  const people = db.prepare(
+    `SELECT u.username AS name, t.name AS team FROM backup.memberships b JOIN backup.users u ON u.id = b.user_id JOIN backup.teams t ON t.id = b.team_id
+     WHERE NOT EXISTS (SELECT 1 FROM main.memberships m JOIN main.users w ON w.id = m.user_id WHERE m.team_id = b.team_id AND w.username = u.username) ORDER BY 1`,
+  );
+  const agents = db.prepare(
+    `SELECT b.name, t.name AS team FROM backup.tokens b JOIN backup.teams t ON t.id = b.team_id
+     WHERE b.revoked_at IS NULL AND NOT EXISTS (SELECT 1 FROM main.tokens m WHERE m.id = b.id AND m.team_id = b.team_id AND m.name = b.name) ORDER BY 1`,
+  );
+  const returning = [people, agents].flatMap((q) => q.all().map(({ name, team }) => ({ name, team })));
+  return {
+    keepEnded() {
+      // First out of each other's way: a hash is unique.
+      for (const { id } of kept) db.prepare('UPDATE main.tokens SET token_hash = ? WHERE id = ?').run(`restoring ${id}`, id);
+      for (const t of kept) {
+        db.prepare('UPDATE main.tokens SET token_hash = ?, hint = ?, revoked_at = COALESCE(?, revoked_at) WHERE id = ?').run(t.token_hash, t.hint, t.revoked_at, t.id);
+      }
+    },
+    returning,
+  };
+}
+
+// Returns the people and agents it gives access back to: [{name, team}].
 function copyInto(dbPath, source) {
   const db = openDb(dbPath);
   try {
@@ -148,6 +177,7 @@ function copyInto(dbPath, source) {
              WHERE ${columnsOf(KEPT).map((c) => `m.${c} IS b.${c}`).join(' AND ')}`);
     db.exec('BEGIN IMMEDIATE');
     try {
+      const access = accessBefore(db);
       // Still the same files? One could have been deleted, and its number used again, since they were compared.
       const { gone } = db
         .prepare(`SELECT COUNT(*) AS gone FROM temp.same s JOIN backup.${KEPT} b ON b.id = s.id LEFT JOIN main.${KEPT} m ON m.id = s.id AND m.created_at = b.created_at AND m.size = b.size WHERE m.id IS NULL`)
@@ -160,12 +190,13 @@ function copyInto(dbPath, source) {
         const [now, want] = ['main', 'backup'].map((s) => db.prepare(`SELECT COUNT(*) AS n FROM ${s}."${table}"`).get().n);
         if (now !== want) throw new Error(`Only ${now} of ${want} rows of ${table} were restored`);
       }
-      db.exec('COMMIT');
+      access.keepEnded();
+      db.exec('COMMIT; DETACH backup');
+      return access.returning;
     } catch (err) {
-      db.exec('ROLLBACK');
+      if (db.isTransaction !== false) db.exec('ROLLBACK');
       throw err;
     }
-    db.exec('DETACH backup');
   } finally {
     db.close();
   }
@@ -248,10 +279,11 @@ export function restoreBackup({ dbPath, dir, which = 'latest', keep = null }) {
     if (newer && inUse(dbPath)) throw new Error('A newer version of the board is running. Stop it first, then restore.');
     const saved = current ? writeBackup({ dbPath, dir, reason: 'before-restore' }) : null;
     let moved = null;
-    if (current && !newer) copyInto(dbPath, ready);
+    let returning = [];
+    if (current && !newer) returning = copyInto(dbPath, ready);
     else moved = swapIn(dbPath, ready);
     if (keep) pruneBackups(dir, keep);
-    return { from, ...found, saved: saved?.file ?? null, moved, damaged, newer, restart: Boolean(damaged) };
+    return { from, ...found, saved: saved?.file ?? null, moved, damaged, newer, returning, restart: Boolean(damaged) };
   } finally {
     removeDb(ready);
   }

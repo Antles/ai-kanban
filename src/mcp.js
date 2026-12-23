@@ -13,7 +13,7 @@ const str = (description) => ({ type: 'string', description });
 const strList = (description) => ({ type: 'array', items: { type: 'string' }, description });
 const task = str('Task key, e.g. "APP-12"');
 const project = str('Project key, e.g. "APP"');
-const agent = str('Your name, or your subagent\'s (default: X-Agent)');
+const agent = str('Your (sub)agent name (default: X-Agent or token)');
 
 const taskFields = {
   title: str('Short, imperative summary'),
@@ -923,7 +923,7 @@ Details: GET /api/guide.`;
 
 const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message } });
 
-async function handleMessage(msg, kanban, actor, signal) {
+async function handleMessage(msg, kanban, actor, signal, nameFor) {
   if (!msg || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
     return rpcError(msg?.id, -32600, 'Invalid JSON-RPC request');
   }
@@ -948,7 +948,9 @@ async function handleMessage(msg, kanban, actor, signal) {
       const tool = TOOLS.find((t) => t.name === msg.params?.name);
       if (!tool) return rpcError(msg.id, -32602, `Unknown tool: ${msg.params?.name}`);
       try {
-        const result = await tool.run(kanban, msg.params.arguments ?? {}, actor, signal);
+        const args = msg.params.arguments ?? {};
+        if (nameFor && args.agent !== undefined) args.agent = nameFor(args.agent);
+        const result = await tool.run(kanban, args, actor, signal);
         return reply({ content: result?.[CONTENT] ?? [{ type: 'text', text: JSON.stringify(result) }] });
       } catch (err) {
         if (!(err instanceof ApiError)) throw err;
@@ -962,14 +964,15 @@ async function handleMessage(msg, kanban, actor, signal) {
   }
 }
 
+// nameFor(sent): on a team board, the name an "agent" argument stands for, given the token it came with.
 // Returns [httpStatus, body|null].
-export async function handleMcp(body, kanban, actor, { signal } = {}) {
+export async function handleMcp(body, kanban, actor, { signal, nameFor } = {}) {
   if (Array.isArray(body)) {
     const responses = [];
-    for (const m of body) responses.push(await handleMessage(m, kanban, actor, signal));
+    for (const m of body) responses.push(await handleMessage(m, kanban, actor, signal, nameFor));
     const replies = responses.filter(Boolean);
     return replies.length ? [200, replies] : [202, null];
   }
-  const response = await handleMessage(body, kanban, actor, signal);
+  const response = await handleMessage(body, kanban, actor, signal, nameFor);
   return response ? [200, response] : [202, null];
 }

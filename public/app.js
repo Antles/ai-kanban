@@ -1500,6 +1500,9 @@ function describeChangeList(changes = {}) {
 // A disclosure that stays open across re-renders (see bindDisclosures).
 const keptOpen = (id) => `data-open-id="${id}"${state.changesOpen.has(id) ? ' open' : ''}`;
 
+// On a team board: whose agent did it.
+const ownerHtml = (a) => (a.owner ? ` <span class="muted">(${esc(a.owner)}'s agent)</span>` : '');
+
 function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
   const task = withTask && a.task ? ` ${taskLink(a.task)}` : '';
   switch (a.action) {
@@ -2274,7 +2277,7 @@ function renderTaskModal(isNew) {
             <div class="section-head"><h3>History</h3></div>
             <ol class="history">
               ${t.activity
-                .map((a) => `<li><b>${esc(a.actor)}</b> ${describeActivity(a, { withTask: false, where: 'history' })}<time title="${fullDate(a.created_at)}">${ago(a.created_at)}</time></li>`)
+                .map((a) => `<li><b>${esc(a.actor)}</b>${ownerHtml(a)} ${describeActivity(a, { withTask: false, where: 'history' })}<time title="${fullDate(a.created_at)}">${ago(a.created_at)}</time></li>`)
                 .join('')}
             </ol>
           </section>
@@ -4289,7 +4292,7 @@ async function loadActivity() {
                   .map((a) => `<li>${describeActivity(a, { withTask: false })} <time title="${fullDate(a.created_at)}">${ago(a.created_at)}</time></li>`)
                   .join('')}</ul></details>`
               : '';
-            return `<li>${avatar(actor)}<div><div class="what"><b>${esc(actor)}</b> ${describeActivity(latest)}</div>${more}
+            return `<li>${avatar(actor)}<div><div class="what"><b>${esc(actor)}</b>${ownerHtml(latest)} ${describeActivity(latest)}</div>${more}
               <time title="${fullDate(latest.created_at)}">${ago(latest.created_at)}</time></div></li>`;
           })
           .join('')}`,

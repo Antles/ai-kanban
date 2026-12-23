@@ -2,8 +2,36 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 // Who is making the current request, for the parts of the service that record it (the activity log) without every
 // method having to pass it on. On a personal board it is empty: names are whatever the caller says.
-//   {kind: 'person', user, session}
-const callers = new AsyncLocalStorage();
+//   {kind: 'person', key, user, session}   a signed-in person
+//   {kind: 'agent', key, name, user, ...}  an agent's token; user is its owner
+const requests = new AsyncLocalStorage();
 
-export const withCaller = (caller, fn) => callers.run(caller, fn);
-export const currentCaller = () => callers.getStore() ?? null;
+export const withCaller = (caller, ticket, fn) => requests.run({ caller, ticket }, fn);
+export const currentCaller = () => requests.getStore()?.caller ?? null;
+// Whether the current request's credential ended while it was being answered.
+export const wasCutOff = () => requests.getStore()?.ticket?.signal.aborted ?? false;
+
+// The requests being answered right now, by the credential they came with (null on a personal board), so that a
+// credential that ends takes the ones already waiting with it: long polls and live updates.
+export class OpenRequests {
+  #tickets = new Set();
+
+  // Open until the response is done, or the client has gone. alive(): is what it came with still good?
+  begin(key, res, alive) {
+    const controller = new AbortController();
+    const ticket = { key, alive, controller, signal: controller.signal };
+    this.#tickets.add(ticket);
+    res.on('close', () => this.#tickets.delete(ticket));
+    return ticket;
+  }
+
+  // Spares the request that is doing the ending: someone signing out still gets an answer.
+  end(which) {
+    for (const ticket of [...this.#tickets]) if (ticket !== requests.getStore()?.ticket && which(ticket.key)) ticket.controller.abort();
+  }
+
+  // For when the whole board was replaced. Requests that began after that are fine, and stay.
+  endStale() {
+    for (const ticket of [...this.#tickets]) if (!ticket.alive()) ticket.controller.abort();
+  }
+}

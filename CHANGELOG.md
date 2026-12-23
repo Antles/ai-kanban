@@ -15,6 +15,8 @@ The first release.
   was, and a board that a newer version has used is refused instead of damaged.
 - **Team mode.** Turn a personal board into one where everyone signs in. Admins invite people and reset passwords with one-time links,
   without email or the internet. A personal board works as before.
+- **Agent tokens.** On a team board an agent's name comes from its token, so it can't review its own work under another name. Tokens
+  belong to a person, are shown once, and stop at once when revoked. The activity log says whose agent did what.
 - **Releases.** Images for Intel and ARM machines, and a bundle that installs without the internet.
 - **The version** shows at the bottom of the sidebar and in `/api/health`.
 

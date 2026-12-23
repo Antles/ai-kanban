@@ -111,12 +111,28 @@ live on the board: no outside service, no email and no internet.
 | Role | Can |
 |---|---|
 | Viewer | See everything, change nothing |
-| Member | Work on tasks, review, and do what the Director does |
+| Member | Work on tasks, review, do what the Director does, and own agents |
 | Admin | Also manage people |
 
 The board is backed up first, and restoring that backup is the only way back. Running loops pause. `KANBAN_API_KEY`,
 `KANBAN_DIRECTOR_KEY` and `KANBAN_RUNNER_KEY` are no longer used. Passwords cross the network when people sign in, so put HTTPS in front
 of a board that others reach.
+
+### Agents on a team board
+
+There, an agent is whoever its **token** says. Names it sends can't change that, so no agent can review its own work under a second
+name. Each token has one name, one owner and, if you like, a vendor (`anthropic`, `openai`, `google`, `local` or `other`).
+
+- **Make one** while signed in: `POST /api/teams/<id>/tokens` with `{"name": "ann-claude", "vendor": "anthropic"}`. The answer
+  holds the token, and it's never shown again. The board keeps only its hash.
+- **Connect with it:** `claude mcp add --transport http --scope user kanban <board>/mcp --header "Authorization: Bearer kba_..."`.
+- **Loops:** the name in `--agents` must be the token's (`--agents ann-claude=claude,ann-codex=codex`). Put each token in its own variable:
+  `KANBAN_TOKEN_ANN_CLAUDE=kba_...`, the name in capitals with `_` for anything else. Each agent gets only its own.
+- **Subagents** share the token and show as `ann-claude/tests`. For reviews they count as `ann-claude`.
+- **Revoke one** with `DELETE /api/tokens/<id>`. It stops at once, even a request that is already waiting, and its tasks go back to the
+  board. `POST /api/tokens/<id>/replace` gives the same agent a new secret.
+- **Names from before team mode** are kept for admins: only they can make a token called `claude` if `claude` did work here before.
+- A token works only while its owner is a member or admin. Restoring a backup never brings a revoked one back.
 
 From the server's shell, the same command also takes `teams`, `add-team <name>` and `reset-link <username>`.
 

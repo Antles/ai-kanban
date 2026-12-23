@@ -28,7 +28,8 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   // How this request is seen: the board UI uses it to ask for the Director key, or to say the board runs open.
   router.get('/api/auth', (ctx) => ({
     mode: kanban.teams.mode(),
-    ...(ctx.caller && { user: { ...ctx.caller.user, teams: kanban.teams.of(ctx.caller.user.id) } }),
+    ...(ctx.caller?.kind === 'person' && { user: { ...ctx.caller.user, teams: kanban.teams.of(ctx.caller.user.id) } }),
+    ...(ctx.caller?.kind === 'agent' && { agent: { name: ctx.caller.name, vendor: ctx.caller.vendor, owner: ctx.caller.user.username } }),
     role: ctx.role,
     director_key_required: directorLocked,
     ...(directorLocked && ctx.headers['x-director-key'] && { director_key_accepted: ctx.role === 'director' }),
