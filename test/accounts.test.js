@@ -104,6 +104,11 @@ test('what a person does is recorded under their username, whatever name they se
   const { s, ann, id } = await teamBoard(t);
   const task = (await ann.call('POST', '/api/tasks', { project: 'APP', title: 'x', agent: 'claude', actor: 'eve' }, { 'x-agent': 'mallory' })).body;
   assert.equal(task.created_by, 'ann');
+  // Every route that takes a name, claims included.
+  assert.equal((await ann.call('POST', `/api/tasks/${task.key}/claim`, { agent: 'mallory', force: true })).body.assignee, 'ann');
+  assert.equal((await ann.call('POST', `/api/tasks/${task.key}/release`, { agent: 'mallory' })).status, 200);
+  assert.equal((await ann.call('POST', '/api/projects/APP/claim-next', { agent: 'mallory' })).body.task?.assignee ?? 'ann', 'ann');
+  assert.deepEqual(s.app.kanban.db.prepare("SELECT DISTINCT actor FROM activity WHERE id > 1").all().map((r) => r.actor), ['ann']);
   const row = s.app.kanban.db.prepare('SELECT actor, user_id FROM activity ORDER BY id DESC LIMIT 1').get();
   assert.deepEqual({ ...row }, { actor: 'ann', user_id: id });
 });

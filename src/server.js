@@ -341,6 +341,8 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
     if (body === null || typeof body !== 'object' || Array.isArray(body)) {
       throw new ApiError(400, 'Request body must be a JSON object');
     }
+    // A signed-in person is always themselves, whatever name the body gives.
+    if (team) delete body.agent;
     const ctx = {
       params: match.params,
       query: Object.fromEntries(url.searchParams),

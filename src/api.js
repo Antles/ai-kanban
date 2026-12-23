@@ -22,8 +22,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
     return value;
   };
   // Who is acting: an "agent" in the body (subagents share one X-Agent), else the X-Agent header.
-  // A signed-in person is always themselves.
-  const as = (ctx) => (!ctx.caller && typeof ctx.body.agent === 'string' && ctx.body.agent.trim().slice(0, 64)) || ctx.actor;
+  const as = (ctx) => (typeof ctx.body.agent === 'string' && ctx.body.agent.trim().slice(0, 64)) || ctx.actor;
 
   router.get('/api/health', () => ({ ok: true, version: VERSION }));
   // How this request is seen: the board UI uses it to ask for the Director key, or to say the board runs open.
