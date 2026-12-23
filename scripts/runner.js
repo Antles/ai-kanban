@@ -33,6 +33,10 @@ const LOCK_STALE_MS = 10 * 60_000;
 // For what git does over the network: long, for a big repo on a slow line. The first question gets less, to notice a host that is gone.
 const NETWORK_MS = 30 * 60_000;
 const FIRST_MS = 60_000;
+// What may be fetched by its id. It can come from another person's machine: not something git takes for an option.
+const COMMIT_ID = /^[0-9a-f]{40,64}$/;
+// How old the list of projects may be that says whose folder is on this machine.
+const FOLDERS_MS = 5_000;
 // The only kind of branch it ever pushes to (taskBranch in src/pull-request.js).
 const TASK_BRANCH = /^kanban\/[a-z][a-z0-9]*-\d+$/;
 // Questions about the repos answered at a time: each is a git process.
@@ -248,8 +252,9 @@ async function brokenOnBase(job, baseSha, failed, opts, log) {
 
 async function verify(job, opts, log) {
   const repo = job.repo_path;
-  if (!(await revParse(repo, job.commit))) return { status: 'failed', checks: [], message: `Commit ${job.commit} isn't in ${repo}.` };
   const baseSha = await revParse(repo, job.base_branch);
+  // A base branch that is behind the one the team merges into can't be blamed for anything.
+  if (!(await hasLanded(job, baseSha))) job = { ...job, compare_base: false };
   const checks = await withCheckout(repo, job.commit, opts.workDir, 'verify', (dir) => runChecks(job, dir, opts, log));
   const failed = checks.filter((c) => !c.passed);
   if (failed.length) {
@@ -266,6 +271,39 @@ async function checkBase(job, opts, log) {
   if (!baseSha) return { status: 'failed', checks: [], message: `The base branch ${job.base_branch} doesn't exist.` };
   const checks = await withCheckout(job.repo_path, baseSha, opts.workDir, 'base', (dir) => runChecks(job, dir, opts, log));
   return { status: checks.every((c) => c.passed) ? 'passed' : 'failed', checks, base_sha: baseSha };
+}
+
+// Whether this machine's base branch has what another machine merged last.
+const hasLanded = async (job, base) => !job.landed || (Boolean(base) && (await isAncestor(job.repo_path, job.landed, base)));
+
+// What this machine lacks for a job, or null. Another machine may have it.
+async function lacking(job, opts, log) {
+  const repo = job.repo_path;
+  if (job.commit && !(await revParse(repo, job.commit))) {
+    // Somebody may have pushed it to the git host the project uses.
+    if (job.git_host && COMMIT_ID.test(job.commit)) await fromHost(job, [job.commit], opts).catch((err) => log(`couldn't fetch ${job.commit.slice(0, 10)}: ${err.message}`));
+    if (!(await revParse(repo, job.commit))) return { status: 'not_here', lacks: 'commit', checks: [], message: `Commit ${job.commit} isn't in ${repo}.` };
+  }
+  if (['merge', 'base'].includes(job.kind) && !(await hasLanded(job, await revParse(repo, job.base_branch)))) {
+    return { status: 'not_here', lacks: 'base', checks: [], message: `${job.base_branch} in ${repo} doesn't have ${job.landed}, which another machine merged last.` };
+  }
+  return null;
+}
+
+async function fromHost(job, refs, opts) {
+  const remote = await git(job.repo_path, ['remote', 'get-url', 'origin'], { allowFail: true });
+  if (!remote.ok || !Object.hasOwn(HOSTS, job.git_host)) throw new Error('there is no git host to fetch from');
+  const host = await HOSTS[job.git_host].connect(remote.stdout, opts.hosts?.[job.git_host]);
+  opts.secrets?.push(...host.secrets);
+  await overNetwork(job.repo_path, host)(['fetch', '-q', '--no-tags', '--no-recurse-submodules', 'origin', ...refs]);
+}
+
+// With pull requests, the shared base branch is the git host's. Its copy here is as new as the last fetch; checking the base itself needs
+// a new one.
+async function hostBase(job, opts, log) {
+  const name = job.base_branch.replace(/^origin\//, '');
+  if (job.kind === 'base') await fromHost(job, [`+refs/heads/${name}:refs/remotes/origin/${name}`], opts).catch((err) => log(`checking origin/${name} as it was last fetched: ${err.message}`));
+  return (await revParse(job.repo_path, `origin/${name}`)) ? `origin/${name}` : job.base_branch;
 }
 
 // One merge at a time per repo, even with several runners on it.
@@ -432,7 +470,6 @@ export function updatedBody(now, ours) {
 async function pullRequest(job, opts, log) {
   const repo = job.repo_path;
   const { host: kind, branch, title, body, ours } = job.pull_request;
-  if (!(await revParse(repo, job.commit))) return { status: 'failed', checks: [], message: `Commit ${job.commit} isn't in ${repo}.` };
   if (!Object.hasOwn(HOSTS, kind)) throw new HostTrouble(`This runner doesn't know the git host "${kind}"`, 'Update AI Kanban on the machine that runs the runner.');
   const remote = await git(repo, ['remote', 'get-url', '--push', 'origin'], { allowFail: true });
   if (!remote.ok) throw new HostTrouble('The repo has no remote called "origin", so there is nowhere to push', "In the repo's folder on the machine that runs the runner: `git remote add origin <address>`.");
@@ -516,6 +553,9 @@ export async function runJob(job, opts, log = () => {}) {
     if (listed) job = { ...job, repo_path: listed, base_branch: job.kind === 'pull_request' ? job.base_branch : await new GitReader(listed).baseRef(job.base_branch) };
     else if (job.repo_source === 'runner') return { status: 'retry', checks: [], message: `This runner has no folder for ${job.project}.` };
     if (!job.repo_path || !fs.existsSync(job.repo_path)) return report({ status: 'retry', checks: [], message: `The runner can't see ${job.repo_path ?? 'a repo_path'}.` });
+    if (job.git_host && job.kind !== 'pull_request') job = { ...job, base_branch: await hostBase(job, opts, log) };
+    const lacks = await lacking(job, opts, log);
+    if (lacks) return report(lacks);
     if (job.kind === 'verify') return report(await verify(job, opts, log));
     if (job.kind === 'merge') return report(await merge(job, opts, log));
     if (job.kind === 'pull_request') return report(await pullRequest(job, opts, log));
@@ -547,15 +587,28 @@ export function runnerClient(opts, fetchFn = fetch) {
     return data;
   };
   const repos = Object.keys(opts.repos ?? {});
+  // The projects this machine has the code of: those on its list, or without one, those whose folder on the board's disk is here too. A list is
+  // what its owner agreed to: of the others only what they name (npm run runner -- APP) is added.
+  let here = { at: 0, keys: repos, elsewhere: {} };
+  const look = async () => {
+    if (Date.now() - here.at < FOLDERS_MS) return here;
+    const onDisk = (await call('GET', '/api/projects', undefined, {}, opts.signal)).filter(
+      (p) => p.repo_path && p.repo_source !== 'runner' && !repos.includes(p.key) && (!repos.length || opts.projects?.includes(p.key)),
+    );
+    const [found, not] = [onDisk.filter((p) => fs.existsSync(p.repo_path)), onDisk.filter((p) => !fs.existsSync(p.repo_path))];
+    here = { at: Date.now(), keys: [...repos, ...found.map((p) => p.key)], elsewhere: Object.fromEntries(not.map((p) => [p.key, p.repo_path])) };
+    return here;
+  };
   return {
     call,
-    claim: (waitSeconds) =>
-      call('POST', '/api/runner/claim', { kinds: Object.keys(DOING), projects: opts.projects, ...(repos.length && { repos }), wait_seconds: waitSeconds }, {}, opts.signal).then((r) => r.job),
+    look,
+    claim: async (waitSeconds) =>
+      (await call('POST', '/api/runner/claim', { kinds: Object.keys(DOING), projects: opts.projects, repos: (await look()).keys, wait_seconds: waitSeconds }, {}, opts.signal)).job,
     claimReads: (waitSeconds) => call('POST', '/api/runner/reads/claim', { projects: repos, wait_seconds: waitSeconds }, {}, opts.signal),
     // Not opts.signal, which is why it is leaving. A board that can't be reached finds out by itself.
     leaveReads: () => call('POST', '/api/runner/reads/claim', { projects: repos, leaving: true }, {}, AbortSignal.timeout(3000)).catch(() => {}),
     answerRead: (id, answer) => call('POST', `/api/runner/reads/${encodeURIComponent(id)}/answer`, answer),
-    heartbeat: (id) => call('POST', `/api/runner/jobs/${id}/heartbeat`, {}),
+    heartbeat: (id, lease) => call('POST', `/api/runner/jobs/${id}/heartbeat`, { lease }),
     finish: (id, result) => call('POST', `/api/runner/jobs/${id}/finish`, result),
     me: () => call('GET', '/api/auth'),
     project: (key) => call('GET', `/api/projects/${encodeURIComponent(key)}`),
@@ -633,6 +686,7 @@ async function serveReads(opts, client, log) {
 export async function runRunner(opts, { client = runnerClient(opts), log = (line) => console.log(line) } = {}) {
   let trouble = 0;
   let sawLoop = false;
+  const told = new Set();
   const startedAt = Date.now();
   const worker = async () => {
     while (!opts.signal?.aborted) {
@@ -640,6 +694,10 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
       try {
         job = await client.claim(opts.once ? 0 : (opts.waitSeconds ?? 25));
         trouble = 0;
+        for (const [key, dir] of Object.entries((await client.look?.())?.elsewhere ?? {})) {
+          if (opts.projects.includes(key) && !told.has(key)) log(`${key} is in ${dir}, which isn't on this machine. Say where it is here with --repo ${key}=<folder>`);
+          told.add(key);
+        }
       } catch (err) {
         if (opts.signal?.aborted) return;
         // A refusal (bad key, unknown project) won't fix itself; a board that's restarting will.
@@ -660,16 +718,16 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
         continue;
       }
       sawLoop = true;
-      const label = job.kind === 'base' ? `${job.project} ${job.base_branch}` : job.task.key;
+      const label = job.kind === 'base' ? job.project : job.task.key;
       const say = (line) => log(`${label}: ${line}`);
-      say(`${DOING[job.kind]} ${job.commit?.slice(0, 10) ?? job.base_branch}`);
+      say(`${DOING[job.kind]} ${job.commit?.slice(0, 10) ?? `the base branch${job.base_branch ? `, ${job.base_branch}` : ''}`}`);
       const stop = new AbortController();
       const onAbort = () => stop.abort();
       opts.signal?.addEventListener('abort', onAbort, { once: true });
       // The board takes a job back when it's cancelled (the agent resubmitted): stop working on it.
       let dropped = false;
       const confirm = () =>
-        client.heartbeat(job.id).catch((err) => {
+        client.heartbeat(job.id, job.lease).catch((err) => {
           if (err.status === 409) {
             dropped = true;
             stop.abort();
@@ -687,8 +745,8 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
       if (opts.signal?.aborted && !result.merged_sha && !result.pull_request) result = { status: 'retry', checks: [], message: 'The runner was stopped.' };
       for (let attempt = 1; ; attempt++) {
         try {
-          const out = await client.finish(job.id, result);
-          say(`${result.status}${out.next ? ` (${out.next})` : ''}${result.status === 'retry' ? `: ${result.message}` : ''}`);
+          const out = await client.finish(job.id, { ...result, lease: job.lease });
+          say(`${result.status}${out.next ? ` (${out.next})` : ''}${['retry', 'not_here'].includes(result.status) ? `: ${result.message}` : ''}`);
           break;
         } catch (err) {
           if (err.status || attempt >= 5) {
@@ -722,7 +780,8 @@ function usage() {
 Usage:
   npm run runner -- [PROJECT ...] [options]
 
-Without a project it serves the ones in repos.json, or every project that has verification or the merge queue on if there is none.
+Without a project it serves the ones in repos.json. If there is none, every project whose folder (as set on the board) is on this machine.
+Several people can each run one on their own machine: each gets the jobs for the projects and commits it has.
 
 Options:
   --repo <PROJECT>=<dir>   Where a project's code is on this machine, for a board that doesn't have it. Repeat for more, or list
@@ -777,7 +836,7 @@ async function main() {
       stop.abort();
     });
   }
-  console.log(`Runner "${opts.name}" serving ${opts.projects.join(', ') || Object.keys(opts.repos).join(', ') || 'every project'} on ${opts.url}${opts.runnerKey ? ' (signed results)' : ''}`);
+  console.log(`Runner "${opts.name}" serving ${opts.projects.join(', ') || Object.keys(opts.repos).join(', ') || 'every project whose folder is on this machine,'} on ${opts.url}${opts.runnerKey ? ' (signed results)' : ''}`);
   await runRunner(opts, { client, log: (line) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${line}`) });
   process.exit(0);
 }

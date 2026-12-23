@@ -194,7 +194,9 @@ export function createTeamSettings({ $, $$, api, menuButton, icon, esc, avatar, 
 
   const seen = (t) => {
     if (t.paused) return `<span class="warn">Paused: ${esc(t.paused)}</span>`;
-    if (t.kind === 'runner' && t.connected) return `<span class="connected">Connected</span> · ${t.projects.length ? esc(t.projects.join(', ')) : 'all projects'}`;
+    if (t.kind === 'runner' && t.connected) return `<span class="connected">Connected</span> · ${
+      t.projects.length ? esc(t.projects.join(', ')) : t.every_project ? 'all projects' : 'has none of the projects here'
+    }`;
     return t.last_used_at ? `${t.kind === 'runner' ? 'last seen' : 'used'} <time title="${fullDate(t.last_used_at)}">${ago(t.last_used_at)}</time>` : 'not used yet';
   };
   function token(t) {

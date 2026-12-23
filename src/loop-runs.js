@@ -219,7 +219,7 @@ export class LoopRuns {
     const pct = (n) => (n === null || n === undefined ? '—' : `${Math.round(n * 100)}%`);
     const { run, totals } = r;
     const proofLine = (t) => {
-      if (t.proof?.checks?.length) return `<span class="ok">Proven</span> ${t.proof.checks.map((c) => esc(c.name)).join(', ')} passed on <code>${esc(clip(t.commit, 10).replace('…', ''))}</code>${t.proof.signed ? ' · signed' : ''}`;
+      if (t.proof?.checks?.length) return `<span class="ok">Proven</span> ${t.proof.checks.map((c) => esc(c.name)).join(', ')} passed on <code>${esc(clip(t.commit, 10).replace('…', ''))}</code>${t.proof.owner ? ` on ${esc(t.proof.machine)}, ${esc(t.proof.owner)}'s machine` : t.proof.signed ? ' · signed' : ''}`;
       if (t.proof) return `<span class="ok">Merged</span> <code>${esc(String(t.commit).slice(0, 10))}</code>, no required checks`;
       if (t.claimed_checks.length) return `<span class="warn">Claimed</span> ${t.claimed_checks.map((c) => `${esc(c.name)} ${c.passed ? 'passed' : 'failed'}`).join(', ')}, reported by the agent`;
       return '<span class="warn">Unproven</span> no checks ran';

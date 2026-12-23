@@ -6,6 +6,11 @@
 // found as proof, and moves the task on: verified work goes to a reviewer, failed work goes back to its
 // agent with the output, and accepted work is done once it is on the base branch. In a project with pull requests, accepted work
 // is pushed to a branch of its own instead ("pull_request") and stays accepted until it is merged on the git host.
+//
+// Several machines can work for one board, each with its own runner. A job is handed to one of them at a time. A commit may exist only
+// where its agent works, so that person's machines are asked first, and a machine that lacks something says so ("not_here") and the next
+// one is asked: that says nothing about the work.
+import crypto from 'node:crypto';
 import { detached } from './caller.js';
 import { matchesAny } from './glob.js';
 import { GIT_HOSTS, landsLater, pullRequestText, taskBranch } from './pull-request.js';
@@ -14,11 +19,19 @@ import { ApiError, csv, list, now, num, obj, oneOf, requireAgent, same, text } f
 export const JOB_KINDS = ['verify', 'merge', 'base', 'pull_request'];
 // What a runner can do that doesn't say: one from before pull requests.
 const OLD_KINDS = ['verify', 'merge', 'base'];
-export const JOB_OUTCOMES = ['passed', 'failed', 'retry'];
+export const JOB_OUTCOMES = ['passed', 'failed', 'retry', 'not_here'];
+// What "not_here" can be about: the commit, or a base branch that has the work merged on another machine before.
+const LACKS = ['commit', 'base'];
+// How long a machine that lacks something isn't asked for the same job again.
+const PASS_MS = 5 * 60_000;
+// How long a job waits for the machines of its agent's owner when they are busy, before others are asked.
+const HEAD_START_MS = 60_000;
 // A running job whose runner hasn't been heard from for this long goes back in the queue.
 const LEASE_MS = 120_000;
 // A runner counts as online while it has been heard from this recently (it polls every 25 s at most).
 const ONLINE_MS = 90_000;
+// Answering questions about code keeps it so, too: written down this often.
+const MEET_MS = 20_000;
 // Times a job is tried when the runner itself has trouble (a crash, a locked repo) before it counts as failed.
 const MAX_ATTEMPTS = 5;
 const RETRY_BASE_MS = 15_000;
@@ -29,6 +42,10 @@ const FIX_PREFIX = 'runner:base-broken:';
 const OUTPUT_TAIL = 4000;
 
 const isOnline = (r) => Date.parse(r.last_seen_at) >= Date.now() - ONLINE_MS;
+const lately = (pass) => Boolean(pass) && Date.parse(pass.at) > Date.now() - PASS_MS;
+const keyOfRunner = (r) => (r.token_id ? `token:${r.token_id}` : r.name);
+// Which machine a result is from, and whose it is (on a team board).
+const from = (result) => ({ ...(result.machine && { machine: result.machine }), ...(result.owner && { owner: result.owner }) });
 const short = (sha) => String(sha ?? '').slice(0, 10);
 const readJson = (value, fallback) => (value ? JSON.parse(value) : fallback);
 const named = (names) => names.map((n) => `"${n}"`).join(', ');
@@ -123,7 +140,7 @@ export class RunnerJobs {
 
   // Doesn't wait for the next try. In a tx.
   retryNow(row, key) {
-    const { changes } = this.q("UPDATE runner_jobs SET not_before = NULL WHERE task_id = ? AND kind = 'pull_request' AND status = 'queued'").run(row.id);
+    const { changes } = this.q("UPDATE runner_jobs SET not_before = NULL, passed_on = NULL WHERE task_id = ? AND kind = 'pull_request' AND status = 'queued'").run(row.id);
     if (!changes) throw new ApiError(409, `${key} has no pull request waiting to be tried again`);
   }
 
@@ -158,13 +175,13 @@ export class RunnerJobs {
       "SELECT * FROM runner_jobs WHERE task_id = ? AND kind IN ('merge', 'pull_request') AND commit_sha = ? AND status IN ('queued', 'running') ORDER BY id DESC LIMIT 1",
     ).get(row.id, handoff.commit_sha);
     if (!job) return null;
-    return { state: job.status, commit: job.commit_sha, job_id: job.id, accepted_by: job.requested_by, ...this.waiting(job), ...(job.kind === 'pull_request' && { via: 'pull_request', ...this.trouble(job) }) };
+    return { state: job.status, commit: job.commit_sha, job_id: job.id, accepted_by: job.requested_by, ...this.waiting(job), ...(job.kind === 'pull_request' && { via: 'pull_request' }), ...this.trouble(job) };
   }
 
-  // Why there is no pull request yet, how to fix that, and when it is tried again.
+  // Why accepted work isn't merged or in a pull request yet, how to fix that, and when it is tried again. Only what needs a person.
   trouble(job) {
     const last = readJson(job.result, null);
-    return last?.message ? { problem: last.message, ...(last.fix && { fix: last.fix }), ...(job.not_before && { retry_at: job.not_before }) } : {};
+    return last?.message && (job.kind === 'pull_request' || last.held) ? { problem: last.message, ...(last.fix && { fix: last.fix }), ...(job.not_before && { retry_at: job.not_before }) } : {};
   }
 
   // What accepted work waits for, for whoever wants to do something else with it.
@@ -192,9 +209,30 @@ export class RunnerJobs {
   }
 
   waiting(job) {
-    if (!job.waits_for_id || job.status !== 'queued') return {};
+    if (job.status !== 'queued') return {};
+    const machines = job.passed_on ? this.absent(job) : [];
+    if (machines.length) return { waits_for_machines: machines };
+    if (!job.waits_for_id) return {};
     const fix = this.kanban.taskRow(job.waits_for_id);
     return fix.status === 'done' ? {} : { waits_for: `${fix.project_key}-${fix.number}` };
+  }
+
+  // The machines a job waits for: every one that is connected lacks something it needs, and these haven't been asked.
+  absent(job) {
+    const passed = JSON.parse(job.passed_on);
+    const left = this.runnersOf(this.projectOf(job)).filter((r) => !passed[keyOfRunner(r)]);
+    return left.some(isOnline) ? [] : left.filter((r) => r.token_id).map((r) => r.name);
+  }
+
+  projectOf(job) {
+    return this.q('SELECT * FROM projects WHERE id = ?').get(job.project_id);
+  }
+
+  // What keeps a job queued until a person does something about it, or null.
+  heldUp(id) {
+    const job = this.q("SELECT * FROM runner_jobs WHERE id = ? AND status = 'queued'").get(id);
+    const last = readJson(job?.result, null);
+    return last?.held ? last.message : null;
   }
 
   // Whether work that has to go through the runner was handed in while none was there, and still waits for one to look at it.
@@ -211,70 +249,111 @@ export class RunnerJobs {
 
   // ------------------------------------------------------------ runner side
 
-  // token: the id of the runner's token on a team board.
-  touch(runner, projects, signed, token = null) {
+  // Who a runner is: its token on a team board, which also says whose it is, else its name.
+  identity(runner, token = null) {
+    const owner = token ? (this.q('SELECT u.username FROM tokens t JOIN users u ON u.id = t.owner_id WHERE t.id = ?').get(token)?.username ?? null) : null;
+    return { key: keyOfRunner({ name: runner, token_id: token }), name: runner, token, owner };
+  }
+
+  // token: the id of the runner's token on a team board. lists: projects are all it has, so none means none.
+  touch(runner, projects, signed, token = null, lists = false) {
     const before = token && this.presence(token);
     this.q(
-      `INSERT INTO runners (name, token_id, projects, signed, last_seen_at) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT (name, COALESCE(token_id, 0)) DO UPDATE SET projects = COALESCE(?, projects), signed = excluded.signed, last_seen_at = excluded.last_seen_at`,
-    ).run(runner, token, JSON.stringify(projects ?? []), signed ? 1 : 0, now(), projects ? JSON.stringify(projects) : null);
+      `INSERT INTO runners (name, token_id, projects, lists, signed, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (name, COALESCE(token_id, 0)) DO UPDATE SET projects = COALESCE(?, projects), lists = COALESCE(?, lists), signed = excluded.signed, last_seen_at = excluded.last_seen_at`,
+    ).run(runner, token, JSON.stringify(projects ?? []), lists ? 1 : 0, signed ? 1 : 0, now(), projects ? JSON.stringify(projects) : null, projects ? Number(lists) : null);
     // The page that shows the team's machines.
     if (before && (!before.connected || (projects && before.projects.join() !== projects.join()))) this.kanban.teams.changed(this.kanban.tokens.row(token).team_id);
   }
 
-  // How the runner with this token is doing. No projects means it takes jobs for all of them.
-  presence(token) {
-    const row = this.q('SELECT * FROM runners WHERE token_id = ?').get(token);
-    return { connected: Boolean(row) && isOnline(row), projects: row ? JSON.parse(row.projects) : [] };
+  // A runner that can be asked about code: the board knows it, and which projects it has, also before it asks for work.
+  meet(runnerName, input, { signed = false, token = null } = {}) {
+    const runner = requireAgent(runnerName);
+    const known = this.q('SELECT last_seen_at FROM runners WHERE name = ? AND COALESCE(token_id, 0) = ?').get(runner, token ?? 0);
+    if (known && Date.parse(known.last_seen_at) > Date.now() - MEET_MS) return;
+    const projects = csv(input?.projects).map((p) => p.toUpperCase()).filter((p) => this.kanban.hasProject(p));
+    this.kanban.tx(() => this.touch(runner, known ? null : projects, signed, token, true));
   }
 
-  // Those that can serve this project, the one heard from last first. On a team board, the ones with a token of its team.
+  // How the runner with this token is doing. every_project: it doesn't say which it has (one from before version 1).
+  presence(token) {
+    const row = this.q('SELECT * FROM runners WHERE token_id = ?').get(token);
+    return { connected: Boolean(row) && isOnline(row), projects: row ? JSON.parse(row.projects) : [], ...(row && !row.lists && row.projects === '[]' && { every_project: true }) };
+  }
+
+  // Those that have this project, the one heard from last first, with their owners. On a team board, the ones with a token of its team.
   runnersOf(project) {
     const team = this.kanban.teams.mode() === 'team';
     return this.q(
-      `SELECT r.* FROM runners r LEFT JOIN tokens t ON t.id = r.token_id
+      `SELECT r.*, u.username AS owner FROM runners r LEFT JOIN tokens t ON t.id = r.token_id LEFT JOIN users u ON u.id = t.owner_id
        WHERE ${team ? 't.team_id = ? AND t.revoked_at IS NULL' : 'r.token_id IS NULL AND ? IS NOT NULL'} ORDER BY r.last_seen_at DESC`,
     )
       .all(project.team_id)
-      .filter((r) => r.projects === '[]' || JSON.parse(r.projects).includes(project.key));
+      .filter((r) => (r.projects === '[]' && !r.lists) || JSON.parse(r.projects).includes(project.key));
+  }
+
+  // The machines of a person that have this project and can't be asked about its code now. What the others don't have may be there. None
+  // when one of theirs is connected: that one knows.
+  away(project, owner) {
+    if (!owner || this.kanban.teams.mode() !== 'team') return [];
+    const connected = new Set(this.kanban.reads.machines(project.key).map((m) => m.key));
+    const theirs = this.runnersOf(project).filter((r) => r.owner && same(r.owner, owner));
+    return theirs.some((r) => connected.has(keyOfRunner(r))) ? [] : theirs.map((r) => r.name);
+  }
+
+  // Whether a queued job goes to this machine now, or is left for another that is likelier to have what it needs.
+  offered(job, me) {
+    const passed = readJson(job.passed_on, {});
+    if (lately(passed[me.key])) return false;
+    if (!me.token || !job.task_id || Date.parse(job.created_at) < Date.now() - HEAD_START_MS) return true;
+    const by = readJson(this.kanban.taskRow(job.task_id).handoff, {}).submitted_by;
+    const owner = by && this.kanban.reviewers.who(job.project_id, by).owner;
+    if (!owner || same(owner, me.owner ?? '')) return true;
+    return !this.runnersOf(this.projectOf(job)).some((r) => r.owner && same(r.owner, owner) && isOnline(r) && !lately(passed[keyOfRunner(r)]));
   }
 
   // Hands the next job to a runner, waiting up to wait_seconds for one. Merges go first (they free
   // dependent tasks) and one at a time per project, so each is tested on top of the one before.
   async claim(runnerName, input = {}, { signed = false, signal, token = null } = {}) {
     const runner = requireAgent(runnerName);
-    // The projects whose code it has a folder for: only such a runner can work on one that says its code is with a runner. They are also
-    // all it serves, unless it names others.
+    const me = this.identity(runner, token);
+    // The projects whose code it has: it is offered nothing else. One from before version 1 doesn't say, and gets what is on the board's disk.
+    const lists = input.repos !== undefined;
     const repos = csv(input.repos).map((p) => p.toUpperCase()).filter((p) => this.kanban.hasProject(p));
     const named = csv(input.projects).map((p) => this.kanban.projectRow(p).key);
-    const projects = named.length ? named : repos;
-    const none = !projects.length && csv(input.repos).length > 0; // It has a list, but of another board's projects.
+    const projects = !lists ? named : named.length ? repos.filter((p) => named.includes(p)) : repos;
+    const none = lists && !projects.length;
     const kinds = input.kinds === undefined ? OLD_KINDS : csv(input.kinds).filter((k) => JOB_KINDS.includes(k));
     const deadline = Date.now() + num(input.wait_seconds, 'wait_seconds', { max: 60, fallback: 0 }) * 1000;
     while (true) {
       if (signal?.aborted) return null;
       const moved = [];
       const id = this.kanban.tx(() => {
-        if (!none) this.touch(runner, projects, signed, token);
+        this.touch(runner, projects, signed, token, lists);
         moved.push(...detached(() => this.reapExpired())); // Of every team, so not as this runner.
         this.sweep();
         const ids = projects.map((p) => this.kanban.projectRow(p).id);
-        const job = !none && this.q(
-          `SELECT j.id FROM runner_jobs j JOIN projects p ON p.id = j.project_id LEFT JOIN tasks w ON w.id = j.waits_for_id
+        const job = none ? null : this.q(
+          `SELECT j.* FROM runner_jobs j JOIN projects p ON p.id = j.project_id LEFT JOIN tasks w ON w.id = j.waits_for_id
            WHERE j.status = 'queued' AND (j.not_before IS NULL OR j.not_before <= ?)
              AND (w.id IS NULL OR w.status = 'done' OR w.shelved = 1)
-             AND (COALESCE(json_extract(p.settings, '$.repo_source'), 'disk') <> 'runner' OR p.key IN (SELECT value FROM json_each(?)))
+             ${lists ? '' : "AND COALESCE(json_extract(p.settings, '$.repo_source'), 'disk') <> 'runner'"}
              AND j.kind IN (SELECT value FROM json_each(?))
              AND (j.kind <> 'pull_request' OR json_extract(p.settings, '$.pull_requests') IS NOT NULL)
              AND ${this.kanban.access.within('p.team_id')}
              AND NOT (j.kind = 'merge' AND EXISTS (
                SELECT 1 FROM runner_jobs m WHERE m.project_id = j.project_id AND m.kind = 'merge' AND m.status = 'running'))
              ${ids.length ? `AND j.project_id IN (${ids.map(() => '?').join(', ')})` : ''}
-           ORDER BY (j.kind IN ('merge', 'pull_request')) DESC, j.id LIMIT 1`,
-        ).get(now(), JSON.stringify(repos), JSON.stringify(kinds), ...ids);
+           ORDER BY (j.kind IN ('merge', 'pull_request')) DESC, j.id`,
+        ).all(now(), JSON.stringify(kinds), ...ids).find((j) => this.offered(j, me));
         if (!job) return null;
-        const ts = now();
-        this.q("UPDATE runner_jobs SET status = 'running', runner = ?, attempts = attempts + 1, heartbeat_at = ?, not_before = NULL WHERE id = ?").run(runner, ts, job.id);
+        this.q("UPDATE runner_jobs SET status = 'running', runner = ?, token_id = ?, lease = ?, attempts = attempts + 1, heartbeat_at = ?, not_before = NULL WHERE id = ?").run(
+          runner,
+          token,
+          crypto.randomUUID(),
+          now(),
+          job.id,
+        );
         return job.id;
       });
       for (const m of moved) this.kanban.emit('task.moved', m.project, m.key);
@@ -307,6 +386,12 @@ export class RunnerJobs {
       checks: JSON.parse(job.checks),
       setup_command: settings.setup_command,
       attempt: job.attempts,
+      // Comes back with the result, so that one from an earlier try is told apart.
+      lease: job.lease,
+      // Where the shared base branch is: on this git host (its "origin"), or with whoever merged last. landed is the last merge if another
+      // machine made it: only a base branch that has it may be built on.
+      git_host: settings.pull_requests ?? null,
+      landed: settings.pull_requests || !job.token_id ? null : this.landedElsewhere(job),
       requested_by: job.requested_by,
       // Failures are only blamed on the base branch if its checks have passed before.
       compare_base: job.kind !== 'base' && this.baseWasGood(job.project_id),
@@ -324,30 +409,92 @@ export class RunnerJobs {
     return { host: settings.pull_requests, branch: taskBranch(task.key), ...pullRequestText(task), ours: [...new Set([...(pushed ? [pushed] : []), ...tried])] };
   }
 
+  landedElsewhere(job) {
+    const last = this.q("SELECT token_id, result FROM runner_jobs WHERE project_id = ? AND kind = 'merge' AND status = 'passed' ORDER BY id DESC LIMIT 1").get(job.project_id);
+    return last && last.token_id !== job.token_id ? JSON.parse(last.result).merged_sha : null;
+  }
+
   baseWasGood(projectId) {
     return Boolean(
       this.q("SELECT 1 FROM runner_jobs WHERE project_id = ? AND kind IN ('merge', 'base') AND status = 'passed' AND checks <> '[]' LIMIT 1").get(projectId),
     );
   }
 
-  runningJob(id, runner) {
+  // The job this runner is on. lease: from the time it was handed out; one from before version 1 doesn't send it.
+  runningJob(id, runner, token, lease) {
     const job = this.q('SELECT * FROM runner_jobs WHERE id = ?').get(Number(id));
     // Within a team a name is one runner's.
     if (!job || !this.kanban.access.admits(job.project_id)) throw new ApiError(404, `Runner job not found: ${id}`);
-    if (job.status !== 'running' || job.runner !== runner) {
-      throw new ApiError(409, `Job ${job.id} is ${job.status}${job.runner ? ` (runner ${job.runner})` : ''}: stop working on it`, { status: job.status });
+    const again = lease !== undefined && lease !== job.lease;
+    if (job.status !== 'running' || job.runner !== runner || job.token_id !== token || again) {
+      throw new ApiError(409, `Job ${job.id} is ${job.status}${job.runner ? ` (runner ${job.runner}${job.status === 'running' && again ? ', handed out again since' : ''})` : ''}: stop working on it`, { status: job.status });
     }
     return job;
   }
 
-  heartbeat(id, runnerName, { signed = false, token = null } = {}) {
+  heartbeat(id, runnerName, input, { signed = false, token = null } = {}) {
     const runner = requireAgent(runnerName);
     return this.kanban.tx(() => {
-      const job = this.runningJob(id, runner);
+      const job = this.runningJob(id, runner, token, input?.lease);
       this.touch(runner, null, signed, token);
       this.q('UPDATE runner_jobs SET heartbeat_at = ? WHERE id = ?').run(now(), job.id);
       return { id: job.id, status: job.status };
     });
+  }
+
+  // A runner's token ended or was replaced: what it was doing is there for another at once, as if it had never been taken. In a tx; returns
+  // {project, key} of each.
+  dropToken(token) {
+    return this.q("SELECT j.*, p.key AS project_key FROM runner_jobs j JOIN projects p ON p.id = j.project_id WHERE j.status = 'running' AND j.token_id = ?").all(token).map((job) => {
+      this.requeue(job, { attempts: job.attempts - 1 });
+      return { project: job.project_key, key: job.task_id ? this.keyOf(job) : null };
+    });
+  }
+
+  requeue(job, { attempts = job.attempts, notBefore = null, result = job.result, passedOn = job.passed_on } = {}) {
+    this.q("UPDATE runner_jobs SET status = 'queued', runner = NULL, token_id = NULL, lease = NULL, heartbeat_at = NULL, attempts = ?, not_before = ?, result = ?, passed_on = ? WHERE id = ?").run(
+      attempts,
+      notBefore,
+      result,
+      passedOn,
+      job.id,
+    );
+  }
+
+  // The machine lacks something this job needs. The next one is asked, also if it isn't connected now. When none is left: a commit that no
+  // machine has (any more) is the agent's to bring back, as with one machine. Otherwise each lacks something else, and that takes a person.
+  // In a tx.
+  passOn(job, me, lacks, result) {
+    const project = this.projectOf(job);
+    const passed = Object.fromEntries(Object.entries(readJson(job.passed_on, {})).filter(([, p]) => lately(p)));
+    passed[me.key] = { name: me.name, lacks, at: now() };
+    const task = job.task_id ? this.keyOf(job) : null;
+    const attempts = job.attempts - 1;
+    const left = this.runnersOf(project).filter((r) => (r.token_id || isOnline(r)) && !passed[keyOfRunner(r)]);
+    if (left.length) {
+      this.requeue(job, { attempts, passedOn: JSON.stringify(passed) });
+      return { status: 'queued', task, next: `left for ${left.map((r) => r.name).join(' or ')}` };
+    }
+    const asked = Object.values(passed);
+    if (job.task_id && asked.every((p) => p.lacks === 'commit')) {
+      const message = asked.length > 1 ? `No machine has commit ${job.commit_sha}. Asked: ${asked.map((p) => p.name).join(', ')}.` : result.message;
+      return this.settle(job, 'failed', { ...result, message });
+    }
+    const sha = short(job.commit_sha);
+    const say = { commit: `doesn't have commit ${sha}`, base: "doesn't have the last merge on its base branch" };
+    const held = {
+      ...result,
+      held: true,
+      message: `No machine can ${job.kind === 'base' ? 'check the base branch' : 'merge this'}: ${asked.map((p) => `${p.name} ${say[p.lacks]}`).join(', ')}`,
+      fix:
+        'The base branch is on one machine and the work on another. Work from several machines comes together on a git host: under Project settings, set "When work is accepted" to a pull request. ' +
+        (job.kind === 'base' ? 'Or bring the other base branch up to date by hand.' : `Or bring commit \`${sha}\` to the machine that merged last, with \`git fetch\`.`),
+    };
+    if (job.task_id && held.message !== readJson(job.result, null)?.message) {
+      this.kanban.log(job.project_id, job.task_id, task, 'runner', 'merge_held', { message: held.message, fix: held.fix });
+    }
+    this.requeue(job, { attempts, notBefore: new Date(Date.now() + PASS_MS).toISOString(), result: JSON.stringify(held), passedOn: JSON.stringify(passed) });
+    return { status: 'queued', task, next: 'no machine can do it now' };
   }
 
   // Jobs whose runner died. In a tx; returns the tasks that moved.
@@ -363,11 +510,15 @@ export class RunnerJobs {
 
   // The runner's verdict on a job: {status: "passed"|"failed"|"retry", checks, message?, merged_sha?,
   // base_sha?, base_broken?: [check names], conflicts?: [files], test_changes?: [...]}. "retry" means the
-  // runner had trouble, not the work.
+  // runner had trouble, not the work. "not_here" means this machine lacks something: {lacks: "commit"|"base"}.
   finish(id, runnerName, input = {}, { signed = false, signature = null, token = null } = {}) {
     const runner = requireAgent(runnerName);
     const outcome = oneOf(input.status, JOB_OUTCOMES, 'status');
+    const lacks = outcome === 'not_here' ? oneOf(input.lacks, LACKS, 'lacks') : null;
+    const me = this.identity(runner, token);
     const result = {
+      machine: me.name,
+      ...(me.owner && { owner: me.owner }),
       checks: normResults(input.checks),
       message: text(input.message, 'message', { max: 5000 }) || null,
       ...(input.fix && { fix: text(input.fix, 'fix', { max: 2000 }) }),
@@ -386,8 +537,9 @@ export class RunnerJobs {
     const pull = normPull(input.pull_request);
     if (pull) result.pull_request = pull;
     const out = this.kanban.tx(() => {
-      const job = this.runningJob(id, runner);
+      const job = this.runningJob(id, runner, token, input.lease);
       this.touch(runner, null, signed, token);
+      if (lacks) return this.passOn(job, me, lacks, result);
       if (outcome === 'passed') {
         const unproven = JSON.parse(job.checks).filter((c) => !result.checks.some((r) => r.name === c.name && r.passed));
         if (unproven.length) throw new ApiError(400, `Job ${job.id} can't pass without a passing result for ${named(unproven.map((c) => c.name))}`);
@@ -411,13 +563,9 @@ export class RunnerJobs {
       const notBefore = new Date(Date.now() + Math.min(RETRY_BASE_MS * 2 ** Math.min(job.attempts - 1, 10), RETRY_MAX_MS)).toISOString();
       if (pulls && result.message && result.message !== readJson(job.result, null)?.message) {
         const row = this.kanban.taskRow(job.task_id);
-        this.kanban.log(row.project_id, row.id, `${row.project_key}-${row.number}`, 'runner', 'pull_request_failed', { message: result.message.slice(0, 500), ...(result.fix && { fix: result.fix }) });
+        this.kanban.log(row.project_id, row.id, `${row.project_key}-${row.number}`, 'runner', 'pull_request_failed', { message: result.message.slice(0, 500), ...(result.fix && { fix: result.fix }), ...from(result) });
       }
-      this.q("UPDATE runner_jobs SET status = 'queued', runner = NULL, heartbeat_at = NULL, not_before = ?, result = ? WHERE id = ?").run(
-        notBefore,
-        JSON.stringify(result),
-        job.id,
-      );
+      this.requeue(job, { notBefore, result: JSON.stringify(result) });
       return { status: 'queued', next: `retry after ${notBefore}`, ...(pulls && { task: this.keyOf(job) }) };
     }
     const status = outcome === 'passed' ? 'passed' : 'failed';
@@ -441,6 +589,7 @@ export class RunnerJobs {
       commit: job.commit_sha,
       at: ts,
       signed: result.signed === true,
+      ...from(result),
       checks: result.checks.map(({ name, passed, duration_ms }) => ({ name, passed, duration_ms })),
     };
     if (status === 'passed' && job.kind === 'verify') {
@@ -455,18 +604,18 @@ export class RunnerJobs {
       handoff.warnings = (handoff.warnings ?? []).filter((w) => ![...ran].some((n) => w.toLowerCase().startsWith(`check "${n}"`)));
       if (!handoff.warnings.length) delete handoff.warnings;
       this.q('UPDATE tasks SET handoff = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(handoff), ts, row.id);
-      this.kanban.log(row.project_id, row.id, key, 'runner', 'verified', { commit: job.commit_sha, checks: proof.checks, signed: proof.signed });
+      this.kanban.log(row.project_id, row.id, key, 'runner', 'verified', { commit: job.commit_sha, checks: proof.checks, signed: proof.signed, ...from(result) });
       return { status, task: key };
     }
     if (status === 'passed' && pulls && !result.merged_sha) {
       const { number, url, head_sha: head, created } = result.pull_request;
-      handoff.pull_request = { host: this.kanban.settingsFor(row.project_id).pull_requests, number, url, head_sha: head, at: ts, accepted_by: job.requested_by };
+      handoff.pull_request = { host: this.kanban.settingsFor(row.project_id).pull_requests, number, url, head_sha: head, at: ts, accepted_by: job.requested_by, ...from(result) };
       this.q('UPDATE tasks SET handoff = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(handoff), ts, row.id);
-      this.kanban.log(row.project_id, row.id, key, 'runner', created ? 'pull_request_opened' : 'pull_request_updated', { number, url, commit: head });
+      this.kanban.log(row.project_id, row.id, key, 'runner', created ? 'pull_request_opened' : 'pull_request_updated', { number, url, commit: head, ...from(result) });
       return { status, task: key, next: `pull request ${number}` };
     }
     if (status === 'passed') {
-      handoff.merged = { sha: result.merged_sha, base_sha: result.base_sha, at: ts, accepted_by: job.requested_by, checks: proof.checks, signed: proof.signed };
+      handoff.merged = { sha: result.merged_sha, base_sha: result.base_sha, at: ts, accepted_by: job.requested_by, ...from(result), checks: proof.checks, signed: proof.signed };
       this.kanban.finishMerged(row, handoff, ts);
       return { status, task: key, moved: { project: row.project_key, key }, next: 'done' };
     }
@@ -509,6 +658,7 @@ export class RunnerJobs {
     }
     if (claimed.length) lines.push(`The handoff reported ${named(claimed)} as passed. Run the checks on a clean checkout of the commit you submit.`);
     if (result.message) lines.push(result.message);
+    if (result.owner) lines.push(`Seen on ${result.machine}, ${result.owner}'s machine.`);
     const { changes } = this.kanban.sendBack(row, {
       actor: 'runner',
       heading: 'Sent back by the runner',
@@ -520,6 +670,7 @@ export class RunnerJobs {
       ...(claimed.length && { claimed_passed: claimed }),
       ...(result.conflicts?.length && { conflicts: result.conflicts }),
       ...(result.message && { message: result.message.slice(0, 300) }),
+      ...from(result),
       changes,
     });
     for (const c of failed) this.kanban.lessons.sawCheckFail(row, c.name);
@@ -565,7 +716,7 @@ export class RunnerJobs {
     const proposal = readJson(loop?.completion_proposal, null);
     const fix = status === 'failed' ? this.baseFixTask(job.project_id, { ...result, base_broken: result.checks.filter((c) => !c.passed).map((c) => c.name) }) : null;
     if (proposal?.proof?.job_id === job.id) {
-      const next = fix ? null : { ...proposal, proof: { state: 'passed', job_id: job.id, commit: result.base_sha, at: now(), signed: result.signed === true, checks: result.checks.map(({ name, passed }) => ({ name, passed })) } };
+      const next = fix ? null : { ...proposal, proof: { state: 'passed', job_id: job.id, commit: result.base_sha, at: now(), signed: result.signed === true, ...from(result), checks: result.checks.map(({ name, passed }) => ({ name, passed })) } };
       this.q('UPDATE project_loops SET completion_proposal = ?, updated_at = ? WHERE project_id = ?').run(next && JSON.stringify(next), now(), job.project_id);
       // Without a peer sign-off, the runner's pass is the last word.
       if (next && loop.status === 'running' && JSON.parse(loop.config).require_completion_signoff === false) {
@@ -576,6 +727,7 @@ export class RunnerJobs {
     this.kanban.log(job.project_id, null, null, 'runner', fix ? 'base_failed' : 'base_verified', {
       commit: result.base_sha,
       checks: result.checks.map(({ name, passed }) => ({ name, passed })),
+      ...from(result),
       ...(fix && { fix: fix.key }),
     });
     return fix ? { task: fix.key, next: `fix ${fix.key}` } : {};
@@ -607,9 +759,11 @@ export class RunnerJobs {
     const settings = this.kanban.settingsFor(project.id);
     this.sweep();
     const seen = this.online(project.key);
-    const [last] = this.runnersOf(project);
+    const machines = this.runnersOf(project);
+    const [last] = machines;
     const jobs = this.q(
-      `SELECT j.*, t.number, t.title FROM runner_jobs j LEFT JOIN tasks t ON t.id = j.task_id
+      `SELECT j.*, t.number, t.title, u.username AS owner FROM runner_jobs j LEFT JOIN tasks t ON t.id = j.task_id
+         LEFT JOIN tokens k ON k.id = j.token_id LEFT JOIN users u ON u.id = k.owner_id
        WHERE j.project_id = ? AND j.status <> 'cancelled' ORDER BY j.id DESC LIMIT 30`,
     ).all(project.id);
     const format = (j) => {
@@ -625,6 +779,7 @@ export class RunnerJobs {
         requested_by: j.requested_by,
         created_at: j.created_at,
         finished_at: j.finished_at,
+        ...from({ machine: j.runner, owner: j.owner, ...(result?.machine && from(result)) }),
         ...this.waiting(j),
         ...(result && { checks: result.checks.map(({ name, passed, duration_ms }) => ({ name, passed, duration_ms })), message: result.message, merged_sha: result.merged_sha, ...(result.fix && { fix: result.fix }), ...(result.pull_request && { pull_request: result.pull_request }) }),
       };
@@ -637,6 +792,7 @@ export class RunnerJobs {
       ...(settings.pull_requests && { pull_requests: settings.pull_requests }),
       online: Boolean(seen),
       runner: last ? { name: last.name, last_seen_at: last.last_seen_at, signed: last.signed === 1 } : null,
+      machines: machines.filter((r) => r.token_id || isOnline(r)).map((r) => ({ name: r.name, ...(r.owner && { owner: r.owner }), online: isOnline(r), last_seen_at: r.last_seen_at })),
       queue: jobs.filter((j) => ['queued', 'running'].includes(j.status)).reverse().map(format),
       recent: jobs.filter((j) => !['queued', 'running'].includes(j.status)).slice(0, 10).map(format),
     };

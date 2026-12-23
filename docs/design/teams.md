@@ -235,12 +235,18 @@ thing team mode exists to stop.
 - **With no runner connected** agents still claim and submit. The board says what it couldn't check, and does it once a runner
   is back. Work that has to be proven or merged isn't reviewed before that.
 - **Job choice** (KB-77). A runner is only offered jobs for projects it has. A commit may exist only on its author's machine, so
-  checks go first to a runner of the submitting agent's owner. Another runner can take the job once the commit is on the git
-  host.
+  checks go first to a runner of the submitting agent's owner. Others are asked after a minute, or at once when none of the owner's is
+  connected. One that lacks the commit (and can't fetch it from the project's git host) answers `not_here`: the job goes to the next
+  machine and nothing counts against the work. When every machine that has the project lacks it, the work goes back to its agent.
+- **Questions about the code** go the same way: to a machine of whoever the work belongs to, then to the others for a commit or
+  branch it lacks. While the owner's machines are away, "it doesn't exist" from the others isn't believed.
+- **One job, one machine.** Handing out is one transaction, and each time gives the job a new `lease`, which comes back with the result. A
+  result with an old lease is refused, also from the same machine. Revoking or replacing a runner's token frees its jobs at once.
 - **The shared base branch lives on the git host.** With several machines, a local `main` on one of them isn't shared, and
   copying it around would be a git host of our own. So a project worked on from several machines needs a git host to merge:
   accepted work becomes a pull request (KB-78, KB-79). A project with no git host merges into the local base branch, as
-  today, always on the same runner.
+  today. Another machine than the last may only merge if its base branch has that last merge, so two never grow apart. If the work is on
+  one machine and the base branch on another, the work stays accepted, and the task and the Inbox say what to do.
 - **Pushing is off** until an admin turns it on for a project (`pull_requests`). The board says whether; the machine says where: the
   runner pushes to the `origin` its owner set, to the task's own branch only (`kanban/app-12`), never with force. The git host's
   login stays on the runner's machine and is sent to that host only.

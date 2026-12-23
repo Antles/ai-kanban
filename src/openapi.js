@@ -285,6 +285,9 @@ export function buildOpenApi(baseUrl) {
                 signed: { type: 'boolean', description: 'The result was signed with the runner key' },
                 checks: { type: 'array', items: { type: 'object' } },
                 waits_for: { type: 'string', description: 'The task that fixes the base branch, when that has to happen first' },
+                waits_for_machines: { type: 'array', items: { type: 'string' }, description: 'No machine that is connected has the commit; these may' },
+                machine: { type: 'string', description: 'The runner the result is from' },
+                owner: { type: 'string', description: 'Whose machine that is, on a team board' },
               },
             },
             merge: {
@@ -296,7 +299,10 @@ export function buildOpenApi(baseUrl) {
                 sha: { type: 'string' },
                 accepted_by: { type: 'string' },
                 waits_for: { type: 'string' },
-                problem: { type: 'string', description: 'Why there is no pull request yet: the login, the network or the host. The work stays accepted' },
+                waits_for_machines: { type: 'array', items: { type: 'string' } },
+                machine: { type: 'string', description: 'The runner that did it' },
+                owner: { type: 'string', description: 'Whose machine that is, on a team board' },
+                problem: { type: 'string', description: 'Why it is not merged or in a pull request yet: the login, the network, the host, or no machine that has all it takes. The work stays accepted' },
                 fix: { type: 'string', description: 'What to do about it, in Markdown' },
                 retry_at: { type: 'string', format: 'date-time', description: 'When the runner tries again' },
               },
@@ -903,10 +909,10 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/runner': {
         parameters: [projectKey],
-        get: { summary: 'Whether a runner is connected, its queue and recent results', responses: { 200: json({ type: 'object' }), ...errors } },
+        get: { summary: 'Whether a runner is connected, the machines that have this project (machines: [{name, owner, online, last_seen_at}]), the queue, and recent results with the machine and owner they came from', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/runner/claim': {
-        post: { summary: 'Runner only: take the next job: a check, a merge or a pull request; supports wait_seconds. kinds lists the ones it can do (without it, no pull requests). On a team board it takes a runner token (Authorization: Bearer kbr_...). On a personal board with RUNNER_KEY set, requests must be signed (src/runner-auth.js), else 403', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Runner only: take the next job: a check, a merge or a pull request; supports wait_seconds. kinds lists the ones it can do (without it, no pull requests). repos lists every project it has: it is offered nothing else. The job has a lease, to send back with heartbeats and the result. On a team board it takes a runner token (Authorization: Bearer kbr_...). On a personal board with RUNNER_KEY set, requests must be signed (src/runner-auth.js), else 403', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/runner/reads/claim': {
         post: {
@@ -925,7 +931,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/runner/jobs/{id}/finish': {
         parameters: [runId],
-        post: { summary: 'Runner only: report a job\'s result: {status: passed|failed|retry, message?, checks?}. For a pull request also {pull_request: {number, url, head_sha, created}}, and with retry a fix that a person can follow', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Runner only: report a job\'s result: {status: passed|failed|retry|not_here, lease, message?, checks?}. not_here with lacks: commit|base means that this machine lacks it, and the job goes to another. 409 when the job was handed to someone else since. For a pull request also {pull_request: {number, url, head_sha, created}}, and with retry a fix that a person can follow', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/tasks/{ref}/heartbeat': {
         parameters: [taskRef],
@@ -1309,7 +1315,7 @@ export function buildOpenApi(baseUrl) {
           summary: 'Everything waiting on the human, oldest first (the Director inbox)',
           description:
             'Items: question (open questions), review (tasks in review, with the Director\'s unticked criteria; with hands_off, only those marked needs_review), prerequisite ' +
-            '(unticked prerequisites blocking work), gate (tasks assigned to the Director that nothing blocks), stale (claims with no recent activity), pull_request (accepted work that the runner can\'t push, with problem and fix).',
+            '(unticked prerequisites blocking work), gate (tasks assigned to the Director that nothing blocks), stale (claims with no recent activity), pull_request (accepted work that the runner can\'t push, with problem and fix), merge (accepted work that no machine can merge, the same).',
           parameters: [queryParam('me', 'The board user\'s name: tasks assigned to it also count as gates')],
           responses: {
             200: json({
@@ -1321,7 +1327,7 @@ export function buildOpenApi(baseUrl) {
                   items: {
                     type: 'object',
                     properties: {
-                      kind: { type: 'string', enum: ['question', 'review', 'prerequisite', 'gate', 'stale', 'pull_request'] },
+                      kind: { type: 'string', enum: ['question', 'review', 'prerequisite', 'gate', 'stale', 'pull_request', 'merge'] },
                       since: { type: 'string', format: 'date-time' },
                       task: { type: 'string' },
                       title: { type: 'string' },

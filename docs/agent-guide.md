@@ -115,7 +115,9 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    branch into yours, resolve, and submit again. With `pull_requests`, never push and never open one yourself: the
    runner pushes accepted work and opens or updates the task's pull request. The task then stays in review with
    `merge.state: "open"`; that needs nothing from you. If it comes back because someone else pushed to its branch, the
-   comment says what to fetch and merge. `merge.problem` is about the runner's login or the host, not about your work.
+   comment says what to fetch and merge. `merge.problem` is about the runner's login, the host or the machines, not about
+   your work. With several machines, `waits_for_machines` names the ones that may have your commit and aren't connected:
+   nothing for you to do, so take other work.
 14. **Lessons.** Briefings may carry `lessons`: rules that earlier reviews taught. Follow them. When you send work back for
    something that would apply to other tasks too, pass it as `lesson`: one short, general sentence. When you file a bug that
    finished work caused, name that task in `caused_by`.

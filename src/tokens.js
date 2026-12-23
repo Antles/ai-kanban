@@ -157,10 +157,12 @@ export class Tokens {
       const secret = PREFIX[row.kind] + crypto.randomBytes(32).toString('base64url');
       this.q('UPDATE tokens SET token_hash = ?, hint = ?, last_used_at = NULL, updated_at = ? WHERE id = ?').run(hashSecret(secret), this.hint(secret), now(), row.id);
       this.teams.log(row.team_id, by, 'token_replaced', { token: row.name });
-      return { ...this.format(this.row(row.id)), token: secret };
+      const released = row.kind === 'runner' ? this.kanban.jobs.dropToken(row.id) : [];
+      return { ...this.format(this.row(row.id)), token: secret, released };
     });
-    this.onEnd(`token:${out.id}`);
-    return out;
+    const { released, ...made } = out;
+    this.announce([made.id], released);
+    return made;
   }
 
   update(id, patch = {}, by = null) {
@@ -181,6 +183,7 @@ export class Tokens {
   end(row, why, by) {
     this.q('UPDATE tokens SET revoked_at = ?, updated_at = ? WHERE id = ?').run(now(), now(), row.id);
     this.teams.log(row.team_id, by, 'token_revoked', { token: row.name, ...(why && { why }) });
+    if (row.kind === 'runner') return this.kanban.jobs.dropToken(row.id);
     return this.kanban.releaseAgent(row.team_id, row.name, `The token of ${row.name} was revoked while it was on this task. Check git status, branches and the comments here before redoing any work.`);
   }
 

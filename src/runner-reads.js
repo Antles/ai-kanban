@@ -17,20 +17,27 @@ export class RunnerReads {
   constructor(kanban) {
     this.kanban = kanban;
     this.asked = new Map(); // id → {id, project, op, args, runner, resolve, reject, timer}
-    this.polls = new Set(); // {projects: Set, wake}: the requests runners have open now
-    this.recent = new Map(); // runner and its projects → {projects: Set, until}
+    this.polls = new Set(); // {runner, name, owner, projects: Set, wake}: the requests runners have open now
+    this.recent = new Map(); // runner and its projects → {runner, name, owner, projects: Set, until}
     this.answerMs = { ...ANSWER_MS };
     this.told = new Map(); // project → when onRunner last heard of it
   }
 
   // Whether a runner that has this project's code is there right now.
   connected(projectKey) {
-    if ([...this.polls].some((p) => p.projects.has(projectKey))) return true;
-    for (const [key, r] of this.recent) if (r.until < Date.now()) this.recent.delete(key);
-    return [...this.recent.values()].some((r) => r.projects.has(projectKey));
+    return this.machines(projectKey).length > 0;
   }
 
-  ask(project, op, args) {
+  // Which they are: [{key, name, owner}].
+  machines(projectKey) {
+    for (const [key, r] of this.recent) if (r.until < Date.now()) this.recent.delete(key);
+    const out = new Map();
+    for (const r of [...this.polls, ...this.recent.values()]) if (r.projects.has(projectKey)) out.set(r.runner, { key: r.runner, name: r.name, owner: r.owner });
+    return [...out.values()];
+  }
+
+  // to: the machine to ask, or null for whichever is first.
+  ask(project, op, args, to = null) {
     const nobody = () => new RepoUnavailable(`No runner that has ${project}'s code is connected`);
     if (!this.connected(project)) return Promise.reject(nobody());
     return new Promise((resolve, reject) => {
@@ -41,7 +48,7 @@ export class RunnerReads {
         this.asked.delete(id);
         settle(value);
       };
-      const read = { id, project, op, args, runner: null, resolve: done(resolve), reject: done(reject) };
+      const read = { id, project, op, args, to, runner: null, resolve: done(resolve), reject: done(reject) };
       read.timer = setTimeout(
         () => read.reject(new RepoUnavailable(`The runner that has ${project}'s code didn't answer in time`)),
         this.answerMs[op] ?? this.answerMs.other,
@@ -69,13 +76,14 @@ export class RunnerReads {
     }
     for (const read of [...this.asked.values()].filter((r) => projects.includes(r.project) && (r.runner === runner || !r.runner))) {
       read.runner = null;
+      read.to = null;
       if (this.connected(read.project)) this.wake(read.project);
       else read.reject(read.nobody());
     }
   }
 
   // A runner's open request: returns as soon as there is something to read. With leaving, it says that it is stopping.
-  async claim(runnerName, input = {}, { signal } = {}) {
+  async claim(runnerName, input = {}, { signal, name = runnerName, owner = null } = {}) {
     const runner = requireAgent(runnerName);
     const wanted = [...new Set(csv(input.projects).map((p) => p.toUpperCase()))].sort();
     if (!wanted.length) throw new ApiError(400, 'projects: name the projects whose code you have');
@@ -88,8 +96,9 @@ export class RunnerReads {
       return { reads: [] };
     }
     const deadline = Date.now() + num(input.wait_seconds, 'wait_seconds', { max: 60, fallback: 0 }) * 1000;
-    const news = projects.filter((p) => !this.connected(p) || Date.now() - (this.told.get(p) ?? 0) > RETRY_MS);
-    const poll = { key, projects: new Set(projects), wake: null, left: false };
+    // Another machine may have been there all along, without the commits this one has.
+    const news = projects.filter((p) => !this.machines(p).some((m) => m.key === runner) || Date.now() - (this.told.get(p) ?? 0) > RETRY_MS);
+    const poll = { key, runner, name, owner, projects: new Set(projects), wake: null, left: false };
     this.polls.add(poll);
     for (const p of news) this.told.set(p, Date.now());
     if (news.length) this.onRunner(news);
@@ -97,7 +106,7 @@ export class RunnerReads {
     try {
       while (true) {
         if (signal?.aborted || poll.left) return answer([]);
-        const reads = [...this.asked.values()].filter((r) => !r.runner && poll.projects.has(r.project)).slice(0, MAX_AT_ONCE);
+        const reads = [...this.asked.values()].filter((r) => !r.runner && (!r.to || r.to === runner) && poll.projects.has(r.project)).slice(0, MAX_AT_ONCE);
         for (const r of reads) r.runner = runner;
         const left = deadline - Date.now();
         if (reads.length || left <= 0) return answer(reads);
@@ -115,7 +124,7 @@ export class RunnerReads {
     } finally {
       this.polls.delete(poll);
       if (signal?.aborted || poll.left) this.recent.delete(key);
-      else this.recent.set(key, { projects: poll.projects, until: Date.now() + GRACE_MS });
+      else this.recent.set(key, { runner, name, owner, projects: poll.projects, until: Date.now() + GRACE_MS });
     }
   }
 
@@ -148,12 +157,38 @@ export class RunnerReads {
 
 // GitReader's questions, asked of a runner. One per request, like GitReader: it remembers the answers, and once the runner is gone
 // it stays gone, so a request waits for it at most once.
+//
+// Several machines can have the code, each with commits the others lack. All questions go to one of them: owner's (whose work it is about)
+// if they have one connected. The first question about a commit or a branch that it doesn't have goes to the others too, and the one that
+// has it answers from then on.
 export class RunnerRepo {
-  constructor(reads, project) {
+  constructor(reads, project, owner = null) {
     this.reads = reads;
     this.project = project;
+    this.owner = owner;
+    this.at = null;
+    this.found = false;
     this.memo = new Map();
     this.gone = null;
+  }
+
+  async lookup(op, args, key) {
+    const machines = this.reads.machines(this.project);
+    this.at ??= (machines.find((m) => m.owner && m.owner === this.owner) ?? machines[0])?.key ?? null;
+    const answer = await this.reads.ask(this.project, op, args, this.at);
+    if (this.found || !(op === 'hasBranch' || (op === 'resolve' && /^[0-9a-f]{7,64}$/i.test(args[0])))) return answer;
+    if (!answer) {
+      const others = machines.filter((m) => m.key !== this.at);
+      const answers = await Promise.all(others.map((m) => this.reads.ask(this.project, op, args, m.key).catch(() => null)));
+      const i = answers.findIndex(Boolean);
+      if (i === -1) return answer;
+      this.at = others[i].key;
+      this.memo = new Map([[key, Promise.resolve(answers[i])]]);
+      this.found = true;
+      return answers[i];
+    }
+    this.found = true;
+    return answer;
   }
 
   async ask(op, args) {
@@ -163,7 +198,7 @@ export class RunnerRepo {
     }
     if (this.gone) throw this.gone;
     const key = JSON.stringify([op, args]);
-    if (!this.memo.has(key)) this.memo.set(key, this.reads.ask(this.project, op, args));
+    if (!this.memo.has(key)) this.memo.set(key, this.lookup(op, args, key));
     try {
       return await this.memo.get(key);
     } catch (err) {

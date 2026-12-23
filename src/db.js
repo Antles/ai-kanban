@@ -445,6 +445,13 @@ export const MIGRATIONS = [
     opened_at  TEXT,
     updated_at TEXT NOT NULL
   );`,
+
+  // Several machines. runners.lists: it named every project it has, so an empty list means none and not all. runner_jobs: whose token is on
+  // the job, an id for each time it is handed out (a late result carries an old one), and the machines that lack something it needs.
+  `ALTER TABLE runners ADD COLUMN lists INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE runner_jobs ADD COLUMN token_id INTEGER;
+  ALTER TABLE runner_jobs ADD COLUMN lease TEXT;
+  ALTER TABLE runner_jobs ADD COLUMN passed_on TEXT;`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

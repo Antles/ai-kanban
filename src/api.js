@@ -148,9 +148,12 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   // The board's questions about code that is on the runner's machine, and the answers (src/runner-reads.js).
   // Two teams can have a runner of the same name, so here one is known by its token if it has one.
   const reader = (ctx) => (runner(ctx), ctx.caller?.key ?? ctx.actor);
-  router.post('/api/runner/reads/claim', (ctx) => kanban.reads.claim(reader(ctx), ctx.body, { signal: ctx.signal }));
+  router.post('/api/runner/reads/claim', (ctx) => {
+    if (ctx.body?.leaving !== true) kanban.jobs.meet(ctx.actor, ctx.body, runner(ctx));
+    return kanban.reads.claim(reader(ctx), ctx.body, { signal: ctx.signal, name: ctx.actor, owner: ctx.caller?.user.username });
+  });
   router.post('/api/runner/reads/:id/answer', (ctx) => kanban.reads.answer(ctx.params.id, reader(ctx), ctx.body), { maxBody: MAX_ANSWER_BYTES });
-  router.post('/api/runner/jobs/:id/heartbeat', (ctx) => kanban.jobs.heartbeat(ctx.params.id, ctx.actor, runner(ctx)));
+  router.post('/api/runner/jobs/:id/heartbeat', (ctx) => kanban.jobs.heartbeat(ctx.params.id, ctx.actor, ctx.body, runner(ctx)));
   router.post('/api/runner/jobs/:id/finish', (ctx) => kanban.jobs.finish(ctx.params.id, ctx.actor, ctx.body, runner(ctx)));
 
   // Milestones

@@ -1178,6 +1178,7 @@ body[data-role='viewer'] button:is([data-action='quick-add'], [data-action^='new
 .warn { color: var(--warning-text); font-weight: var(--weight-medium); margin-left: var(--space-1); }
 .no-reviewer { display: flex; align-items: flex-start; gap: var(--space-2); color: var(--warning-text); }
 .no-reviewer svg { flex: none; margin-top: 2px; }
+.machine-list { margin: var(--space-1) 0 0; padding: 0; list-style: none; display: grid; gap: var(--space-1); }
 .pull-trouble { display: flex; align-items: flex-start; gap: var(--space-2); }
 .handoff-section > .pull-trouble { margin-top: var(--space-3); }
 .pull-trouble > svg { flex: none; margin-top: 2px; color: var(--warning-text); }

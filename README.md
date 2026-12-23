@@ -141,7 +141,8 @@ name. Each token has one name, one owner and, if you like, a vendor (`anthropic`
 
 **Machines** run the checks and merges, open pull requests, and read code the board doesn't have ([the runner](#the-runner)). Each has its own token too:
 make it under **Machines** and run the command it shows. It puts the token in `KANBAN_RUNNER_TOKEN` (or use `--token`). A machine works
-only for the team its token is from, and can't touch tasks. Results that come with a token count as signed.
+only for the team its token is from, and can't touch tasks. Results that come with a token count as signed. Everyone can have
+their own: see [Several machines](#several-machines).
 
 From the server's shell, the same command also takes `teams`, `add-team <name>` and `reset-link <username>`.
 
@@ -474,6 +475,25 @@ read that file too.
   as you. Whoever can change the project's settings decides what those are.
 - **When it's away**, agents can still claim and submit. The board says which checks were skipped and does them once the
   runner is back: a commit that doesn't exist is sent back then, and work that has to be proven or merged waits for it.
+
+### Several machines
+
+On a team board everyone can run a runner on their own machine, with [a token of its own](#agents-on-a-team-board) and their own clone. The
+board gives each job to one of them:
+
+- **Only for what it has.** A runner says which projects it has: the ones in `repos.json` or `--repo`. Choose **On another machine** for those
+  projects, so that the board asks the runners about the code too.
+- **The owner's machine first.** An agent's commit may exist only where it works, so the machines of that agent's owner are asked first, about
+  the code and for the checks. After a minute the others get a turn. One that doesn't have the commit leaves the job for the next, and
+  that doesn't count against the work. If only a machine that is off can have it, the task says which one it waits for.
+- **A machine that goes away** mid-job loses it: at once when its token is revoked, after two minutes when it goes silent. Another does the job,
+  and a late result is refused.
+- **Results** say which machine they came from and whose it is.
+
+**Merging needs one shared base branch.** With several machines that is the git host's, so turn on [pull requests](#pull-requests). Runners
+fetch a commit they lack from there. Without a git host the base branch is the one on the machine that merged last: another machine can only
+merge once its own base branch has that merge, and work that is on the wrong machine waits, with an explanation in your Inbox. That's fine for one
+machine that everybody's agents work on, not for a team spread out.
 
 **What the board stores** is the same as with a repo on its own disk. It keeps the names of changed files, commit ids, which
 rules a change broke, files agents attach, glossary entries you import, and the end of each check's output. It doesn't keep file

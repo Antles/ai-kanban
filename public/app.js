@@ -1256,21 +1256,27 @@ function cardHtml(t) {
 const GIT_HOSTS = { github: 'GitHub' };
 const pullLink = (p) => `<a href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">#${esc(p.number)}</a>`;
 
+// The machine a result came from, and whose it is. Only on a team board: one of your own needs no introduction.
+const machineOf = (r) => (r?.owner ? `${r.machine}, ${r.owner}'s machine` : '');
+
 // Where a submission stands with the runner, as [tone, text, title]; null when the project doesn't use one.
 function proofState(t) {
   const proof = t.verification;
   const merge = t.merge;
   const on = (p) => (p.commit ? ` ${p.commit.slice(0, 8)}` : '');
-  if (merge?.state === 'merged') return ['pass', 'merged', `Checked and merged as ${merge.sha.slice(0, 8)}`];
+  if (merge?.state === 'merged') return ['pass', 'merged', `Checked and merged as ${merge.sha.slice(0, 8)}${merge.owner ? ` on ${machineOf(merge)}` : ''}`];
   if (merge?.via === 'pull_request') {
     if (merge.state === 'open') return ['pass', `pull request #${merge.number}`, `Accepted. It is done once its pull request is merged on ${GIT_HOSTS[merge.host] ?? 'the git host'}`];
     if (merge.problem) return ['warn', 'no pull request yet', `Accepted, but: ${merge.problem}`];
     return ['muted', 'opening pull request', 'Accepted; the runner pushes it and opens a pull request'];
   }
+  const elsewhere = (merge ?? proof)?.waits_for_machines;
+  if (elsewhere) return ['muted', `waits for ${elsewhere.join(' or ')}`, 'No machine that is connected has this commit. It goes on once that one is back'];
+  if (merge?.problem) return ['warn', 'not merged yet', `Accepted, but: ${merge.problem}`];
   if (merge) return ['muted', merge.waits_for ? `merge waits for ${merge.waits_for}` : 'merging', 'Accepted; the runner tests the merge before it lands'];
   if (t.status !== 'review' && t.status !== 'done') return null;
   if (!proof || proof.state === 'not_needed') return null;
-  if (proof.state === 'passed') return ['pass', 'proven', `The runner ran the checks on${on(proof)} in a clean checkout${proof.signed ? ', signed' : ''}`];
+  if (proof.state === 'passed') return ['pass', 'proven', `${proof.owner ? machineOf(proof) : 'The runner'} ran the checks on${on(proof)} in a clean checkout${proof.signed && !proof.owner ? ', signed' : ''}`];
   if (proof.state === 'missing') return ['warn', 'not proven', 'The handoff names no commit the runner checked'];
   if (proof.waits_for_runner) return ['muted', 'needs a runner', 'Submitted while no runner that has the code was connected. It is checked as soon as one is'];
   if (proof.waits_for) return ['muted', `waits for ${proof.waits_for}`, 'The base branch fails its checks; this is checked once that is fixed'];
@@ -1348,8 +1354,8 @@ function criteriaBadge(t) {
 }
 
 function renderReviewCount() {
-  // Not what is accepted and waits to be merged on the git host.
-  const n = state.board?.columns.find((c) => c.status === 'review')?.tasks.filter((t) => !landsAsPull(t)).length ?? 0;
+  // Not what is accepted and waits to be merged.
+  const n = state.board?.columns.find((c) => c.status === 'review')?.tasks.filter((t) => !t.merge).length ?? 0;
   els.reviewCount.hidden = n === 0;
   els.reviewCount.textContent = n;
 }
@@ -1617,6 +1623,7 @@ const ownerHtml = (a) => (a.owner ? ` <span class="muted">(${esc(a.owner)}'s age
 
 function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
   const task = withTask && a.task ? ` ${taskLink(a.task)}` : '';
+  const on = (d) => (d.owner ? ` <span class="muted">on ${esc(machineOf(d))}</span>` : '');
   switch (a.action) {
     case 'created':
       return `created${task}${withTask ? ` “${esc(a.detail.title)}”` : ''}`;
@@ -1646,11 +1653,11 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
         a.detail.released?.length ? ` · ${a.detail.released.length} claim${a.detail.released.length === 1 ? '' : 's'} handed back` : ''
       }`;
     case 'verified':
-      return `ran the checks on ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}${task ? ` for${task}` : ''}: all passed`;
+      return `ran the checks on ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}${task ? ` for${task}` : ''}${on(a.detail)}: all passed`;
     case 'verify_failed':
       return `sent back${task}: ${a.detail.failed.length ? `${a.detail.failed.map(esc).join(', ')} failed` : esc(a.detail.message ?? 'it could not be checked')}${
         a.detail.claimed_passed?.length ? ` <span class="warn">(reported as passed)</span>` : ''
-      }`;
+      }${on(a.detail)}`;
     case 'repo_checked':
       return `did the checks${task ? ` on${task}` : ''} that were skipped${a.detail.violations ? `: ${a.detail.violations} rule${a.detail.violations === 1 ? '' : 's'} broken` : ''}`;
     case 'merge_failed':
@@ -1659,13 +1666,15 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       }`;
     case 'pull_request_opened':
     case 'pull_request_updated':
-      return `${a.action === 'pull_request_opened' ? 'opened' : 'updated'} pull request ${pullLink(a.detail)}${task ? ` for${task}` : ''}`;
+      return `${a.action === 'pull_request_opened' ? 'opened' : 'updated'} pull request ${pullLink(a.detail)}${task ? ` for${task}` : ''}${on(a.detail)}`;
     case 'pull_request_failed':
-      return `couldn't open a pull request${task ? ` for${task}` : ''}: ${esc(a.detail.message)}`;
+      return `couldn't open a pull request${task ? ` for${task}` : ''}${on(a.detail)}: ${esc(a.detail.message)}`;
     case 'waiting_on_base':
       return `holds${task} until the base branch is fixed in ${taskLink(a.detail.fix)}`;
     case 'merged':
-      return `merged${task} as ${copyCode(a.detail.sha, a.detail.sha.slice(0, 8))}`;
+      return `merged${task} as ${copyCode(a.detail.sha, a.detail.sha.slice(0, 8))}${on(a.detail)}`;
+    case 'merge_held':
+      return `can't merge${task} yet: ${esc(a.detail.message)}`;
     case 'base_verified':
       return `checked the base branch${a.detail.commit ? ` at ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}` : ''}: all passed`;
     case 'base_failed':
@@ -1971,7 +1980,7 @@ function checkPillsHtml(h) {
   const pills = (h.checks ?? [])
     .map(
       (c) => `<details class="check-pill ${c.passed ? 'pass' : 'fail'}"><summary>${icon(c.passed ? 'check' : 'x', { size: 12, label: c.passed ? 'Passed' : 'Failed' })}${esc(c.name)}${
-        c.verified ? ' <span class="muted">run by the runner</span>' : ''
+        c.verified ? ` <span class="muted">${h.proof?.owner ? `run on ${esc(machineOf(h.proof))}` : 'run by the runner'}</span>` : ''
       }</summary>${
         c.output_tail ? `<pre>${esc(c.output_tail)}</pre>` : '<p class="muted small">No output attached.</p>'
       }</details>`,
@@ -2013,7 +2022,7 @@ function handoffHtml(t, { skipLead = false } = {}) {
               ${h.branch ? `<dt>Branch</dt><dd>${copyCode(h.branch)}</dd>` : ''}
               ${h.commit ? `<dt>Commit</dt><dd>${copyCode(h.commit, h.commit.slice(0, 10))}</dd>` : ''}
               ${t.pull_request ? `<dt>Pull request</dt><dd>${pullLink(t.pull_request)} <span class="muted">on ${GIT_HOSTS[t.pull_request.host] ?? esc(t.pull_request.host)}</span></dd>` : ''}
-              ${h.merged ? `<dt>Merged</dt><dd>${copyCode(h.merged.sha, h.merged.sha.slice(0, 10))}${h.merged.accepted_by ? ` <span class="muted">accepted by ${esc(h.merged.accepted_by)}</span>` : ''}</dd>` : ''}
+              ${h.merged ? `<dt>Merged</dt><dd>${copyCode(h.merged.sha, h.merged.sha.slice(0, 10))}${h.merged.accepted_by ? ` <span class="muted">accepted by ${esc(h.merged.accepted_by)}${h.merged.owner ? `, merged on ${esc(machineOf(h.merged))}` : ''}</span>` : ''}</dd>` : ''}
               ${h.test_changes?.length ? `<dt>Tests changed</dt><dd>${h.test_changes.map((c) => copyCode(c.file)).join(' ')}${h.test_changes.some((c) => c.deleted || c.removed > c.added) ? ' <span class="warn">fewer tests than before</span>' : ''}</dd>` : ''}
               ${files}
             </dl>`
@@ -2132,14 +2141,14 @@ function mineToAccept(t) {
   return (last?.person ? last.by : last?.owner) !== me;
 }
 
-// What keeps accepted work from becoming a pull request, with what to do about it. Shared with the Inbox.
-function pullTroubleHtml({ problem, fix, retry_at: at }) {
+// What keeps accepted work from being merged or becoming a pull request, with what to do about it. Shared with the Inbox.
+function landingTroubleHtml({ problem, fix, retry_at: at }, pull) {
   const when = at && Date.parse(at) > Date.now() ? ` The runner tries again at ${new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.` : ' The runner tries again soon.';
   return `<div class="pull-trouble small">${icon('triangle-alert', { size: 14 })}<div>
-      <p><b>Accepted, but there is no pull request yet.</b> ${inline(esc(problem))}</p>
+      <p><b>Accepted, but ${pull ? 'there is no pull request yet' : "it isn't merged yet"}.</b> ${inline(esc(problem))}</p>
       ${fix ? `<p>${inline(esc(fix))}</p>` : ''}
       <p class="muted">The work is safe on its branch.${when}</p>
-      <button type="button" class="btn small" data-action="retry-pull">Try again now</button></div></div>`;
+      ${pull ? '<button type="button" class="btn small" data-action="retry-pull">Try again now</button>' : ''}</div></div>`;
 }
 
 // Accepted already, and in Review only until its pull request is merged.
@@ -2147,8 +2156,8 @@ const landsAsPull = (t) => t.merge?.via === 'pull_request';
 
 function landingHtml(t) {
   const m = t.merge;
+  if (m?.problem) return landingTroubleHtml(m, landsAsPull(t));
   if (!landsAsPull(t)) return '';
-  if (m.problem) return pullTroubleHtml(m);
   const by = m.accepted_by ? `Accepted by ${esc(m.accepted_by)}` : 'Accepted';
   return m.state === 'open'
     ? `<p class="small">${by}. Pull request ${pullLink(m)} is open on ${GIT_HOSTS[m.host] ?? 'the git host'}. Once it is merged there, move this to Done.</p>`
@@ -2226,7 +2235,7 @@ function renderTaskModal(isNew) {
   const handoffSection =
     t.handoff || t.status === 'review'
       ? `<section class="handoff-section${t.status === 'review' ? ' in-review' : ''}">
-          <div class="section-head"><h3>${t.status === 'review' ? (landsAsPull(t) ? 'Accepted' : 'Waiting for review') : 'Last handoff'}${round > 1 ? ` · round ${round}` : ''}</h3>
+          <div class="section-head"><h3>${t.status === 'review' ? (t.merge ? 'Accepted' : 'Waiting for review') : 'Last handoff'}${round > 1 ? ` · round ${round}` : ''}</h3>
             ${t.handoff ? `<span class="muted small">${esc(t.handoff.submitted_by)} · ${ago(t.handoff.submitted_at)}</span>` : ''}</div>
           ${handoffHtml(t)}
           ${t.status === 'review' ? reviewActionsHtml(t) : ''}
@@ -3841,9 +3850,9 @@ function renderReview() {
     return;
   }
   const queue = state.review;
-  const accepted = queue.filter(landsAsPull).length;
+  const accepted = queue.filter((t) => t.merge).length;
   // What still needs a review comes first.
-  const visible = queue.filter((t) => matchesFilter(t)).sort((a, b) => landsAsPull(a) - landsAsPull(b));
+  const visible = queue.filter((t) => matchesFilter(t)).sort((a, b) => Boolean(a.merge) - Boolean(b.merge));
   const hidden = queue.length - visible.length;
   els.review.innerHTML = `
     <div class="review-main">
@@ -3932,6 +3941,7 @@ const INBOX_KINDS = {
   prerequisite: { label: 'Setup', hint: 'Agents can’t start until you do this' },
   gate: { label: 'Your task', hint: 'Assigned to you, and nothing blocks it any more' },
   pull_request: { label: 'Pull request', hint: 'Accepted work that the runner can’t push' },
+  merge: { label: 'Merge', hint: 'Accepted work that no machine can merge' },
   stale: { label: 'Stale claim', hint: 'Claimed, but nothing has happened on it for a while' },
 };
 
@@ -3952,8 +3962,8 @@ function inboxItemHtml(item) {
     body = `<ul class="checklist">${item.prerequisites
       .map((p) => `<li><label><input type="checkbox" data-prereq="${p.index}"><span>${inline(esc(p.text))}</span></label></li>`)
       .join('')}</ul>`;
-  } else if (item.kind === 'pull_request') {
-    body = pullTroubleHtml(item);
+  } else if (item.kind === 'pull_request' || item.kind === 'merge') {
+    body = landingTroubleHtml(item, item.kind === 'pull_request');
   } else if (item.kind === 'gate') {
     body = `<p class="muted small">Assigned to ${esc(item.assignee)} · ${STATUS_NAMES[item.status]}</p>`;
   } else if (item.kind === 'stale') {
@@ -4298,7 +4308,15 @@ function runnerHtml(l, runner) {
     return `<div class="loop-banner"><span class="small"><strong>No runner is connected.</strong> Work waits until one checks it. Loops started with <code>npm run loop</code> bring their own; to start one by itself: ${team ? 'make it a token in Team settings, under Machines' : copyCode(cmd)}.</span></div>`;
   }
   const now = runner.queue.find((j) => j.status === 'running');
-  const what = { verify: 'checking', merge: 'merging', base: 'checking the base branch' };
+  const what = { verify: 'checking', merge: 'merging', base: 'checking the base branch', pull_request: 'opening a pull request for' };
+  if (runner.machines.some((m) => m.owner)) {
+    const busy = (m) => runner.queue.find((j) => j.status === 'running' && j.machine === m.name);
+    const line = (m) => `<li><strong>${esc(m.name)}</strong> <span class="muted">(${esc(m.owner)})</span> ${
+      !m.online ? `<span class="muted">last seen ${ago(m.last_seen_at)}</span>` : busy(m) ? `${what[busy(m).kind]}${busy(m).task ? ` ${taskLink(busy(m).task)}` : ''}` : 'connected'
+    }</li>`;
+    const waiting = runner.queue.filter((j) => j.status === 'queued').length;
+    return `<div class="small"><p class="muted">Machines that check and merge the work${waiting ? ` · ${waiting} waiting` : ''}</p><ul class="machine-list">${runner.machines.map(line).join('')}</ul></div>`;
+  }
   return `<p class="muted small">Runner <strong>${esc(runner.runner.name)}</strong> is connected${runner.runner.signed ? ', results signed' : ''}: ${
     now ? `${what[now.kind]}${now.task ? ` ${taskLink(now.task)}` : ''}` : 'idle'
   }${runner.queue.length > (now ? 1 : 0) ? ` · ${runner.queue.length - (now ? 1 : 0)} waiting` : ''}</p>`;

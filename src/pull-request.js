@@ -76,7 +76,7 @@ export function pullRequestText(task) {
   const proven = Object.fromEntries((h.proof?.checks ?? []).map((c) => [c.name, c.duration_ms]));
   const checks = (h.checks ?? []).map((c) => {
     const took = c.verified && proven[c.name] !== undefined ? ` in ${(proven[c.name] / 1000).toFixed(1)} s` : '';
-    return `| ${quiet(cell(c.name))} | ${c.passed ? 'Passed' : '**Failed**'}${took} | ${c.verified ? `The runner, on a clean checkout of ${String(h.commit_sha).slice(0, 10)}` : 'Reported by the agent, not run again'} |`;
+    return `| ${quiet(cell(c.name))} | ${c.passed ? 'Passed' : '**Failed**'}${took} | ${c.verified ? `${h.proof?.owner ? `${quiet(cell(h.proof.machine))}, ${h.proof.owner}'s machine` : 'The runner'}, on a clean checkout of ${String(h.commit_sha).slice(0, 10)}` : 'Reported by the agent, not run again'} |`;
   });
   parts.push(`### Checks\n\n${checks.length ? `| Check | Result | Seen by |\n|---|---|---|\n${checks.join('\n')}` : 'None were reported.'}`);
   if (h.verify) parts.push(`### How to verify\n\n${cut(quiet(h.verify), 10_000)}`);

@@ -1300,9 +1300,13 @@ export class Kanban {
 
   // What answers questions about the project's code (one per request), or null when the board can't read it. Through a runner,
   // every answer can be a RepoUnavailable instead: whoever asks says what they skipped.
-  repoFor(projectId) {
+  // by: whose work it is about, if not the caller's own. With several machines, their owner's is asked first.
+  repoFor(projectId, by = null) {
     const { repo_path: repoPath, repo_source: source } = this.settingsFor(projectId);
-    if (source === 'runner') return new RunnerRepo(this.reads, this.q('SELECT key FROM projects WHERE id = ?').get(projectId).key);
+    if (source === 'runner') {
+      const owner = by ? this.reviewers.who(projectId, by).owner : currentCaller()?.user?.username;
+      return new RunnerRepo(this.reads, this.q('SELECT key FROM projects WHERE id = ?').get(projectId).key, owner ?? null);
+    }
     return repoPath ? new GitReader(repoPath) : null;
   }
 
@@ -1826,7 +1830,7 @@ export class Kanban {
   }
 
   async getTask(ref) {
-    const row = this.taskRow(ref);
+    let row = this.taskRow(ref);
     // One reader per request, so a query both need runs git once.
     const git = this.repoFor(row.project_id);
     const insights = await this.repoInsights(row, git).catch((err) => {
@@ -1834,6 +1838,7 @@ export class Kanban {
       throw err;
     });
     const workspace = await this.workspaceFor(row, git);
+    row = this.taskRow(row.id); // It may have changed while a machine answered.
     const upstream = this.upstreamFor(row.id);
     const epicInfo =
       row.type === 'epic'
@@ -2574,7 +2579,7 @@ export class Kanban {
   async taskDiff(ref, { statOnly = false, maxBytes = 65536 } = {}) {
     const row = this.taskRow(ref);
     const settings = this.settingsFor(row.project_id);
-    const git = this.repoFor(row.project_id);
+    const git = this.repoFor(row.project_id, this.latestSubmitter(row));
     if (!git) throw new ApiError(400, `${row.project_key} has no repo_path`);
     const handoff = row.handoff ? JSON.parse(row.handoff) : null;
     if (!handoff || (!handoff.commit && !handoff.branch)) {
@@ -3071,11 +3076,29 @@ export class Kanban {
         handoff.repo_unchecked = `${err.message}, so the board didn't check that ${handoff.commit ? `commit ${handoff.commit}` : `branch "${handoff.branch}"`} exists, which files it changed, or whether those are protected or outside the task's scope${listed}. It will once the runner is back${proven ? ', and the work can only be accepted after that' : ''}.`;
         found.warnings = [handoff.repo_unchecked];
       }
-      if (found.missing) throw new ApiError(409, `${found.missing} ${stays}`, found.details);
+      if (found.missing) {
+        // Only the machines that are connected were asked, and the agent's own isn't one of them.
+        const away = this.machinesAway(row.project_id, currentCaller()?.user?.username);
+        if (!away.length) throw new ApiError(409, `${found.missing}${this.machinesAsked(row.project_id)} ${stays}`, found.details);
+        handoff.repo_unchecked = `${away.join(' and ')} ${away.length > 1 ? "aren't" : "isn't"} connected, and no other machine has ${handoff.commit ? `commit ${handoff.commit}` : `branch "${handoff.branch}"`}, so the board didn't check it. It will once that machine's runner is back${proven ? ', and the work can only be accepted after that' : ''}.`;
+        found = { warnings: [handoff.repo_unchecked], unlisted: [] };
+      }
     }
     Object.assign(handoff, found.learned);
     this.flagPaths(row, handoff, settings, found.unlisted);
     return found.warnings;
+  }
+
+  // Machines of this person's that have the project's code and aren't connected: what the others lack may be there.
+  machinesAway(projectId, owner) {
+    if (this.settingsFor(projectId).repo_source !== 'runner') return [];
+    return this.jobs.away(this.q('SELECT * FROM projects WHERE id = ?').get(projectId), owner);
+  }
+
+  machinesAsked(projectId) {
+    const { repo_source: source } = this.settingsFor(projectId);
+    const asked = source === 'runner' ? this.reads.machines(this.q('SELECT key FROM projects WHERE id = ?').get(projectId).key).filter((m) => m.owner) : [];
+    return asked.length ? ` The board asked ${asked.map((m) => m.name).join(' and ')}; if it is on another machine, start the runner there.` : '';
   }
 
   // {missing, details} when the repo doesn't have the work, else {learned, unlisted, warnings}: what the handoff should say, changed
@@ -3190,16 +3213,18 @@ export class Kanban {
   async finishRepoCheck(id) {
     const before = this.taskRow(id);
     const { submitted_at: round } = JSON.parse(before.handoff);
-    const git = this.repoFor(before.project_id);
+    const by = this.latestSubmitter(before);
+    const git = this.repoFor(before.project_id, by);
     if (!git) return;
     const found = await this.compareWithRepo(JSON.parse(before.handoff), git, this.settingsFor(before.project_id));
+    // It may be on the agent's own machine, which isn't the one that connected.
+    if (found.missing && this.machinesAway(before.project_id, this.reviewers.who(before.project_id, by).owner).length) return;
     const moved = this.tx(() => {
       const row = this.taskRow(id);
       const handoff = row.handoff ? JSON.parse(row.handoff) : {};
       if (row.status !== 'review' || !handoff.repo_unchecked || handoff.submitted_at !== round) return null;
       const settings = this.settingsFor(row.project_id);
       const key = taskKey(row);
-      const by = this.latestSubmitter(row);
       if (found.missing) {
         const { changes } = this.sendBack(row, { actor: 'runner', heading: 'Sent back by the runner', feedback: `${found.missing} Then submit again.` });
         this.log(row.project_id, row.id, key, 'runner', 'verify_failed', { commit: handoff.commit ?? null, failed: [], message: found.missing, changes });
@@ -3228,8 +3253,8 @@ export class Kanban {
     const jobId = this.jobs.requestVerify(row, handoff, actor);
     const known = this.q("SELECT * FROM runner_jobs WHERE id = ? AND status = 'passed'").get(jobId);
     if (!known) return;
-    const { checks: ran, signed } = JSON.parse(known.result);
-    handoff.proof = { job_id: known.id, commit: known.commit_sha, at: known.finished_at, signed: signed === true, checks: ran.map(({ name, passed, duration_ms }) => ({ name, passed, duration_ms })) };
+    const { checks: ran, signed, machine, owner } = JSON.parse(known.result);
+    handoff.proof = { job_id: known.id, commit: known.commit_sha, at: known.finished_at, signed: signed === true, ...(machine && { machine }), ...(owner && { owner }), checks: ran.map(({ name, passed, duration_ms }) => ({ name, passed, duration_ms })) };
     this.q('UPDATE tasks SET handoff = ? WHERE id = ?').run(JSON.stringify(handoff), row.id);
   }
 
@@ -3368,7 +3393,7 @@ export class Kanban {
       "UPDATE tasks SET status = 'done', handoff = ?, rework = 0, escalation = NULL, review_assignee = NULL, review_claimed_at = NULL, started_at = ?, completed_at = ?, updated_at = ? WHERE id = ?",
     ).run(JSON.stringify(handoff), stamps.started_at, stamps.completed_at, ts, row.id);
     this.placeInColumn(row.project_id, 'done', row.id);
-    this.log(row.project_id, row.id, taskKey(row), 'runner', 'merged', { sha: handoff.merged.sha, accepted_by: handoff.merged.accepted_by, changes: { status: [row.status, 'done'] } });
+    this.log(row.project_id, row.id, taskKey(row), 'runner', 'merged', { sha: handoff.merged.sha, accepted_by: handoff.merged.accepted_by, machine: handoff.merged.machine, owner: handoff.merged.owner, changes: { status: [row.status, 'done'] } });
   }
 
   // Someone fixed what kept a pull request from being opened (a login, say) and doesn't want to wait for the next try.
@@ -3484,7 +3509,7 @@ export class Kanban {
     for (const row of rows) {
       const t = this.formatTask(row);
       if (t.merge?.problem) {
-        items.push({ kind: 'pull_request', since: t.updated_at, task: t.key, title: t.title, problem: t.merge.problem, fix: t.merge.fix ?? null, retry_at: t.merge.retry_at ?? null });
+        items.push({ kind: t.merge.via ?? 'merge', since: t.updated_at, task: t.key, title: t.title, problem: t.merge.problem, fix: t.merge.fix ?? null, retry_at: t.merge.retry_at ?? null });
       } else if (t.status === 'review' && !t.merge && (!peer || row.needs_review || t.no_reviewer)) {
         items.push({
           kind: 'review',
@@ -3558,9 +3583,12 @@ export class Kanban {
     if (source === 'runner') {
       const git = this.repoFor(row.project_id);
       const warnings = [];
+      // A file in the checkout of whoever asks. A machine of someone else's may have another by that name.
+      const away = this.machinesAway(row.project_id, currentCaller()?.user?.username);
       const files = await inTurns(wanted, async (entry) => {
         const rel = entry.slice(5).trim();
         try {
+          if (away.length) throw new RepoUnavailable(`${away.join(' and ')} ${away.length > 1 ? "aren't" : "isn't"} connected`);
           const { data } = await git.media(rel);
           return { entry, ...checkAttachment({ filename: path.basename(rel), mime: MIME_BY_EXT[path.extname(rel).slice(1).toLowerCase()], data: Buffer.from(data, 'base64') }, entry) };
         } catch (err) {
@@ -5045,8 +5073,9 @@ export class Kanban {
     const add = (key, why, fixable = false) => reasons.push({ key, why, fixable });
     if (proposal) {
       if (proposal.proof && proposal.proof.state !== 'passed') {
-        if (!offline) return null;
-        add(null, `Completion ${noRunner}`);
+        const held = this.jobs.heldUp(proposal.proof.job_id);
+        if (!offline && !held) return null;
+        add(null, offline ? `Completion ${noRunner}` : `the completion waits: ${held}`);
       } else {
         const why = this.reviewers.lacking(project.id, proposal.proposed_by);
         if (!why) return null;
@@ -5066,8 +5095,10 @@ export class Kanban {
         if (job?.state === 'open') add(key, `is waiting for its pull request to be merged (${job.url})`);
         else if (['queued', 'running'].includes(job?.state) || this.jobs.unseen(row, settings)) {
           if (job?.waits_for) continue; // The task it waits for speaks for itself.
-          if (!offline && !job?.problem) return null;
-          add(key, offline ? noRunner : `has no pull request yet: ${job.problem}`);
+          if (!offline && !job?.problem && !job?.waits_for_machines) return null;
+          if (offline) add(key, noRunner);
+          else if (job.problem) add(key, `is accepted, but ${job.via ? 'has no pull request' : "isn't merged"} yet: ${job.problem}`);
+          else add(key, `waits for ${job.waits_for_machines.join(' or ')}: no machine that is connected has its commit`);
         } else if (row.needs_review) add(key, 'is waiting for the Director to review it');
         else {
           const why = this.reviewers.lacking(project.id, this.latestSubmitter(row), settings.reviewer_rule);

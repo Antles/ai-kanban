@@ -195,11 +195,11 @@ test('the runner takes its token from its own variable, and keeps it from what i
 
 test('runners from before the upgrade are kept', (t) => {
   const file = path.join(tempDir(t), 'kanban.db');
-  const before = openDb(file, { migrations: MIGRATIONS.slice(0, -1) });
+  const before = openDb(file, { migrations: MIGRATIONS.slice(0, MIGRATIONS.findIndex((m) => String(m).includes('runners_new'))) });
   before.prepare("INSERT INTO runners (name, projects, signed, last_seen_at) VALUES ('runner', '[\"APP\"]', 1, '2026-01-01')").run();
   before.close();
   const db = openDb(file);
-  assert.deepEqual({ ...db.prepare('SELECT * FROM runners').get() }, { name: 'runner', token_id: null, projects: '["APP"]', signed: 1, last_seen_at: '2026-01-01' });
+  assert.deepEqual({ ...db.prepare('SELECT * FROM runners').get() }, { name: 'runner', token_id: null, projects: '["APP"]', signed: 1, last_seen_at: '2026-01-01', lists: 0 });
   assert.throws(() => db.prepare("INSERT INTO runners (name, last_seen_at) VALUES ('runner', 'x')").run(), /UNIQUE/);
   db.close();
 });
