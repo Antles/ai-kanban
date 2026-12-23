@@ -195,15 +195,20 @@ export class RunnerJobs {
 
   // The task's pull request, whatever became of the work since. A new round updates it.
   pullOf(taskId) {
-    const row = this.q('SELECT host, number, url, state, branch, head_sha, opened_at, updated_at FROM pull_requests WHERE task_id = ? AND number IS NOT NULL').get(taskId);
-    return row ? { ...row } : null;
+    const row = this.q(
+      'SELECT p.host, p.number, p.url, p.state, p.branch, p.head_sha, p.opened_at, p.updated_at, p.looked_at, p.checks, t.project_id FROM pull_requests p JOIN tasks t ON t.id = p.task_id WHERE p.task_id = ? AND p.number IS NOT NULL',
+    ).get(taskId);
+    if (!row) return null;
+    const { project_id: project, checks, ...pull } = row;
+    const trouble = pull.state === 'open' ? this.kanban.pulls.trouble(project) : null;
+    return { ...pull, ...(checks && { checks: JSON.parse(checks) }), ...(trouble && { trouble }) };
   }
 
   // What the runner pushed for a task, also when there is no pull request yet. In a tx.
   rememberPull(row, host, { number, url, head_sha: head }, ts) {
     this.q(
       `INSERT INTO pull_requests (task_id, host, branch, head_sha, number, url, state, opened_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (task_id) DO UPDATE SET host = excluded.host, head_sha = excluded.head_sha, updated_at = excluded.updated_at,
+       ON CONFLICT (task_id) DO UPDATE SET checks = CASE WHEN excluded.head_sha = head_sha THEN checks END, host = excluded.host, head_sha = excluded.head_sha, updated_at = excluded.updated_at,
          opened_at = CASE WHEN excluded.number IS NULL OR excluded.number = number THEN opened_at ELSE excluded.opened_at END,
          number = COALESCE(excluded.number, number), url = COALESCE(excluded.url, url), state = CASE WHEN excluded.number IS NULL THEN state ELSE excluded.state END`,
     ).run(row.id, host, taskBranch(`${row.project_key}-${row.number}`), head, number, url, number ? 'open' : 'pushed', number ? ts : null, ts);
@@ -525,6 +530,8 @@ export class RunnerJobs {
       ...(input.fix && { fix: text(input.fix, 'fix', { max: 2000 }) }),
       merged_sha: text(input.merged_sha, 'merged_sha', { max: 64 }) || null,
       base_sha: text(input.base_sha, 'base_sha', { max: 64 }) || null,
+      // The git host's request limit is used up: until when.
+      ...(input.wait_seconds && { wait_seconds: num(input.wait_seconds, 'wait_seconds', { max: 3900 }) }),
       base_broken: csv(input.base_broken).slice(0, 60),
       conflicts: csv(input.conflicts).slice(0, 100),
       test_changes: list(input.test_changes, 'test_changes', 200).map((t) => ({
@@ -561,7 +568,7 @@ export class RunnerJobs {
     const pulls = job.kind === 'pull_request';
     if (pulls && result.pull_request) this.rememberPull(this.kanban.taskRow(job.task_id), this.kanban.settingsFor(job.project_id).pull_requests ?? 'github', result.pull_request, ts);
     if (outcome === 'retry' && (pulls || job.attempts < MAX_ATTEMPTS)) {
-      const notBefore = new Date(Date.now() + Math.min(RETRY_BASE_MS * 2 ** Math.min(job.attempts - 1, 10), RETRY_MAX_MS)).toISOString();
+      const notBefore = new Date(Date.now() + Math.max((result.wait_seconds ?? 0) * 1000, Math.min(RETRY_BASE_MS * 2 ** Math.min(job.attempts - 1, 10), RETRY_MAX_MS))).toISOString();
       if (pulls && result.message && result.message !== readJson(job.result, null)?.message) {
         const row = this.kanban.taskRow(job.task_id);
         this.kanban.log(row.project_id, row.id, `${row.project_key}-${row.number}`, 'runner', 'pull_request_failed', { host: this.kanban.settingsFor(row.project_id).pull_requests, message: result.message.slice(0, 500), ...(result.fix && { fix: result.fix }), ...from(result) });

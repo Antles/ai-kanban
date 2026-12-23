@@ -11,7 +11,17 @@
 //   find(branch)                          its newest pull requests: [{number, url, state: "open"|"closed"|"merged", body}]
 //   create({branch, base, title, body})   {number, url}
 //   update(number, {body, reopen})        {number, url}
+//   look(number, known)                   what became of it (see look below)
+//   spent()                               when to go on, if its request limit is nearly used up: milliseconds from now, or 0
 // Whatever goes wrong is a HostTrouble, with a fix that a person can follow. It never says anything about the work itself.
+//
+// look gives {state, head_sha, by, at, merged_sha, requests, comments, left_out, checks}, all in the same words for every host:
+//   by, at                                who merged or closed it, and when
+//   requests                              people who asked for changes: [{id, by}]
+//   comments                              what people wrote: [{id, by, body, path, line, url}]. Those in known (ids) are left out
+//   left_out                              how many comments aren't there because their writer has no role in the repository: on a public
+//                                         one, anybody can write. Nor do they get to ask for changes
+//   checks                                {state: "passed"|"failed"|"pending"|"none"|"unknown", failed: [{name, url}], total, problem}
 //
 // The login stays here. The board is never told it, and it is only sent to the host it is for: the address of the repo's "origin" has to
 // be that host's, whatever the board or an agent says.
@@ -27,13 +37,21 @@ import path from 'node:path';
 import tls from 'node:tls';
 
 export class HostTrouble extends Error {
-  constructor(message, fix = '') {
+  // wait: milliseconds that the host wants to be left alone for.
+  constructor(message, fix = '', { wait = 0 } = {}) {
     super(message);
     this.fix = fix;
+    this.wait = wait;
   }
 }
 
 const TIMEOUT_MS = 30_000;
+// Without another word from the host about when to come back.
+const LIMIT_WAIT_MS = 60_000;
+// Limits are per hour at most. A clock that is wrong doesn't make it longer.
+const LIMIT_MAX_MS = 65 * 60_000;
+// This part of a request limit is left alone: the login can be a person's own, with other programs on it.
+const SPARE = 0.2;
 
 // {protocol, host, repo} of a git remote, or null: https://host/acme/app.git, git@host:acme/app.git, ssh://git@host:22/acme/app
 export function parseRemote(url) {
@@ -141,10 +159,40 @@ function words(value) {
   return Object.entries(value).map(([k, v]) => `${k} ${words(v)}`).join(': ');
 }
 
-// Calls a host's API. told(res, said) turns an answer that isn't ok into a HostTrouble, or null for a general one.
-async function request(label, method, address, { headers, body, ca, told }) {
+// A host's request limit, in the headers of its answers: {left: part of it that is left, wait: milliseconds until it starts again}, or null.
+function limitOf({ headers: h }) {
+  const [limit, remaining, reset] = ['limit', 'remaining', 'reset'].map((k) => Number(h[`x-ratelimit-${k}`] ?? h[`ratelimit-${k}`] ?? NaN));
+  if (!(limit > 0) || Number.isNaN(remaining)) return null;
+  // By the host's own clock.
+  const now = Date.parse(h.date ?? '') || Date.now();
+  return { left: remaining / limit, wait: Math.min(Math.max(reset * 1000 - now, 1000) || LIMIT_WAIT_MS, LIMIT_MAX_MS) };
+}
+
+// How long to stay away after a refusal because of the limit.
+function waitOf(res) {
+  const after = Number(res.headers['retry-after']);
+  if (after > 0) return Math.min(after * 1000, LIMIT_MAX_MS);
+  const limit = limitOf(res);
+  return limit?.left === 0 ? limit.wait : LIMIT_WAIT_MS;
+}
+const limitTrouble = (label, res, said) => new HostTrouble(`${label}'s request limit is used up${said ? `: ${said}` : ''}`, 'Nothing to do: the runner tries again by itself.', { wait: waitOf(res) });
+
+// Answers that a host gave before, to ask "has this changed?" (If-None-Match). "No" is a short answer, which GitHub doesn't count.
+const answers = new Map();
+const MAX_ANSWERS = 500;
+function remember(key, value) {
+  answers.delete(key);
+  answers.set(key, value);
+  if (answers.size > MAX_ANSWERS) answers.delete(answers.keys().next().value);
+}
+
+// Calls a host's API. told(res, said) turns an answer that isn't ok into a HostTrouble, or null for a general one. heard(res) gets to see
+// every answer.
+async function request(label, method, address, { headers, body, ca, told, heard }) {
   const payload = body && JSON.stringify(body);
   const signal = AbortSignal.timeout(TIMEOUT_MS);
+  const question = method === 'GET' ? `${headers.Authorization} ${address}` : null;
+  const before = answers.get(question);
   let url = new URL(address);
   let res;
   for (let hops = 0; ; hops += 1) {
@@ -153,7 +201,7 @@ async function request(label, method, address, { headers, body, ca, told }) {
         ca,
         signal,
         body: payload,
-        headers: { Accept: 'application/json', 'User-Agent': 'ai-kanban', ...(payload && { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }), ...headers },
+        headers: { Accept: 'application/json', 'User-Agent': 'ai-kanban', ...(payload && { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }), ...(before && { 'If-None-Match': before.etag }), ...headers },
       });
     } catch (err) {
       const cert = /CERT|ISSUER|SIGNATURE|SELF_SIGNED/.test(err.code ?? '');
@@ -166,22 +214,61 @@ async function request(label, method, address, { headers, body, ca, told }) {
     if (to.origin !== url.origin || hops === 3) throw new HostTrouble(`${label} at ${url.origin} sends requests on to ${to.origin}${to.pathname}`, `Is ${url.origin} the right address, starting with the right one of http:// and https://?`);
     url = to;
   }
+  heard?.(res);
+  if (res.status === 304 && before) {
+    remember(question, before);
+    return JSON.parse(before.text);
+  }
   let data = null;
   try {
     data = JSON.parse(res.text);
   } catch {
     // An error page, or a proxy's own answer.
   }
-  if (res.status < 300 && data !== null) return data;
+  if (res.status < 300 && data !== null) {
+    if (question && res.headers.etag) remember(question, { etag: res.headers.etag, text: res.text });
+    return data;
+  }
   if (res.status < 300) throw new HostTrouble(`What answers at ${url.host} isn't ${label}`, `Check the address: ${url.origin}.`);
   const said = [data?.message, data?.errors, data?.error, data?.error_description].map(words).filter(Boolean).join(': ').slice(0, 1000);
   throw told(res, said) ?? new HostTrouble(`${label} answered ${res.status}${said ? `: ${said}` : ''}`);
 }
 
+// Every page of a list, oldest first. get(query) asks for one.
+const PAGE = 100;
+const MAX_PAGES = 20;
+async function pages(get, list = (page) => page) {
+  const all = [];
+  for (let n = 1; n <= MAX_PAGES; n += 1) {
+    const page = list(await get(`per_page=${PAGE}&page=${n}`));
+    all.push(...page);
+    if (page.length < PAGE) break;
+  }
+  return all;
+}
+
+// Which of a list of people may have a say, asked once for each. may(person) asks the host.
+function sayOf(may) {
+  const asked = new Map();
+  return (id, person) => {
+    if (!asked.has(id)) asked.set(id, may(person));
+    return asked.get(id);
+  };
+}
+
+// {spent, heard} for a client: how much of the limit was left in the last answer that said so.
+function budget() {
+  let limit = null;
+  return { heard: (res) => void (limit = limitOf(res) ?? limit), spent: () => (limit && limit.left < SPARE ? limit.wait : 0) };
+}
+
+const checksOf = (total, failed, pending) => ({ state: failed.length ? 'failed' : pending ? 'pending' : total ? 'passed' : 'none', failed, total });
+
 // ---------------------------------------------------------------- GitHub
 
+const INSIDERS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
 const LOGIN_FIX =
-  'On the machine that runs the runner, run `gh auth login`. Or make a fine-grained token for this repository with read and write access to Contents and Pull requests, ' +
+  'On the machine that runs the runner, run `gh auth login`. Or make a fine-grained token for this repository with read and write access to Contents and Pull requests, and read access to Checks and Commit statuses, ' +
   'put `KANBAN_GITHUB_TOKEN=...` in the .env of its AI Kanban folder, and restart the runner.';
 
 const github = {
@@ -212,15 +299,38 @@ const github = {
     const { ca, gitEnv } = await trust(web, opts);
     const told = (res, said) => {
       if (res.status === 401) return new HostTrouble('GitHub refused the login: it is wrong or has run out', LOGIN_FIX);
-      if (res.status === 429 || (res.status === 403 && (res.headers['x-ratelimit-remaining'] === '0' || res.headers['retry-after']))) {
-        return new HostTrouble(`GitHub's request limit is used up${said ? `: ${said}` : ''}`, 'Nothing to do: the runner tries again by itself.');
-      }
+      if (res.status === 429 || (res.status === 403 && (res.headers['x-ratelimit-remaining'] === '0' || res.headers['retry-after'] || /rate limit/i.test(said)))) return limitTrouble('GitHub', res, said);
       if (res.status === 404 || res.status === 403) return new HostTrouble(`This login may not do that on ${at.repo} (GitHub answered ${res.status}${said ? `: ${said}` : ''})`, `Check that the repository exists and that the login may write to it. ${LOGIN_FIX}`);
       return null;
     };
+    const { heard, spent } = budget();
     const call = (method, route, body) =>
-      request('GitHub', method, `${root}/repos/${at.repo}${route}`, { body, ca, told, headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`, 'X-GitHub-Api-Version': '2022-11-28' } });
-    const brief = (p) => ({ number: p.number, url: p.html_url, state: p.merged_at ? 'merged' : p.state, body: p.body ?? '' });
+      request('GitHub', method, `${root}/repos/${at.repo}${route}`, { body, ca, told, heard, headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`, 'X-GitHub-Api-Version': '2022-11-28' } });
+    const stateOf = (p) => (p.merged_at ? 'merged' : p.state);
+    const brief = (p) => ({ number: p.number, url: p.html_url, state: stateOf(p), body: p.body ?? '' });
+    const checks = async (sha) => {
+      try {
+        const runs = await pages((q) => call('GET', `/commits/${sha}/check-runs?${q}`), (page) => page.check_runs);
+        const { statuses } = await call('GET', `/commits/${sha}/status?per_page=${PAGE}`);
+        const failed = [
+          ...runs.filter((r) => r.status === 'completed' && !['success', 'neutral', 'skipped'].includes(r.conclusion)).map((r) => ({ name: r.name, url: r.html_url ?? r.details_url })),
+          ...statuses.filter((s) => ['error', 'failure'].includes(s.state)).map((s) => ({ name: s.context, url: s.target_url })),
+        ];
+        return checksOf(runs.length + statuses.length, failed, runs.some((r) => r.status !== 'completed') || statuses.some((s) => s.state === 'pending'));
+      } catch (err) {
+        // Not every token may read them. The rest still counts.
+        if (!/answered 40[34]/.test(err.message)) throw err;
+        return { state: 'unknown', failed: [], total: 0, problem: 'The token may not read checks: give it read access to Checks and Commit statuses' };
+      }
+    };
+    // On a public repository, what the host says somebody is to it isn't always the whole answer.
+    const role = sayOf(async (login) => {
+      const { permission, role_name: name } = await call('GET', `/collaborators/${encodeURIComponent(login)}/permission`).catch((err) => {
+        if (err.wait || !/answered 40[34]/.test(err.message)) throw err;
+        return {};
+      });
+      return ['admin', 'write'].includes(permission) || ['maintain', 'triage'].includes(name);
+    });
     return {
       label: 'GitHub',
       pull: 'pull request',
@@ -236,6 +346,35 @@ const github = {
       },
       find: async (branch) => (await call('GET', `/pulls?state=all&per_page=30&head=${encodeURIComponent(`${owner}:${branch}`)}`)).map(brief),
       create: async ({ branch, base, title, body }) => brief(await call('POST', '/pulls', { head: branch, base, title, body })),
+      spent,
+      look: async (number, known = []) => {
+        const p = await call('GET', `/pulls/${number}`);
+        const seen = { state: stateOf(p), head_sha: p.head.sha, by: null, at: null, requests: [], comments: [], left_out: 0 };
+        if (seen.state === 'merged') return { ...seen, by: p.merged_by?.login ?? null, at: p.merged_at, merged_sha: p.merge_commit_sha };
+        const say = (user, association) => (!user || user.type === 'Bot' ? false : p.base.repo.private || INSIDERS.includes(association) || role(user.login, user.login));
+        const old = new Set(known);
+        const reviews = await pages((q) => call('GET', `/pulls/${number}/reviews?${q}`));
+        const wrote = [
+          ...reviews.filter((r) => r.state !== 'PENDING').map((r) => ({ id: `review:${r.id}`, at: r.submitted_at, body: r.body, url: r.html_url, of: r })),
+          ...(await pages((q) => call('GET', `/pulls/${number}/comments?${q}`))).map((c) => ({ id: `line:${c.id}`, at: c.created_at, body: c.body, path: c.path, line: c.line ?? c.original_line, url: c.html_url, of: c })),
+          ...(await pages((q) => call('GET', `/issues/${number}/comments?${q}`))).map((c) => ({ id: `comment:${c.id}`, at: c.created_at, body: c.body, url: c.html_url, of: c })),
+        ].sort((a, b) => String(a.at).localeCompare(String(b.at)));
+        // What counts is somebody's last verdict: they may have approved it since.
+        const verdicts = new Map(reviews.filter((r) => ['CHANGES_REQUESTED', 'APPROVED', 'DISMISSED'].includes(r.state)).map((r) => [r.user?.login, r]));
+        for (const { of, at: when, ...c } of wrote) {
+          if (old.has(c.id)) continue;
+          const asks = of.state === 'CHANGES_REQUESTED' && verdicts.get(of.user?.login) === of;
+          if (!asks && !c.body?.trim()) continue;
+          if (of.user?.type === 'Bot') continue;
+          if (!(await say(of.user, of.author_association))) seen.left_out += 1;
+          else {
+            if (asks) seen.requests.push({ id: c.id, by: of.user.login });
+            if (c.body?.trim()) seen.comments.push({ ...c, by: of.user.login });
+          }
+        }
+        if (seen.state === 'closed') return { ...seen, by: (await call('GET', `/issues/${number}`)).closed_by?.login ?? null, at: p.closed_at };
+        return { ...seen, checks: await checks(p.head.sha) };
+      },
       update: async (number, { body, reopen }) => brief(await call('PATCH', `/pulls/${number}`, { ...(body !== undefined && { body }), ...(reopen && { state: 'open' }) })),
     };
   },
@@ -245,6 +384,8 @@ const github = {
 
 const SETTLE_MS = 20_000;
 const DEVELOPER = 30; // The lowest role that may push a branch and open a merge request.
+const REPORTER = 20; // The lowest one that somebody on the team would have.
+const LAB_STATES = { merged: 'merged', closed: 'closed' };
 
 const gitlab = {
   label: 'GitLab',
@@ -292,12 +433,13 @@ const gitlab = {
     const { ca, gitEnv } = await trust(web, opts);
     const told = (res, said) => {
       if (res.status === 401) return new HostTrouble('GitLab refused the login: it is wrong or has run out', fix);
-      if (res.status === 429) return new HostTrouble('GitLab\'s request limit is used up', 'Nothing to do: the runner tries again by itself.');
+      if (res.status === 429) return limitTrouble('GitLab', res);
       if (/insufficient_scope/.test(said)) return new HostTrouble('The token on the runner\'s machine lacks the `api` scope', fix);
       if (res.status === 404 || res.status === 403) return new HostTrouble(`This login may not do that on ${at.repo} (GitLab answered ${res.status}${said ? `: ${said}` : ''})`, `Check that the project exists and that the login has at least the Developer role in it. ${fix}`);
       return null;
     };
-    const call = (method, route, body) => request('GitLab', method, `${root}/api/v4${route}`, { body, ca, told, headers: { Authorization: `Bearer ${token}` } });
+    const { heard, spent } = budget();
+    const call = (method, route, body) => request('GitLab', method, `${root}/api/v4${route}`, { body, ca, told, heard, headers: { Authorization: `Bearer ${token}` } });
     let asked;
     // By its number from then on: a project that was moved can only be read by its old name.
     const project = () =>
@@ -307,7 +449,14 @@ const gitlab = {
         return p;
       }));
     const pulls = async (method, rest = '', body) => call(method, `/projects/${(await project()).id}/merge_requests${rest}`, body);
-    const brief = (m) => ({ number: m.iid, url: m.web_url, state: { merged: 'merged', closed: 'closed' }[m.state] ?? 'open', body: m.description ?? '' });
+    const brief = (m) => ({ number: m.iid, url: m.web_url, state: LAB_STATES[m.state] ?? 'open', body: m.description ?? '' });
+    const checks = async (p, run) => {
+      if (!run) return checksOf(0, [], false);
+      if (!['failed', 'canceled'].includes(run.status)) return checksOf(1, [], !['success', 'skipped'].includes(run.status));
+      const all = await pages((q) => call('GET', `/projects/${p.id}/repository/commits/${run.sha}/statuses?pipeline_id=${run.id}&${q}`));
+      const jobs = all.filter((j) => j.status === 'failed' && !j.allow_failure && (j.pipeline_id ?? run.id) === run.id);
+      return checksOf(all.length || 1, jobs.length ? jobs.map((j) => ({ name: j.name, url: j.target_url })) : [{ name: run.status === 'failed' ? 'Pipeline' : 'Pipeline (cancelled)', url: run.web_url }]);
+    };
     return {
       label: 'GitLab',
       pull: 'merge request',
@@ -338,6 +487,36 @@ const gitlab = {
             if (!/source.branch.*does not exist/i.test(err.message) || Date.now() > end) throw err;
           }
         }
+      },
+      spent,
+      look: async (number, known = []) => {
+        const p = await project();
+        const m = await pulls('GET', `/${number}`);
+        const seen = { state: LAB_STATES[m.state] ?? 'open', head_sha: m.sha, by: null, at: null, requests: [], comments: [], left_out: 0 };
+        if (seen.state === 'merged') return { ...seen, by: (m.merge_user ?? m.merged_by)?.username ?? null, at: m.merged_at, merged_sha: m.merge_commit_sha ?? m.squash_commit_sha ?? m.sha };
+        const role = sayOf(async (id) => {
+          const member = await call('GET', `/projects/${p.id}/members/all/${id}`).catch((err) => {
+            if (err.wait || !/answered 40[34]/.test(err.message)) throw err;
+            return null;
+          });
+          return (member?.access_level ?? 0) >= REPORTER;
+        });
+        const say = (user) => p.visibility === 'private' || role(user.id, user.id);
+        const old = new Set(known);
+        // "Request changes" leaves a line of GitLab's own among the comments.
+        const asked = (n) => n.system && /^requested changes$/i.test(n.body);
+        const notes = (await pages((q) => pulls('GET', `/${number}/notes?sort=asc&order_by=created_at&${q}`))).map((n) => ({ ...n, key: `note:${n.id}` })).filter((n) => !old.has(n.key));
+        const still = notes.some(asked) ? new Set((await pulls('GET', `/${number}/reviewers`)).filter((r) => r.state === 'requested_changes').map((r) => r.user.id)) : null;
+        for (const n of notes) {
+          // Not what is for the project's own people only, nor what is settled, nor what a program wrote.
+          if ((n.system && !asked(n)) || n.internal || n.confidential || n.resolved || /^(project|group)_\d+_bot/.test(n.author.username)) continue;
+          if (asked(n) && !still.has(n.author.id)) continue;
+          if (!(await say(n.author))) seen.left_out += 1;
+          else if (n.system) seen.requests.push({ id: n.key, by: n.author.username });
+          else if (n.body.trim()) seen.comments.push({ id: n.key, by: n.author.username, body: n.body, path: n.position?.new_path ?? n.position?.old_path, line: n.position?.new_line ?? n.position?.old_line, url: `${m.web_url}#note_${n.id}` });
+        }
+        if (seen.state === 'closed') return { ...seen, by: m.closed_by?.username ?? null, at: m.closed_at };
+        return { ...seen, checks: await checks(p, m.head_pipeline) };
       },
       update: async (number, { body, reopen }) => brief(await pulls('PUT', `/${number}`, { ...(body !== undefined && { description: body }), ...(reopen && { state_event: 'reopen' }) })),
     };

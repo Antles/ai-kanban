@@ -3,6 +3,7 @@
 // seen on a real one (GitLab CE 19.7).
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -27,6 +28,11 @@ const body = async (req) => {
 };
 
 // {url, origin, dir, pulls, calls, pushes(), hosts, close} for the repository acme/app. Change token, canPush, down or drop to make trouble.
+//
+// What people do there, the same for both: say(number, who, text, {path, line}), ask(number, who, text) for changes, approve(number, who),
+// merge(number, who, {squash}), shut(number, who), and check(number, name, state, url) for a check's result (failed, passed or pending).
+// roles says what somebody is to the repository: "member", "bot", or nothing. Without it, it is a private one.
+// limit: {limit, remaining, reset} is in the headers of every answer; with remaining 0 there is no other answer.
 export const fakeGitHub = () => fakeHost('github');
 // The same with GitLab's API, for the project acme/shop/app, whose pulls are merge requests as GitLab gives them. at: the folder it is in.
 // tls: {key, cert}. It also counts orders: what it was told to do by a line such as "/merge".
@@ -52,14 +58,61 @@ async function fakeHost(kind, { at = '', tls = null } = {}) {
     token: lab ? GITLAB_TOKEN : TOKEN,
     canPush: true,
     down: false,
+    roles: null,
+    limit: null,
+    later: null, // seconds, for Retry-After
+    noChecks: false,
     drop: null, // "POST": does what it is asked, and the answer never arrives
     pulls: [],
     calls: [],
     large: new Map(), // files of Git LFS, by their hash
     git: (...args) => git(dir, ...args),
     refuse: (why) => (why ? fs.writeFileSync(refuse, `${why}\n`) : fs.rmSync(refuse, { force: true })),
+    pull: (n) => host.pulls.find((p) => (p.number ?? p.iid) === n),
+    head: (p) => host.git('rev-parse', lab ? p.source_branch : p.head.ref),
+    say: (n, by, text, at = {}) => host.pull(n).wrote.push({ id: next(), by, text, when: when(), ...at }),
+    ask: (n, by, text = '') => host.pull(n).wrote.push({ id: next(), by, text, when: when(), verdict: 'CHANGES_REQUESTED' }),
+    approve: (n, by) => host.pull(n).wrote.push({ id: next(), by, text: '', when: when(), verdict: 'APPROVED' }),
+    check: (n, name, state, url = `https://ci.example/${name}`) => (host.pull(n).checks[name] = { state, url, sha: host.head(host.pull(n)) }),
+    shut: (n, by) => Object.assign(host.pull(n), { state: 'closed', closed_at: when(), closer: by }),
+    // As a person's button there does, in a repository without a checkout.
+    merge(n, by, { squash = false } = {}) {
+      const p = host.pull(n);
+      const [main, head] = [host.git('rev-parse', 'main'), host.head(p)];
+      const tree = host.git('merge-tree', '--write-tree', main, head);
+      const sha = host.git('-c', 'user.name=p', '-c', 'user.email=p@p', 'commit-tree', tree, '-p', main, ...(squash ? [] : ['-p', head]), '-m', `Merge ${n}`);
+      host.git('update-ref', 'refs/heads/main', sha);
+      Object.assign(p, lab ? { state: 'merged' } : { state: 'closed' }, { merged_at: when(), merger: by, merged_as: sha });
+      return sha;
+    },
     pushes: () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => l.split(' ')).map(([ref, from, to]) => ({ ref, from, to })),
   };
+
+  let ids = 100;
+  const next = () => (ids += 1);
+  const when = () => new Date().toISOString();
+  const roleOf = (by) => (host.roles ? (host.roles[by] ?? 'nobody') : 'member');
+  const page = (all, query) => all.slice((Number(query.get('page') ?? 1) - 1) * Number(query.get('per_page') ?? 30)).slice(0, Number(query.get('per_page') ?? 30));
+
+  // What the runner reads there later. On GitHub in four places, on GitLab in one.
+  function results(route, query) {
+    const [, n, what] = route.match(/^\/(?:pulls|issues)\/(\d+)(?:\/(\w+))?$/) ?? [];
+    const p = n && host.pull(Number(n));
+    const user = (by) => ({ login: by, type: roleOf(by) === 'bot' ? 'Bot' : 'User' });
+    const written = (c) => ({ id: c.id, user: user(c.by), body: c.text, author_association: roleOf(c.by) === 'member' ? 'MEMBER' : 'NONE', html_url: `${host.url}/acme/app/pull/${n}#c${c.id}`, created_at: c.when });
+    if (p && route === `/pulls/${n}`) return { ...p, html_url: `${host.url}/acme/app/pull/${n}`, head: { ...p.head, sha: host.head(p) }, base: { ...p.base, repo: { private: !host.roles } }, merged_by: p.merger ? user(p.merger) : null, merge_commit_sha: p.merged_as ?? null };
+    if (p && route === `/issues/${n}`) return { number: p.number, closed_by: p.closer ? user(p.closer) : null };
+    if (p && what === 'reviews') return page(p.wrote.filter((c) => c.verdict).map(({ verdict, when: at, ...c }) => ({ ...written({ ...c, when: at }), state: verdict, submitted_at: at })), query);
+    if (p && what === 'comments') return page(p.wrote.filter((c) => !c.verdict && Boolean(c.path) === route.startsWith('/pulls')).map((c) => ({ ...written(c), ...(c.path && { path: c.path, line: c.line ?? null, original_line: c.line }) })), query);
+    const person = route.match(/^\/collaborators\/(.+)\/permission$/)?.[1];
+    if (person) return { permission: 'read', role_name: 'read', user: user(person) };
+    const [, sha, kind] = route.match(/^\/commits\/([0-9a-f]+)\/(check-runs|status)$/) ?? [];
+    if (!sha || host.noChecks) return null;
+    const mine = host.pulls.flatMap((q) => Object.entries(q.checks)).filter(([, c]) => c.sha === sha);
+    // Those with a slash in their name are statuses, from a service outside of GitHub.
+    if (kind === 'status') return { state: 'pending', statuses: mine.filter(([k]) => k.includes('/')).map(([context, c]) => ({ context, state: { failed: 'failure', passed: 'success', pending: 'pending' }[c.state], target_url: c.url })) };
+    return { check_runs: page(mine.filter(([k]) => !k.includes('/')), query).map(([k, c]) => ({ name: k, status: c.state === 'pending' ? 'in_progress' : 'completed', conclusion: { failed: 'failure', passed: 'success', pending: null }[c.state], html_url: c.url })) };
+  }
 
   function api(method, route, query, input) {
     if (route === '') return [200, { full_name: 'acme/app', default_branch: 'main', permissions: { push: host.canPush, pull: true } }];
@@ -71,22 +124,33 @@ async function fakeHost(kind, { at = '', tls = null } = {}) {
       const refused = (message) => [422, { message: 'Validation Failed', errors: [{ resource: 'PullRequest', code: 'custom', message }] }];
       if (host.pulls.some((p) => p.state === 'open' && p.head.ref === input.head)) return refused(`A pull request already exists for acme:${input.head}.`);
       if (!host.git('for-each-ref', `refs/heads/${input.head}`)) return refused('Head sha can\'t be blank');
-      const pull = { number: 11 + host.pulls.length, state: 'open', merged_at: null, title: input.title, body: input.body, head: { ref: input.head }, base: { ref: input.base } };
+      const pull = { number: 11 + host.pulls.length, state: 'open', merged_at: null, title: input.title, body: input.body, head: { ref: input.head }, base: { ref: input.base }, wrote: [], checks: {} };
       host.pulls.push(pull);
       return [201, brief(pull)];
     }
     const pull = host.pulls.find((p) => route === `/pulls/${p.number}`);
     if (pull && method === 'PATCH') return [200, brief(Object.assign(pull, input))];
-    return [404, { message: 'Not Found' }];
+    const found = method === 'GET' && results(route, query);
+    return found ? [200, found] : [404, { message: 'Not Found' }];
   }
 
   Object.assign(host, { project: {}, orders: [], slow: 0 });
   function labApi(method, route, query, input) {
     if (route === '/projects/acme%2Fshop%2Fapp' && method === 'GET') {
-      return [200, { id: 7, path_with_namespace: name, default_branch: 'main', ssh_url_to_repo: `git@127.0.0.1:${name}.git`, archived: false, merge_requests_access_level: 'enabled', permissions: { project_access: { access_level: host.canPush ? 30 : 20 }, group_access: null }, ...host.project }];
+      return [200, { id: 7, path_with_namespace: name, default_branch: 'main', ssh_url_to_repo: `git@127.0.0.1:${name}.git`, archived: false, visibility: host.roles ? 'public' : 'private', merge_requests_access_level: 'enabled', permissions: { project_access: { access_level: host.canPush ? 30 : 20 }, group_access: null }, ...host.project }];
     }
+    const member = route.match(/^\/projects\/7\/members\/all\/(.+)$/)?.[1];
+    if (member) return roleOf(member) === 'member' ? [200, { id: member, access_level: 30 }] : [404, { message: '404 Not found' }];
+    const sha = route.match(/^\/projects\/7\/repository\/commits\/(\w+)\/statuses$/)?.[1];
+    const run = (m) => {
+      const mine = Object.values(m.checks).filter((c) => c.sha === host.head(m));
+      return mine.length ? { id: 900 + m.iid, sha: host.head(m), status: ['pending', 'failed'].find((s) => mine.some((c) => c.state === s)) ?? 'success', web_url: `${host.url}/${name}/-/pipelines/${900 + m.iid}` } : null;
+    };
+    if (sha) return [200, host.pulls.flatMap((m) => Object.entries(m.checks).filter(([, c]) => c.sha === sha).map(([k, c]) => ({ name: k, status: c.state === 'passed' ? 'success' : c.state, target_url: c.url, allow_failure: false, pipeline_id: 900 + m.iid })))];
     if (!route.startsWith('/projects/7/merge_requests')) return [404, { message: '404 Project Not Found' }];
-    const brief = (m) => ({ ...m, web_url: `${host.url}/${name}/-/merge_requests/${m.iid}` });
+    // The id of somebody is their name here, which keeps it short.
+    const user = (by) => (by ? { id: by, username: by } : null);
+    const brief = (m) => ({ ...m, web_url: `${host.url}/${name}/-/merge_requests/${m.iid}`, sha: host.git('rev-parse', '-q', '--verify', m.source_branch), merge_user: user(m.merger), merge_commit_sha: m.merged_as ?? null, closed_by: user(m.closer), head_pipeline: run(m) });
     // As GitLab does: a line that starts with an order is carried out and taken out, except in a block of code.
     const obey = (text) =>
       text
@@ -98,17 +162,42 @@ async function fakeHost(kind, { at = '', tls = null } = {}) {
     if (rest === '' && method === 'POST') {
       if (host.slow > 0 || !host.git('for-each-ref', `refs/heads/${input.source_branch}`)) return (host.slow -= 1), [400, { message: { source_branch: ['does not exist'] } }];
       if (host.pulls.some((m) => m.state === 'opened' && m.source_branch === input.source_branch)) return [409, { message: ['Another open merge request already exists for this source branch: !11'] }];
-      const made = { iid: 11 + host.pulls.length, state: 'opened', source_project_id: 7, title: input.title, description: obey(input.description), source_branch: input.source_branch, target_branch: input.target_branch };
+      const made = { iid: 11 + host.pulls.length, state: 'opened', source_project_id: 7, title: input.title, description: obey(input.description), source_branch: input.source_branch, target_branch: input.target_branch, wrote: [], checks: {} };
       host.pulls.push(made);
       return [201, brief(made)];
     }
-    const mr = host.pulls.find((m) => rest === `/${m.iid}`);
-    if (!mr || method !== 'PUT') return [404, { message: '404 Not found' }];
+    const [, n, what] = rest.match(/^\/(\d+)(?:\/(\w+))?$/) ?? [];
+    const mr = n && host.pull(Number(n));
+    if (mr && method === 'GET') {
+      if (!what) return [200, brief(mr)];
+      const last = new Map(mr.wrote.filter((c) => c.verdict).map((c) => [c.by, c.verdict]));
+      if (what === 'reviewers') return [200, [...last].map(([by, v]) => ({ user: user(by), state: v === 'APPROVED' ? 'approved' : 'requested_changes' }))];
+      // A request for changes is a comment, if there is one, and a line of GitLab's own.
+      const notes = mr.wrote.flatMap((c) => [
+        ...(c.text ? [{ id: c.id, body: c.text, system: false, position: c.path ? { new_path: c.path, new_line: c.line } : undefined }] : []),
+        ...(c.verdict ? [{ id: c.id + 0.5, body: c.verdict === 'APPROVED' ? 'approved this merge request' : 'requested changes', system: true }] : []),
+      ].map((x) => ({ ...x, author: { id: c.by, username: roleOf(c.by) === 'bot' ? `project_7_bot_${c.by}` : c.by }, internal: c.internal === true, resolvable: false, created_at: c.when })));
+      return what === 'notes' ? [200, page(notes, query)] : [404, { message: '404 Not found' }];
+    }
+    if (!mr || what || method !== 'PUT') return [404, { message: '404 Not found' }];
     if (input.description !== undefined) mr.description = obey(input.description);
     if (input.state_event === 'reopen') mr.state = 'opened';
     return [200, brief(mr)];
   }
 
+  // An answer of the API, or that it hasn't changed since the last time, or that there have been too many.
+  const reply = (req, res, [status, data]) => {
+    const text = JSON.stringify(data);
+    const etag = `W/"${crypto.createHash('sha1').update(text).digest('hex')}"`;
+    const prefix = lab ? 'ratelimit' : 'x-ratelimit';
+    const headers = { 'content-type': 'application/json', ...(host.limit && Object.fromEntries(Object.entries(host.limit).map(([k, v]) => [`${prefix}-${k}`, String(v)]))), ...(host.later && { 'retry-after': String(host.later) }) };
+    const over = host.later || host.limit?.remaining === 0;
+    const same = req.method === 'GET' && status === 200 && req.headers['if-none-match'] === etag;
+    host.calls.at(-1).status = over ? (lab ? 429 : 403) : same ? 304 : status;
+    if (over) return res.writeHead(lab ? 429 : 403, headers).end(JSON.stringify({ message: 'API rate limit exceeded' }));
+    if (same) return res.writeHead(304, { ...headers, etag }).end();
+    res.writeHead(status, { ...headers, ...(req.method === 'GET' && { etag }) }).end(text);
+  };
   const answer = async (req, res) => {
     const url = new URL(req.url, host.url);
     const input = await body(req);
@@ -120,14 +209,14 @@ async function fakeHost(kind, { at = '', tls = null } = {}) {
       url.pathname = url.pathname.slice(at.length);
       if (url.pathname.startsWith('/api/v4/')) {
         host.calls.push({ method: req.method, path: url.pathname, auth });
-        const send = ([status, data]) => (res.writeHead(status, { 'content-type': 'application/json' }), res.end(JSON.stringify(data)));
+        const send = (out) => reply(req, res, out);
         if (auth !== `Bearer ${host.token}`) return send([401, { message: '401 Unauthorized' }]);
         return send(labApi(req.method, url.pathname.slice('/api/v4'.length), url.searchParams, input.length ? JSON.parse(input) : {}));
       }
     }
     if (url.pathname.startsWith('/api/v3/')) {
       host.calls.push({ method: req.method, path: url.pathname, auth });
-      const send = ([status, data]) => (res.writeHead(status, { 'content-type': 'application/json' }), res.end(JSON.stringify(data)));
+      const send = (out) => reply(req, res, out);
       if (auth !== `Bearer ${host.token}`) return send([401, { message: 'Bad credentials' }]);
       if (!url.pathname.startsWith('/api/v3/repos/acme/app')) return send([404, { message: 'Not Found' }]);
       const answer = api(req.method, url.pathname.slice('/api/v3/repos/acme/app'.length), url.searchParams, input.length ? JSON.parse(input) : {});

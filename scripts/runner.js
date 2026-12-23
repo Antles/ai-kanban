@@ -348,7 +348,7 @@ async function land(job, baseSha, mergedSha) {
 
 // The task's own worktree and branch have done their job once the work is on the base branch. Anything
 // uncommitted in there keeps both.
-async function tidy(job, mergedSha) {
+async function tidy(job, mergedSha, pushed = null) {
   const branch = `kanban/${job.task.key.toLowerCase()}`;
   const home = (await worktrees(job.repo_path)).find((w) => w.branch === `refs/heads/${branch}`);
   if (home) {
@@ -356,7 +356,9 @@ async function tidy(job, mergedSha) {
     if (!out.ok) return;
   }
   const tip = await revParse(job.repo_path, `refs/heads/${branch}`);
-  if (tip && (await git(job.repo_path, ['merge-base', '--is-ancestor', tip, mergedSha], { allowFail: true })).ok) {
+  // pushed: what the git host has of it. A squash there leaves the branch out of the base branch's history.
+  const safe = async (sha) => sha && (await git(job.repo_path, ['merge-base', '--is-ancestor', tip, sha], { allowFail: true })).ok;
+  if (tip && ((await safe(mergedSha)) || (await safe(pushed)))) {
     await git(job.repo_path, ['update-ref', '-d', `refs/heads/${branch}`, tip], { allowFail: true });
   }
 }
@@ -475,11 +477,7 @@ export function updatedBody(now, ours) {
 async function pullRequest(job, opts, log) {
   const repo = job.repo_path;
   const { host: kind, branch, title, body, ours } = job.pull_request;
-  if (!Object.hasOwn(HOSTS, kind)) throw new HostTrouble(`This runner doesn't know the git host "${kind}"`, 'Update AI Kanban on the machine that runs the runner.');
-  const remote = await git(repo, ['remote', 'get-url', '--push', 'origin'], { allowFail: true });
-  if (!remote.ok) throw new HostTrouble('The repo has no remote called "origin", so there is nowhere to push', "In the repo's folder on the machine that runs the runner: `git remote add origin <address>`.");
-  const host = await HOSTS[kind].connect(remote.stdout, { ...opts.hosts?.[kind], dir: repo });
-  opts.secrets?.push(...host.secrets);
+  const host = await hostOf(repo, kind, opts);
   const net = overNetwork(repo, host);
 
   const about = await host.about();
@@ -543,6 +541,92 @@ async function pullRequest(job, opts, log) {
   }
 }
 
+// ---------------------------------------------------------------- what became of them
+
+const hostOf = async (repo, kind, opts) => {
+  if (!Object.hasOwn(HOSTS, kind)) throw new HostTrouble(`This runner doesn't know the git host "${kind}"`, 'Update AI Kanban on the machine that runs the runner.');
+  const remote = await git(repo, ['remote', 'get-url', '--push', 'origin'], { allowFail: true });
+  if (!remote.ok) throw new HostTrouble('The repo has no remote called "origin", so there is nowhere to push', "In the repo's folder on the machine that runs the runner: `git remote add origin <address>`.");
+  const host = await HOSTS[kind].connect(remote.stdout, { ...opts.hosts?.[kind], dir: repo });
+  opts.secrets?.push(...host.secrets);
+  return host;
+};
+
+// Looks at a project's pull requests on the git host, one after the other, and returns what to report: what it saw, and what stopped it.
+export async function lookAtPulls(look, opts, log = () => {}) {
+  const repo = opts.repos?.[look.project] ?? look.repo_path;
+  const pulls = [];
+  const inSeconds = (ms) => Math.ceil(ms / 1000);
+  try {
+    if (!repo || !fs.existsSync(repo)) throw new HostTrouble(`This runner has no folder for ${look.project}`);
+    const host = await hostOf(repo, look.host, opts);
+    let missing = null;
+    for (const { task, number, known } of look.pulls) {
+      if (opts.signal?.aborted) break;
+      try {
+        pulls.push({ task, number, ...(await host.look(number, known)) });
+      } catch (err) {
+        // One that is gone doesn't keep the others from being seen.
+        if (err.wait || !/answered 404/.test(err.message)) throw err;
+        missing = err;
+      }
+      const wait = host.spent();
+      if (wait) return { pulls, wait_seconds: inSeconds(wait), limit: true };
+    }
+    if (missing && !pulls.length) throw missing;
+    return { pulls };
+  } catch (err) {
+    log(`${look.project}: couldn't look at its pull requests: ${err.message}`);
+    return { pulls, problem: err.message.slice(0, 2000), ...(err.fix && { fix: err.fix }), ...(err.wait && { wait_seconds: inSeconds(err.wait), limit: true }) };
+  }
+}
+
+// Work was merged on the git host: new work here starts from it, and the task's own worktree and branch go.
+async function afterMerge(look, landed, opts, log) {
+  const repo = opts.repos?.[look.project] ?? look.repo_path;
+  const host = await hostOf(repo, look.host, opts);
+  const base = look.base_branch ?? (await host.about()).base;
+  await overNetwork(repo, host)(['fetch', '-q', '--no-tags', '--no-recurse-submodules', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`]);
+  for (const { task, sha, head_sha: pushed } of landed) {
+    await tidy({ repo_path: repo, task: { key: task } }, sha, pushed);
+    log(`${task}: merged on ${host.label} as ${sha.slice(0, 10)}`);
+  }
+}
+
+// Looks when the board says it is time, until told to stop (opts.signal). With once, one time.
+async function followPulls(opts, client, log) {
+  let trouble = 0;
+  for (let fresh = true; !opts.signal?.aborted; ) {
+    let seconds = 30;
+    try {
+      const out = await client.claimPulls(fresh);
+      fresh = false;
+      trouble = 0;
+      seconds = out.wait_seconds;
+      for (const look of out.looks) {
+        const mine = { ...opts, secrets: [] };
+        const seen = await lookAtPulls(look, mine, log);
+        const hide = (s) => mine.secrets.reduce((text, secret) => text.replaceAll(secret, '***'), opts.repos?.[look.project] ? s.replaceAll(opts.repos[look.project], 'the repo') : s);
+        // One that took too long was handed out again: the next look says the same.
+        const { landed } = await client.reportPulls(look.look, { ...seen, ...(seen.problem && { problem: hide(seen.problem) }) }).catch((err) => {
+          if (err.status !== 404) throw err;
+          return { landed: [] };
+        });
+        if (landed.length) await afterMerge(look, landed, mine, log).catch((err) => log(`${look.project}: couldn't bring the base branch up to date: ${hide(err.message)}`));
+      }
+    } catch (err) {
+      if (opts.signal?.aborted) return;
+      // A board from before it wanted to know.
+      if (err.status === 404) return;
+      if (opts.once) throw err;
+      if (err.status >= 400 && err.status < 500) return void log(`The board refused to hear what became of pull requests: ${err.message}`);
+      seconds = Math.min(60, 5 * 2 ** trouble++); // The jobs' side says that the board can't be reached.
+    }
+    if (opts.once) return;
+    await sleep(seconds * 1000, opts.signal);
+  }
+}
+
 // Does one job and returns what to report. Trouble of the runner's own is a "retry", never a verdict on the work.
 export async function runJob(job, opts, log = () => {}) {
   const listed = opts.repos?.[job.project];
@@ -566,7 +650,7 @@ export async function runJob(job, opts, log = () => {}) {
     if (job.kind === 'pull_request') return report(await pullRequest(job, opts, log));
     return report(await checkBase(job, opts, log));
   } catch (err) {
-    return report({ status: 'retry', checks: [], message: err.message.slice(0, 2000), ...(err.fix && { fix: err.fix }), ...(err.pushed && { pull_request: err.pushed }) });
+    return report({ status: 'retry', checks: [], message: err.message.slice(0, 2000), ...(err.fix && { fix: err.fix }), ...(err.wait && { wait_seconds: Math.ceil(err.wait / 1000) }), ...(err.pushed && { pull_request: err.pushed }) });
   }
 }
 
@@ -613,6 +697,8 @@ export function runnerClient(opts, fetchFn = fetch) {
     // Not opts.signal, which is why it is leaving. A board that can't be reached finds out by itself.
     leaveReads: () => call('POST', '/api/runner/reads/claim', { projects: repos, leaving: true }, {}, AbortSignal.timeout(3000)).catch(() => {}),
     answerRead: (id, answer) => call('POST', `/api/runner/reads/${encodeURIComponent(id)}/answer`, answer),
+    claimPulls: async (fresh) => call('POST', '/api/runner/pulls/claim', { projects: opts.projects, repos: (await look()).keys, fresh }, {}, opts.signal),
+    reportPulls: (id, seen) => call('POST', `/api/runner/pulls/${encodeURIComponent(id)}/report`, seen),
     heartbeat: (id, lease) => call('POST', `/api/runner/jobs/${id}/heartbeat`, { lease }),
     finish: (id, result) => call('POST', `/api/runner/jobs/${id}/finish`, result),
     me: () => call('GET', '/api/auth'),
@@ -634,6 +720,7 @@ export const enabledMessage = (project) =>
 const LOOP_OVER = new Set(['completed', 'stopped', 'idle']);
 const sleep = (ms, signal) =>
   new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
     const timer = setTimeout(resolve, ms);
     signal?.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true });
   });
@@ -763,19 +850,22 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
       }
     }
   };
-  if (!Object.keys(opts.repos ?? {}).length) return void (await Promise.all(Array.from({ length: opts.concurrency ?? 1 }, worker)));
+  const reads = Object.keys(opts.repos ?? {}).length > 0;
   // Work handed in while no runner was there gets its jobs from what the board reads first.
-  if (opts.once) await serveReads(opts, client, log);
+  if (opts.once && reads) await serveReads(opts, client, log);
   const done = new AbortController();
   const signal = opts.signal ? AbortSignal.any([opts.signal, done.signal]) : done.signal;
-  const reader = runnerClient({ ...opts, signal });
-  const reading = serveReads({ ...opts, once: false, signal }, reader, log);
+  const beside = runnerClient({ ...opts, signal });
+  // Next to the jobs, which can take long.
+  const reading = reads ? serveReads({ ...opts, once: false, signal }, beside, log) : null;
+  const following = opts.once ? null : followPulls({ ...opts, signal }, beside, log);
   try {
     await Promise.all(Array.from({ length: opts.concurrency ?? 1 }, worker));
+    if (opts.once) await followPulls(opts, client, log);
   } finally {
     done.abort();
-    await reading;
-    await reader.leaveReads();
+    await Promise.all([reading, following]);
+    if (reads) await beside.leaveReads();
   }
 }
 

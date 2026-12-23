@@ -153,6 +153,9 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
     return kanban.reads.claim(reader(ctx), ctx.body, { signal: ctx.signal, name: ctx.actor, owner: ctx.caller?.user.username });
   });
   router.post('/api/runner/reads/:id/answer', (ctx) => kanban.reads.answer(ctx.params.id, reader(ctx), ctx.body), { maxBody: MAX_ANSWER_BYTES });
+  // What became of pull requests on the git host (src/pull-follow.js). A look can bring a lot of comments.
+  router.post('/api/runner/pulls/claim', (ctx) => kanban.pulls.claim(ctx.actor, ctx.body, runner(ctx)));
+  router.post('/api/runner/pulls/:id/report', (ctx) => kanban.pulls.report(ctx.params.id, ctx.actor, ctx.body, runner(ctx)), { maxBody: MAX_ANSWER_BYTES });
   router.post('/api/runner/jobs/:id/heartbeat', (ctx) => kanban.jobs.heartbeat(ctx.params.id, ctx.actor, ctx.body, runner(ctx)));
   router.post('/api/runner/jobs/:id/finish', (ctx) => kanban.jobs.finish(ctx.params.id, ctx.actor, ctx.body, runner(ctx)));
 

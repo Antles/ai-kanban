@@ -452,6 +452,13 @@ export const MIGRATIONS = [
   ALTER TABLE runner_jobs ADD COLUMN token_id INTEGER;
   ALTER TABLE runner_jobs ADD COLUMN lease TEXT;
   ALTER TABLE runner_jobs ADD COLUMN passed_on TEXT;`,
+
+  // What became of a pull request on its git host. known: the comments there that were passed on. checks: {state, total, failed: [{name,
+  // url}]}. comments.outside: {host, url} of a comment that quotes people on a git host.
+  `ALTER TABLE pull_requests ADD COLUMN known TEXT NOT NULL DEFAULT '[]';
+  ALTER TABLE pull_requests ADD COLUMN checks TEXT;
+  ALTER TABLE pull_requests ADD COLUMN looked_at TEXT;
+  ALTER TABLE comments ADD COLUMN outside TEXT;`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

@@ -251,6 +251,10 @@ thing team mode exists to stop.
   runner pushes to the `origin` its owner set, to the task's own branch only (`kanban/app-12`), never with force. The git host's
   login stays on the runner's machine and is sent to that host only. Its certificate is always checked; a company's own authority is
   named on that machine (KB-79).
+- **The runner asks the git host what became of pull requests** (KB-80); the host never calls the board, which may be on a private network.
+  A look asks how things are and not what is new, so nothing is missed while something was away. One machine at a time looks at a project;
+  if it can't, another is asked. Only people with a role in the repository can send work back or be quoted to an agent, always as
+  marked outside text.
 - **An accepted task with an open pull request stays in Review** until it is merged on the git host. Trouble there (a missing login, a
   host that is down) never sends work back: the runner keeps trying, and the task says how to fix it.
 
@@ -312,6 +316,8 @@ compares it with this section.
 | `POST /api/runner/claim` | no | no | yes | |
 | `POST /api/runner/reads/claim` | no | no | yes | What the board asks about code that is on the runner's machine (KB-76) |
 | `POST /api/runner/reads/:id/answer` | no | no | own | Its answer |
+| `POST /api/runner/pulls/claim` | no | no | yes | Which pull requests to look at on the git host (KB-80) |
+| `POST /api/runner/pulls/:id/report` | no | no | own | What became of them |
 | `POST /api/runner/jobs/:id/heartbeat` | no | no | own | |
 | `POST /api/runner/jobs/:id/finish` | no | no | own | |
 | `GET /api/projects/:key/milestones` | viewer | yes | no | |

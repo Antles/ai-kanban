@@ -7,6 +7,7 @@ import { GitReader, GitError } from './git.js';
 import { parseGlossary, lintGlossary, glossaryWarning } from './glossary.js';
 import { matchAllSafe, REGEX_BUDGET_MS } from './safe-regex.js';
 import { ApiError, agentName, csv, flag, list, now, num, obj, oneOf, requireAgent, same, text } from './validate.js';
+import { PullFollower } from './pull-follow.js';
 import { GIT_HOSTS, gitHost, landsLater, taskBranch } from './pull-request.js';
 import { RunnerJobs } from './runner-jobs.js';
 import { Scores, normProvider } from './scores.js';
@@ -1077,6 +1078,7 @@ export class Kanban {
     // Last sign of life for claims whose agent works for a long time without touching the board, by task id.
     this.beats = new Map();
     this.jobs = new RunnerJobs(this);
+    this.pulls = new PullFollower(this);
     this.scores = new Scores(this);
     this.lessons = new Lessons(this);
     this.runs = new LoopRuns(this);
@@ -3327,8 +3329,8 @@ export class Kanban {
   // Sends work in review back to To Do as rework, at the top of its priority level, with the feedback as a
   // comment. It stays with the agent that submitted it, unless that agent left the running loop or the
   // round limit is reached: then it's unassigned and, in a loop, a planner rethinks it first (escalate).
-  // Used by reviewTask and by the runner's failures. In a tx.
-  sendBack(row, { actor, heading, feedback, ts = now() }) {
+  // Used by reviewTask, by the runner's failures, and for what people say on a pull request (outside: {host, url} of it). In a tx.
+  sendBack(row, { actor, heading, feedback, outside = null, ts = now() }) {
     const settings = this.settingsFor(row.project_id);
     const loop = this.loopRow(row.project_id);
     const running = loop?.status === 'running';
@@ -3352,7 +3354,8 @@ export class Kanban {
     const limitNote = limitReached
       ? `\n\n> **Review limit reached (${used}/${maxRounds} rounds):** unassigned so another agent can take a fresh look, re-scope, or split this task.`
       : '';
-    this.insertComment(row, `**${heading}** (review round ${round})\n\n${feedback}${limitNote}`, actor, ts);
+    // Next to quoted outside text, the board's own words aren't quoted.
+    this.insertComment(row, `**${heading}** (review round ${round})\n\n${feedback}${outside ? limitNote.replace('> ', '') : limitNote}`, actor, ts, outside);
     if (limitReached && running) this.escalate(this.taskRow(row.id), `sent back ${used} time${used === 1 ? '' : 's'}`, submitter);
     return { changes, limitReached, maxRounds, round };
   }
@@ -3386,14 +3389,14 @@ export class Kanban {
     this.log(row.project_id, row.id, key, 'system', 'escalated', { reason, plans, failed_by: failed });
   }
 
-  // Accepted work that the runner has landed on the base branch. In a tx.
+  // Accepted work that is on the base branch now: merged by the runner, or by somebody on the git host. In a tx.
   finishMerged(row, handoff, ts) {
     const stamps = statusTimestamps(row, 'done', ts);
     this.q(
       "UPDATE tasks SET status = 'done', handoff = ?, rework = 0, escalation = NULL, review_assignee = NULL, review_claimed_at = NULL, started_at = ?, completed_at = ?, updated_at = ? WHERE id = ?",
     ).run(JSON.stringify(handoff), stamps.started_at, stamps.completed_at, ts, row.id);
     this.placeInColumn(row.project_id, 'done', row.id);
-    this.log(row.project_id, row.id, taskKey(row), 'runner', 'merged', { sha: handoff.merged.sha, accepted_by: handoff.merged.accepted_by, machine: handoff.merged.machine, owner: handoff.merged.owner, changes: { status: [row.status, 'done'] } });
+    this.log(row.project_id, row.id, taskKey(row), 'runner', 'merged', { sha: handoff.merged.sha, accepted_by: handoff.merged.accepted_by, machine: handoff.merged.machine, owner: handoff.merged.owner, ...(handoff.merged.via && (({ via, host, number, url, merged_by: by }) => ({ via, host, number, url, by }))(handoff.merged)), changes: { status: [row.status, 'done'] } });
   }
 
   // Someone fixed what kept a pull request from being opened (a login, say) and doesn't want to wait for the next try.
@@ -3506,8 +3509,14 @@ export class Kanban {
       items.push({ kind: 'question', since: q.asked_at, task: q.task, title: q.task_title, question: q });
     }
     const rows = this.q(`${TASK_SELECT} WHERE t.project_id = ? AND ${NOT_EPIC_SQL} AND t.status <> 'done' ORDER BY t.id`).all(project.id);
+    const onHost = []; // Accepted, with an open pull request.
     for (const row of rows) {
       const t = this.formatTask(row);
+      if (t.merge?.state === 'open') {
+        onHost.push(t);
+        const { checks, host, number, url, updated_at: since } = t.pull_request ?? {};
+        if (checks?.state === 'failed') items.push({ kind: 'pull_request_checks', host, since, task: t.key, title: t.title, number, url, failed: checks.failed });
+      }
       if (t.merge?.problem) {
         items.push({ kind: t.merge.via ?? 'merge', ...(t.merge.host && { host: t.merge.host }), since: t.updated_at, task: t.key, title: t.title, problem: t.merge.problem, fix: t.merge.fix ?? null, retry_at: t.merge.retry_at ?? null });
       } else if (t.status === 'review' && !t.merge && (!peer || row.needs_review || t.no_reviewer)) {
@@ -3541,6 +3550,11 @@ export class Kanban {
         const deps = this.q(DEPENDENCIES_SQL).all(row.id).map((d) => this.taskRow(d.id).completed_at).filter(Boolean);
         items.push({ kind: 'gate', since: deps.sort().at(-1) ?? t.created_at, task: t.key, title: t.title, status: t.status, assignee: t.assignee });
       }
+    }
+    const stuck = onHost.length ? this.pulls.stuck(project.id) : null;
+    if (stuck) {
+      const [t] = onHost;
+      items.push({ kind: 'pull_request_unseen', host: t.merge.host, since: stuck.since, task: t.key, title: t.title, count: onHost.length, problem: stuck.problem, fix: stuck.fix ?? null, retry_at: stuck.retry_at });
     }
     items.sort((a, b) => a.since.localeCompare(b.since));
     return { project: project.key, count: items.length, items };
@@ -4050,9 +4064,9 @@ export class Kanban {
   // --------------------------------------------------------------- comments
 
   commentsFor(row) {
-    return this.q('SELECT id, author, body, created_at FROM comments WHERE task_id = ? ORDER BY id')
+    return this.q('SELECT id, author, body, outside, created_at FROM comments WHERE task_id = ? ORDER BY id')
       .all(row.id)
-      .map((c) => ({ ...c, task: taskKey(row) }));
+      .map(({ outside, ...c }) => ({ ...c, task: taskKey(row), ...(outside && { outside: JSON.parse(outside) }) }));
   }
 
   listComments(ref) {
@@ -4075,16 +4089,18 @@ export class Kanban {
     return comment;
   }
 
-  insertComment(row, body, actor, ts) {
-    const { lastInsertRowid } = this.q('INSERT INTO comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)').run(
+  // outside: {host, url} when it quotes people on a git host.
+  insertComment(row, body, actor, ts, outside = null) {
+    const { lastInsertRowid } = this.q('INSERT INTO comments (task_id, author, body, created_at, outside) VALUES (?, ?, ?, ?, ?)').run(
       row.id,
       actor,
       body,
       ts,
+      outside && JSON.stringify(outside),
     );
     this.q('UPDATE tasks SET updated_at = ? WHERE id = ?').run(ts, row.id);
-    this.log(row.project_id, row.id, taskKey(row), actor, 'commented', { excerpt: body.slice(0, 160) });
-    return { id: Number(lastInsertRowid), task: taskKey(row), author: actor, body, created_at: ts };
+    this.log(row.project_id, row.id, taskKey(row), actor, 'commented', { excerpt: body.slice(0, 160), ...(outside && { outside }) });
+    return { id: Number(lastInsertRowid), task: taskKey(row), author: actor, body, created_at: ts, ...(outside && { outside }) };
   }
 
   // --------------------------------------------------------------- activity
@@ -5485,8 +5501,8 @@ export class Kanban {
     const failing = (step.failing ?? []).map((key) => {
       const row = this.taskRow(key);
       const { reason, plans, failed_by: failedBy } = readEscalation(row);
-      const feedback = this.commentsFor(row).filter((c) => /^\*\*(Changes requested|Sent back by the runner)/.test(c.body)).slice(-3);
-      return { key, title: row.title, reason, plan: plans, last_plan: plans >= MAX_REPLANS, failed_by: failedBy, feedback: feedback.map((c) => ({ by: c.author, body: c.body.slice(0, 1500) })) };
+      const feedback = this.commentsFor(row).filter((c) => /^\*\*(Changes requested|Sent back by the runner|Closed on )/.test(c.body)).slice(-3);
+      return { key, title: row.title, reason, plan: plans, last_plan: plans >= MAX_REPLANS, failed_by: failedBy, feedback: feedback.map((c) => ({ by: c.author, ...(c.outside && { outside: c.outside }), body: c.body.slice(0, 1500) })) };
     });
     const focus = {
       replan: `These tasks keep failing (failing_tasks). For each, work out why from its feedback and get_task, then change the plan: rewrite it with update_task (clearer description, criteria, context), or split it with create_tasks and depends_on. Repeating it unchanged will fail again. When you ask for your next turn they go back to the implementers, ones that haven't failed them first; a last_plan task that fails again is shelved. `,

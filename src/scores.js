@@ -97,7 +97,7 @@ export class Scores {
   submissions(projectId, since = '') {
     const events = this.q(
       `SELECT a.task_id, a.actor, a.action, a.detail, a.created_at, t.type FROM activity a JOIN tasks t ON t.id = a.task_id
-       WHERE a.project_id = ? AND a.created_at >= ? AND a.action IN ('claimed', 'submitted', 'reviewed', 'verify_failed', 'merge_failed', 'merged') ORDER BY a.id`,
+       WHERE a.project_id = ? AND a.created_at >= ? AND a.action IN ('claimed', 'submitted', 'reviewed', 'verify_failed', 'merge_failed', 'merged', 'pull_request_changes') ORDER BY a.id`,
     ).all(projectId, since);
     const out = [];
     const open = new Map();
@@ -135,6 +135,8 @@ export class Scores {
         s.reviewer = e.actor;
         set(detail.verdict === 'accepted' ? 'passed' : 'returned', 'review');
       } else if (e.action === 'merged') set('passed', 'review');
+      // A person who read it on the git host is a reviewer too.
+      else if (e.action === 'pull_request_changes') set('returned', 'review');
       else {
         set('returned', e.action === 'merge_failed' ? 'merge' : 'runner');
         if (detail.claimed_passed?.length) s.false_claim = true;

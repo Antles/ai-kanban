@@ -1,5 +1,6 @@
 // A record of each loop run, from start to finish (pauses included), and the report made from it: what was
 // built, the proof behind it, what it cost, where the agents disagreed, and a replay of the board.
+import { gitHost } from './pull-request.js';
 import { ApiError, now } from './validate.js';
 
 const TIMELINE_MAX = 5000;
@@ -138,7 +139,9 @@ export class LoopRuns {
         summary: handoff?.summary ? clip(handoff.summary.split(/\n\s*\n/)[0], 400) : null,
         commit: handoff?.merged?.sha ?? handoff?.commit_sha ?? handoff?.commit ?? null,
         merged: Boolean(handoff?.merged),
-        proof: handoff?.merged ?? handoff?.proof ?? null,
+        pull_request: this.kanban.jobs.pullOf(t.id),
+        // Merged by a person on the git host proves nothing about the checks.
+        proof: (handoff?.merged?.via ? null : handoff?.merged) ?? handoff?.proof ?? null,
         claimed_checks: (handoff?.checks ?? []).filter((c) => !c.verified).map(({ name, passed }) => ({ name, passed })),
         criteria: JSON.parse(t.criteria).map((c) => ({ text: c.text, done: c.done === true, evidence: c.evidence ?? null })),
         tokens: spent.tokens,
@@ -157,6 +160,10 @@ export class LoopRuns {
       if (e.action === 'merge_failed') {
         return [{ ...base, kind: 'merge', text: e.detail.conflicts?.length ? `Conflicts in ${e.detail.conflicts.join(', ')}.` : `${(e.detail.failed ?? []).join(', ') || 'The merge'} failed on top of the base branch.` }];
       }
+      if (['pull_request_changes', 'pull_request_closed'].includes(e.action) && e.detail.changes) {
+        const { label, pull } = gitHost(e.detail.host);
+        return [{ ...base, kind: 'host', text: `${e.action === 'pull_request_closed' ? `${e.detail.by ?? 'Somebody'} closed` : 'Somebody asked for changes on'} ${pull} ${e.detail.number} on ${label}.` }];
+      }
       if (e.action === 'loop_completion_rejected') return [{ ...base, kind: 'completion', text: clip(e.detail.feedback, 600) }];
       return [];
     });
@@ -166,7 +173,7 @@ export class LoopRuns {
       project: { key: project.key, name: project.name },
       totals: {
         done: done.length,
-        proven: done.filter((t) => JSON.parse(t.handoff ?? '{}').proof || JSON.parse(t.handoff ?? '{}').merged).length,
+        proven: done.filter((t) => JSON.parse(t.handoff ?? '{}').proof || (({ merged }) => merged && !merged.via)(JSON.parse(t.handoff ?? '{}'))).length,
         open: tasks.filter((t) => !doneIds.has(t.id) && t.status !== 'done').length,
         shelved: tasks.filter((t) => t.shelved === 1).length,
         returned: disagreements.filter((d) => d.kind !== 'completion').length,
@@ -203,7 +210,7 @@ export class LoopRuns {
         if (!(k in at) && !(k in start)) start[k] = at[k] = from;
         to = next;
       }
-      const note = { submitted: 'submitted', reviewed: e.detail.verdict === 'accepted' ? 'accepted' : 'sent back', verify_failed: 'failed the runner', verified: 'verified by the runner', merged: 'merged', merge_failed: 'failed to merge' }[e.action];
+      const note = { submitted: 'submitted', reviewed: e.detail.verdict === 'accepted' ? 'accepted' : 'sent back', verify_failed: 'failed the runner', verified: 'verified by the runner', merged: 'merged', merge_failed: 'failed to merge', pull_request_changes: 'sent back', pull_request_closed: 'closed on the git host' }[e.action];
       if (to === null && !note) continue;
       if (to !== null) at[k] = to;
       moves.push({ at: e.created_at, task: k, by: e.actor, ...(to !== null && { to }), what: note ?? (e.action === 'created' ? 'created' : e.action) });
@@ -219,17 +226,19 @@ export class LoopRuns {
     const pct = (n) => (n === null || n === undefined ? '—' : `${Math.round(n * 100)}%`);
     const { run, totals } = r;
     const proofLine = (t) => {
-      if (t.proof?.checks?.length) return `<span class="ok">Proven</span> ${t.proof.checks.map((c) => esc(c.name)).join(', ')} passed on <code>${esc(clip(t.commit, 10).replace('…', ''))}</code>${t.proof.owner ? ` on ${esc(t.proof.machine)}, ${esc(t.proof.owner)}'s machine` : t.proof.signed ? ' · signed' : ''}`;
+      if (t.proof?.checks?.length) return `<span class="ok">Proven</span> ${t.proof.checks.map((c) => esc(c.name)).join(', ')} passed on <code>${esc(String(t.proof.commit ?? t.commit).slice(0, 10))}</code>${t.proof.owner ? ` on ${esc(t.proof.machine)}, ${esc(t.proof.owner)}'s machine` : t.proof.signed ? ' · signed' : ''}`;
       if (t.proof) return `<span class="ok">Merged</span> <code>${esc(String(t.commit).slice(0, 10))}</code>, no required checks`;
       if (t.claimed_checks.length) return `<span class="warn">Claimed</span> ${t.claimed_checks.map((c) => `${esc(c.name)} ${c.passed ? 'passed' : 'failed'}`).join(', ')}, reported by the agent`;
       return '<span class="warn">Unproven</span> no checks ran';
     };
+    const pullLine = (p) => `<a href="${esc(p.url)}">${esc(gitHost(p.host).label)} ${esc(gitHost(p.host).pull)} ${p.number}</a>, ${p.state}${p.checks?.state === 'failed' ? ` · <span class="warn">${esc(p.checks.failed.map((c) => c.name).join(', '))} failed there</span>` : ''}`;
     const taskHtml = (t) => `<article><h3><code>${esc(t.key)}</code> ${esc(t.title)}</h3>
       ${t.summary ? `<p>${esc(t.summary)}</p>` : ''}
       <p class="meta">${proofLine(t)}</p>
+      ${t.pull_request ? `<p class="meta">${pullLine(t.pull_request)}${t.merged ? ` as <code>${esc(String(t.commit).slice(0, 10))}</code>` : ''}</p>` : ''}
       <p class="meta">Built by ${esc(t.built_by ?? 'nobody yet')}${t.reviewed_by ? `, accepted by ${esc(t.reviewed_by)}` : ''} · ${plural(t.rounds, 'submission')}${t.tokens ? ` · ${count(t.tokens)} tokens` : ''}${t.cost_usd ? ` · ${money(t.cost_usd)}` : ''}</p>
       ${t.criteria.length ? `<details><summary>${t.criteria.filter((c) => c.done).length} of ${plural(t.criteria.length, 'criterion').replace('criterions', 'criteria')} met</summary><ul>${t.criteria.map((c) => `<li>${c.done ? '✓' : '○'} ${esc(c.text)}${c.evidence ? ` <span class="meta">${esc(clip(c.evidence, 200))}</span>` : ''}</li>`).join('')}</ul></details>` : ''}</article>`;
-    const kinds = { review: 'Sent back in review', false_claim: 'Claimed a pass that failed', checks: 'Failed the runner', merge: 'Failed to merge', completion: 'Completion rejected' };
+    const kinds = { review: 'Sent back in review', false_claim: 'Claimed a pass that failed', checks: 'Failed the runner', merge: 'Failed to merge', host: 'Sent back on the git host', completion: 'Completion rejected' };
     const stat = (value, label) => `<div><b>${esc(value)}</b><span>${esc(label)}</span></div>`;
     // "<" is escaped so no title or name in the data can close the script element.
     const data = JSON.stringify(r.timeline).replace(/</g, '\\u003c').replace(/\u2028|\u2029/g, ' ');

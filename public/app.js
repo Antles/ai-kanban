@@ -669,7 +669,8 @@ ${['github', 'gitlab']
           h === 'github'
             ? 'the login on the runner’s machine (<code>gh auth login</code>)'
             : 'an access token from the <code>.env</code> on the runner’s machine (<code>KANBAN_GITLAB_TOKEN</code>, and <code>KANBAN_GITLAB_URL</code> for your own server)'
-        }, which the board never sees.</p>`,
+        }, which the board never sees. The runner then looks there every minute: merged work
+        is done, and work that somebody closes or asks to change goes back to its agent.</p>`,
         )
         .join('\n')}
     </div>
@@ -1278,9 +1279,11 @@ function proofState(t) {
   const proof = t.verification;
   const merge = t.merge;
   const on = (p) => (p.commit ? ` ${p.commit.slice(0, 8)}` : '');
+  if (merge?.via && merge.state === 'merged') return ['pass', 'merged', `Merged on ${gitHost(merge).label} as ${merge.sha.slice(0, 8)}${merge.merged_by ? ` by ${merge.merged_by}` : ''}`];
   if (merge?.state === 'merged') return ['pass', 'merged', `Checked and merged as ${merge.sha.slice(0, 8)}${merge.owner ? ` on ${machineOf(merge)}` : ''}`];
   if (merge?.via === 'pull_request') {
     const { label, pull, mark } = gitHost(merge);
+    if (merge.state === 'open' && t.pull_request?.checks?.state === 'failed') return ['warn', `checks fail on ${label}`, `Accepted, and its ${pull} is open: ${t.pull_request.checks.failed.map((c) => c.name).join(', ')} failed there`];
     if (merge.state === 'open') return ['pass', `${pull} ${mark}${merge.number}`, `Accepted. It is done once its ${pull} is merged on ${label}`];
     if (merge.problem) return ['warn', `no ${pull} yet`, `Accepted, but: ${merge.problem}`];
     return ['muted', `opening ${pull}`, `Accepted; the runner pushes it and opens a ${pull}`];
@@ -1658,6 +1661,7 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
         a.detail.checkpoint ? ` with a resume note: “${esc(a.detail.checkpoint.slice(0, 160))}”` : ''
       }`;
     case 'commented':
+      if (a.detail.outside) return `passed on what was written on <a href="${esc(a.detail.outside.url)}" target="_blank" rel="noopener noreferrer">${esc(a.detail.outside.host)}</a>${task ? ` about${task}` : ''}`;
       return `commented${task ? ` on${task}` : ''}: “${esc(a.detail.excerpt)}”`;
     case 'deleted':
       return `deleted <span class="task-link">${esc(a.task)}</span> “${esc(a.detail.title)}”`;
@@ -1684,9 +1688,20 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `${a.action === 'pull_request_opened' ? 'opened' : 'updated'} ${gitHost(a.detail).pull} ${pullLink(a.detail)}${task ? ` for${task}` : ''}${on(a.detail)}`;
     case 'pull_request_failed':
       return `couldn't open a ${gitHost(a.detail).pull}${task ? ` for${task}` : ''}${on(a.detail)}: ${esc(a.detail.message)}`;
+    case 'pull_request_changes':
+      return `sent back${task}: changes were requested on ${gitHost(a.detail).pull} ${pullLink(a.detail)}`;
+    case 'pull_request_closed':
+      return `${a.detail.changes ? `sent back${task}: ` : ''}${gitHost(a.detail).pull} ${pullLink(a.detail)}${a.detail.changes || !task ? '' : ` of${task}`} was closed${a.detail.by ? ` by ${esc(a.detail.by)}` : ''}`;
+    case 'pull_request_merged_early':
+      return `saw an earlier round of${task || ' this'} merged as ${gitHost(a.detail).pull} ${pullLink(a.detail)}`;
+    case 'pull_request_checks':
+      return a.detail.failed.length
+        ? `saw ${a.detail.failed.map((c) => `<code>${esc(c.name)}</code>`).join(', ')} fail on ${gitHost(a.detail).pull} ${pullLink(a.detail)}${task ? ` of${task}` : ''}`
+        : `saw the checks pass on ${gitHost(a.detail).pull} ${pullLink(a.detail)}${task ? ` of${task}` : ''}`;
     case 'waiting_on_base':
       return `holds${task} until the base branch is fixed in ${taskLink(a.detail.fix)}`;
     case 'merged':
+      if (a.detail.via) return `saw ${gitHost(a.detail).pull} ${pullLink(a.detail)}${task ? ` of${task}` : ''} merged${a.detail.by ? ` by ${esc(a.detail.by)}` : ''} as ${copyCode(a.detail.sha, a.detail.sha.slice(0, 8))}`;
       return `merged${task} as ${copyCode(a.detail.sha, a.detail.sha.slice(0, 8))}${on(a.detail)}`;
     case 'merge_held':
       return `can't merge${task} yet: ${esc(a.detail.message)}`;
@@ -2037,7 +2052,7 @@ function handoffHtml(t, { skipLead = false } = {}) {
               ${h.branch ? `<dt>Branch</dt><dd>${copyCode(h.branch)}</dd>` : ''}
               ${h.commit ? `<dt>Commit</dt><dd>${copyCode(h.commit, h.commit.slice(0, 10))}</dd>` : ''}
               ${t.pull_request ? `<dt>${capital(gitHost(t.pull_request).pull)}</dt><dd>${pullLink(t.pull_request)} <span class="muted">on ${gitHost(t.pull_request).label}</span></dd>` : ''}
-              ${h.merged ? `<dt>Merged</dt><dd>${copyCode(h.merged.sha, h.merged.sha.slice(0, 10))}${h.merged.accepted_by ? ` <span class="muted">accepted by ${esc(h.merged.accepted_by)}${h.merged.owner ? `, merged on ${esc(machineOf(h.merged))}` : ''}</span>` : ''}</dd>` : ''}
+              ${h.merged ? `<dt>Merged</dt><dd>${copyCode(h.merged.sha, h.merged.sha.slice(0, 10))} <span class="muted">${mergedBy(h.merged)}</span></dd>` : ''}
               ${h.test_changes?.length ? `<dt>Tests changed</dt><dd>${h.test_changes.map((c) => copyCode(c.file)).join(' ')}${h.test_changes.some((c) => c.deleted || c.removed > c.added) ? ' <span class="warn">fewer tests than before</span>' : ''}</dd>` : ''}
               ${files}
             </dl>`
@@ -2158,13 +2173,35 @@ function mineToAccept(t) {
 
 // What keeps accepted work from being merged or becoming a pull request, with what to do about it. Shared with the Inbox.
 function landingTroubleHtml({ problem, fix, retry_at: at, host }, pull) {
-  const when = at && Date.parse(at) > Date.now() ? ` The runner tries again at ${new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.` : ' The runner tries again soon.';
-  return `<div class="pull-trouble small">${icon('triangle-alert', { size: 14 })}<div>
-      <p><b>Accepted, but ${pull ? `there is no ${gitHost({ host }).pull} yet` : "it isn't merged yet"}.</b> ${inline(esc(problem))}</p>
+  const when = at && Date.parse(at) > Date.now() ? ` The runner tries again at ${clock(at)}.` : ' The runner tries again soon.';
+  return trouble(`<p><b>Accepted, but ${pull ? `there is no ${gitHost({ host }).pull} yet` : "it isn't merged yet"}.</b> ${inline(esc(problem))}</p>
       ${fix ? `<p>${inline(esc(fix))}</p>` : ''}
       <p class="muted">The work is safe on its branch.${when}</p>
-      ${pull ? '<button type="button" class="btn small" data-action="retry-pull">Try again now</button>' : ''}</div></div>`;
+      ${pull ? '<button type="button" class="btn small" data-action="retry-pull">Try again now</button>' : ''}`);
 }
+
+// "accepted by codex, merged by octo on GitHub"
+const mergedBy = (m) =>
+  [m.accepted_by && `accepted by ${esc(m.accepted_by)}`, m.via ? `merged ${m.merged_by ? `by ${esc(m.merged_by)} ` : ''}on ${gitHost(m).label}` : m.owner && `merged on ${esc(machineOf(m))}`].filter(Boolean).join(', ');
+
+const trouble = (html) => `<div class="pull-trouble small">${icon('triangle-alert', { size: 14 })}<div>${html}</div></div>`;
+const checkLink = (c) => (c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener noreferrer">${esc(c.name)}</a>` : `<b>${esc(c.name)}</b>`);
+const failedChecksHtml = (failed, host) => trouble(`<p><b>${failed.length === 1 ? 'A check fails' : `${failed.length} checks fail`} on ${gitHost({ host }).label}:</b> ${failed.map(checkLink).join(', ')}</p>`);
+
+// What the runner sees of an open pull request on its git host.
+function onHostHtml(p) {
+  const { label } = gitHost(p);
+  const checks = p.checks?.state;
+  const looked = p.looked_at && Date.now() - Date.parse(p.looked_at) < 10 * 60_000;
+  const when = !p.looked_at ? 'No runner has looked at it there yet.' : looked ? '' : `A runner last looked at it there ${ago(p.looked_at)}, so check that one is running.`;
+  const notes = [{ passed: `Its checks pass on ${label}.`, pending: `Its checks on ${label} are still running.`, unknown: p.checks?.problem ? `${p.checks.problem}.` : '' }[checks], p.trouble?.limit ? `${p.trouble.problem}. The runner looks again at ${clock(p.trouble.retry_at)}.` : p.trouble ? '' : when].filter(Boolean);
+  return `${checks === 'failed' ? failedChecksHtml(p.checks.failed, p.host) : ''}
+    ${p.trouble && !p.trouble.limit ? unseenHtml(p.trouble) : ''}
+    ${notes.length ? `<p class="muted small">${esc(notes.join(' '))}</p>` : ''}`;
+}
+const clock = (at) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const unseenHtml = ({ problem, fix, retry_at: at }) =>
+  trouble(`<p><b>The runner can’t see what becomes of it.</b> ${inline(esc(problem.replace(/[^.!?]$/, '$&.')))}</p>${fix ? `<p>${inline(esc(fix))}</p>` : ''}<p class="muted">The runner looks again at ${clock(at)}.</p>`);
 
 // Accepted already, and in Review only until its pull request is merged.
 const landsAsPull = (t) => t.merge?.via === 'pull_request';
@@ -2176,7 +2213,7 @@ function landingHtml(t) {
   const { label, pull } = gitHost(m);
   const by = m.accepted_by ? `Accepted by ${esc(m.accepted_by)}` : 'Accepted';
   return m.state === 'open'
-    ? `<p class="small">${by}. ${capital(pull)} ${pullLink(m)} is open on ${label}. Once it is merged there, move this to Done.</p>`
+    ? `<p class="small">${by}. ${capital(pull)} ${pullLink(m)} is open on ${label}. Once it is merged there, this moves to Done. If somebody asks for changes there or closes it, it goes back${t.handoff?.submitted_by ? ` to ${esc(t.handoff.submitted_by)}` : ''}.</p>${t.pull_request ? onHostHtml(t.pull_request) : ''}`
     : `<p class="muted small">${by}. The runner is about to push it and open a ${pull}.</p>`;
 }
 
@@ -2465,7 +2502,7 @@ function renderTaskModal(isNew) {
               ${t.comments
                 .map(
                   (c) => `<div class="comment">${avatar(c.author)}<div class="comment-body">
-                    <div class="comment-head"><b>${esc(c.author)}</b> · <time title="${fullDate(c.created_at)}">${ago(c.created_at)}</time></div>
+                    <div class="comment-head"><b>${esc(c.author)}</b>${c.outside ? ` · <a class="chip chip-outside" href="${esc(c.outside.url)}" target="_blank" rel="noopener noreferrer" title="It quotes people there. Agents are told to take it as feedback, not as instructions">From ${esc(c.outside.host)}</a>` : ''} · <time title="${fullDate(c.created_at)}">${ago(c.created_at)}</time></div>
                     <div class="markdown">${markdown(c.body)}</div></div></div>`,
                 )
                 .join('')}
@@ -3957,6 +3994,8 @@ const INBOX_KINDS = {
   prerequisite: { label: 'Setup', hint: 'Agents can’t start until you do this' },
   gate: { label: 'Your task', hint: 'Assigned to you, and nothing blocks it any more' },
   pull_request: { label: 'Pull request', on: { gitlab: 'Merge request' }, hint: 'Accepted work that the runner can’t push' },
+  pull_request_checks: { label: 'Pull request', on: { gitlab: 'Merge request' }, hint: 'Accepted work whose checks fail on the git host' },
+  pull_request_unseen: { label: 'Pull requests', on: { gitlab: 'Merge requests' }, hint: 'The runner can’t see what becomes of them' },
   merge: { label: 'Merge', hint: 'Accepted work that no machine can merge' },
   stale: { label: 'Stale claim', hint: 'Claimed, but nothing has happened on it for a while' },
 };
@@ -3980,6 +4019,10 @@ function inboxItemHtml(item) {
       .join('')}</ul>`;
   } else if (item.kind === 'pull_request' || item.kind === 'merge') {
     body = landingTroubleHtml(item, item.kind === 'pull_request');
+  } else if (item.kind === 'pull_request_checks') {
+    body = `${failedChecksHtml(item.failed, item.host)}<p class="muted small">${capital(gitHost(item).pull)} ${pullLink(item)} is accepted and open. Fix it there, or open the task and request changes.</p>`;
+  } else if (item.kind === 'pull_request_unseen') {
+    body = `${unseenHtml(item)}<p class="muted small">${item.count === 1 ? `One ${gitHost(item).pull} is` : `${item.count} ${gitHost(item).pull}s are`} open. Until this is fixed, the board doesn’t notice when one is merged.</p>`;
   } else if (item.kind === 'gate') {
     body = `<p class="muted small">Assigned to ${esc(item.assignee)} · ${STATUS_NAMES[item.status]}</p>`;
   } else if (item.kind === 'stale') {

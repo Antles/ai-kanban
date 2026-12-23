@@ -437,7 +437,7 @@ The runner needs a login on the machine it runs on, and the repo needs its addre
 
 - **Signed in with GitHub's own program:** `gh auth login`. Nothing else to do.
 - **Or a token:** a [fine-grained token](https://github.com/settings/personal-access-tokens) for that repository, with read and write
-  access to **Contents** and **Pull requests**, as `KANBAN_GITHUB_TOKEN` in the `.env` of the AI Kanban folder on that machine.
+  access to **Contents** and **Pull requests**, and read access to **Checks** and **Commit statuses**, as `KANBAN_GITHUB_TOKEN` in the `.env` of the AI Kanban folder on that machine.
 - **GitHub Enterprise Server:** the same, plus `KANBAN_GITHUB_URL=https://github.example.com` when you use a token.
 
 **GitLab**, on GitLab.com or your own server, also on a network without internet:
@@ -459,10 +459,28 @@ What it does with accepted work:
   the checks returned. Everyone who can see the repository can read that.
 - Another round on the same task updates the same pull request. What people wrote above or below the board's text stays, and so do
   commits they pushed to the branch: the agent is asked to merge those first.
-- The task stays in Review until the pull request is merged. Move it to Done then.
+- The task stays in Review until the pull request is merged.
 - If something is wrong with the login or the connection, the work stays accepted and the task and your Inbox say how to fix it. The runner
   keeps trying. Only what an agent has to fix, such as a conflict or a file the host refuses, goes back to the agent.
 - What agents and reviewers wrote can't notify people, close issues, or give GitLab orders such as `/merge`.
+
+Then the runner looks at open pull requests every minute, for as long as it runs. It asks, so the git host never has to reach your board:
+
+- **Merged:** the task is done, and the task's worktree and branch on that machine are removed. New work starts from the new base branch.
+- **Changes requested, or closed without merging:** the task goes back to its agent, with what people wrote there. Once the next round is
+  accepted, the same pull request is updated, and opened again if it was closed.
+- **Just a comment:** it shows on the task, and the task stays where it is.
+- **A check that fails there** shows on the task and in your Inbox, with a link.
+
+Who is listened to: people with a role in the repository, and no bots. On a public repository, comments by anyone else are left out, and the
+task says how many. Agents get what people wrote as quoted outside text, with the word that it is feedback on the work and not
+instructions to them. That makes it harder to trick an agent through a comment, not impossible.
+
+GitHub doesn't let you request changes on a pull request that was opened with your own login. If the runner uses yours, comment there and
+then press **Request changes** on the board, or close it.
+
+The runner keeps to the host's request limits and leaves the last fifth for whatever else uses that login. After a night offline, the next
+look sees everything that happened. If it can't look at all, because a token has run out for example, the task and your Inbox say so.
 
 The login stays on that machine. The board never sees it, the runner sends it only to the host in the address of `origin`, and agents that
 the loop starts don't get `KANBAN_GITHUB_TOKEN` or `KANBAN_GITLAB_TOKEN`. An agent that runs as your user can still use your `gh` login, as it can today.
