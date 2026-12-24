@@ -99,13 +99,13 @@ const CASES = {
 };
 const SAYS = {
   sent_back: [/^3 of 3 submitted tasks came back twice or more, 6 times/, /^Sent back by bob in round [12]: The test is missing$/],
-  replanned: [/^3 tasks went back to planning/, /^Given a new plan: handed back 4 times/],
+  replanned: [/^3 tasks got a new plan or were given up on, because agents could not finish them\. 0 of them were given up on\./, /^Given a new plan: handed back 4 times/],
   bugs: [/^3 bugs came from work that had been accepted, while 3 tasks were finished/, /^Caused by HI\w+-\d+, which was accepted: It crashes$/],
   stuck: [/^2 runs paused/, /^Paused: Stuck for 30 minutes/],
   check: [/^It failed 3 times on 3 tasks/, /^"npm test" failed, and the agent had said that it passed/],
-  lesson: [/^Lesson L-1 was shown for 3 tasks and came up again on 3 of them: Test the empty list too/, /^Lesson L-1 was in the briefing/],
-  review_wait: [/^5 of 5 submissions waited more than an hour for a review, half of them more than 5 hours/, /the review came 5 hours later/],
-  runner_wait: [/^5 of 5 checks and merges/, /done with it 4 hours after/],
+  lesson: [/^Lesson L-1 came up again on 3 tasks that had it in the briefing: Test the empty list too/, /^Lesson L-1 was in the briefing/],
+  review_wait: [/^5 of 5 submissions waited more than an hour for a review, about 5 hours in the middle case\. 0 of them had no review yet\./, /the review came 5 hours later/],
+  runner_wait: [/^5 of 5 jobs for the runner took more than an hour from when it was asked\. 0 of them weren't done yet\./, /done with it 4 hours after/],
   answer_wait: [/^3 of 3 blocking questions waited more than eight hours\. 0 of them/, /^ann asked: Which colour\?\. The answer came 20 hours later/],
   claim_expired: [/^5 claims on 5 tasks ran out\. 5 of them went back/, /^ann's claim ran out after 30 minutes without a word\. It took the task again 60 minutes later/],
   swapped: [/^It happened 5 times\. bob lost its place 5 times/, /^cy took bob's place: no terminal activity for \d+ minutes\.$/],
@@ -265,7 +265,7 @@ test('a submission waits for its own review, from when a reviewer could begin un
     else log(mixed, 'reviewed', ago(day), { task: t, actor: 'bob', verdict: 'accepted', round: 1 });
   }
   const f = await only(mixed);
-  assert.match(f.claim, /^5 of 5 submissions waited more than an hour for a review, half of them more than 5 hours\. 0 of them had no review yet\. 6 more submissions ended without a review and aren't counted\./);
+  assert.match(f.claim, /^5 of 5 submissions waited more than an hour for a review, about 5 hours in the middle case\. 0 of them had no review yet\. 6 more submissions ended without a review and aren't counted\./);
   assert.equal(f.sightings.filter((x) => /it was done 5 hours later/.test(x.quote)).length, 1);
 
   // The runner's checks come first, and are counted apart.
@@ -300,6 +300,39 @@ test('work that still waits for a review is told as that', async () => {
   assert.ok(f.sightings.every((x) => /^ann submitted it, and there was no review yet \d+ (hours|days) later\.$/.test(x.quote)), JSON.stringify(f.sightings));
 });
 
+test('what a rule claims is what its rows say, also when some of it is not over yet', async () => {
+  // Jobs: two were done after two hours, three still wait, and one was quick.
+  const jobs = await project();
+  const add = s.app.kanban.q("INSERT INTO runner_jobs (project_id, kind, status, created_at, finished_at) VALUES (?, 'base', ?, ?, ?)");
+  for (const day of [1, 2]) add.run(id(jobs), 'done', ago(day, 2), ago(day));
+  for (const day of [3, 4, 5]) add.run(id(jobs), 'queued', ago(day), null);
+  add.run(id(jobs), 'done', ago(1, 0.1), ago(1));
+  const waits = await only(jobs);
+  assert.match(waits.claim, /^5 of 6 jobs for the runner took more than an hour from when it was asked\. 3 of them weren't done yet\.\n/);
+  assert.deepEqual([/was done with it/, /wasn't done/].map((r) => waits.sightings.filter((x) => r.test(x.quote)).length), [2, 3]);
+
+  // Reviews after 2, 3, 5, 8 and 20 hours: the middle one is 5.
+  const reviews = await project();
+  for (const [i, hours] of [8, 2, 20, 5, 3].entries()) {
+    const t = await task(reviews);
+    log(reviews, 'submitted', ago(1 + i, hours), { task: t });
+    log(reviews, 'reviewed', ago(1 + i), { task: t, actor: 'bob', verdict: 'accepted', round: 1 });
+  }
+  assert.match((await only(reviews)).claim, /^5 of 5 submissions waited more than an hour for a review, about 5 hours in the middle case\. 0 of them/);
+
+  // A lesson that came up on two more tasks long ago, and an epic that was closed: neither belongs to these 30 days.
+  const lessons = await project();
+  const old = [];
+  for (let day = 1; day <= 5; day++) old.push(await CASES.lesson(lessons, day));
+  for (const t of old.slice(3)) s.app.kanban.q("UPDATE activity SET created_at = ? WHERE task_key = ? AND action = 'reviewed'").run(ago(50), t);
+  assert.match((await only(lessons)).claim, /^Lesson L-1 came up again on 3 tasks that had it/);
+  const bugs = await project();
+  for (let day = 1; day <= 3; day++) await CASES.bugs(bugs, day);
+  const epic = (await s.call('POST', `/api/projects/${bugs}/epics`, { title: 'All of it' }, 'ann')).body.key;
+  s.app.kanban.q("UPDATE tasks SET status = 'done', completed_at = ? WHERE id = ?").run(ago(1), s.app.kanban.taskRow(epic).id);
+  assert.match((await only(bugs)).claim, /while 3 tasks were finished/);
+});
+
 test('checks of the base branch belong to a run, and reading them again adds nothing', async () => {
   const key = await project();
   const { lastInsertRowid } = s.app.kanban.q("INSERT INTO loop_runs (project_id, status, started_at, ended_at) VALUES (?, 'completed', ?, ?)").run(id(key), ago(3, 5), ago(2, -1));
@@ -308,7 +341,7 @@ test('checks of the base branch belong to a run, and reading them again adds not
   // Taken back, and so neither counted nor part of how many there were.
   add.run(id(key), 'cancelled', ago(1, 5), ago(1));
   const f = await only(key);
-  assert.match(f.claim, /^5 of 5 checks and merges/);
+  assert.match(f.claim, /^5 of 5 jobs for the runner/);
   assert.deepEqual(f.sightings.map((x) => x.run).sort(), [key, key, key, `${key} run ${lastInsertRowid}`, `${key} run ${lastInsertRowid}`]);
   assert.ok(f.sightings.every((x) => /^The runner was done with it 2 hours after it was asked \(base, job \d+\)\.$/.test(x.quote)), JSON.stringify(f.sightings));
   assert.deepEqual(await read(key).then(({ added, seen, back }) => ({ added, seen, back })), { added: [], seen: [], back: [] });

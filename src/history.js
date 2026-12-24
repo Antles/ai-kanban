@@ -43,7 +43,7 @@ const RULES = {
         const why = e.action === 'reviewed' && !e.detail.host ? e.detail.feedback : e.action === 'reviewed' || e.action === 'pull_request_changes' ? '' : (e.detail.message ?? (e.detail.failed?.length ? `${e.detail.failed.join(', ')} failed` : ''));
         return h.event(e, `Sent back by ${e.actor}${e.detail.round ? ` in round ${e.detail.round}` : ''}${why ? `: ${line(why, 240)}` : ''}`, e.task_key);
       });
-      const submitted = new Set(h.events('submitted').map((e) => e.task_key)).size;
+      const submitted = new Set([...h.events('submitted'), ...back].map((e) => e.task_key)).size;
       return [{ title: 'Tasks are sent back more than once', claim: `${tasksIn(events)} of ${plural(submitted, 'submitted task')} came back twice or more, ${events.length} times in all.`, events }];
     },
   },
@@ -54,7 +54,7 @@ const RULES = {
       const list = h.events('escalated', 'shelved');
       const shelved = new Set(list.filter((e) => e.action === 'shelved').map((e) => e.task_key)).size;
       const events = list.map((e) => h.event(e, `${e.action === 'shelved' ? 'Shelved' : 'Given a new plan'}: ${line(e.detail.reason, 240)}`, e.task_key));
-      return [{ title: 'Tasks need a new plan, or are given up on', claim: `${plural(tasksIn(events), 'task')} went back to planning because agents could not finish them. ${shelved} of them ${shelved === 1 ? 'was' : 'were'} shelved.`, events }];
+      return [{ title: 'Tasks need a new plan, or are given up on', claim: `${plural(tasksIn(events), 'task')} got a new plan or ${tasksIn(events) === 1 ? 'was' : 'were'} given up on, because agents could not finish them. ${shelved} of them ${shelved === 1 ? 'was' : 'were'} given up on.`, events }];
     },
   },
   bugs: {
@@ -65,7 +65,7 @@ const RULES = {
         .q('SELECT t.id, t.number, t.title, t.created_at, c.number AS cause FROM tasks t JOIN tasks c ON c.id = t.caused_by_id WHERE t.project_id = ? AND t.created_at >= ? ORDER BY t.id')
         .all(h.project.id, h.since)
         .map((t) => ({ id: `task:${t.id}`, at: t.created_at, task: `${h.project.key}-${t.number}`, quote: `Caused by ${h.project.key}-${t.cause}, which was accepted: ${line(t.title, 200)}` }));
-      const done = h.q("SELECT COUNT(*) AS n FROM tasks WHERE project_id = ? AND status = 'done' AND completed_at >= ?").get(h.project.id, h.since).n;
+      const done = h.q("SELECT COUNT(*) AS n FROM tasks WHERE project_id = ? AND status = 'done' AND type <> 'epic' AND completed_at >= ?").get(h.project.id, h.since).n;
       return [{ title: 'Accepted work turns out to have bugs', claim: `${plural(events.length, 'bug')} came from work that had been accepted, while ${plural(done, 'task')} were finished.`, events }];
     },
   },
@@ -102,7 +102,7 @@ const RULES = {
             .all(l.id)
             .map((t) => ({ id: `lesson:${l.id}:${t.id}`, at: t.at ?? t.updated_at, task: `${h.project.key}-${t.number}`, quote: `Lesson L-${l.number} was in the briefing, and a reviewer raised it again.` }))
             .filter((e) => e.at >= h.since);
-          return { key: String(l.number), title: `A lesson doesn't help: ${line(l.text, 120)}`, claim: `Lesson L-${l.number} was shown for ${plural(l.shown, 'task')} and came up again on ${l.recurred} of them: ${line(l.text, 400)}`, events };
+          return { key: String(l.number), title: `A lesson doesn't help: ${line(l.text, 120)}`, claim: `Lesson L-${l.number} came up again on ${plural(events.length, 'task')} that had it in the briefing: ${line(l.text, 400)}`, events };
         });
     },
   },
@@ -119,20 +119,20 @@ const RULES = {
       const events = long.map(({ e, end, ms }) => h.event(e, `${e.actor} submitted it, and ${end ? `${end.action === 'reviewed' ? 'the review came' : 'it was done'} ${lasted(ms)} later` : `there was no review yet ${lasted(ms)} later`}.`, e.task_key));
       const pending = long.filter((x) => !x.end).length;
       const none = all.length - waited.length;
-      const claim = `${events.length} of ${plural(waited.length, 'submission')} waited more than an hour for a review, half of them more than ${lasted(median(long.map((x) => x.ms)) ?? 0)}. ${pending} of them had no review yet.${none ? ` ${plural(none, 'more submission')} ended without a review and ${none === 1 ? "isn't" : "aren't"} counted.` : ''}`;
+      const claim = `${events.length} of ${plural(waited.length, 'submission')} waited more than an hour for a review${long.length ? `, about ${lasted(median(long.map((x) => x.ms)))} in the middle case` : ''}. ${pending} of them had no review yet.${none ? ` ${plural(none, 'more submission')} ended without a review and ${none === 1 ? "isn't" : "aren't"} counted.` : ''}`;
       return [{ title: 'Finished work waits long for a review', claim, events, base: waited.length }];
     },
   },
   runner_wait: {
     least: 5,
     share: WAIT_SHARE,
-    of: 'checks and merges that took the runner more than an hour',
+    of: 'jobs that took the runner more than an hour',
     find(h) {
       const jobs = h.q("SELECT j.*, t.number FROM runner_jobs j LEFT JOIN tasks t ON t.id = j.task_id WHERE j.project_id = ? AND j.created_at >= ? AND j.status <> 'cancelled' ORDER BY j.id").all(h.project.id, h.since);
       const took = jobs.map((j) => ({ j, ms: Date.parse(j.finished_at ?? h.ts) - Date.parse(j.created_at) })).filter(({ ms }) => ms > LONG_RUNNER);
       // The checks of the base branch belong to a run, not to a task.
       const events = took.map(({ j, ms }) => ({ id: `job:${j.id}`, at: j.created_at, ...(j.number ? { task: `${h.project.key}-${j.number}` } : { run: h.runAt(j.created_at) }), quote: `${j.finished_at ? `The runner was done with it ${lasted(ms)} after it was asked` : `The runner was asked, and wasn't done ${lasted(ms)} later`} (${j.kind}, job ${j.id}).` }));
-      return [{ title: 'Agents wait long for the runner', claim: `${events.length} of ${plural(jobs.length, 'check or merge', 'checks and merges')} were done more than an hour after they were asked for.`, events, base: jobs.length }];
+      return [{ title: 'Agents wait long for the runner', claim: `${events.length} of ${plural(jobs.length, 'job')} for the runner took more than an hour from when it was asked. ${took.filter(({ j }) => !j.finished_at).length} of them ${took.filter(({ j }) => !j.finished_at).length === 1 ? "wasn't" : "weren't"} done yet.`, events, base: jobs.length }];
     },
   },
   answer_wait: {
