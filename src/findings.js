@@ -84,8 +84,9 @@ export class Findings {
       ...(task && { task: { key: `${task.key}-${task.number}`, status: task.status } }),
       ...(same && { same_as: findingRef(same.number) }),
       ...(checked && {
-        checked: { ...checked, ...(checked.narrower && { narrower: say(checked.narrower, checked.by_person) }), ...(checked.found && { found: say(checked.found, checked.by_person) }) },
+        checked: Object.fromEntries(Object.entries(checked).map(([k, v]) => [k, ['narrower', 'found', 'here'].includes(k) ? say(v, checked.by_person) : v])),
       }),
+      ...(row.kind === 'research' && !checked?.compared && { not_compared: true }),
       ...(dismissed && { dismissed: { ...dismissed, reason: say(dismissed.reason, dismissed.by_person) } }),
       seen: n,
       first_seen: first,
@@ -297,12 +298,20 @@ export class Findings {
     return task;
   }
 
-  // What the check found: it holds, holds partly (then in a narrower wording), or is wrong. Nobody checks their own. In a tx.
+  // Put away because nobody could open what it cites. In a tx.
+  putAway(project, row, reason, by, ts) {
+    this.save(row, { state: 'dismissed', checked: JSON.parse(row.checked ?? 'null'), dismissed: { reason: row.outside ? visible(reason) : reason, by, at: ts } }, ts);
+    this.kanban.log(project.id, null, null, by, 'finding_dismissed', { finding: findingRef(row.number) });
+  }
+
+  // What the check found: it holds, holds partly (then in a narrower wording), or is wrong. here: what the product does about it today,
+  // from a checker that could read the code. Nobody checks their own. In a tx.
   check(row, input, by, { person = false, ts = now() } = {}) {
     const verdict = oneOf(input.verdict, VERDICTS, 'verdict');
     const clean = (value, field, max) => (row.outside && !person ? visible(text(value, field, { max })) : (text(value, field, { max }) ?? ''));
     const narrower = clean(input.narrower, 'narrower', 2000);
     const found = clean(input.found, 'found', 2000);
+    const here = clean(input.here, 'here', 800);
     if (verdict === 'partly' && !narrower) throw new ApiError(400, 'narrower is required: what part of it holds, in words that the evidence carries');
     if (verdict === 'wrong' && !found) throw new ApiError(400, 'found is required: what shows that it is wrong');
     if (!person) {
@@ -311,7 +320,7 @@ export class Findings {
       if (no) throw new ApiError(403, `${by} can't check what ${row.by} found: ${no}`);
       this.assertNotAPersons(row, by);
     }
-    this.save(row, { state: verdict, checked: { verdict, ...(verdict === 'partly' && { narrower }), ...(found && { found }), by, ...(person && { by_person: true }), at: ts }, dismissed: JSON.parse(row.dismissed ?? 'null') }, ts);
+    this.save(row, { state: verdict, checked: { verdict, ...(verdict === 'partly' && { narrower }), ...(found && { found }), ...(here && { compared: true, here }), by, ...(person && { by_person: true }), at: ts }, dismissed: JSON.parse(row.dismissed ?? 'null') }, ts);
     this.kanban.log(row.project_id, null, null, by, 'finding_checked', { finding: findingRef(row.number), verdict });
   }
 

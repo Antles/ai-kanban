@@ -226,7 +226,8 @@ test('a plan becomes tasks in dependency order, and a refused one does not sink 
 const script = (name, body) => {
   const file = path.join(dir, `${name}.mjs`);
   fs.writeFileSync(file, `import fs from 'node:fs';\nconst prompt = process.argv[2];\n${body}\n`);
-  return { [name]: { bin: process.execPath, headless: [file, '{prompt}'], provider: name } };
+  const args = [file, '{prompt}'];
+  return { [name]: { bin: process.execPath, headless: args, provider: name, limits: { web: args, read: args, run: args } } };
 };
 async function setup(key, bodies, extra = {}) {
   const repo = await kit.project(key, { merge_queue: true, ...extra });
@@ -296,7 +297,7 @@ test('a lead turn is asked and answered in text, in a throwaway checkout, by any
   const parts = "Object.fromEntries(['users', 'value', 'different', 'signals', 'off_limits', 'in_hands_when'].map((p) => [p, p === 'in_hands_when' ? 'merged' : `The ${p}`]))";
   const { agents, opts, repo, log } = await setup('LEADS', {
     ann: `fs.writeFileSync('stray.txt', prompt); if (!fs.existsSync('ok.txt')) process.exit(1); if (!prompt.includes('Who is this product for')) process.exit(1); ${say(`{ parts: ${parts} }`)}`,
-    bob: `if (prompt.includes('What the Director wants')) process.exit(1); ${say("{ parts: Object.fromEntries(['users', 'value', 'different', 'signals', 'off_limits', 'in_hands_when'].map((p) => [p, { verdict: 'holds' }])) }")}`,
+    bob: `if (prompt.includes('What the Director wants')) process.exit(1); ${say("{ parts: Object.fromEntries(['users', 'value', 'different', 'signals', 'off_limits', 'in_hands_when'].map((p) => [p, { verdict: 'holds' }])), none_found: 'Searched for it' }")}`,
   });
   await s.director('POST', '/api/projects/LEADS/loop/start', { mode: 'lead', goal: 'Work on a phone' });
   // One that could talk to the board itself answers in text, too.

@@ -67,6 +67,8 @@ function findingHtml(f, view) {
       ${f.affects ? `<p class="small"><strong>Matters to:</strong> ${esc(unquoted(f.affects))}</p>` : ''}
       ${c?.narrower ? `<p class="small"><strong>Holds only as:</strong> ${esc(unquoted(c.narrower))}</p>` : ''}
       ${c ? `<p class="small"><strong>${who(c.by)} checked it${c.back_at ? ' before it came back' : ''}: ${STATES[c.verdict][1]}.</strong> ${esc(unquoted(c.found))}</p>` : ''}
+      ${c?.here ? `<p class="small"><strong>In the product today:</strong> ${esc(unquoted(c.here))}</p>` : ''}
+      ${f.not_compared ? '<p class="muted small">Nobody has compared this with the code yet. Whoever chooses it has to.</p>' : ''}
       ${d ? `<p class="small"><strong>${esc(d.by)} put it away${d.back_at ? ' before it came back' : ''}:</strong> ${esc(unquoted(d.reason))}</p>` : ''}
       ${f.task ? `<p class="small">On the board as ${view.taskLink(f.task.key)}</p>` : ''}
       <p class="muted small">Found by ${who(f.by)} from ${KIND_NAMES[f.kind]}</p>

@@ -6,12 +6,45 @@
 //   mcp    the agent does, through the kanban MCP server
 //   text   the bridge does. The agent only gets a prompt and answers in text, so any CLI that can edit
 //          files works, with nothing to set up (see scripts/text-protocol.js)
+//
+// limits says how to hold the CLI to what a turn of the project lead may touch (docs/design/lead.md, section 9): the args for a turn that
+//   web          searches and opens web pages. No commands, no writing, nothing outside its folder, no MCP servers
+//   read         reads its folder, and nothing else
+//   run          runs commands in its folder, without any network. It can't read where logins are kept
+//   run_local    the same, with servers of its own on this machine (only used when the board refuses calls without a key)
+//   files        what else belongs in the folder for that: {path: text}
+// A CLI without limits gets no turns of a lead, and one without web none that read the web.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const ROLES = ['plan', 'implement', 'review'];
+const LIMITS = ['web', 'read', 'run'];
+
+// Claude Code: --restricted ignores the settings, hooks and allowed commands of the user and of the project, and keeps the file tools inside the folder.
+const claudeLimits = (tools, ...more) => [
+  '-p', '{prompt}', '{model_args}', '--output-format', 'json', '--restricted', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+  '--permission-mode', 'default', '--no-session-persistence', '--tools', tools, ...more,
+];
+const claudeSandbox = (network) => ({
+  sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, failIfUnavailable: true, network: { allowedDomains: [], strictAllowlist: true, ...network }, filesystem: { denyRead: '{closed}' } },
+});
+// Codex: a permission profile for this run. The user's own config is left out, since a sandbox_mode in it would win.
+const codexLimits = (...settings) => [
+  'exec', '{model_args}', '{prompt}', '--json', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
+  ...['apps', 'plugins', 'hooks', 'memories', 'multi_agent', 'computer_use', 'browser_use', 'image_generation'].flatMap((f) => ['--disable', f]),
+  ...['default_permissions="lead"', ...settings].flatMap((s) => ['-c', s]),
+];
+const CODEX_READS = 'permissions.lead.filesystem={":root"="read","~"="deny",":tmpdir"="deny",":slash_tmp"="deny",":workspace_roots"={"."="read"}{programs_toml}}';
+// Antigravity: the agent file decides which tools there are, and the settings of this run what they may touch.
+const AGY_READS = 'read_file, list_dir, find_by_name, grep_search';
+const agyAgent = (name, tools) => `---\nname: ${name}\ndescription: Answers one question of the project lead.\ntools: [${tools}]\nexcludeDefaultComponents: true\nmcpServers: []\n---\nYou answer one question. Work in the folder you are in.\n`;
+const agyLimits = (name, { allow, deny = [], ...settings }, ...more) => [
+  '--print', '{prompt}', '{model_args}', '--output-format', 'json', '--add-dir', '{dir}', '--agent', name, ...more, '--settings',
+  { agentMode: '', permissions: { allow, deny: ['mcp(*)', 'unsandboxed(*)', 'execute_url(*)', 'download_url(*)', 'read_url(*)', 'read_file({home})', ...deny] }, ...settings },
+];
 
 // In args, {prompt} {model} {repo} {project} {agent} {board} and {mcp_config} are filled in, and
 // {model_args} becomes the model_args when a model is set, or nothing. {codex_mcp} points Codex at the board
@@ -28,6 +61,12 @@ export const BUILTIN_AGENTS = {
     interactive: ['{model_args}', '--permission-mode', 'auto', '--mcp-config', '{mcp_config}', '--allowedTools', 'mcp__kanban', '--', '{prompt}'],
     model_args: ['--model', '{model}'],
     output: 'claude-json',
+    limits: {
+      web: claudeLimits('WebSearch,WebFetch,Read,Grep,Glob', '--allowedTools', 'WebSearch', 'WebFetch'),
+      read: claudeLimits('Read,Grep,Glob'),
+      run: claudeLimits('Bash,Read,Grep,Glob', '--settings', claudeSandbox()),
+      run_local: claudeLimits('Bash,Read,Grep,Glob', '--settings', claudeSandbox({ allowLocalBinding: true })),
+    },
   },
   gemini: {
     label: 'Gemini (Antigravity)',
@@ -41,6 +80,12 @@ export const BUILTIN_AGENTS = {
     mcp_list: ['mcp', 'list'],
     mcp_add: ['mcp', 'add', '--header', 'X-Agent: {agent}', '{auth_header}', 'kanban', '{board}/mcp'],
     output: 'agy-json',
+    // No web: without a window it can search, but has no tool that opens a page.
+    limits: {
+      read: agyLimits('lead-read', { allow: ['read_file({dir})'], deny: ['command(*)', 'write_file(*)'] }),
+      run: agyLimits('lead-run', { allow: ['write_file({dir})'], enableTerminalSandbox: true, toolPermission: 'proceed-in-sandbox' }, '--sandbox'),
+      files: { '.agents/agents/lead-read.md': agyAgent('lead-read', AGY_READS), '.agents/agents/lead-run.md': agyAgent('lead-run', `${AGY_READS}, run_command, write_file, edit_file`) },
+    },
   },
   codex: {
     label: 'Codex',
@@ -52,6 +97,12 @@ export const BUILTIN_AGENTS = {
     interactive: ['--approve-for-me', '{codex_mcp}', '{model_args}', '{prompt}'],
     model_args: ['--model', '{model}'],
     output: 'codex-jsonl',
+    limits: {
+      web: codexLimits(CODEX_READS, 'web_search="live"'),
+      read: codexLimits(CODEX_READS, 'web_search="disabled"'),
+      run: codexLimits('permissions.lead={extends=":workspace",filesystem={{closed_toml}}}', 'web_search="disabled"'),
+      run_local: codexLimits('permissions.lead={extends=":workspace",filesystem={{closed_toml}},network={enabled=true,allow_local_binding=true}}', 'features.network_proxy=true', 'web_search="disabled"'),
+    },
   },
   'gemini-cli': {
     label: 'Gemini CLI',
@@ -123,7 +174,7 @@ const strings = (value, field, name) => {
 // Checks one entry of agents.json, on top of the built-in it extends (or shares its name with).
 function normAgent(name, raw, base = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`agents.${name} must be an object`);
-  const known = ['label', 'agent', 'provider', 'bin', 'protocol', 'headless', 'interactive', 'model', 'model_args', 'mcp_list', 'mcp_add', 'output', 'usage_limit', 'roles', 'env', 'extends'];
+  const known = ['label', 'agent', 'provider', 'bin', 'protocol', 'headless', 'interactive', 'model', 'model_args', 'mcp_list', 'mcp_add', 'output', 'usage_limit', 'roles', 'env', 'limits', 'extends'];
   const unknown = Object.keys(raw).filter((k) => !known.includes(k) && !k.startsWith('_'));
   if (unknown.length) throw new Error(`agents.${name} has unknown fields: ${unknown.join(', ')} (known: ${known.join(', ')})`);
   const spec = { protocol: 'text', output: 'text', model_args: [], ...base, label: raw.label ?? (base.label && raw.extends ? `${base.label} (${name})` : (base.label ?? name)), ...(raw.extends && { agent: name }) };
@@ -144,6 +195,14 @@ function normAgent(name, raw, base = {}) {
     strings(spec.roles, 'roles', name);
     const bad = spec.roles.filter((r) => !ROLES.includes(r));
     if (bad.length) throw new Error(`agents.${name}.roles: unknown ${bad.join(', ')} (known: ${ROLES.join(', ')})`);
+  }
+  if (spec.limits) {
+    if (typeof spec.limits !== 'object' || Array.isArray(spec.limits)) throw new Error(`agents.${name}.limits must be an object`);
+    for (const [kind, args] of Object.entries(spec.limits)) {
+      if (kind === 'files') continue;
+      if (![...LIMITS, 'run_local'].includes(kind)) throw new Error(`agents.${name}.limits has an unknown field: ${kind} (known: ${LIMITS.join(', ')}, run_local, files)`);
+      if (!Array.isArray(args) || !args.includes('{prompt}')) throw new Error(`agents.${name}.limits.${kind} must be a list of args with {prompt} in it`);
+    }
   }
   // Your own patterns come on top of the shared ones.
   if (spec.usage_limit) strings(spec.usage_limit, 'usage_limit', name).forEach((p) => new RegExp(p, 'i'));
@@ -251,6 +310,59 @@ export function agentCommand(spec, mode, vars = {}) {
   const args = template.flatMap((arg) => slots[arg] ?? [arg]);
   return { bin: spec.bin, args: args.map(fill), env: { ...(apiKey && { KANBAN_API_KEY: apiKey }), ...spec.env } };
 }
+
+// ------------------------------------------------------------------ turns that are held to limits
+
+// What this CLI can be held to, as the board wants to know it.
+export const limitsOf = (spec) => LIMITS.filter((l) => spec.limits?.[l]);
+
+// Where logins and other agents' words are kept, in the home folder.
+const PRIVATE = [
+  '.ssh', '.gnupg', '.aws', '.azure', '.kube', '.docker', '.netrc', '.npmrc', '.pypirc', '.git-credentials', '.gitconfig', '.cargo/credentials.toml', '.config/gh', '.config/glab-cli', '.config/gcloud', '.config/git',
+  '.claude', '.claude.json', '.codex', '.gemini', '.antigravity', '.config/opencode', '.local/share/opencode', '.zsh_history', '.bash_history', 'Library/Keychains', 'Library/Cookies', 'Library/Application Support/Google/Chrome',
+];
+const real = (file) => {
+  try {
+    return fs.realpathSync(file);
+  } catch {
+    return null;
+  }
+};
+const within = (inner, outer) => inner === outer || inner.startsWith(`${outer}${path.sep}`);
+const found = (bin, env) => (bin.includes(path.sep) ? [bin] : (env.PATH ?? '').split(path.delimiter).map((d) => path.join(d, bin))).map(real).find(Boolean);
+
+// The command for a turn of the lead: {bin, args, env}. dir is the folder it works in, closed what it can't read even with commands: on
+// top of where logins are, the board's own folder (its data, its .env) and the project's real one.
+export function limitedCommand(spec, limits, { prompt, dir, model, local = false, closed = [], home = os.homedir(), env = process.env }) {
+  const template = spec.limits?.[limits === 'run' && local && spec.limits.run_local ? 'run_local' : limits];
+  if (!template) throw new Error(`${spec.label} can't be held to the limits of this turn (${limits})`);
+  const chosen = model || spec.model || '';
+  const shut = [...PRIVATE.map((p) => path.join(home, p)), REPO_ROOT, ...closed].map(real).filter((p) => p && !within(dir, p));
+  // A CLI that is installed in the home folder has to stay readable where the rest of it isn't, or it can't start its own helpers.
+  const program = found(spec.bin, env);
+  const programs = program && within(program, home) ? [path.dirname(program)] : [];
+  const toml = (paths, access) => paths.map((p) => `${JSON.stringify(p)}="${access}"`).join(',');
+  const values = { prompt, dir, home, agent: spec.agent, model: chosen, closed_toml: toml(shut, 'deny'), programs_toml: programs.length ? `,${toml(programs, 'read')}` : '' };
+  const fill = (arg) => {
+    if (arg === '{closed}') return shut;
+    if (typeof arg === 'string') return arg.replace(/\{(prompt|dir|home|agent|model|closed_toml|programs_toml)\}/g, (_, key) => values[key]);
+    if (Array.isArray(arg)) return arg.map(fill);
+    return arg !== null && typeof arg === 'object' ? Object.fromEntries(Object.entries(arg).map(([k, v]) => [k, fill(v)])) : arg;
+  };
+  const args = template.flatMap((arg) => (arg === '{model_args}' ? (chosen ? spec.model_args : []) : [arg])).map(fill);
+  return { bin: spec.bin, args: args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))), env: { ...spec.env }, apart: true };
+}
+
+// The environment of such a turn: nothing in it opens the board, a git host, a machine or the session that started the bridge, and git finds no
+// login of the user.
+const KEYS = /^(KANBAN_|(API|DIRECTOR|RUNNER)_KEY$|GH_|GITHUB_|GITLAB_|GLAB_|BITBUCKET_|HOMEBREW_GITHUB_|CI_JOB_TOKEN$|SSH_|GIT_|NPM_TOKEN$|NODE_AUTH_TOKEN$|CLAUDECODE$|CLAUDE_CODE_(MESSAGING|SESSION|BRIDGE|CHILD)_)/;
+export const apartEnv = (env = {}, from = process.env) => ({
+  ...Object.fromEntries(Object.entries(from).filter(([name]) => !KEYS.test(name))),
+  GIT_CONFIG_GLOBAL: os.devNull,
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_TERMINAL_PROMPT: '0',
+  ...env,
+});
 
 // Registers the kanban MCP server in the agent's own config, for CLIs that need that (mcp_add) and don't
 // have it yet.

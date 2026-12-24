@@ -332,6 +332,7 @@ compares it with this section.
 | `POST /api/projects/:key/findings/history` | member | yes | no | Reads other projects only if an admin named them in `user_projects` |
 | `GET /api/projects/:key/findings/:id` | viewer | yes | no | |
 | `PATCH /api/projects/:key/findings/:id` | member | yes | no | An agent never undoes what a person decided, and checks findings only in lead turns |
+| `GET /api/lead/turns/:id/files` | no | own | no | The project's history as files, for the agent that got the turn |
 | `POST /api/lead/turns/:id/answer` | no | own | no | Only the agent that got the turn |
 | `POST /api/lead/turns/:id/heartbeat` | no | own | no | |
 | `GET /api/projects/:key/loop/runs` | viewer | yes | no | |

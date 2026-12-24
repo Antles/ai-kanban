@@ -15,6 +15,7 @@ import { Bets, isBet } from './bets.js';
 import { Findings } from './findings.js';
 import { History } from './history.js';
 import { Lead, LOOP_MODES } from './lead.js';
+import { Looks } from './looks.js';
 import { Lessons } from './lessons.js';
 import { LoopRuns } from './loop-runs.js';
 import { Teams } from './teams.js';
@@ -556,6 +557,16 @@ SETTINGS.user_projects = {
     });
   },
 };
+SETTINGS.research_sees_code = {
+  // Whether the lead's research turns, which read the web, may have the code in their folder. A page could then try to get some of it
+  // into a search or an address, so for private code it stays off. For public code there is nothing to protect.
+  default: false,
+  norm(value) {
+    if ([true, 'true'].includes(value)) return true;
+    if ([false, 'false', null].includes(value)) return false;
+    throw new ApiError(400, 'research_sees_code must be true or false');
+  },
+};
 SETTINGS.reviewer_rule = {
   // How different a reviewer must be from whoever did the work (reviewers.js).
   default: 'different_agent',
@@ -986,6 +997,8 @@ function formatActivity(row) {
 const DEFAULT_LOOP_CONFIG = {
   // goal: work toward the goal, then stop. lead: work from the project's brief, and never stop by itself (lead.js).
   mode: 'goal',
+  // Turns a lead spends on looking for evidence before it chooses. Two of three are research. 0: only what others find.
+  look_turns: 3,
   max_iterations: 100,
   max_review_rounds: 3,
   auto_triage_backlog: true,
@@ -1005,6 +1018,7 @@ const DEFAULT_LOOP_CONFIG = {
   routing: true,
 };
 const LOOP_LIMITS = {
+  look_turns: { max: 12, integer: true },
   max_iterations: { min: 1, max: 10000, integer: true },
   max_review_rounds: { max: 50, integer: true },
   claim_ttl_minutes: { max: 60 * 24 * 30 },
@@ -1114,6 +1128,7 @@ export class Kanban {
     this.findings = new Findings(this);
     this.history = new History(this);
     this.bets = new Bets(this);
+    this.looks = new Looks(this);
     this.runs = new LoopRuns(this);
     this.teams = new Teams(this);
     this.tokens = new Tokens(this);
@@ -4687,6 +4702,10 @@ export class Kanban {
     return this.q('SELECT * FROM project_loops WHERE project_id = ?').get(projectId) ?? null;
   }
 
+  loopConfig(row) {
+    return normLoopConfig({}, JSON.parse(row?.config || '{}'));
+  }
+
   boardSummary(projectId) {
     const rows = this.q(`${TASK_SELECT} WHERE t.project_id = ? AND ${NOT_EPIC_SQL}`).all(projectId);
     const counts = { backlog: 0, todo: 0, in_progress: 0, review: 0, done: 0, claimable: 0, blocked_todo: 0, reviewable: 0, shelved: 0 };
@@ -5356,7 +5375,7 @@ export class Kanban {
         };
 
         // A lead's own turns: what this agent still has to answer, then the brief, which every other step needs
-        const asked = { name, roles, participants, web: options.isolated === true, ttlMinutes: config.claim_ttl_minutes, planning: Boolean(fresh.active_plan_agent), ts };
+        const asked = { name, roles, participants, limits: Looks.limitsOf(options.isolated), looks: config.look_turns, ttlMinutes: config.claim_ttl_minutes, planning: Boolean(fresh.active_plan_agent), ts };
         const leadStep = (turn) => turn && { _kind: 'lead', projectKey: project.key, turnId: turn.id, iteration: turn.again ? fresh.iteration : bump() };
         if (leading) {
           const step = leadStep(this.lead.next(project, asked));

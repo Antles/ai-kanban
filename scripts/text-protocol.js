@@ -74,8 +74,37 @@ function betSections(turn) {
   ];
 }
 
+// What a lead turn may touch, in words. The bridge holds the agent to it, so this is to save it from trying. dir: the folder it is in.
+const TOUCH = {
+  web: () => "You can search the web, open pages, and read the files in this folder. You can't run commands or change files.",
+  read: () => "You can read the files in this folder. You can't open web pages, run commands or change files.",
+  run: ({ local }) =>
+    `You can run commands in this folder. They have no internet${
+      local ? ', and may start servers on this machine and call them.' : " and can't start or reach a server, not even on this machine. What needs one you try another way: call the code directly, or without a port."
+    } If that keeps you from seeing something, say so and don't guess.`,
+};
+const HOLDS = { code: 'the code, as it is on the base branch', history: "board-history/: what this project's board recorded (start with board-history/README.md)", pages: 'cited-pages/: the web pages that the findings cite, as text, opened just now' };
+function touchText({ limits, folder = [], setup }, { dir, local, setup: failed }) {
+  return [
+    `Work in the folder you are in, ${dir}. ${folder.length ? `In it: ${folder.map((f) => HOLDS[f]).join('; ')}.` : 'It is empty.'}`,
+    TOUCH[limits]({ local }),
+    ...(setup && limits === 'run' ? [failed ? `It was to be set up with \`${setup}\`, which failed:\n${failed}` : `It is set up already (\`${setup}\`).`] : []),
+  ].join('\n');
+}
+
+// The second try at an answer that the board refused.
+export const repairPrompt = (turn, { problems, reply }) =>
+  [
+    `# ${turn.question}`,
+    'You answered this a moment ago, and the answer was refused. What is wrong with it:',
+    bullets(problems),
+    `# Your answer\n${String(reply).slice(-60_000)}`,
+    `# What to do\nPut right what is wrong, and leave the rest as it is. The folder is the one you worked in. If a source has to be opened again for that, open it. Don't make anything up to fill a gap: rather leave a finding out. ${turn.guidance}`,
+    `# How to end\nEnd with the whole answer as one JSON block of this shape:\n${FENCE}json\n${JSON.stringify(turn.answer_format, null, 2)}\n${FENCE}`,
+  ].join('\n\n');
+
 // One question of the project lead for one agent (src/lead.js). The board writes the question and checks the answer, so all kinds look alike here.
-function leadPrompt(turn) {
+function leadPrompt(turn, at) {
   return [
     `# ${turn.question}`,
     section('The product', turn.project ? [turn.project.name, turn.project.description, turn.project.agent_brief].filter(Boolean).join('\n\n') : ''),
@@ -84,13 +113,15 @@ function leadPrompt(turn) {
     section('Doubts of the agent that checked it', Object.entries(turn.doubts ?? {}).map(([part, words]) => `${part}:\n${words}`).join('\n')),
     section('Decisions', has(turn.decisions) ? bullets(turn.decisions.map((d) => `${d.id} ${d.title}: ${d.decision}`)) : ''),
     ...betSections(turn),
+    section('Known already', has(turn.known) ? turn.known.map((k) => `- ${k.ref} (${k.kind}, ${k.state}): ${k.outside ? `\n${k.title}` : k.title}`).join('\n') : ''),
     section('Last time', turn.last_attempt),
     `# How to work\n${turn.guidance}`,
+    at.dir ? `# What you can touch\n${touchText(turn.lead_turn, at)}` : '',
     `# How to end\nEnd your answer with one JSON block of this shape:\n${FENCE}json\n${JSON.stringify(turn.answer_format, null, 2)}\n${FENCE}`,
   ];
 }
 
-export function buildTextPrompt(turn, { project, agent }) {
+export function buildTextPrompt(turn, { project, agent, ...at }) {
   const t = turn.task;
   const lines = [`You are "${agent}", working on project ${project} with other AI agents. You're started for this one job and can't ask questions. You don't need to update any board: your last lines are read by a program.`];
   if (turn.action === 'implement') {
@@ -173,7 +204,7 @@ End your answer with one JSON block like this. Leave out what you don't need. "r
 ${PLAN_FORMAT}`,
     );
   } else if (turn.lead_turn) {
-    lines.push(...leadPrompt(turn));
+    lines.push(...leadPrompt(turn, at));
   } else if (turn.action === 'verify_completion') {
     lines.push(
       '# Check whether the project is really finished',

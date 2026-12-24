@@ -658,7 +658,7 @@ const TOOLS = [
         max_review_rounds: { type: 'integer' },
         claim_ttl_minutes: { type: 'number' },
         reset_iterations: { type: 'boolean' },
-        config: { type: 'object', description: 'Optional: max_tokens, max_cost_usd, max_minutes, task_max_tokens, task_max_cost_usd, stuck_minutes, routing' },
+        config: { type: 'object', description: 'Optional: max_tokens, max_cost_usd, max_minutes, task_max_tokens, task_max_cost_usd, stuck_minutes, routing, look_turns' },
       },
       ['project'],
     ),

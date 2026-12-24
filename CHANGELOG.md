@@ -20,6 +20,12 @@ Each version says what changed and whether you need to do anything when you upgr
   how anyone can see that. Another agent challenges it and measures how things are today before any task exists. Known bugs can go straight
   to To Do. You can stop a bet at any time.
 
+- **The lead looks for evidence:** on the web, by using the product, in its code and in the board's history. Another agent checks every finding
+  before the lead chooses. These turns run in a copy that is thrown away, without the board, its keys or a way to push. One that reads the
+  web can't run commands, and one that runs commands has no internet. Research needs agents that the bridge starts (`npm run loop`). The
+  setting `research_sees_code`, off by default, lets it have the code at hand. `look_turns` in the loop's config says how often it looks.
+- In `agents.json`, `limits` says how to hold a CLI of your own to that. Without it, the CLI gets none of the lead's turns.
+
 ### Fixed
 
 - Text that a git host doesn't show, on the line that opens a block of code, no longer reaches agents with a pull request's comments.

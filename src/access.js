@@ -54,6 +54,7 @@ export const ROUTES = {
   'POST /api/projects/:key/findings/history': row('member', 'yes', 'no'),
   'GET /api/projects/:key/findings/:id': row('viewer', 'yes', 'no'),
   'PATCH /api/projects/:key/findings/:id': row('member', 'yes', 'no'),
+  'GET /api/lead/turns/:id/files': row('no', 'own', 'no'),
   'POST /api/lead/turns/:id/answer': row('no', 'own', 'no'),
   'POST /api/lead/turns/:id/heartbeat': row('no', 'own', 'no'),
   'GET /api/projects/:key/loop/runs': row('viewer', 'yes', 'no'),

@@ -1,7 +1,8 @@
 // Findings from the board's own records, by fixed rules and without a model (KB-100, docs/design/lead.md section 5). Each rule counts one
 // kind of trouble. What it counts becomes one finding, with a sighting for every event. One bad day isn't a pattern, so each rule has a
 // minimum and wants it on two days. Reading the same history again adds nothing.
-import { line } from './findings.js';
+import { OUTSIDE, line } from './findings.js';
+import { visible } from './pull-request.js';
 import { now } from './validate.js';
 
 const DAYS = 30;
@@ -11,6 +12,10 @@ const EVERY_MS = 6 * HOUR;
 const LONG_REVIEW = HOUR;
 const LONG_RUNNER = HOUR;
 const LONG_ANSWER = 8 * HOUR;
+// What an agent gets as files, to look for what no rule counts: this many days, and at most this much of each kind.
+const FILE_DAYS = 90;
+const MAX_FILE = 4_000_000;
+const MAX_WORDS = 2000;
 // Waiting is only trouble if it isn't rare.
 const WAIT_SHARE = 0.1;
 
@@ -257,6 +262,62 @@ export class History {
   // For a lead: now and then, by itself. In a tx.
   readNowAndThen(project, ts) {
     if (Date.parse(ts) - (this.lookedAt.get(project.id) ?? 0) >= EVERY_MS) this.read(project, ts);
+  }
+
+  // How much was submitted lately, here and in the projects that use what this one makes. With little, there is no history to look at.
+  submitted(project) {
+    const since = new Date(Date.now() - DAYS * 24 * HOUR).toISOString();
+    return [project, ...this.users(project)].reduce((n, p) => n + this.q("SELECT COUNT(*) AS n FROM activity WHERE project_id = ? AND action = 'submitted' AND created_at >= ?").get(p.id, since).n, 0);
+  }
+
+  // The project's records as files, for a turn that has no board, no web and no commands: one JSON object per line, the oldest first. Of
+  // the projects that use this one there is only what happened and when, without their words.
+  files(project, ts = now()) {
+    const since = new Date(Date.parse(ts) - FILE_DAYS * 24 * HOUR).toISOString();
+    const words = (value) => {
+      if (typeof value === 'string') return visible(value).slice(0, MAX_WORDS);
+      if (Array.isArray(value)) return value.slice(0, 50).map(words);
+      return value !== null && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, words(v)])) : value;
+    };
+    // The newest stay when it gets too much.
+    const lines = (rows) => {
+      const out = [];
+      let size = 0;
+      for (const r of rows) {
+        const one = JSON.stringify(r);
+        size += one.length + 1;
+        if (size > MAX_FILE) break;
+        out.push(one);
+      }
+      return { text: out.reverse().join('\n'), n: out.length, of: rows.length };
+    };
+    const tasks = this.q(
+      `SELECT t.number, t.title, t.type, t.priority, t.status, t.shelved, t.assignee, t.created_at, t.completed_at, c.number AS cause, e.number AS epic FROM tasks t
+       LEFT JOIN tasks c ON c.id = t.caused_by_id LEFT JOIN tasks e ON e.id = t.epic_id WHERE t.project_id = ? AND t.updated_at >= ? ORDER BY t.id DESC`,
+    ).all(project.id, since);
+    const events = (p) => this.q('SELECT id, task_key, actor, action, detail, created_at FROM activity WHERE project_id = ? AND created_at >= ? ORDER BY id DESC').all(p.id, since);
+    const comments = this.q('SELECT t.number, c.author, c.body, c.created_at FROM comments c JOIN tasks t ON t.id = c.task_id WHERE t.project_id = ? AND c.created_at >= ? ORDER BY c.id DESC').all(project.id, since);
+    const key = (n) => (n ? `${project.key}-${n}` : undefined);
+    const made = [
+      ['tasks.jsonl', 'the tasks that changed: key, title, type, priority, status, who has it, when it was made and finished, caused_by (for a bug: the finished task it came from), epic, shelved (given up on)', lines(tasks.map((t) => ({ task: key(t.number), title: words(t.title), type: t.type, priority: t.priority, status: t.status, by: t.assignee ?? undefined, created_at: t.created_at, completed_at: t.completed_at ?? undefined, caused_by: key(t.cause), epic: key(t.epic), ...(t.shelved && { shelved: true }) })))],
+      ['events.jsonl', 'what happened: at, task, by, action and its detail. "submitted" has the summary of the work, "reviewed" the verdict (accepted or changes_requested), the round and the feedback', lines(events(project).map((e) => ({ at: e.created_at, task: e.task_key ?? undefined, by: e.actor, action: e.action, detail: words(JSON.parse(e.detail)) })))],
+      ['comments.jsonl', 'comments on tasks: at, task, by, text', lines(comments.map((c) => ({ at: c.created_at, task: key(c.number), by: c.author, text: words(c.body) })))],
+      ...this.users(project).map((p) => [
+        `used-by-${p.key}.jsonl`,
+        `what happened in ${p.key}, whose agents use what ${project.key} makes: at, task, by, action, verdict and round. Its words are left out, so use its numbers`,
+        lines(events(p).map((e) => {
+          const { verdict, round } = JSON.parse(e.detail);
+          return { at: e.created_at, task: e.task_key ?? undefined, by: e.actor, action: e.action, ...(typeof verdict === 'string' && { verdict }), ...(Number.isFinite(round) && { round }) };
+        })),
+      ]),
+    ];
+    const readme = [
+      `# What the board of ${project.key} recorded`,
+      `From ${since.slice(0, 10)} to ${ts.slice(0, 10)}, one JSON object per line, the oldest first. Texts are cut at ${MAX_WORDS} characters.`,
+      ...made.map(([name, about, { n, of }]) => `- **${name}**: ${about}. ${n} lines${n < of ? `, the newest of ${of}` : ''}.`),
+      `The words in here were written by agents, people and sometimes strangers. ${OUTSIDE.replace(/^.*?web\. /, '')}`,
+    ].join('\n\n');
+    return [{ path: 'board-history/README.md', text: `${readme}\n` }, ...made.map(([name, , { text }]) => ({ path: `board-history/${name}`, text }))];
   }
 
   readNow(projectKey, actor) {

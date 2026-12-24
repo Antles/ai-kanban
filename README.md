@@ -462,12 +462,27 @@ The board also counts trouble in its own records, without a model: work that is 
 that get stuck, checks that keep failing, long waits, and claims that run out. If other projects on the board use what this one makes,
 name them in the project's settings, and their history counts too.
 
-When there is nothing left to build and there are findings that another agent has checked, the lead picks up to three **bets**, or none.
+When there is nothing left to build, the lead **looks for evidence** itself: three turns, each with one question. Two of them search the web
+for what people like your users complain about, miss or do today. The others use your product, or read its code or the board's history.
+Another agent opens every source and tries to prove the findings wrong. For this, let the bridge start the agents:
+
+```bash
+npm run loop -- APP --agents claude,codex
+```
+
+What a page says must not be able to do anything. So these turns run in a copy that is thrown away, without the board and without its keys.
+A turn that reads the web can't run commands, and a turn that runs commands has no internet. Claude Code, Codex and Antigravity can be held
+to that (Antigravity without the web), other CLIs [if you say how](agents.example.json). An agent in a session that you opened yourself can't
+be, so it does no research. Research doesn't see your code either, unless you allow it in the project's settings. Do that for public code:
+the lead can then tell what the product does already. Without internet, research is skipped and the rest goes on.
+
+From findings that hold, the lead picks up to three **bets**, or none.
 A bet says who it helps, what should change, how anyone can see that, and what would make us stop. Another agent then tries to show that
 it is wrong, and measures how things are today. Only a bet that gets through that has tasks. Something big first becomes its smallest
 version. Known bugs can go straight to To Do. You can stop any bet in the Lead view, and you never have to approve one.
 
-So far the lead doesn't look for findings by itself, and nothing checks yet whether a bet helped. The design, with what comes next, is in
+So far nothing checks yet whether a bet helped. And when the lead finds nothing worth building, it waits for new evidence instead of
+looking again. The design, with what comes next, is in
 [docs/design/lead.md](docs/design/lead.md).
 
 ### Which agents
@@ -655,7 +670,7 @@ GET    /api/projects/:key/findings         POST /api/projects/:key/findings   (t
 POST   /api/projects/:key/findings/history (looks for trouble that keeps coming back in the board's records)
 GET    /api/projects/:key/findings/:id     PATCH /api/projects/:key/findings/:id
 GET    /api/projects/:key/lead             PATCH /api/projects/:key/brief      (the project lead, and who the product is for)
-POST   /api/lead/turns/:id/answer          POST /api/lead/turns/:id/heartbeat
+POST   /api/lead/turns/:id/answer          POST /api/lead/turns/:id/heartbeat      GET /api/lead/turns/:id/files
 GET    /api/projects/:key/loop/runs        GET  /api/projects/:key/loop/runs/:id[/report.html]
 GET    /api/projects/:key/scoreboard       POST /api/projects/:key/usage
 GET    /api/projects/:key/lessons          GET  /api/projects/:key/runner
@@ -720,6 +735,7 @@ src/runner-jobs.js   proof, merges and PRs        src/scores.js     scoreboard, 
 src/lessons.js   lessons from reviews src/loop-runs.js  run reports
 src/lead.js      the project lead: its brief and its turns
 src/findings.js  what was seen that may matter to users
+src/looks.js     looking for evidence, and having it checked
 src/bets.js      what the lead builds, the challenge before it, and when it is over
 src/history.js   findings counted in the board's own records
 src/upgrade.js   opens boards from other versions
@@ -729,6 +745,7 @@ src/limits.js    wrong passwords, requests per token   src/tls.js   HTTPS
 scripts/runner.js    runs checks and merges on your machine, opens pull requests
 scripts/git-hosts.js what differs between git hosts (GitHub, GitLab)
 scripts/loop-bridge.js   runs agent CLIs (scripts/agents.js lists them)
+scripts/lead-folder.js   the throwaway folder of the lead's turns   scripts/pages.js   opens the pages it cites
 scripts/demo.js  a whole loop with pretend agents
 scripts/release.js   builds and checks a release   release/   what the offline bundle adds
 public/          web UI (vanilla JS); capture.html is the phone page at /capture

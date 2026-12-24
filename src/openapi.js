@@ -106,6 +106,7 @@ const projectSettingsProps = {
       'The project runs without the Director: holders get 403 moving their own task to done (they submit), any agent that did not submit a task may post its review verdict, ' +
       'questions never park a task, agents may tick prerequisites, and protected_paths are open to agents (changes are noted in handoff.protected_changes). Unset, it follows the server HANDS_OFF environment variable',
   },
+  research_sees_code: { type: 'boolean', default: false, description: "Whether the project lead's research turns, which read the web, may have the code in their folder. A page could then try to get some of it into a search or an address: leave it off for private code, and turn it on for public code, where the lead can then say what the product does already. For the Director or an admin" },
   user_projects: { type: 'array', items: { type: 'string' }, description: 'Projects of the same team whose agents use what this one makes: the project lead also reads what went wrong there, and shows it here. Empty by default. For the Director or an admin' },
   reviewer_rule: {
     type: 'string',
@@ -875,7 +876,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/loop/next': {
         parameters: [projectKey],
-        post: { summary: 'Claim next loop turn (implement, review, plan, verify_completion, wait, or stop; in lead mode also a lead turn, with lead_turn: {id, kind}); supports wait_seconds long-poll', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Claim next loop turn (implement, review, plan, verify_completion, wait, or stop; in lead mode also a lead turn, with lead_turn: {id, kind, limits, folder}); supports wait_seconds long-poll. A worker that holds its agent to the limits of a turn says to which: isolated: ["web", "read", "run"] (or true for all). Turns that read the web only go to those', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/loop/swap': {
         parameters: [projectKey],
@@ -981,6 +982,10 @@ export function buildOpenApi(baseUrl) {
           }),
           responses: { 200: json({ type: 'object' }), ...errors },
         },
+      },
+      '/api/lead/turns/{id}/files': {
+        parameters: [pathParam('id', 'lead_turn.id of the turn')],
+        get: { summary: "The files that belong in the folder of a lead turn besides the code: the project's history, when lead_turn.folder names it. For the agent that got the turn", responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/lead/turns/{id}/answer': {
         parameters: [pathParam('id', 'lead_turn.id of the turn')],

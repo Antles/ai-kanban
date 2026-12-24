@@ -5,11 +5,12 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agentCommand, agentEnv, findUsageLimit, keyFor, limitPatterns, parseOutput } from './agents.js';
+import { agentCommand, agentEnv, apartEnv, findUsageLimit, keyFor, limitPatterns, limitedCommand, limitsOf, parseOutput } from './agents.js';
 import { boardFetch, boardIsAway } from './board-fetch.js';
+import { sweep, withFolder } from './lead-folder.js';
 import { restAfter } from './loop-agent-runner.js';
 import { fromHost, git, withCheckout } from './runner.js';
-import { applyPlan, buildTextPrompt, parseReply } from './text-protocol.js';
+import { applyPlan, buildTextPrompt, parseReply, repairPrompt } from './text-protocol.js';
 
 const OUTPUT_KEEP = 4 * 1024 * 1024;
 const BEAT_MS = 60_000;
@@ -28,7 +29,7 @@ export function boardApi({ url, apiKey }, agent, fetchFn = fetch) {
       ...(body !== undefined && { body: JSON.stringify(body) }),
     }, { fetchFn });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status} on ${method} ${apiPath}`), { status: res.status });
+    if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status} on ${method} ${apiPath}`), { status: res.status, missing: data.missing });
     return data;
   };
 }
@@ -43,15 +44,15 @@ export function killRunning() {
   }
 }
 
-// Runs a CLI to its end, or kills it (and everything it started) at the timeout.
-export function runCli({ bin, args, env }, { cwd, timeoutMs }) {
+// Runs a CLI to its end, or kills it (and everything it started) at the timeout. apart: its environment opens nothing.
+export function runCli({ bin, args, env, apart }, { cwd, timeoutMs }) {
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
     let timedOut = false;
     let child;
     try {
-      child = spawn(bin, args, { cwd, env: agentEnv(env), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+      child = spawn(bin, args, { cwd, env: apart ? apartEnv(env) : agentEnv(env), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     } catch (error) {
       resolve({ code: null, stdout, stderr: error.message, error });
       return;
@@ -150,7 +151,7 @@ export async function commitAll(dir, message, agent) {
 // ------------------------------------------------------------------- turns
 
 export function createWorker(opts, spec, deps = {}) {
-  const { log = console.log, run = runCli, sleep = realSleep, now = Date.now, api: ask = boardApi(opts, spec.agent), buildMcpPrompt } = deps;
+  const { log = console.log, run = runCli, sleep = realSleep, now = Date.now, api: ask = boardApi(opts, spec.agent), buildMcpPrompt, fetchFn = fetch, open } = deps;
   const me = spec.agent;
   const mine = (name) => String(name ?? '').toLowerCase() === me.toLowerCase();
   const leadUrl = (turn) => `/api/lead/turns/${turn.lead_turn.id}`;
@@ -256,12 +257,28 @@ export function createWorker(opts, spec, deps = {}) {
     return out;
   }
 
-  // Runs one turn. Returns {limit, why}: the usage-limit message if it hit one, and why nothing came of it.
-  async function turnIn(turn, dir, repo) {
+  // Commands of a lead turn may only reach servers on this machine when the board, which often is one, refuses whoever has no key. An agent
+  // whose commands read what others wrote could change it otherwise.
+  let guarded = null;
+  async function localIsSafe() {
+    if (!guarded || now() - guarded.at > 10 * 60_000) {
+      const status = await fetchFn(`${opts.url}/api/projects`, { signal: AbortSignal.timeout(10_000) }).then((res) => res.status, () => 0);
+      guarded = { at: now(), yes: status === 401 || status === 403 };
+    }
+    return guarded.yes;
+  }
+
+  // Runs one turn. Returns {limit, why}: the usage-limit message if it hit one, and why nothing came of it. apart: a lead turn in a folder
+  // of its own, with what setting that up said. again: what the board said about the first answer, with that answer.
+  async function turnIn(turn, dir, repo, { apart, again } = {}) {
     // The board checks what a lead turn finds, so every agent answers those in text, also one that could talk to the board.
     const text = spec.protocol === 'text' || Boolean(turn.lead_turn);
-    const prompt = text ? buildTextPrompt(turn, { project: opts.project, agent: me }) : buildMcpPrompt(turn, dir);
-    const command = agentCommand(spec, 'headless', { prompt, repo, project: opts.project, board: opts.url, apiKey: opts.apiKey });
+    const limits = apart && turn.lead_turn.limits;
+    const local = limits === 'run' && Boolean(spec.limits.run_local) && (await localIsSafe());
+    const prompt = again ? repairPrompt(turn, again) : text ? buildTextPrompt(turn, { project: opts.project, agent: me, ...(apart && { dir, local, setup: apart.setup }) }) : buildMcpPrompt(turn, dir);
+    const command = apart
+      ? limitedCommand(spec, limits, { prompt, dir, local, closed: [repo] })
+      : agentCommand(spec, 'headless', { prompt, repo, project: opts.project, board: opts.url, apiKey: opts.apiKey });
     if (opts.dryRun) {
       log(`Dry run: ${command.bin} ${JSON.stringify(command.args).slice(0, 600)} (in ${dir})`);
       return {};
@@ -293,6 +310,11 @@ export function createWorker(opts, spec, deps = {}) {
         why = nothing ? (why ?? nothing) : null;
         if (!nothing) turn.answered = true;
       } catch (err) {
+        // What is wrong with an answer is mostly its form. The agent gets one chance to put that right, in the same folder.
+        if (apart && !again && err.status === 400) {
+          log(`the board refused its answer (${err.message.slice(0, 300)}); asking once more`);
+          return turnIn(turn, dir, repo, { apart, again: { problems: err.missing ?? [err.message], reply: parsed.text } });
+        }
         why = `the board refused its answer: ${err.message}`;
       }
     }
@@ -318,8 +340,13 @@ export function createWorker(opts, spec, deps = {}) {
     const { base = 'HEAD', git_host: host } = (plain && (await api('GET', `${projectUrl}/repo`).catch(() => null))) || {};
     // An agent that talks to the board itself works in the clone as it is. It is told to look at this branch, and may have no login to fetch it.
     if (host) await freshBase(repo, host, base, opts, log);
+    // The lead's own turns see a copy, and only as much of the world as each needs.
+    if (turn.lead_turn && !opts.dryRun) {
+      const files = () => api('GET', `${leadUrl(turn)}/files`);
+      return withFolder(turn, { repo, base, spec, files, open }, (dir, { setup }) => turnIn(turn, dir, repo, { apart: { setup } }));
+    }
     // Planning and audits read the base branch as it is, in a checkout where a stray edit does no harm.
-    if ((spec.protocol === 'text' || turn.lead_turn) && !opts.dryRun) {
+    if (spec.protocol === 'text' && !opts.dryRun) {
       if (turn.action === 'implement') {
         await api('POST', `${taskUrl(task.key)}/release`, { checkpoint: '', out_of_usage: true });
         return { missing: `${spec.label} needs the project's merge queue, so each task has a folder of its own (npm run loop -- ${opts.project} --enable)` };
@@ -342,12 +369,13 @@ export function createWorker(opts, spec, deps = {}) {
 
   // Takes turns until the loop stops. Resolves with why it ended.
   async function work(state = {}) {
+    sweep();
     let resting = null;
     let fruitless = 0;
     while (!state.stopping) {
       let turn;
       try {
-        turn = await ask('POST', `${projectUrl}/loop/next`, { agent: me, wait_seconds: opts.once ? 0 : opts.waitSeconds });
+        turn = await ask('POST', `${projectUrl}/loop/next`, { agent: me, wait_seconds: opts.once ? 0 : opts.waitSeconds, isolated: limitsOf(spec) });
       } catch (err) {
         if (err.status >= 400 && err.status < 500) return { ended: 'refused', reason: err.message };
         log(`Board error: ${err.message}; retrying in ${opts.pollSeconds}s`);

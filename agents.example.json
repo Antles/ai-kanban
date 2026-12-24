@@ -19,7 +19,9 @@
       "bin": "my-agent",
       "headless": ["--yes", "--prompt", "{prompt}"],
       "provider": "my-provider",
-      "usage_limit": ["come back tomorrow"]
+      "usage_limit": ["come back tomorrow"],
+      "_limits": "Only for the project lead: rename to limits, and give the args that hold the command to it. web: searches and opens pages, no commands, no writing. read: only reads its folder. run: runs commands without any network. {dir} is that folder. What you leave out, it doesn't get.",
+      "_limits_example": { "read": ["--read-only", "--root", "{dir}", "--prompt", "{prompt}"] }
     }
   }
 }

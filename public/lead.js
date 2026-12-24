@@ -5,14 +5,24 @@ import { findingsHtml, placeOf } from './findings.js';
 import { esc, markdown } from './markdown.js';
 import { menuButton } from './menu.js';
 
-const TURN_NAMES = { draft_brief: 'Drafted the brief', check_brief: 'Checked the brief', choose: 'Chose what to build', challenge: 'Challenged a bet' };
-const NOW_NAMES = { draft_brief: 'Drafting the brief', check_brief: 'Checking the brief', choose: 'Choosing what to build', challenge: 'Challenging a bet' };
+const TURN_NAMES = { draft_brief: 'Drafted the brief', check_brief: 'Checked the brief', choose: 'Chose what to build', challenge: 'Challenged a bet', look: 'Looked for evidence', check_findings: 'Checked what was found', look_up: 'Looked up what users could use instead' };
+const NOW_NAMES = { draft_brief: 'Drafting the brief', check_brief: 'Checking the brief', choose: 'Choosing what to build', challenge: 'Challenging a bet', look: 'Looking for evidence', check_findings: 'Checking what was found', look_up: 'Looking up what users could use instead' };
 const TURN_STATE = { running: ['chip-waiting', 'now'], done: ['chip-proven', 'done'], failed: ['chip-blocked', 'failed'], released: ['chip-pending', 'given back'] };
 const IN_HANDS = [
   { value: 'merged', label: 'Merged', hint: 'They use the base branch' },
   { value: 'tagged', label: 'Tagged', hint: 'A version is tagged' },
   { value: 'delivered', label: 'Delivered', hint: 'Somebody says so' },
 ];
+
+// What the lead can't do for its research as things are, and what would change that.
+function researchHtml({ research, looks }) {
+  if (!research || !looks) return '';
+  const notes = [
+    !research.ok && `<strong>No research on the web right now.</strong> ${esc(research.why)}`,
+    research.ok && !research.sees_code && "Turns that read the web don't see your code, so what they find isn't compared with what the product does already until something is chosen. If the code is public anyway, allow it in the project's settings.",
+  ].filter(Boolean);
+  return notes.map((n) => `<p class="muted small">${n}</p>`).join('');
+}
 
 function headHtml(lead, { participants }) {
   const on = lead.mode === 'lead' && ['running', 'paused'].includes(lead.status);
@@ -23,6 +33,7 @@ function headHtml(lead, { participants }) {
       <div class="loop-head-row"><h2>Project lead</h2><span class="loop-status loop-status-${esc(lead.status)}">${esc(lead.status)}</span><span class="spacer"></span>
         ${running ? button('pause', 'Pause') : button('resume', 'Resume', ' btn-primary')}${button('stop', 'Stop', ' btn-danger')}</div>
       <p>${esc(running ? lead.now : (lead.stop_reason ?? 'Paused.'))}</p>
+      ${running ? researchHtml(lead) : ''}
     </div>`;
   }
   const busy = lead.mode === 'goal' && ['running', 'paused'].includes(lead.status);
@@ -30,7 +41,8 @@ function headHtml(lead, { participants }) {
     <h2>Project lead</h2>
     <p>A lead works without a goal. It works out who this project is for, and goes on until you stop it. One agent plans and builds, and another
       checks what it writes and does. You can change the brief below at any time.</p>
-    <p class="muted small">This version writes the brief, chooses from what was found and checked, and builds it. It doesn't look for evidence by itself yet.</p>
+    <p class="muted small">It writes the brief, looks for evidence on the web and in the product, has another agent check it, chooses, and builds. The turns for that run in a copy
+      that is thrown away, with no way to the board. For research it needs agents that the bridge starts: <code>npm run loop -- ${esc(lead.project)} --agents claude,codex</code>.</p>
     <div class="loop-grid" data-needs-admin>
       <label class="field"><span>Agents, at least two</span>
         <input name="participants" value="${esc(participants)}" placeholder="claude, codex" spellcheck="false" />
@@ -89,7 +101,7 @@ function turnsHtml(turns, { ago, fullDate }) {
         const [cls, label] = TURN_STATE[t.status];
         const name = (t.status === 'running' ? NOW_NAMES : TURN_NAMES)[t.kind] ?? t.kind;
         const at = t.ended_at ?? t.started_at;
-        return `<li><span class="${cls}">${label}</span><span class="lesson-text">${esc(name)}${t.note ? ` <span class="muted small">${esc(t.note)}</span>` : ''}</span>
+        return `<li><span class="${cls}">${label}</span><span class="lesson-text">${esc(name)}${t.kind === 'look' ? `: ${esc(t.question)}` : ''}${t.note ? ` <span class="muted small">${esc(t.note)}</span>` : ''}</span>
           <span class="muted small">${esc(t.agent)} · <time title="${fullDate(at)}">${ago(at)}</time></span></li>`;
       })
       .join('')}</ul></div>`;

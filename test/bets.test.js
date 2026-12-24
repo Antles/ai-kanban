@@ -39,7 +39,7 @@ async function lead({ kinds = ['research'], participants = TWO, settings = {} } 
   await s.director('PATCH', `/api/projects/${key}/brief`, BRIEF);
   const refs = [];
   for (const kind of kinds) refs.push(await finding(key, { kind }));
-  const res = await s.director('POST', `/api/projects/${key}/loop/start`, { mode: 'lead', participants });
+  const res = await s.director('POST', `/api/projects/${key}/loop/start`, { mode: 'lead', participants, config: { look_turns: 0 } });
   assert.equal(res.status, 200, JSON.stringify(res.body));
   return { key, refs };
 }
@@ -100,9 +100,10 @@ test('with checked evidence and nothing left to build, the planner chooses, and 
 
 test('a finding that nobody has checked is nothing to choose from', async () => {
   const { key } = await lead({ kinds: [] });
-  await finding(key, { state: 'new' });
-  assert.equal((await next(key, 'ann')).action, 'wait');
+  const ref = await finding(key, { state: 'new' });
   await finding(key, { state: 'partly' });
+  assert.match((await next(key, 'ann')).reason, /1 finding waits for another agent than .* to check it/);
+  await s.director('PATCH', `/api/projects/${key}/findings/${ref}`, { state: 'wrong', reason: 'Looked' });
   const turn = await next(key, 'ann');
   assert.equal(turn.action, 'choose');
   assert.deepEqual(turn.findings.map((f) => f.claim), ['Only in long runs'], 'in the wording that holds');
@@ -110,7 +111,8 @@ test('a finding that nobody has checked is nothing to choose from', async () => 
 
 test('a bet without evidence that holds, an expected change or a way to check it is refused with all that is missing', async () => {
   const { key, refs } = await lead();
-  const fresh = await finding(key, { state: 'new' });
+  // Only a turn that is kept apart may check what comes from the web, and nobody here has one. So nothing waits for it.
+  const fresh = await finding(key, { kind: 'research', state: 'new' });
   const wrong = await finding(key, { state: 'wrong' });
   const counted = await finding(key);
   const turn = await next(key, 'ann');
@@ -126,7 +128,7 @@ test('a bet without evidence that holds, an expected change or a way to check it
   await refused(choice([bet('F-999')]), /there is no finding F-999/);
   await refused(choice([bet(refs, { evidence: refs })]), /what the product does about this today/);
   await refused(choice([bet(refs, { expected: '<!-- nothing to see -->' })]), /expected:/);
-  await refused(choice([bet(refs, { measured_in: 'history', counted_by: counted })]), /counted_by: which finding's count/);
+  await refused(choice([bet(refs, { measured_in: 'history', counted_by: counted })]), /counted_by: a finding with counted: true/);
   await refused(choice([bet(refs, { kind: 'experiment', turns: 32 })]), /turns: .*from 1 to 20/, /outcomes: an experiment says/);
   await refused(choice([bet(refs, { big: true })]), /smallest: it is big/);
   await refused({ bets: [bet(refs)] }, /ranking:/, /not_picked:/);
@@ -414,7 +416,8 @@ test("a bet measured in the history gets the board's own count as its starting p
   assert.equal((await answer(turn, 'ann', choice([bet(refs, { evidence: [ref], measured_in: 'history', counted_by: ref })], { no_research: 'The history shows it' }))).status, 200);
   const challenge = await next(key, 'bob');
   assert.equal(challenge.counted.count, 6);
-  assert.match(challenge.guidance, /You run no commands/);
+  assert.match(challenge.guidance, /The board counted it/);
+  assert.deepEqual([challenge.lead_turn.limits, challenge.lead_turn.folder], ['read', ['code', 'history']]);
   await answer(challenge, 'bob', verdict('accept', { starting_point: { is: '6 claims ran out', how: 'Counted by the board' } }));
   assert.equal((await betOf(key, 'B-001')).starting_point.counted.count, 6);
 });

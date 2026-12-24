@@ -596,6 +596,11 @@ function reviewRulesHtml(project) {
       <label class="field"><span>Projects that use what this one makes</span><input name="user_projects" value="${esc((project.user_projects ?? []).join(', '))}" placeholder="APP, WEB" spellcheck="false">
         <small>The project lead also reads what went wrong there. It shows here, so name only projects whose history may be seen in this one.</small></label>
     </div>
+    <div class="setting-row">
+      <label class="field check"><input type="checkbox" name="research_sees_code" ${project.research_sees_code ? 'checked' : ''}><span>The project lead may have the code at hand while it reads the web</span></label>
+      <p class="muted small grow">Then it can tell what the product does already. But a web page could try to get some of the code into a search or an address: turn it on for
+        public code, and leave it off for private code.</p>
+    </div>
   </details>`;
 }
 
@@ -791,6 +796,7 @@ function openProjectModal(project) {
               // Only when changed: one that was deleted since would get in the way of other edits.
               ...(splitList(data.user_projects).join() !== (project.user_projects ?? []).join() && { user_projects: splitList(data.user_projects) }),
               hands_off: form.elements.hands_off.checked,
+              ...(form.elements.research_sees_code.checked !== Boolean(project.research_sees_code) && { research_sees_code: form.elements.research_sees_code.checked }),
               ...(data.reviewer_rule !== (project.reviewer_rule ?? 'different_agent') && { reviewer_rule: data.reviewer_rule }),
               // Only when changed: they need a repo and a required check, which other edits shouldn't trip over.
               ...(form.elements.verification.checked !== Boolean(project.verification) && { verification: form.elements.verification.checked }),
@@ -4361,6 +4367,15 @@ function renderLoop() {
             <span>Claim TTL (minutes)</span>
             <input name="claim_ttl_minutes" type="number" min="0" value="${l.config.claim_ttl_minutes}" />
           </label>
+          ${
+            l.config.mode === 'lead'
+              ? `<label class="field">
+            <span>Looks for evidence before each choice</span>
+            <input name="look_turns" type="number" min="0" max="12" value="${l.config.look_turns}" />
+            <small>Two of three are research on the web. 0: it only uses what others find</small>
+          </label>`
+              : ''
+          }
         </div>
         <div class="loop-checks">
           <label class="field check"><input type="checkbox" name="auto_triage_backlog" ${l.config.auto_triage_backlog ? 'checked' : ''} /><span>Auto-triage backlog</span></label>
@@ -4530,6 +4545,7 @@ function collectLoopForm(form) {
   return {
     ...Object.fromEntries(BUDGETS.map(([k]) => [k, Number(form.elements[k].value || 0)])),
     routing: form.elements.routing.checked,
+    ...(form.elements.look_turns && { look_turns: Number(form.elements.look_turns.value || 0) }),
     goal: form.elements.goal.value,
     participants: parseParticipantsInput(form.elements.participants.value),
     max_iterations: Number(form.elements.max_iterations.value || 100),

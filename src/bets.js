@@ -50,7 +50,7 @@ const BET_FORMAT = {
   expected: 'What should change for them, and by how much if that can be measured',
   measure: 'What anyone can run or count to see whether it did. It is repeated before and after',
   measured_in: 'product (run it and look) or history (counted in the board\'s records)',
-  counted_by: 'F-002, only with measured_in history: the finding whose count is the measure. It has counted: true',
+  counted_by: 'F-002, only with measured_in history, if the count of a finding with counted: true is the measure. Without it, whoever checks counts what measure says in the files of the history',
   check_after_days: 0,
   gives_up_when: 'What would make us stop',
   turns: 8,
@@ -65,6 +65,8 @@ export const BET_TURNS = {
   choose: {
     role: 'plan',
     doing: ({ revise }) => (revise ? 'reworking a bet' : 'choosing what to build next'),
+    needs: () => 'read',
+    folder: () => ['code'],
     question: ({ revise, ref }) => (revise ? `Another agent sent ${ref} back. Rework it, or withdraw it.` : 'What is worth building next for the people in the brief?'),
     guidance: ({ revise, room }) =>
       revise
@@ -94,12 +96,14 @@ export const BET_TURNS = {
   challenge: {
     role: 'review',
     doing: () => 'challenging a bet',
+    needs: ({ measured_in: where }) => (where === 'history' ? 'read' : 'run'),
+    folder: ({ measured_in: where }) => (where === 'history' ? ['code', 'history'] : ['code']),
     question: ({ ref }) => `Should we build ${ref}? Another agent proposed it, and nothing is built before you agree.`,
-    guidance: ({ measured_in: where }) =>
+    guidance: ({ measured_in: where, counted }) =>
       `Try to show that it is wrong. Answer each question under "questions" with yes or no and why: ${Object.entries(QUESTIONS).map(([k, q]) => `${k}: ${q.ask}`).join(' ')} ` +
       'Read its findings and the code before you answer, not only what the bet says about them. In "overlooked", say what the lead turned down too quickly, if anything. ' +
       (where === 'history'
-        ? 'Then give the starting point. The board counted it: see "counted". Say whether that number measures what the bet expects to change. You run no commands. '
+        ? `Then give the starting point. ${counted ? 'The board counted it: see "counted". Say whether that number measures what the bet expects to change. ' : 'Do what "measure" says, in the folder board-history/: read board-history/README.md first. Give the number, how you counted, and a few of the lines you counted. If it can\'t be counted as written, that is a reason to send the bet back. '}You change nothing. `
         : 'Then measure the starting point: do what "measure" says, on the product as it is now, in the folder you are in. Give the number or what you saw, the command, and what it printed. If the measure can\'t be done as written, that is a reason to send the bet back. ') +
       'accept: build it as it is. change: send it back with what has to be different, once. drop: it isn\'t worth it. A bet that rests only on a competitor having something is never accepted. You change no files.',
     format: () => ({
@@ -272,7 +276,7 @@ export class Bets {
   // The bet that `name` can challenge now, as a lead turn.
   challengeFor(project, name) {
     const bet = this.open(project.id).find((b) => b.awaits === 'challenge' && !this.running(project.id, b.id) && this.mayJudge(project, JSON.parse(b.authors), name));
-    return bet ? { kind: 'challenge', about: { bet: bet.id, ref: betRef(bet.number), measured_in: JSON.parse(bet.terms).measured_in } } : null;
+    return bet ? { kind: 'challenge', about: { bet: bet.id, ref: betRef(bet.number), measured_in: JSON.parse(bet.terms).measured_in, counted: Boolean(JSON.parse(bet.terms).counted_by) } } : null;
   }
 
   // An accepted bet with nothing to work on needs its tasks planned.
@@ -329,6 +333,7 @@ export class Bets {
       claim: clip(f.checked?.narrower ?? f.claim, words),
       ...(f.affects && { affects: clip(f.affects, 200) }),
       ...(f.checked?.found && { check_found: clip(f.checked.found, sightings ? words : 200) }),
+      ...(f.checked?.here && { here_today: clip(f.checked.here, sightings ? words : 200) }),
       ...(f.outside && { outside: true }),
       ...(this.mustCompare(row) && { compare: true }),
       ...(row.rule && { counted: true }),
@@ -457,9 +462,9 @@ export class Bets {
       turns: this.whole(problems, bet.turns, `${at}turns`, 1, kind === 'experiment' ? MAX_EXPERIMENT_TURNS : MAX_TURNS, `about how many agent turns it takes${kind === 'experiment' ? ' (make a larger experiment smaller)' : ''}`),
     };
     if (!['product', 'history'].includes(where)) problems.push(`${at}measured_in must be product or history`);
-    if (where === 'history') {
+    if (where === 'history' && bet.counted_by) {
       const counted = isFindingRef(bet.counted_by) ? this.finding(project, bet.counted_by) : null;
-      if (!counted?.rule) problems.push(`${at}counted_by: which finding's count is the measure (one with counted: true). Anything else is measured in the product`);
+      if (!counted?.rule) problems.push(`${at}counted_by: a finding with counted: true, whose count is the measure. Leave it out if somebody has to count what measure says`);
       else terms.counted_by = findingRef(counted.number);
     }
     if (kind === 'experiment') {

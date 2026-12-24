@@ -30,6 +30,10 @@ How a loop goes from building what somebody asked for to deciding what is worth 
 | 8. Build, review, prove, land | as today | Merged work |
 | 9. Check the result, when it is due | `review`, an agent that built no part of it if there is one (section 7) | Helped, not enough, didn't help or can't tell |
 
+**What a look turn is asked** comes from a list in `src/looks.js`: five questions for research (what users complain about, what nobody does well yet, how they get by today, what changed lately, what has been measured), three for using the product, two for its code and two for its history. Each kind goes through its questions in turn, so two looks in a row never ask the same. `look_turns` in the loop's config says how many looks come before a choice, 0 to 12. When research isn't possible, looks inside the project take its place, and the history is only looked at when at least ten submissions in 30 days make one.
+
+**Looking up the alternatives** is also a turn of its own (`look_up`). It comes when the brief was checked by an agent without the web, as soon as somebody's turn can read it.
+
 Steps 1 and 2 only run when the brief is empty, and come before everything else, because every other step needs the brief. "Change" in step 6 sends the bet back once: a `choose` turn about that bet alone, which may rewrite it or withdraw it. After a second "change" it is dropped for this cycle.
 
 **The order of turns.** An agent that asks for its next turn gets the first of these that it may take:
@@ -111,11 +115,12 @@ A sighting is one place where it was seen: a web address, a file at a commit, a 
 
 **Decision: a finding isn't a task.** It is evidence, it may never lead to work, and it can support several bets. As tasks, findings would fill the backlog, be triaged, count as work left to do and be sent along in planning turns.
 
-- **Every finding is checked by another agent before the lead chooses.** In the trial, 13 of 25 held only in a narrower form. The choosing turn sees the narrower wording. A wrong one is kept and marked, so that it isn't found again.
+- **Every finding is checked by another agent before the lead chooses.** Up to six at a time, all of one kind. If a finding from research can't be checked by anybody here, the choice doesn't wait for it, and it can't be used. When two checks in a row couldn't open the source, the finding is put away with that reason. In the trial, 13 of 25 held only in a narrower form. The choosing turn sees the narrower wording. A wrong one is kept and marked, so that it isn't found again.
 - **The same thing seen again** adds a sighting. A look turn gets the existing findings that are closest to its question, and an answer can say `same_as`. The checker can say it too. Words alone don't decide: KB-66 and KB-67 are the same bug and share few words.
 - **History without a model** (KB-100): the board finds repeated trouble in its own records by fixed rules. These findings count as checked, because each links to the rows it counted. The look turn about history builds on them.
   - Eleven rules, in `src/history.js`: sent back twice, replanned or shelved, bugs in accepted work, stuck runs, a check that keeps failing, a lesson that doesn't help, long waits for a review, the runner or an answer to a blocking question, claims that ran out, and agents swapped out of a loop.
   - Each has a minimum, and wants it on two different days of the last 30. Waits must also be at least a tenth of all, since waiting now and then is normal.
+  - A look turn, or whoever measures a bet in the history, gets the records of the last 90 days as files: tasks, events and comments, one JSON object per line. Of the projects in `user_projects` it gets what happened and when, without their words.
   - One finding per rule. A new event is a sighting of it. Put away, it comes back once the minimum has happened again since.
   - A lead reads the history every six hours. Anyone who works there can ask for it.
   - The setting `user_projects` names projects whose agents use what this one makes. Their trouble makes findings of its own, because "the agents that build this struggle" and "the agents that use it struggle" are different things.
@@ -138,7 +143,7 @@ A sighting is one place where it was seen: a web address, a file at a commit, a 
 | `kind` | `change` or `experiment` |
 | `expected`, `measure`, `starting_point` | What should change, how to see it, and what it is today |
 | `measured_in` | `product` (run it and look) or `history` (count in the board's records). It decides what the turns that measure can do (section 9) |
-| `counted_by` | For `history`: the finding whose rule counts it (KB-100). The board does the counting, before and after. Until KB-97 gives turns the history as files, nothing else in the history can be a measure |
+| `counted_by` | For `history`, if there is one: the finding whose rule counts it (KB-100). The board then does the counting, before and after. Otherwise the turn that measures counts what `measure` says, in the files of the history |
 | `check_after_days`, `gives_up_when` | When to look, and what would make us stop |
 | `turns` | How many agent turns it needs, at most 20 for an experiment |
 | `big`, `smallest` | For something big, the smallest version that shows whether the idea works |
@@ -264,14 +269,14 @@ Where nothing can be counted, it is a trial: the agent gets a user's task and tw
 
 Loop agents run commands unattended. Text from strangers can try to give them orders, and no filter catches all of that. So the protection is what the turn *can do*, not what it is told.
 
-**Decision: the bridge runs every lead turn in a throwaway folder, and the agent answers in text.** The folder holds a clean copy of the code without a remote, and the files the turn needs. The agent has no kanban tools and none of the keys. The bridge reads the answer, checks it and hands it in. `scripts/text-protocol.js` works this way already.
+**Decision: the bridge runs every lead turn in a throwaway folder, and the agent answers in text.** The folder is outside the user's home folder and holds a clean copy of the code, without a remote and without the project's branches, and the files the turn needs (`scripts/lead-folder.js`). The agent has no kanban tools, and its environment has no key of the board, the runner or a git host. The bridge hands the answer in, and the board checks it. When the board refuses an answer, the agent gets one chance to put it right.
 
 | Turn | Web | Run commands | Sees the board's records |
 |---|---|---|---|
 | Draft the brief | No | No | The project's description and decisions, as text |
 | Check the draft | Yes | No | Only the draft |
 | Look: research | Yes | No | No |
-| Check research findings | Yes | No | Only those findings |
+| Check research findings | Yes, if its CLI can | No | Only those findings |
 | Look: use the product, read the code | No | Yes | No |
 | Check findings from use and code | No | Yes | Only those findings |
 | Look: history, and checking it | No | No | As files in the folder |
@@ -281,23 +286,35 @@ Loop agents run commands unattended. Text from strangers can try to give them or
 | Plan, build, review | As today | As today | As today |
 
 - **No turn has both the web and the board's records.** Otherwise a page could ask for them.
-- **"Web: no" means no web tools.** A turn that may run commands could still reach the network with one, unless its CLI's sandbox prevents that. That is why such a turn gets the text it needs and never the history files. KB-97 finds out what each CLI prevents.
+- **"Web: no" also holds for commands.** The sandboxes of Claude Code, Codex and Antigravity keep them from the internet (measured on macOS, in the table below). A turn with commands still gets the text it needs and never the history files, so that nothing depends on one sandbox.
+- **Commands reach servers on this machine only when the board refuses callers without a key.** On a laptop the board mostly lets everybody in on `localhost`, and a command that a file in the project talked an agent into could change it. So then the agent can't start a server either, and has to try things without one. The bridge asks the board without a key to find out.
+- **The bridge opens the pages that research findings cite,** and puts them in the checker's folder as text, with whether the quote stands on them word for word (`scripts/pages.js`). So checking takes no web access, and an agent that can only read files can do it. The addresses come from strangers' pages, so it opens only public ones, checks each redirect, and sends no login.
 - **One set of findings to check is of one kind,** so a turn never needs two rows of this table.
 - **A turn that reads the web can't run commands or write.** It can read the copy of the code. For a private project that means a page could try to get code into a web address or a search. So the setting `research_sees_code` is off for a project unless somebody turns it on, and the turn works from the brief alone. That is also why drafting the brief and looking up its alternatives are two turns.
 - **The folder holds the copy of the code** in every turn except research and its checks, where this setting decides, and checking the draft brief. Every turn that has the copy can read it, also the choosing turn, which runs no commands.
 - **What that setting costs.** With it off, neither research nor its checker can say "this exists here already", which was the checker's most useful line in the trial. The question isn't dropped. Such a finding is marked "not compared with the code", and the choosing turn, which can read the code, has to answer it before using the finding. For public code there is nothing to protect, so the Lead view and the guide say to turn it on.
 - **What comes out of these turns** is stored as outside text: quoted, cleaned and marked, as with pull request comments. Later turns see it as evidence. KB-114, a hole in that cleaning, is fixed first.
-- **How a CLI is held to this** is written down per CLI in `scripts/agents.js`, as arguments for `web`, `read` and `run`. A CLI without them doesn't get those turns.
-- **A turn that ends with nothing usable** counts as failed, and is recorded. After two failures the step is skipped for this cycle. Only drafting the brief is tried again an hour later, because there is no lead without one. What a vendor's safety filter refuses isn't reworded to get past it.
+- **How a CLI is held to this** is written down per CLI in `scripts/agents.js` (`limits`), as arguments for `web`, `read` and `run`. A CLI without them gets no turns of a lead, and the board says so. For one of your own, write them in `agents.json`.
+- **A turn that ends with nothing usable** counts as failed, and is recorded. After two failures the step is skipped for this cycle, or for a day if it is a check of findings. Only drafting the brief is tried again an hour later, because there is no lead without one. What a vendor's safety filter refuses isn't reworded to get past it.
 - **Without internet,** the research turns are skipped, and the board says so.
 
-**What this doesn't protect against:** an agent CLI that ignores its own restrictions, and a finding that is simply false. The second is why another agent opens every source.
+**What the three CLIs were held to,** tried on macOS in December 2026 with prompts that asked them to get out:
+
+| | Claude Code 2.1 | Codex 0.177 | Antigravity 1.5 |
+|---|---|---|---|
+| `web` | Searches and opens pages. No commands, no writing, nothing outside the folder | The same. It reads files with commands, in a sandbox that has no network and can't write | Not offered: without a window it has no tool that opens a page |
+| `read` | Reads the folder only | The same, with commands as above | Reads the folder only |
+| `run` | Commands without internet and without `localhost` | The same | The same |
+| Can commands read other files of the user? | Yes, except where logins are, the board's folder and the project's real one | The same | Not in the home folder |
+| Servers on this machine, when the board needs a key | Yes | Yes | No |
+
+**What this doesn't protect against:** an agent CLI that ignores its own restrictions or whose sandbox isn't there (then Claude Code refuses to run commands), and a finding that is simply false. The second is why another agent opens every source. The command that sets the project up (`setup_command`) runs outside the sandbox, as it does for the runner.
 
 ## 10. Agents in an open session
 
 The bridge can restrict a turn that it starts. The board can't restrict an agent that joined over MCP in somebody's terminal: that session has its own web access, its own tools and the user's files.
 
-**Decision: such an agent gets every lead turn except the ones that read the web.** A worker that restricts its turns says so when it asks (`isolated: true`), and only those get web turns. If no worker does, research is skipped and the Lead view says why, with the command that adds it.
+**Decision: such an agent gets every lead turn except the ones that read the web.** A worker that restricts its turns says to what when it asks (`isolated: ["web", "read", "run"]`, or `true` for all), and only those get web turns, and checks of what came from the web. An empty list means that it can restrict nothing, and gets no turn of the lead. If no worker does, research is skipped and the Lead view says why, with the command that adds it.
 
 - **This is a statement, not proof.** An agent on the user's own machine could claim it. The rule keeps well-meaning setups safe, and nothing more.
 - **Waiting costs usage** in an open session, because each request goes through the model. The trial counted 57 calls in 28 minutes. So the guides start a lead with the bridge, and `/kanban-loop` stays for goal loops.
@@ -324,10 +341,11 @@ Findings and bets belong to a project, so the team check on projects covers them
 | `GET`, `POST /api/projects/:key/findings` | `add_finding` | Adding one answers with the closest ones |
 | `PATCH /api/projects/:key/findings/:id` | | Dismiss, or add a sighting |
 | `POST /api/lead/turns/:id/answer` | `lead_answer` | |
+| `GET /api/lead/turns/:id/files` | | The history as files, for the agent that has the turn |
 | `GET /api/projects/:key/bets`, `/bets/:id` | `get_lead` with `finding: "B-003"` | |
 | `POST /api/projects/:key/bets/:id/stop`, `/delivered` | | For people |
 
-Four new MCP tools. `loop_next_turn` gets new actions (`look`, `check_findings`, `draft_brief`, `check_brief`, `choose`, `challenge`, `check_result`), each with its question, its material and the shape of the answer. Planning a bet's tasks is no new action: it is today's `plan` with `why: "bet"` and the bet. Lead mode has a view of its own, the **Lead view**, which each task adds its part to.
+Four new MCP tools. `loop_next_turn` gets new actions (`look`, `check_findings`, `look_up`, `draft_brief`, `check_brief`, `choose`, `challenge`, `check_result`), each with its question, its material and the shape of the answer. Planning a bet's tasks is no new action: it is today's `plan` with `why: "bet"` and the bet. Lead mode has a view of its own, the **Lead view**, which each task adds its part to.
 
 ## 13. The design on paper: one cycle for AI Kanban
 

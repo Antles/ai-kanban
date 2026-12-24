@@ -3,6 +3,7 @@
 // door. The board checks the answer and writes all of it or nothing.
 import { BET_TURNS } from './bets.js';
 import { OUTSIDE, line, webAddress } from './findings.js';
+import { LOOK_TURNS, Looks, MAX_ALTERNATIVES } from './looks.js';
 import { quoted } from './pull-request.js';
 import { ApiError, flag, list, now, obj, oneOf, requireAgent, same, text } from './validate.js';
 
@@ -22,7 +23,6 @@ const PARTS = Object.keys(BRIEF_PARTS);
 const TASK_PARTS = ['users', 'value', 'different', 'off_limits'];
 
 const MAX_PART = 1500;
-const MAX_ALTERNATIVES = 8;
 // A turn that is handed out this often without an answer isn't going to get one.
 const MAX_HANDED = 3;
 // After this many failures in a row a step is left out. Without a brief there is no lead, so drafting it is tried again later.
@@ -31,11 +31,14 @@ const DRAFT_AGAIN_MS = 60 * 60_000;
 
 const NOT_LOOKED_UP = 'Not looked up: no agent here can read the web in a turn that is kept apart from the board.';
 
-// Each kind of lead turn: who takes it, what it is told, and how its answer is checked and written down. check returns the problems.
+// Each kind of lead turn: who takes it, what it may touch (needs: one of LIMITS in looks.js; folder: what is in the folder it works in),
+// what it is told and the shape of its answer. A method of the same name checks the answer and writes it down.
 const KINDS = {
   draft_brief: {
     role: 'plan',
     doing: () => 'drafting the brief',
+    needs: () => 'read',
+    folder: () => ['code'],
     question: ({ revise }) => (revise ? 'Another agent doubts parts of the brief you see here. Rewrite them, or keep them and say why.' : 'Who is this product for, and what counts as better for them?'),
     guidance: ({ revise, parts }) =>
       `${revise ? `Another agent compared the brief with what it could find. Its doubts are in "doubts". ${OUTSIDE} Write a better text for each of these parts, or the same text if the doubt is wrong` : 'Read the README, the docs and enough of the code to know what this product does today, and for whom. Then write the parts of its brief'}: ${parts.join(', ')}. ` +
@@ -49,20 +52,23 @@ const KINDS = {
   check_brief: {
     role: 'review',
     doing: () => 'checking the brief',
+    needs: ({ web }) => (web ? 'web' : 'read'),
+    folder: () => [],
     question: () => 'Does this brief describe real users with a real need, and what else could they use?',
     guidance: ({ web, parts }) =>
       `Another agent drafted this brief from the code. For each of these parts say whether it holds or you doubt it, and why: ${parts.join(', ')}. ` +
       'Doubt what is vague, what describes the code and not a person, and what you find is wrong. ' +
       (web
-        ? `Then search the web for what these users could use instead, products as well as doing without. Open each page you name and give the address you opened. Write a sentence on what it does for these users. If you find none, say what you searched for in none_found. ${OUTSIDE.replace('The lines that start with >', 'What you read there')} `
+        ? `Then search the web for what these users could use instead, products as well as doing without. Open each page you name and give the address you opened. Write a sentence on what it does for these users. If you find none, say what you searched for in none_found. If no page opens at all, answer offline: true. ${OUTSIDE.replace('The lines that start with >', 'What you read there')} `
         : 'You have no web access for this, so leave the alternatives out: name none from memory. ') +
       'You see only the brief, and you change no files.',
     format: ({ web, parts }) => ({
       parts: Object.fromEntries(parts.map((p, i) => [p, i ? { verdict: 'holds' } : { verdict: 'doubt', reason: '…' }])),
-      ...(web && { alternatives: [{ name: '…', url: 'https://…', note: 'What it does for these users' }], none_found: null }),
+      ...(web && { alternatives: [{ name: '…', url: 'https://…', note: 'What it does for these users' }], none_found: null, offline: false }),
     }),
   },
   ...BET_TURNS,
+  ...LOOK_TURNS,
 };
 
 export class Lead {
@@ -267,8 +273,10 @@ export class Lead {
 
   // Before anything else: the turn that `name` still has to answer, or something about the brief, which every other step needs. The turn,
   // or null. In a tx.
-  next(project, { name, roles, participants, web, ttlMinutes, planning, ts }) {
+  next(project, asked) {
+    const { name, roles, participants, limits, ttlMinutes, planning, ts } = asked;
     this.kanban.history.readNowAndThen(project, ts);
+    this.kanban.looks.heard(project.id, name, limits);
     for (const row of this.q("SELECT * FROM lead_turns WHERE project_id = ? AND status = 'running'").all(project.id)) {
       if (this.kanban.oneAgent(row.agent, name)) {
         // It asks again without having answered: it lost the turn on the way, so it gets it again.
@@ -284,30 +292,38 @@ export class Lead {
       }
     }
     this.kanban.bets.settle(project, ts, { planning });
-    const step = this.briefStep(project.id);
-    if (!step?.kind || !roles.includes(KINDS[step.kind].role)) return null;
+    const step = this.briefStep(project.id) ?? this.kanban.looks.lookUpFor(project, asked, NOT_LOOKED_UP);
+    if (!step?.kind) return null;
+    if (step.kind === 'look_up') return this.hand(project, step, asked);
+    if (!roles.includes(KINDS[step.kind].role)) return null;
     if (step.about.by && !this.kanban.reviewers.may(project.id, step.about.by, name)) return null;
     // Whoever plans needs somebody who may check it.
     if (step.kind === 'draft_brief' && !this.kanban.bets.canBeJudged(project, [name], participants)) return null;
-    return this.hand(project, step.kind, { ...step.about, ...(step.kind === 'check_brief' && { web }) }, name, ts);
+    return this.hand(project, { ...step, about: { ...step.about, ...(step.kind === 'check_brief' && { web: Boolean(limits?.includes('web')) }) } }, asked);
   }
 
-  // After the reviews: what another agent proposed is challenged before more is built. In a tx.
-  judge(project, { name, roles, ts }) {
-    if (!roles.includes('review') || this.briefStep(project.id)) return null;
-    const step = this.kanban.bets.challengeFor(project, name);
-    return step && this.hand(project, step.kind, step.about, name, ts);
+  // After the reviews: what another agent proposed is challenged, and what it found is checked, before more is built. In a tx.
+  judge(project, asked) {
+    if (!asked.roles.includes('review') || this.briefStep(project.id)) return null;
+    return this.hand(project, this.kanban.bets.challengeFor(project, asked.name), asked) ?? this.hand(project, this.kanban.looks.checkFor(project, asked), asked);
   }
 
-  // After building: rework what was sent back, and with nothing left to work on (idle), choose what comes next. In a tx.
-  decide(project, { name, roles, participants, idle, ts }) {
+  // After building: rework what was sent back. With nothing left to work on (idle), look for evidence, and once that is checked, choose what
+  // comes next. In a tx.
+  decide(project, asked) {
+    const { name, roles, participants, idle, looks } = asked;
     if (!roles.includes('plan') || this.briefStep(project.id)) return null;
-    const step = this.kanban.bets.reviseFor(project, name, participants) ?? (idle ? this.kanban.bets.chooseStep(project.id) : null);
-    if (!step?.kind || (!step.about.bet && !this.kanban.bets.canBeJudged(project, [name], participants))) return null;
-    return this.hand(project, step.kind, step.about, name, ts);
+    const revise = this.hand(project, this.kanban.bets.reviseFor(project, name, participants), asked);
+    if (revise || !idle || this.kanban.bets.open(project.id).length || !this.kanban.bets.canBeJudged(project, [name], participants)) return revise;
+    const look = this.hand(project, this.kanban.looks.lookFor(project, asked), asked);
+    if (look || this.kanban.looks.waiting(project, participants, looks)) return look;
+    return this.hand(project, this.kanban.bets.chooseStep(project.id), asked);
   }
 
-  hand(project, kind, about, name, ts) {
+  // Gives a step {kind, about} to the agent that asked, if its turn can be held to what the step may touch. In a tx.
+  hand(project, step, { name, limits, ts }) {
+    if (!step?.kind || !Looks.may(limits, KINDS[step.kind].needs(step.about))) return null;
+    const { kind, about } = step;
     const { lastInsertRowid } = this.q('INSERT INTO lead_turns (project_id, kind, question, about, agent, started_at, seen_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
       project.id,
       kind,
@@ -328,23 +344,26 @@ export class Lead {
     const project = this.kanban.getProject(row.project_key);
     const before = this.q("SELECT kind, status, note FROM lead_turns WHERE project_id = ? AND id < ? AND status <> 'released' ORDER BY id DESC LIMIT 1").get(row.project_id, row.id);
     const guidance = kind.guidance(about);
+    const limits = kind.needs(about);
+    const folder = kind.folder(about);
     const turn = {
       action: row.kind,
       iteration,
-      lead_turn: { id: row.id, kind: row.kind, cycle: row.cycle, web: about.web === true },
+      lead_turn: { id: row.id, kind: row.kind, cycle: row.cycle, web: limits === 'web', limits, folder, ...(limits === 'run' && project.setup_command && { setup: project.setup_command }) },
       question: row.question,
       guidance,
       brief: this.briefFor(row.project_id),
       ...(before?.status === 'failed' && before.kind === row.kind && { last_attempt: `The last attempt came to nothing: ${before.note}` }),
       answer_format: kind.format(about),
       repo_path: project.repo_path,
-      instructions: `${row.question} ${guidance} Answer with lead_answer (turn: ${row.id}, answer: an object like answer_format). If you can't, call it with failed: "why". Then call loop_next_turn again.`,
+      instructions: `${row.question} ${guidance} ${folder.includes('history') ? `Without a folder board-history/, get its files from GET /api/lead/turns/${row.id}/files. ` : ''}Answer with lead_answer (turn: ${row.id}, answer: an object like answer_format). If you can't, call it with failed: "why". Then call loop_next_turn again.`,
     };
     return { ...turn, ...this.material(row, about, project, JSON.stringify(turn).length) };
   }
 
   material(row, about, project, used) {
     if (row.kind in BET_TURNS) return this.kanban.bets.material(row, about, project, used);
+    if (row.kind in LOOK_TURNS) return this.kanban.looks.material(row, about, project);
     if (row.kind !== 'draft_brief') return {};
     const rows = this.briefRows(row.project_id);
     const goal = this.kanban.loopRow(row.project_id)?.goal;
@@ -354,6 +373,14 @@ export class Lead {
       decisions: this.kanban.listDecisions(project.key).slice(0, 30).map((d) => ({ id: d.id, title: d.title, decision: d.decision.slice(0, 600) })),
       ...(about.revise && { doubts: Object.fromEntries(about.parts.filter((p) => rows[p]?.doubt).map((p) => [p, quoted(rows[p].doubt)])) }),
     };
+  }
+
+  // The files that belong in the folder of a turn, besides the code: the project's history, for a turn that has no board.
+  files(id, actor) {
+    const row = this.turnRow(id);
+    this.assertTheirs(row, requireAgent(actor));
+    const wanted = KINDS[row.kind].folder(JSON.parse(row.about));
+    return { turn: row.id, files: wanted.includes('history') ? this.kanban.history.files(this.kanban.projectRow(row.project_key)) : [] };
   }
 
   // The turn's agent is still at it.
@@ -395,6 +422,23 @@ export class Lead {
     for (const [type, key] of events) this.kanban.emit(type, out.project, key, { actor: name });
     this.kanban.emit('lead.updated', out.project, null, { actor: name });
     return said;
+  }
+
+  look(...args) {
+    return this.kanban.looks.look(...args);
+  }
+
+  check_findings(...args) {
+    return this.kanban.looks.check_findings(...args);
+  }
+
+  look_up(row, about, answer, problems, ts) {
+    if (answer.offline === true) return { offline: true, keep: { offline: true } };
+    const words = this.alternativesFrom(answer, problems, ts.slice(0, 10));
+    if (problems.length) return {};
+    const what = this.write(row.project_id, 'alternatives', words.text, { by: row.agent, outside: true, ts });
+    this.kanban.log(row.project_id, null, null, row.agent, 'alternatives_looked_up', { alternatives: words.found });
+    return { [what]: ['alternatives'], alternatives: words.found };
   }
 
   choose(...args) {
@@ -451,36 +495,36 @@ export class Lead {
       else if (verdict === 'doubt' && !reason) problems.push(`parts.${part}.reason: say what you doubt`);
       else verdicts.push({ part, doubt: verdict === 'doubt' ? reason : null });
     }
-    const day = ts.slice(0, 10);
-    let words = '';
-    let found = 0;
-    if (about.web) {
-      const named = Array.isArray(answer.alternatives) ? answer.alternatives : [];
-      if (named.length > MAX_ALTERNATIVES) problems.push(`alternatives: at most ${MAX_ALTERNATIVES}, the ones that matter most to these users`);
-      const lines = named.slice(0, MAX_ALTERNATIVES).map((a, i) => {
-        const [title, url, note] = [line(a?.name, 80).replace(/[[\]]/g, ''), webAddress(a?.url), line(a?.note, 240)];
-        if (!title) problems.push(`alternatives[${i}].name is required`);
-        if (!url) problems.push(`alternatives[${i}].url must be the http(s) address of the page you opened`);
-        return `- [${title}](${url}), looked at ${day}${note ? `: ${note}` : ''}`;
-      });
-      found = lines.length;
-      const none = line(answer.none_found, 300);
-      if (!found && !none) problems.push('alternatives: name at least one with its address, or say in none_found what you searched for');
-      words = found ? lines.join('\n') : `None found on ${day}: ${none}`;
-    }
+    const web = about.web && answer.offline !== true;
+    const { text: words, found } = web ? this.alternativesFrom(answer, problems, ts.slice(0, 10)) : {};
     if (problems.length) return {};
     for (const { part, doubt } of verdicts) {
       this.q('UPDATE briefs SET doubt = ?, checked_by = ? WHERE project_id = ? AND part = ? AND by_person = 0').run(doubt, row.agent, row.project_id, part);
     }
     const before = this.briefRows(row.project_id).alternatives;
-    if (about.web) this.write(row.project_id, 'alternatives', words, { by: row.agent, outside: true, ts });
+    if (web) this.write(row.project_id, 'alternatives', words, { by: row.agent, outside: true, ts });
     // Names from an agent's memory are where to start looking, not something that anyone looked at.
     else if (!before?.by_person && !before?.text.startsWith(NOT_LOOKED_UP)) {
       this.write(row.project_id, 'alternatives', `${NOT_LOOKED_UP}${before ? `\nNamed from memory: ${before.text}` : ''}`, { by: before?.written_by ?? row.agent, guess: true, ts });
     }
     const doubts = verdicts.filter((v) => v.doubt).map((v) => v.part);
-    this.kanban.log(row.project_id, null, null, row.agent, 'brief_checked', { doubts, ...(about.web && { alternatives: found }) });
-    return { doubts, ...(about.web && { alternatives: found }) };
+    this.kanban.log(row.project_id, null, null, row.agent, 'brief_checked', { doubts, ...(web && { alternatives: found }) });
+    return { doubts, ...(web && { alternatives: found }) };
+  }
+
+  // What the users could use instead, each with the address that was opened and the day: {text, found}.
+  alternativesFrom(answer, problems, day) {
+    const named = Array.isArray(answer.alternatives) ? answer.alternatives : [];
+    if (named.length > MAX_ALTERNATIVES) problems.push(`alternatives: at most ${MAX_ALTERNATIVES}, the ones that matter most to these users`);
+    const lines = named.slice(0, MAX_ALTERNATIVES).map((a, i) => {
+      const [title, url, note] = [line(a?.name, 80).replace(/[[\]]/g, ''), webAddress(a?.url), line(a?.note, 240)];
+      if (!title) problems.push(`alternatives[${i}].name is required`);
+      if (!url) problems.push(`alternatives[${i}].url must be the http(s) address of the page you opened`);
+      return `- [${title}](${url}), looked at ${day}${note ? `: ${note}` : ''}`;
+    });
+    const none = line(answer.none_found, 300);
+    if (!lines.length && !none) problems.push('alternatives: name at least one with its address, or say in none_found what you searched for');
+    return { text: lines.length ? lines.join('\n') : `None found on ${day}: ${none}`, found: lines.length };
   }
 
   // ------------------------------------------------------------- what people and agents see
@@ -490,15 +534,36 @@ export class Lead {
     const step = this.briefStep(projectId);
     if (step?.running) return `Waiting for ${step.running.agent}, who is ${KINDS[step.running.kind].doing()}.`;
     if (step?.until) return `Drafting the brief came to nothing ${MAX_FAILURES} times (${step.why}). It is tried again at ${new Date(step.until).toISOString().slice(0, 16)} UTC. A person can also write it, in the Lead view.`;
+    const loop = this.kanban.loopRow(projectId);
+    const participants = JSON.parse(loop?.participants ?? '[]');
+    const held = this.unheld(projectId, participants);
+    if (held) return held;
     if (step?.kind === 'check_brief') return `The brief waits for another agent than ${step.about.by} to check it.`;
     if (step?.kind) return `The brief waits for an agent that may plan, to ${step.about.revise ? 'look again at what was doubted' : 'write it'}.`;
     const next = this.kanban.bets.chooseStep(projectId);
     if (next?.wait) return next.wait;
+    const looking = this.kanban.looks.waiting(this.projectById(projectId), participants, this.kanban.loopConfig(loop).look_turns);
+    if (looking) return looking;
     if (next) return 'There is checked evidence that no choice has seen yet. It waits for an agent that may plan, to choose what to build.';
     const seen = this.kanban.bets.lastChoice(projectId);
-    const more = 'This version of the lead does not look for evidence by itself yet: add findings, or put work in To Do.';
-    if (!seen) return `The brief is ready, and there is no checked finding to choose from yet. ${more}`;
+    const more = 'New evidence starts it again: add a finding, or put work in To Do.';
+    if (!seen) return `The brief is ready, and there is no checked finding to choose from. ${more}`;
     return `${seen.nothing ? `Nothing was worth building at the last look: ${seen.nothing}` : 'It has chosen from all the evidence that is checked.'} ${more}`;
+  }
+
+  // An agent gets no turn that it can't be held to. Says so when a role has nobody else: planning takes reading, and reviewing also takes
+  // running things, to challenge a bet.
+  unheld(projectId, participants) {
+    for (const [role, needed] of [['plan', ['read']], ['review', ['read', 'run']]]) {
+      const those = participants.filter((p) => p.roles.includes(role)).map((p) => ({ name: p.agent, limits: this.kanban.looks.known(projectId, p.agent) }));
+      if (!those.length || !those.every(({ limits }) => limits && needed.some((l) => !limits.includes(l)))) continue;
+      return `Turns of a lead are kept apart from the board, and ${those.map((t) => t.name).join(' and ')} can't be held to that, so nobody here can ${role === 'plan' ? 'plan' : 'check'} for it. Claude Code, Codex and Antigravity can. For another CLI, say how in agents.json (limits).`;
+    }
+    return null;
+  }
+
+  projectById(projectId) {
+    return this.q('SELECT * FROM projects WHERE id = ?').get(projectId);
   }
 
   get(projectKey) {
@@ -515,6 +580,7 @@ export class Lead {
       ...(mode === 'lead' && status === 'running' && { now: this.now(project.id) }),
       ...(loop?.stop_reason && { stop_reason: loop.stop_reason }),
       brief: { ready: !this.lacksBrief(rows), parts: PARTS.map((p) => this.formatPart(p, rows[p])) },
+      ...(mode === 'lead' && { research: { ...this.kanban.looks.research(project, JSON.parse(loop.participants)), sees_code: this.kanban.looks.seesCode(project.id) }, looks: this.kanban.loopConfig(loop).look_turns }),
       findings: { counts: this.kanban.findings.counts(project.id), latest: this.kanban.findings.list(project.key, { limit: 10 }).findings.map(({ sightings, ...f }) => ({ ...f, sightings: sightings.slice(0, 1) })) },
       bets: this.kanban.bets.overview(project.id),
       turns: turns.map((t) => this.formatTurn(t)),

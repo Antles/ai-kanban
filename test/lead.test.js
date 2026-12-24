@@ -14,6 +14,8 @@ before(async () => {
 after(() => s.close());
 
 const TWO = [{ agent: 'ann', roles: ['plan', 'implement'] }, { agent: 'bob', roles: ['review'] }];
+// These tests are about the brief and the loop. Looking for evidence has its own, in looks.test.js.
+const NO_LOOKS = { look_turns: 0 };
 const DRAFT = {
   users: { text: 'Solo builders who run several coding agents on their own computer.', source: 'README.md' },
   value: { text: 'They come back to finished work they can trust.' },
@@ -33,7 +35,7 @@ async function project(settings = {}) {
 }
 async function lead(extra = {}, settings) {
   const key = await project(settings);
-  const res = await s.director('POST', `/api/projects/${key}/loop/start`, { mode: 'lead', participants: TWO, ...extra });
+  const res = await s.director('POST', `/api/projects/${key}/loop/start`, { mode: 'lead', participants: TWO, config: NO_LOOKS, ...extra });
   assert.equal(res.status, 200, JSON.stringify(res.body));
   return key;
 }
@@ -195,7 +197,7 @@ test('a draft leaves what a person wrote alone, also when they write it during t
 test('a brief that a person wrote is used as it is; clearing it has it drafted again', async () => {
   const key = await project();
   await s.director('PATCH', `/api/projects/${key}/brief`, { users: 'A', value: 'B' });
-  await s.director('POST', `/api/projects/${key}/loop/start`, { mode: 'lead', participants: TWO });
+  await s.director('POST', `/api/projects/${key}/loop/start`, { mode: 'lead', participants: TWO, config: NO_LOOKS });
   assert.match((await next(key, 'ann')).reason, /The brief is ready/);
   assert.equal((await s.call('PATCH', `/api/projects/${key}/brief`, { users: '' }, 'ann')).status, 400);
   await s.director('PATCH', `/api/projects/${key}/brief`, { users: '' });
