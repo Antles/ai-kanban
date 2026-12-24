@@ -650,6 +650,22 @@ export const MIGRATIONS = [
 
   // The daily update by email (KB-113). mail: what is known of each receiver (src/mails.js), never an address or a login.
   "ALTER TABLE project_loops ADD COLUMN mail TEXT NOT NULL DEFAULT '{}';",
+
+  // KB-100: which words of a lesson a row is about, since other words make another lesson. What was in a briefing before anybody wrote down
+  // when may have been either, so it is about none (0).
+  `ALTER TABLE lessons ADD COLUMN edition INTEGER NOT NULL DEFAULT 1;
+  CREATE TABLE lesson_tasks_new (
+    lesson_id INTEGER NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+    task_id   INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind      TEXT NOT NULL,
+    at        TEXT,
+    by        TEXT,
+    edition   INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (lesson_id, task_id, kind, edition)
+  );
+  INSERT INTO lesson_tasks_new (lesson_id, task_id, kind, at, by, edition) SELECT lesson_id, task_id, kind, at, by, CASE WHEN kind = 'shown' AND at IS NULL THEN 0 ELSE 1 END FROM lesson_tasks;
+  DROP TABLE lesson_tasks;
+  ALTER TABLE lesson_tasks_new RENAME TO lesson_tasks;`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

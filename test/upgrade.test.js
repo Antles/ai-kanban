@@ -45,3 +45,34 @@ test('a board from the previous version opens with its loop still running and it
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('what tasks were told about a lesson before the upgrade stays, and proves nothing about the words it has now', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kanban-upgrade-'));
+  const file = path.join(dir, 'kanban.db');
+  const old = new DatabaseSync(file);
+  const at = MIGRATIONS.findIndex((sql) => sql.includes('ALTER TABLE lesson_tasks ADD COLUMN at'));
+  for (const sql of MIGRATIONS.slice(0, at)) old.exec(sql);
+  const ts = new Date(Date.now() - 86_400_000).toISOString();
+  old.exec(`PRAGMA user_version = ${at}`);
+  old.prepare("INSERT INTO projects (id, key, name, settings, next_number, created_at, updated_at, team_id) VALUES (1, 'OLD', 'Old', ?, 3, ?, ?, (SELECT MIN(id) FROM teams))").run(JSON.stringify({ hands_off: true }), ts, ts);
+  old.prepare("INSERT INTO tasks (id, project_id, number, title, status, position, assignee, handoff, created_by, created_at, updated_at) VALUES (1, 1, 1, 'In review', 'review', 1, 'ann', ?, 'ann', ?, ?)").run(JSON.stringify({ summary: 'did it', files: [], media: [], checks: [], submitted_by: 'ann', submitted_at: ts }), ts, ts);
+  // Nobody wrote down when it was shown, so its words may have been others then.
+  old.prepare("INSERT INTO lessons (id, project_id, number, text, status, sightings, shown, recurred, created_by, created_at, updated_at) VALUES (1, 1, 1, 'Test the empty list too', 'active', 3, 4, 1, 'bob', ?, ?)").run(ts, ts);
+  old.exec("INSERT INTO lesson_tasks (lesson_id, task_id, kind) VALUES (1, 1, 'shown')");
+  old.close();
+  const s = await startServer({ dbPath: file });
+  try {
+    const counts = async () => {
+      const [l] = (await s.call('GET', '/api/projects/OLD/lessons')).body;
+      return [l.sightings, l.shown, l.recurred];
+    };
+    const back = async () => assert.equal((await s.call('POST', '/api/tasks/OLD-1/review', { verdict: 'changes_requested', feedback: 'Again', lesson: 'Test the empty list too' }, 'bob')).status, 200);
+    assert.deepEqual(await counts(), [3, 4, 1]);
+    await back();
+    assert.deepEqual(await counts(), [4, 4, 1]);
+    assert.deepEqual(s.app.kanban.q('SELECT kind, edition FROM lesson_tasks ORDER BY edition').all().map((r) => [r.kind, r.edition]), [['shown', 0], ['seen', 1]]);
+  } finally {
+    await s.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

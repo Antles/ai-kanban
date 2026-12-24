@@ -27,12 +27,14 @@ const per = (rows, of) => {
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const lasted = (ms) => (ms < 2 * HOUR ? plural(Math.round(ms / 60_000), 'minute') : ms < 48 * HOUR ? plural(Math.round(ms / HOUR), 'hour') : plural(Math.round(ms / (24 * HOUR)), 'day'));
 const tasksIn = (events) => new Set(events.map((e) => e.task)).size;
+const casesIn = (events, perTask) => (perTask ? tasksIn(events) : new Set(events.map((e) => e.id)).size);
 const median = (list) => [...list].sort((a, b) => a - b)[Math.floor((list.length - 1) / 2)];
 
 // Each rule: least (how many cases it takes), of (what one case is), and find(h), which gives [{key?, title, claim, events}] for one
 // project. An event is {id, at, task or run, quote}, and at is when it happened: what nobody can date is left out. An event is a case, or
 // with perTask all those of one task are. key: which of several troubles it is. With ownKey it only means something in its project: the
-// check "test" of one project has nothing to do with that of another. What the rules answer is in section 5 of the design.
+// check "test" of one project has nothing to do with that of another. over: it makes no finding any more, and still counts for whoever
+// measures a bet. about: what several keys have in common for them. What the rules answer is in section 5 of the design.
 const RULES = {
   sent_back: {
     least: 3,
@@ -104,22 +106,24 @@ const RULES = {
     perTask: true,
     ownKey: true,
     of: 'tasks on which a lesson came up again, although it was in their briefing',
+    // "1", and with other words "1.2": another lesson, which may help or not. Whoever changed the words wants to know about both.
+    about: (key) => key.replace(/\.\d+$/, ''),
     find(h) {
-      return h
-        .q("SELECT * FROM lessons WHERE project_id = ? AND recurred > 0 AND status <> 'candidate'")
-        .all(h.project.id)
-        .map((l) => {
-          const events = h
-            .q("SELECT t.id, t.number, s.at, s.by FROM lesson_tasks s JOIN tasks t ON t.id = s.task_id WHERE s.lesson_id = ? AND s.kind = 'recurred' AND s.at >= ? ORDER BY s.at, t.id")
-            .all(l.id, h.since)
-            .map((t) => ({ id: `lesson:${l.id}:${t.id}`, at: t.at, task: `${h.project.key}-${t.number}`, quote: `Lesson L-${l.number} was in the briefing, and ${t.by === 'runner' ? 'the runner found the same again' : `${t.by} raised it again`}.` }));
-          return {
-            key: String(l.number),
-            title: `A lesson doesn't help: ${line(l.text, 120)}`,
-            claim: `Lesson L-${l.number} came up again on ${plural(events.length, 'task')} that had it in the briefing: ${line(l.text, 400)}${l.status === 'retired' ? '\nIt has been retired since, so no briefing has it any more.' : ''}`,
-            events,
-          };
-        });
+      const rows = h
+        .q("SELECT l.number, l.text, l.status, l.edition AS latest, s.edition, s.lesson_id, s.task_id, s.at, s.by, t.number AS task FROM lesson_tasks s JOIN lessons l ON l.id = s.lesson_id JOIN tasks t ON t.id = s.task_id WHERE l.project_id = ? AND l.status <> 'candidate' AND s.kind = 'recurred' AND s.at >= ? ORDER BY s.at, s.task_id")
+        .all(h.project.id, h.since);
+      return [...per(rows, (r) => `${r.number}.${r.edition}`)].map(([key, list]) => {
+        const [l] = list;
+        const over = l.edition !== l.latest;
+        const events = list.map((r) => ({ id: `lesson:${r.lesson_id}:${r.task_id}${r.edition > 1 ? `:${r.edition}` : ''}`, at: r.at, task: `${h.project.key}-${r.task}`, quote: `Lesson L-${r.number} was in the briefing, and ${r.by === 'runner' ? 'the runner found the same again' : `${r.by} raised it again`}.` }));
+        return {
+          key: l.edition === 1 ? String(l.number) : key,
+          over,
+          title: `A lesson doesn't help: ${over ? `L-${l.number}, with the words it had before` : line(l.text, 120)}`,
+          claim: `Lesson L-${l.number} came up again on ${plural(events.length, 'task')} that had it in the briefing${over ? ', with other words than it has now.' : `: ${line(l.text, 400)}`}${l.status === 'retired' ? '\nIt has been retired since, so no briefing has it any more.' : ''}`,
+          events,
+        };
+      });
     },
   },
   review_wait: {
@@ -161,13 +165,20 @@ const RULES = {
     of: 'questions that an agent could not go on without, and that waited more than eight hours',
     find(h) {
       // A question that isn't blocking is often a note, and holds nobody up.
-      const asked = h.q("SELECT q.*, t.number, CASE WHEN t.status = 'done' AND t.completed_at > q.asked_at THEN t.completed_at END AS done_at FROM questions q JOIN tasks t ON t.id = q.task_id WHERE t.project_id = ? AND q.blocking = 1 AND q.asked_at >= ? ORDER BY q.id").all(h.project.id, h.since);
-      // Once the task is done, nobody waits for the answer any more.
+      const asked = h
+        .q(
+          `SELECT q.*, t.number, CASE WHEN t.status = 'done' AND t.completed_at > q.asked_at THEN t.completed_at END AS done_at,
+             (SELECT MIN(a.created_at) FROM activity a WHERE a.task_id = t.id AND a.created_at > q.asked_at AND json_extract(a.detail, '$.changes.status[1]') = 'backlog') AS away_at
+           FROM questions q JOIN tasks t ON t.id = q.task_id WHERE t.project_id = ? AND q.blocking = 1 AND q.asked_at >= ? ORDER BY q.id`,
+        )
+        .all(h.project.id, h.since);
+      // Once the task is done or put away, nobody waits for the answer any more.
       const long = asked
-        .map((q) => ({ q, without: q.done_at && (!q.answered_at || q.answered_at > q.done_at) }))
-        .map((x) => ({ ...x, ms: Date.parse((x.without ? x.q.done_at : x.q.answered_at) ?? h.ts) - Date.parse(x.q.asked_at) }))
+        .map((q) => ({ q, over: [q.done_at, q.away_at].filter(Boolean).sort()[0] }))
+        .map((x) => ({ ...x, without: x.over && (!x.q.answered_at || x.q.answered_at > x.over) }))
+        .map((x) => ({ ...x, ms: Date.parse((x.without ? x.over : x.q.answered_at) ?? h.ts) - Date.parse(x.q.asked_at) }))
         .filter((x) => x.ms > LONG_ANSWER);
-      const events = long.map(({ q, without, ms }) => ({ id: `question:${q.id}`, at: q.asked_at, task: `${h.project.key}-${q.number}`, quote: `${q.asked_by} asked: ${line(q.question, 200)}. ${without ? `The task was done ${lasted(ms)} later without an answer` : q.answered_at ? `The answer came ${lasted(ms)} later` : 'There was no answer yet when this was counted'}.` }));
+      const events = long.map(({ q, over, without, ms }) => ({ id: `question:${q.id}`, at: q.asked_at, task: `${h.project.key}-${q.number}`, quote: `${q.asked_by} asked: ${line(q.question, 200)}. ${without ? `The task was ${over === q.done_at ? 'done' : 'put away'} ${lasted(ms)} later without an answer` : q.answered_at ? `The answer came ${lasted(ms)} later` : 'There was no answer yet when this was counted'}.` }));
       const open = long.filter((x) => !x.q.answered_at && !x.without).length;
       return [{ title: 'Questions wait long for an answer', claim: `${events.length} of ${plural(asked.length, 'blocking question')} waited more than eight hours. ${open} of them had no answer yet.`, events, base: asked.length }];
     },
@@ -266,8 +277,18 @@ export class History {
 
   // What one rule counts now, also when it is little: the starting point and the result of a bet that is measured by it.
   tally(project, rule, ts = now()) {
-    const c = this.count(project, ts, { all: true, only: rule }).find((x) => x.rule === rule);
-    return { rule, count: c?.events.length ?? 0, days: DAYS, ...(c && { claim: c.claim }) };
+    const { events, claims } = this.measure(project, rule, ts);
+    return { rule, count: events.length, days: DAYS, ...(claims.length && { claim: claims.join('\n') }) };
+  }
+
+  // All that a finding of this rule is about, however little: {events, n: how many cases, claims}.
+  measure(project, rule, ts, period = {}) {
+    const [name, scope, ...key] = rule.split(':');
+    const { perTask, about = (k) => k } = RULES[name];
+    const same = (r) => about(r.split(':').slice(2).join(':')) === about(key.join(':'));
+    const found = this.count(project, ts, { ...period, all: true, only: `${name}:${scope}` }).filter((c) => same(c.rule));
+    const events = found.flatMap((c) => c.events);
+    return { events, n: casesIn(events, perTask), claims: found.map((c) => c.claim) };
   }
 
   // What one rule counts in each of these periods, and how much was submitted in it, so that a short one can be compared with a long one:
@@ -277,9 +298,9 @@ export class History {
       rule,
       ...Object.fromEntries(
         Object.entries(periods).map(([name, { from, to }]) => {
-          const c = this.count(project, to, { all: true, from, to, only: rule }).find((x) => x.rule === rule);
+          const { n: count } = this.measure(project, rule, to, { from, to });
           const submitted = this.countedIn(project, rule).reduce((n, p) => n + this.q("SELECT COUNT(*) AS n FROM activity WHERE project_id = ? AND action = 'submitted' AND created_at >= ? AND created_at < ?").get(p.id, from, to).n, 0);
-          return [name, { from, to, days: Math.round(((Date.parse(to) - Date.parse(from)) / (24 * HOUR)) * 10) / 10, count: c?.n ?? 0, submitted }];
+          return [name, { from, to, days: Math.round(((Date.parse(to) - Date.parse(from)) / (24 * HOUR)) * 10) / 10, count, submitted }];
         }),
       ),
     };
@@ -309,7 +330,7 @@ export class History {
         for (const h of records) {
           for (const c of find(h)) {
             if (to) c.events = c.events.filter((e) => e.at < to);
-            if (!c.events.length || (!all && share && c.events.length / c.base < share)) continue;
+            if (!c.events.length || (!all && (c.over || (share && c.events.length / c.base < share)))) continue;
             const apart = scope === 'users' && ownKey;
             const key = apart ? `${h.project.key}/${c.key}` : (c.key ?? '');
             const one = cases.get(key) ?? { title: apart ? `${c.title} (in ${h.project.key})` : c.title, claims: [], events: [], where: [] };
@@ -320,7 +341,7 @@ export class History {
           }
         }
         for (const [key, c] of cases) {
-          const n = new Set(c.events.map((e) => (perTask ? e.task : e.id))).size;
+          const n = casesIn(c.events, perTask);
           const days = new Set(c.events.map((e) => e.at.slice(0, 10))).size;
           if (!all && (n < least || days < 2)) continue;
           out.push({ rule: [rule, scope, ...(key ? [key] : [])].join(':'), title: c.title, claim: `${c.claims.join('\n')}\nCounted over the last ${DAYS} days.`, affects: affects(c.where), found: `Counted by a fixed rule: ${of}. It takes at least ${least}, on two days or more.`, events: c.events, n });

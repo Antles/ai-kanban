@@ -1099,7 +1099,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/lessons/{id}': {
         parameters: [projectKey, { name: 'id', in: 'path', required: true, schema: { type: 'string' }, example: 'L-3' }],
-        patch: { summary: 'Edit, activate or retire a lesson', responses: { 200: json({ type: 'object' }), ...errors } },
+        patch: { summary: 'Edit, activate or retire a lesson. With other words it is another lesson: how often it was shown and came up again starts from nothing', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/runner': {
         parameters: [projectKey],

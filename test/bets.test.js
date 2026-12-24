@@ -483,24 +483,26 @@ test('no sequence of calls gets a fourth task into a full bet, or work into one 
   const agents = ['ann', 'bob', 'human'];
   const as = (who, method, at, body) => (who === 'human' ? s.director(method, at, body) : s.call(method, at, body, who));
   const did = {};
-  for (let round = 0; round < 18; round++) {
+  for (let round = 0; round < 20; round++) {
+    // Every other one goes on after its result, most of those with a follow-up.
+    const goesOn = round % 2 === 1;
     const { key, epic } = await accepted({}, { big: true, smallest: 'One line in the report' });
     const { id: epicId } = s.app.kanban.taskRow(epic);
     const pool = [(await task(key, epic)).key, (await task(key, epic)).key, (await task(key, epic)).key];
     const log = [];
     let doneWhenOver;
     for (let step = 0; step < 150; step++) {
-      // Two of three bets are over at some point, with something finished or with nothing. Some of those then go on after a result.
-      if (round % 3 && step === 60) {
-        if (round % 6 !== 2) await s.director('POST', `/api/tasks/${s.app.kanban.q("SELECT p.key || '-' || t.number AS ref FROM tasks t JOIN projects p ON p.id = t.project_id WHERE epic_id = ? AND NOT (t.status = 'backlog' AND t.shelved) LIMIT 1").get(epicId)?.ref ?? pool[0]}/move`, { status: 'done' });
+      // Three of four bets are over at some point, with something finished or with nothing.
+      if ((goesOn || round % 4 === 2) && step === 60) {
+        if (goesOn || round % 8 !== 2) await s.director('POST', `/api/tasks/${s.app.kanban.q("SELECT p.key || '-' || t.number AS ref FROM tasks t JOIN projects p ON p.id = t.project_id WHERE epic_id = ? AND NOT (t.status = 'backlog' AND t.shelved) LIMIT 1").get(epicId)?.ref ?? pool[0]}/move`, { status: 'done' });
         sql("UPDATE tasks SET status = 'backlog', shelved = 1, assignee = NULL, review_assignee = NULL WHERE epic_id = ? AND status <> 'done'", epicId);
         await next(key, 'ann');
       }
       const now = s.app.kanban.q('SELECT * FROM bets WHERE epic_id = ?').get(epicId);
-      if (round % 3 === 1 && step === 90 && now.state === 'built') {
+      if (goesOn && step === 75 && now.state === 'built') {
         // As if its result had been answered: that ends the check first.
         sql("UPDATE lead_turns SET status = 'done' WHERE status = 'running' AND json_extract(about, '$.bet') = ?", now.id);
-        s.app.kanban.tx(() => s.app.kanban.bets.goOn({ id: now.project_id, key }, now, round % 2 ? 'follow_up' : 'rest', 'More of it', 'bob', new Date().toISOString()));
+        s.app.kanban.tx(() => s.app.kanban.bets.goOn({ id: now.project_id, key }, now, round % 10 === 9 ? 'rest' : 'follow_up', 'More of it', 'bob', new Date().toISOString()));
       }
       const [who, ref, status] = [any(agents), any(pool), any(STATUS)];
       const at = `/api/tasks/${ref}`;

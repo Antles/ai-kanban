@@ -66,11 +66,11 @@ const CASES = {
     const rule = 'Test the empty list too';
     const lessons = s.app.kanban.lessons;
     if (!s.app.kanban.q('SELECT 1 FROM lessons WHERE project_id = ?').get(id(key))) for (let i = 0; i < 2; i++) lessons.saw(id(key), rule, { taskId: s.app.kanban.taskRow(await task(key)).id, by: 'bob' });
-    const lesson = s.app.kanban.q('SELECT id FROM lessons WHERE project_id = ?').get(id(key)).id;
+    const lesson = s.app.kanban.q('SELECT * FROM lessons WHERE project_id = ?').get(id(key));
     lessons.mark(lesson, row, 'shown');
-    s.app.kanban.q('UPDATE lessons SET shown = shown + 1 WHERE id = ?').run(lesson);
+    s.app.kanban.q('UPDATE lessons SET shown = shown + 1 WHERE id = ?').run(lesson.id);
     lessons.saw(id(key), rule, { taskId: row, by: 'bob' });
-    s.app.kanban.q("UPDATE lesson_tasks SET at = ? WHERE lesson_id = ? AND task_id = ? AND kind = 'recurred'").run(ago(day), lesson, row);
+    s.app.kanban.q("UPDATE lesson_tasks SET at = ? WHERE lesson_id = ? AND task_id = ? AND kind = 'recurred'").run(ago(day), lesson.id, row);
     return t;
   },
   review_wait: async (key, day) => {
@@ -264,20 +264,132 @@ test('a lesson that came up again is told with when that was and who said so', a
   assert.deepEqual((await read(other)).added, []);
 });
 
+// A lesson that three tasks are told about when they are claimed, over HTTP. raise: a reviewer sends one of them back with it.
+async function told(words) {
+  const key = await project({ reviewer_rule: 'different_agent' });
+  const at = `/api/projects/${key}/lessons`;
+  assert.equal((await s.director('POST', at, { text: words })).status, 201);
+  const lesson = async () => (await s.call('GET', at)).body.find((l) => l.id === 'L-1');
+  const tell = async () => {
+    const t = await task(key);
+    const { body } = await s.call('POST', `/api/tasks/${t}/claim`, {}, 'ann');
+    assert.deepEqual(body.lessons.map((l) => l.text), [(await lesson()).text]);
+    return t;
+  };
+  const raise = async (t, day, { claimed = true } = {}) => {
+    if (!claimed) await s.call('POST', `/api/tasks/${t}/claim`, {}, 'ann');
+    assert.equal((await s.call('POST', `/api/tasks/${t}/submit`, { summary: 'Done' }, 'ann')).status, 200);
+    const res = await s.call('POST', `/api/tasks/${t}/review`, { verdict: 'changes_requested', feedback: 'Again', lesson: (await lesson()).text }, 'bob');
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    s.app.kanban.q("UPDATE lesson_tasks SET at = ? WHERE task_id = ? AND kind = 'recurred' AND at > ?").run(ago(day), s.app.kanban.taskRow(t).id, ago(0, 1));
+    // Only the lesson matters here.
+    s.app.kanban.q("DELETE FROM activity WHERE task_key = ? AND action = 'reviewed'").run(t);
+  };
+  const reword = async (text) => assert.equal((await s.call('PATCH', `${at}/L-1`, { text }, 'ann')).status, 200);
+  return { key, lesson, tell, raise, reword };
+}
+const OLD = 'Test the empty list too';
+const NEW = 'Cover inputs without any entries, and those holding exactly one';
+
+test('other words don\'t change what a lesson did before, for a bet that is measured by it', async () => {
+  const { key, tell, raise, reword } = await told(OLD);
+  for (const day of [20, 19, 18, 17]) await raise(await tell(), day);
+  const { rule } = s.app.kanban.findings.row(id(key), (await only(key)).ref);
+  const { history } = s.app.kanban;
+  const p = s.app.kanban.projectRow(key);
+  const count = () => {
+    const { before: was, after: is } = history.compare(p, rule, { before: { from: ago(25), to: ago(10) }, after: { from: ago(10), to: ago(0) } });
+    return [was.count, is.count, history.tally(p, rule).count];
+  };
+  assert.deepEqual(count(), [4, 0, 4]);
+  await reword(NEW);
+  assert.deepEqual(count(), [4, 0, 4]);
+  await raise(await tell(), 1);
+  assert.deepEqual(count(), [4, 1, 5], 'the same trouble, whatever words were tried against it');
+  await reword('Think of lists that have no items at all');
+  assert.deepEqual(count(), [4, 1, 5]);
+  // A task on which both failed is one task.
+  const both = await tell();
+  await raise(both, 3);
+  await reword(OLD);
+  await raise(both, 2, { claimed: false });
+  assert.deepEqual(count().slice(0, 2), [4, 2]);
+  const { events } = history.measure(p, rule, ago(0));
+  assert.deepEqual([events.length, new Set(events.map((e) => e.id)).size], [7, 7], 'and still two events');
+});
+
+test('a task counts against the words that it was told, and not against those that came later', async () => {
+  const { key, lesson, tell, raise, reword } = await told(OLD);
+  const tasks = [await tell(), await tell(), await tell()];
+  await reword(NEW);
+  assert.deepEqual([(await lesson()).shown, (await lesson()).recurred], [0, 0]);
+  for (const [i, t] of tasks.entries()) await raise(t, 1 + i);
+  assert.deepEqual((await read(key)).added, [], 'none of the three was told the new words');
+  assert.deepEqual([(await lesson()).shown, (await lesson()).recurred, (await lesson()).status], [0, 0, 'active']);
+  // Taken up again they are told, and then it counts, once for each.
+  const three = [await tell(), await tell(), await tell()];
+  for (const [i, t] of three.entries()) await raise(t, 1 + i);
+  assert.match((await only(key)).claim, new RegExp(`came up again on 3 tasks that had it in the briefing: ${NEW}`));
+});
+
+test('old and new words of a lesson are two findings, each with what is about it, and are retired apart', async () => {
+  const { key, lesson, tell, raise, reword } = await told(OLD);
+  for (const day of [6, 5, 4]) await raise(await tell(), day);
+  const one = await only(key);
+  await reword(NEW);
+  assert.deepEqual(await read(key).then((r) => [r.added, r.seen, r.back]), [[], [], []]);
+  for (const day of [3, 2]) await raise(await tell(), day);
+  assert.deepEqual((await read(key)).added, [], 'two are too few, and the three before them are about other words');
+  await raise(await tell(), 1);
+  const two = await only(key);
+  assert.notEqual(two.ref, one.ref);
+  const kept = (await s.call('GET', `/api/projects/${key}/findings/${one.ref}`)).body;
+  assert.deepEqual([kept.title, kept.claim, kept.sightings.length], [one.title, one.claim, 3]);
+  assert.ok(kept.claim.includes(OLD) && !kept.claim.includes(NEW));
+  assert.deepEqual([two.sightings.length, two.claim.includes(NEW), two.claim.includes(OLD)], [3, true, false]);
+  // Six of six would retire it. The new words have failed on three of three so far.
+  assert.deepEqual([(await lesson()).status, (await lesson()).shown, (await lesson()).recurred], ['active', 3, 3]);
+  for (const day of [3, 2, 1]) await raise(await tell(), day);
+  assert.match((await lesson()).retired_reason, /^Came up again on 6 of the 6 tasks/);
+
+  // One that isn't in briefings any more, because somebody made it a candidate again, has nothing to answer for.
+  const again = await told(OLD);
+  for (const day of [3, 2, 1]) await again.raise(await again.tell(), day);
+  await s.call('PATCH', `/api/projects/${again.key}/lessons/L-1`, { status: 'candidate' }, 'ann');
+  assert.deepEqual((await read(again.key)).added, []);
+});
+
 test('waiting ends when nobody waits any more, and begins when it is for that', async () => {
   // Five questions nobody answered, whose tasks were done two hours later. And three that held a task up for a day until it was done without.
   const key = await project();
-  const ask = async (day, hours, answered) => {
+  const ask = async (day, hours, answered = null) => {
     const row = s.app.kanban.taskRow(await task(key));
     s.app.kanban.q("INSERT INTO questions (task_id, question, asked_by, asked_at, answer, answered_at) VALUES (?, 'Which?', 'ann', ?, ?, ?)").run(row.id, ago(day, hours), answered && 'Blue', answered);
     s.app.kanban.q("UPDATE tasks SET status = 'done', completed_at = ? WHERE id = ?").run(ago(day), row.id);
   };
   for (let day = 1; day <= 5; day++) await ask(day, 2, day === 5 ? ago(1) : null);
+  // Answered after an hour, a day before the task was done.
+  for (let day = 6; day <= 8; day++) await ask(day, 24, ago(day, 23));
   assert.deepEqual((await read(key)).added, []);
   for (let day = 1; day <= 3; day++) await ask(day, 24, null);
   const f = await only(key);
-  assert.match(f.claim, /^3 of 8 blocking questions waited more than eight hours\. 0 of them had no answer yet\./);
+  assert.match(f.claim, /^3 of 11 blocking questions waited more than eight hours\. 0 of them had no answer yet\./);
   assert.ok(f.sightings.every((x) => /The task was done 24 hours later without an answer\.$/.test(x.quote)), JSON.stringify(f.sightings));
+
+  // Put away an hour after it was asked, or a day.
+  const away = await project();
+  const shelve = async (day, hours) => {
+    const t = await task(away);
+    s.app.kanban.q("INSERT INTO questions (task_id, question, asked_by, asked_at) VALUES (?, 'Which?', 'ann', ?)").run(s.app.kanban.taskRow(t).id, ago(day, hours));
+    s.app.kanban.q("UPDATE tasks SET status = 'backlog', shelved = 1 WHERE id = ?").run(s.app.kanban.taskRow(t).id);
+    log(away, 'updated', ago(day), { task: t, changes: { status: ['in_progress', 'backlog'] } });
+    return t;
+  };
+  // Somebody took them up again later, and finished them.
+  for (let day = 2; day <= 4; day++) s.app.kanban.q("UPDATE tasks SET status = 'done', completed_at = ? WHERE id = ?").run(ago(0), s.app.kanban.taskRow(await shelve(day, 1)).id);
+  assert.deepEqual((await read(away)).added, []);
+  for (let day = 1; day <= 3; day++) await shelve(day, 24);
+  assert.ok((await only(away)).sightings.every((x) => /The task was put away 24 hours later without an answer\.$/.test(x.quote)));
 
   // Jobs that waited a day for the base branch to be repaired, and then ten minutes for the runner.
   const jobs = await project();

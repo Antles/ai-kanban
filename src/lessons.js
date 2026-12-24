@@ -1,6 +1,7 @@
 // Lessons: short rules a project learns from its own reviews. A reviewer attaches one to feedback that
 // would apply to other tasks too; the second time it comes up it goes into every matching briefing. A
 // lesson that keeps coming up on tasks that had it in their briefing isn't working, so it is retired.
+// Other words make another lesson (its edition): how often the old ones were shown and didn't help says nothing about the new ones.
 import { ApiError, csv, now, oneOf, text } from './validate.js';
 
 export const LESSON_STATUSES = ['candidate', 'active', 'retired'];
@@ -71,14 +72,15 @@ export class Lessons {
       const { lastInsertRowid } = this.q(
         `INSERT INTO lessons (project_id, number, text, match, status, source_task_id, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(projectId, number, rule, JSON.stringify(match), promoteAt <= 1 ? 'active' : 'candidate', taskId, by, ts, ts);
-      if (taskId) this.mark(Number(lastInsertRowid), taskId, 'seen', by);
+      const made = this.q('SELECT * FROM lessons WHERE id = ?').get(Number(lastInsertRowid));
+      if (taskId) this.mark(made, taskId, 'seen', by);
       if (promoteAt <= 1) this.trim(projectId);
-      return this.format(this.q('SELECT * FROM lessons WHERE id = ?').get(Number(lastInsertRowid)));
+      return this.format(this.q('SELECT * FROM lessons WHERE id = ?').get(made.id));
     }
     // Several rounds on one task are one sighting: a lesson is about more than the task it came from.
-    if (taskId && !this.mark(known.id, taskId, 'seen', by)) return this.format(known);
-    const recurred = taskId && this.q("SELECT 1 FROM lesson_tasks WHERE lesson_id = ? AND task_id = ? AND kind = 'shown'").get(known.id, taskId) ? 1 : 0;
-    if (recurred) this.mark(known.id, taskId, 'recurred', by);
+    if (taskId && !this.mark(known, taskId, 'seen', by)) return this.format(known);
+    const recurred = taskId && this.q("SELECT 1 FROM lesson_tasks WHERE lesson_id = ? AND task_id = ? AND kind = 'shown' AND edition = ?").get(known.id, taskId, known.edition) ? 1 : 0;
+    if (recurred) this.mark(known, taskId, 'recurred', by);
     this.q('UPDATE lessons SET sightings = sightings + 1, recurred = recurred + ?, updated_at = ? WHERE id = ?').run(recurred, ts, known.id);
     const row = this.q('SELECT * FROM lessons WHERE id = ?').get(known.id);
     if (row.status === 'candidate' && row.sightings >= promoteAt) this.setStatus(row, 'active');
@@ -88,9 +90,9 @@ export class Lessons {
     return this.format(this.q('SELECT * FROM lessons WHERE id = ?').get(known.id));
   }
 
-  // kind: shown (it was in the briefing), seen (somebody raised it), or recurred (raised although it had been shown).
-  mark(lessonId, taskId, kind, by = null) {
-    return this.q('INSERT OR IGNORE INTO lesson_tasks (lesson_id, task_id, kind, at, by) VALUES (?, ?, ?, ?, ?)').run(lessonId, taskId, kind, now(), by).changes > 0;
+  // kind: shown (it was in the briefing), seen (somebody raised it), or recurred (raised although it had been shown). With the words it has now.
+  mark(lesson, taskId, kind, by = null) {
+    return this.q('INSERT OR IGNORE INTO lesson_tasks (lesson_id, task_id, kind, at, by, edition) VALUES (?, ?, ?, ?, ?, ?)').run(lesson.id, taskId, kind, now(), by, lesson.edition).changes > 0;
   }
 
   setStatus(row, status, reason = null) {
@@ -131,7 +133,7 @@ export class Lessons {
       .sort((a, b) => b.sightings - a.sightings);
     if (claim) {
       for (const l of active) {
-        if (this.mark(l.id, row.id, 'shown')) this.q('UPDATE lessons SET shown = shown + 1 WHERE id = ?').run(l.id);
+        if (this.mark(l, row.id, 'shown')) this.q('UPDATE lessons SET shown = shown + 1 WHERE id = ?').run(l.id);
       }
     }
     return active.map((l) => ({ id: `L-${l.number}`, text: l.text }));
@@ -155,9 +157,7 @@ export class Lessons {
       if (!row) throw new ApiError(404, `Lesson not found: ${id}`);
       if (patch.text !== undefined) {
         const words = text(patch.text, 'text', { max: 400, required: true });
-        // That the old words didn't help says nothing about the new ones.
-        if (words !== row.text) this.q("DELETE FROM lesson_tasks WHERE lesson_id = ? AND kind = 'recurred'").run(row.id);
-        this.q('UPDATE lessons SET text = ?, updated_at = ? WHERE id = ?').run(words, now(), row.id);
+        if (words !== row.text) this.q('UPDATE lessons SET text = ?, edition = edition + 1, shown = 0, recurred = 0, updated_at = ? WHERE id = ?').run(words, now(), row.id);
       }
       if (patch.status !== undefined) {
         const status = oneOf(patch.status, LESSON_STATUSES, 'status');
