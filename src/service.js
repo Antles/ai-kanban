@@ -3093,6 +3093,7 @@ export class Kanban {
     const task = this.tx(() => {
       const row = this.taskRow(before.id);
       const key = submittable(row);
+      this.bets.assertMayStart(row, 'review');
       // Files attached by repo path become attachments; the handoff keeps their URLs in place.
       for (const file of repoMedia) {
         const { url } = this.insertAttachment(row, file, actor);
@@ -3109,6 +3110,7 @@ export class Kanban {
         `UPDATE tasks SET status = 'review', handoff = ?, rework = 0, checkpoint = NULL, review_assignee = NULL, review_claimed_at = NULL, started_at = ?, completed_at = ?, updated_at = ? WHERE id = ?`,
       ).run(JSON.stringify(handoff), stamps.started_at, stamps.completed_at, handoff.submitted_at, row.id);
       if (row.status !== 'review') this.placeInColumn(row.project_id, 'review', row.id);
+      this.unshelve(row, 'review', role);
       this.requestProof(row, handoff, actor);
       this.log(row.project_id, row.id, key, actor, 'submitted', {
         round: this.reviewRound(row.id) + 1,
@@ -3475,6 +3477,7 @@ export class Kanban {
       "UPDATE tasks SET status = 'done', handoff = ?, rework = 0, escalation = NULL, review_assignee = NULL, review_claimed_at = NULL, started_at = ?, completed_at = ?, updated_at = ? WHERE id = ?",
     ).run(JSON.stringify(handoff), stamps.started_at, stamps.completed_at, ts, row.id);
     this.placeInColumn(row.project_id, 'done', row.id);
+    this.unshelve(row, 'done', 'agent');
     this.log(row.project_id, row.id, taskKey(row), 'runner', 'merged', { sha: handoff.merged.sha, accepted_by: handoff.merged.accepted_by, machine: handoff.merged.machine, owner: handoff.merged.owner, ...(handoff.merged.via && (({ via, host, number, url, merged_by: by }) => ({ via, host, number, url, by }))(handoff.merged)), changes: { status: [row.status, 'done'] } });
   }
 

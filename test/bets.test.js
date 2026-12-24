@@ -415,6 +415,14 @@ const START_AGAIN = {
   release: (ref) => s.call('POST', `/api/tasks/${ref}/release`, { agent: 'ann', status: 'todo' }, 'ann'),
   'claim by force': (ref) => s.director('POST', `/api/tasks/${ref}/claim`, { agent: 'ann', force: true }),
   'move by a person': (ref) => s.director('POST', `/api/tasks/${ref}/move`, { status: 'in_progress' }),
+  'hand in': async (ref) => {
+    await s.call('PATCH', `/api/tasks/${ref}`, { assignee: 'ann' }, 'ann');
+    const res = await s.call('POST', `/api/tasks/${ref}/submit`, { summary: 'Ready' }, 'ann');
+    if (res.status !== 200) await s.call('PATCH', `/api/tasks/${ref}`, { assignee: null }, 'ann');
+    return res;
+  },
+  'hand in by a person': (ref) => s.director('POST', `/api/tasks/${ref}/submit`, { summary: 'Ready' }),
+  'call it done': (ref) => s.director('POST', `/api/tasks/${ref}/move`, { status: 'done' }),
 };
 const shelve = (ref) => sql("UPDATE tasks SET status = 'backlog', shelved = 1, assignee = NULL WHERE id = ?", s.app.kanban.taskRow(ref).id);
 
@@ -430,7 +438,7 @@ test('a task that was given up on comes back only while its bet has room for it'
     assert.equal(res.status, 409, way);
     assert.match(res.body.error, new RegExp(`has the 3 tasks that its smallest version may take.*To work on ${made[0]} apart from the bet, take it out of its epic`), way);
     const still = await taskOf(made[0]);
-    assert.deepEqual([still.status, still.shelved, still.assignee], ['backlog', true, null], way);
+    assert.deepEqual([still.status, still.shelved, still.assignee, still.handoff ?? null], ['backlog', true, null, null], way);
     // One that lies in the backlog without having been given up on is counted already.
     sql("UPDATE tasks SET status = 'backlog' WHERE id = ?", s.app.kanban.taskRow(made[1]).id);
     assert.equal((await start(made[1])).status, 200, way);
@@ -439,6 +447,65 @@ test('a task that was given up on comes back only while its bet has room for it'
     assert.equal(back.status, 200, `${way}: ${JSON.stringify(back.body.error)}`);
     assert.equal((await taskOf(made[0])).shelved, undefined, way);
   }
+});
+
+test('no sequence of calls gets a fourth task into a full bet, or work into one that is over', async () => {
+  // Always the same numbers, so a failure can be repeated.
+  let seed = 7;
+  const random = (k) => ((seed = (seed * 48271) % 2147483647), seed % k);
+  const any = (list) => list[random(list.length)];
+  const STATUS = ['backlog', 'todo', 'in_progress', 'review', 'done'];
+  const agents = ['ann', 'bob', 'human'];
+  const as = (who, method, at, body) => (who === 'human' ? s.director(method, at, body) : s.call(method, at, body, who));
+  const did = {};
+  for (let round = 0; round < 12; round++) {
+    const { key, epic } = await accepted({}, { big: true, smallest: 'One line in the report' });
+    const { id: epicId } = s.app.kanban.taskRow(epic);
+    const pool = [(await task(key, epic)).key, (await task(key, epic)).key, (await task(key, epic)).key];
+    const log = [];
+    let doneWhenOver;
+    for (let step = 0; step < 150; step++) {
+      // Every second bet is over halfway, with something finished or with nothing.
+      if (round % 2 && step === 75) {
+        sql("UPDATE tasks SET status = 'backlog', shelved = 1, assignee = NULL, review_assignee = NULL WHERE epic_id = ? AND status <> 'done'", epicId);
+        await next(key, 'ann');
+      }
+      const [who, ref, status] = [any(agents), any(pool), any(STATUS)];
+      const at = `/api/tasks/${ref}`;
+      const [name, call] = any([
+        ['create', async () => { const r = await as(who, 'POST', '/api/tasks', { project: key, title: `Part ${n++}`, status: any(['backlog', 'todo']), ...(random(3) && { epic }) }); if (r.status === 201) pool.push(r.body.key); return r; }],
+        ['edit status', () => as(who, 'PATCH', at, { status })],
+        ['edit epic', () => as(who, 'PATCH', at, { epic: any([epic, null]) })],
+        ['edit both', () => as(who, 'PATCH', at, { epic: any([epic, null]), status })],
+        ['assign', () => as(who, 'PATCH', at, { assignee: any(['ann', 'bob', null]) })],
+        ['attach', () => as(who, 'POST', `/api/projects/${key}/epics`, { title: `E${n++}`, tasks: [ref] })],
+        ['move', () => as(who, 'POST', `${at}/move`, { status })],
+        ['claim', () => as(who, 'POST', `${at}/claim`, { agent: any(['ann', 'bob']), force: !random(3) })],
+        ['release', () => as(who, 'POST', `${at}/release`, { status: any([undefined, 'todo', 'backlog', 'in_progress']), force: !random(3) })],
+        ['submit', () => as(who, 'POST', `${at}/submit`, { summary: 'Ready' })],
+        ['review', () => as(who, 'POST', `${at}/review`, { verdict: any(['accept', 'changes']), feedback: 'Because' })],
+        ['give up on', () => (['todo', 'in_progress'].includes(s.app.kanban.taskRow(ref).status) ? shelve(ref) : null, { status: 200 })],
+        ['ask for a turn', () => next(key, any(['ann', 'bob']))],
+      ]);
+      const res = await call();
+      const ok = res.status === undefined || res.status < 300;
+      if (ok) did[name] = (did[name] ?? 0) + 1;
+      log.push(`${name} ${ref} ${status} by ${who}: ${res.status ?? res.action}`);
+      const rows = s.app.kanban.q('SELECT number, status, shelved FROM tasks WHERE epic_id = ?').all(epicId);
+      const { state } = s.app.kanban.q('SELECT state FROM bets WHERE epic_id = ?').get(epicId);
+      const story = () => `${state}: ${JSON.stringify(rows)}\n${log.slice(-12).join('\n')}`;
+      assert.deepEqual(s.app.kanban.q("SELECT number FROM tasks WHERE project_id = (SELECT project_id FROM tasks WHERE id = ?) AND shelved = 1 AND status <> 'backlog'").all(epicId), [], story());
+      const counted = rows.filter((r) => !(r.status === 'backlog' && r.shelved)).length;
+      const done = rows.filter((r) => r.status === 'done').length;
+      if (state === 'accepted') assert.ok(counted <= 3, story());
+      else {
+        assert.deepEqual(rows.filter((r) => ['todo', 'in_progress', 'review'].includes(r.status)), [], story());
+        assert.ok(done <= (doneWhenOver ??= done), story());
+        did.over = (did.over ?? 0) + 1;
+      }
+    }
+  }
+  for (const name of ['create', 'edit status', 'edit epic', 'edit both', 'assign', 'attach', 'move', 'claim', 'release', 'submit', 'review', 'give up on', 'ask for a turn', 'over']) assert.ok(did[name] > (name === 'over' ? 300 : 5), `${name} was hardly tried: ${JSON.stringify(did)}`);
 });
 
 test('nothing of a bet that is over is worked on again as part of it', async () => {
@@ -452,7 +519,7 @@ test('nothing of a bet that is over is worked on again as part of it', async () 
     const res = await start(given);
     assert.equal(res.status, 409, way);
     assert.match(res.body.error, /B-001 is built and waits for its result, so it takes no more tasks\. To work on/, way);
-    assert.equal((await taskOf(given)).status, 'backlog');
+    assert.deepEqual([(await taskOf(given)).status, (await taskOf(given)).handoff ?? null], ['backlog', null]);
     assert.equal((await s.director('POST', `/api/tasks/${done}/move`, { status: 'todo' })).status, 409, 'nor one that was finished');
     assert.equal((await s.call('PATCH', `/api/tasks/${given}`, { epic: null, status: 'todo' }, 'ann')).status, 200, 'apart from the bet it may');
   }

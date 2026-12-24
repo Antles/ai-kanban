@@ -799,10 +799,11 @@ export class Bets {
     return Boolean(bet) && bet.state !== 'accepted';
   }
 
-  // A task goes from the backlog, or from done, to where it is worked on. One that was given up on, or that belongs to what a bet built
-  // before, isn't counted while it lies there. So it needs room like a new one. row: with the epic that it will have.
+  // Called wherever a task's status changes, with the epic that it will have. From the backlog or from done it can only go on while its bet
+  // takes work. One that was given up on, or that belongs to what a bet built before, isn't counted while it lies there, so it needs room
+  // like a new one, also when somebody calls it done. The one way past this is a merge: what has landed has landed (finishMerged).
   assertMayStart(row, status) {
-    if (!row.epic_id || !['backlog', 'done'].includes(row.status) || ['backlog', 'done'].includes(status)) return;
+    if (!row.epic_id || row.status === status || status === 'backlog' || !['backlog', 'done'].includes(row.status)) return;
     const bet = this.ofEpic(row.epic_id);
     if (bet) this.assertTakesTask(row.epic_id, { key: `${row.project_key}-${row.number}`, counted: row.status === 'done' ? row.completed_at >= (bet.stage_since ?? '') : !row.shelved });
   }
