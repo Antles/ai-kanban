@@ -64,6 +64,8 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
     later: null, // seconds, for Retry-After
     noChecks: false,
     drop: null, // "POST": does what it is asked, and the answer never arrives
+    broken: null, // /\/11$/: what is asked there gets no answer but an error
+    asked: null, // called once, when somebody asks which pull requests a branch has
     pulls: [],
     calls: [],
     large: new Map(), // files of Git LFS, by their hash
@@ -91,6 +93,11 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
 
   let ids = 100;
   const next = () => (ids += 1);
+  const meanwhile = () => {
+    const { asked } = host;
+    host.asked = null;
+    asked?.();
+  };
   const when = () => new Date().toISOString();
   const roleOf = (by) => (host.roles ? (host.roles[by] ?? 'nobody') : 'member');
   const page = (all, query) => all.slice((Number(query.get('page') ?? 1) - 1) * Number(query.get('per_page') ?? 30)).slice(0, Number(query.get('per_page') ?? 30));
@@ -119,6 +126,7 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
     if (route === '') return [200, { full_name: 'acme/app', default_branch: 'main', permissions: { push: host.canPush, pull: true } }];
     const brief = (p) => ({ ...p, html_url: `${host.url}/acme/app/pull/${p.number}` });
     if (route === '/pulls' && method === 'GET') {
+      meanwhile();
       return [200, host.pulls.filter((p) => `acme:${p.head.ref}` === query.get('head') && (query.get('state') === 'all' || p.state === query.get('state'))).map(brief).reverse()];
     }
     if (route === '/pulls' && method === 'POST') {
@@ -161,6 +169,7 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
         .map((part, i) => (i % 2 ? part : part.replace(/^\/([a-z_]+)\b.*\n?/gim, (line) => (host.orders.push(line.trim()), ''))))
         .join('');
     const rest = route.slice('/projects/7/merge_requests'.length);
+    if (rest === '' && method === 'GET') meanwhile();
     if (rest === '' && method === 'GET') return [200, host.pulls.filter((m) => m.source_branch === query.get('source_branch') && (query.get('state') === 'all' || m.state === query.get('state'))).map(brief).reverse()];
     if (rest === '' && method === 'POST') {
       if (host.slow > 0 || !host.git('for-each-ref', `refs/heads/${input.source_branch}`)) return (host.slow -= 1), [400, { message: { source_branch: ['does not exist'] } }];
@@ -217,7 +226,7 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
       url.pathname = url.pathname.slice(at.length);
       if (url.pathname.startsWith('/api/v4/')) {
         host.calls.push({ method: req.method, path: url.pathname, auth });
-        const send = (out) => reply(req, res, out);
+        const send = (out) => reply(req, res, host.broken?.test(url.pathname) ? [500, { message: 'Try again later' }] : out);
         const by = whose(auth.replace(/^Bearer /, ''));
         if (!by) return send([401, { message: '401 Unauthorized' }]);
         return send(labApi(req.method, url.pathname.slice('/api/v4'.length), url.searchParams, input.length ? JSON.parse(input) : {}, by));
@@ -225,7 +234,7 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
     }
     if (url.pathname.startsWith('/api/v3/')) {
       host.calls.push({ method: req.method, path: url.pathname, auth });
-      const send = (out) => reply(req, res, out);
+      const send = (out) => reply(req, res, host.broken?.test(url.pathname) ? [500, { message: 'Try again later' }] : out);
       if (auth !== `Bearer ${host.token}`) return send([401, { message: 'Bad credentials' }]);
       if (!url.pathname.startsWith('/api/v3/repos/acme/app')) return send([404, { message: 'Not Found' }]);
       const answer = api(req.method, url.pathname.slice('/api/v3/repos/acme/app'.length), url.searchParams, input.length ? JSON.parse(input) : {});

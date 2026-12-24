@@ -48,7 +48,7 @@ function landing({ handoff, done_at: done }) {
   const { merged, pull_request: pull, commit_sha: sha, commit, submitted_by: by } = JSON.parse(handoff ?? '{}');
   const at = merged?.at ?? done;
   // It was on the base branch already when the runner came to merge it: then nobody knows since when.
-  const known = merged?.via === 'pull_request' ? { sha: pull?.base_sha, at: pull?.at } : merged?.base_sha === merged?.sha ? null : { sha: merged.base_sha, at };
+  const known = merged?.via === 'pull_request' ? { sha: merged.base_sha ?? pull?.base_sha, at: merged.based_at ?? pull?.at } : merged?.base_sha === merged?.sha ? null : { sha: merged.base_sha, at };
   return { commit: merged?.sha ?? sha ?? commit ?? null, at, by, proven: Boolean(merged), ...(known?.sha && { before: known.sha, before_at: known.at ?? at }) };
 }
 
@@ -165,9 +165,9 @@ export class Results {
   }
 
   // A round of a task was merged on its git host while the next one was on its way: that one gets a landing of its own. In a tx.
-  landedEarly(task, { sha, at, before, before_at: beforeAt }, ts) {
+  landedEarly(task, { sha, at, base_sha, based_at }, ts) {
     if (!task.epic_id || !this.kanban.bets.ofEpic(task.epic_id)) return;
-    const handoff = { submitted_by: this.kanban.latestSubmitter(task), merged: { sha, at, via: 'pull_request' }, pull_request: { base_sha: before, at: beforeAt } };
+    const handoff = { submitted_by: this.kanban.latestSubmitter(task), merged: { sha, at, via: 'pull_request', base_sha, based_at } };
     this.q('INSERT INTO landings (project_id, epic_id, task_id, number, handoff, done_at) VALUES (?, ?, ?, ?, ?, ?)').run(task.project_id, task.epic_id, task.id, task.number, JSON.stringify(handoff), ts);
   }
 

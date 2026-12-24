@@ -289,7 +289,8 @@ export class Bets {
           const fruitless = !planning && bet.planned >= MAX_PLANS;
           if (!over && !fruitless) continue;
           const left = [shelved && `${plural(shelved, 'task')} given up on`, waiting && `${plural(waiting, 'task')} never started`].filter(Boolean).join(' and ');
-          if (done) this.finish(project, bet, 'built', left ? `Built without ${left}. Its result judges what is there.` : null, 'system', ts);
+          // What has landed is there, also when its task was opened again and then given up on.
+          if (done || this.kanban.results.landed(bet, bet.stage_since ?? bet.accepted_at).length) this.finish(project, bet, 'built', left ? `Built without ${left}. Its result judges what is there.` : null, 'system', ts);
           else if (bet.stage_since) this.kanban.results.asItWas(project, bet, total ? `${left}.` : `${MAX_PLANS} planning turns made no task for it.`, ts);
           else this.finish(project, bet, 'stopped', total ? `Nothing of it was finished: ${left}.` : `${MAX_PLANS} planning turns made no task for it.`, 'system', ts);
         }

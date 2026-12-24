@@ -604,6 +604,8 @@ function overNetwork(repo, host) {
   };
 }
 
+const fetchBase = (net, base, ...also) => net(['fetch', '-q', '--no-tags', '--no-recurse-submodules', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`, ...also]);
+
 // The push skips the hooks (they are the person's own, and can take long or ask something), one of which sends the files of Git LFS.
 async function pushLargeFiles(repo, head, net) {
   const uses = await git(repo, ['grep', '-q', 'filter=lfs', head, '--', ':(glob)**/.gitattributes'], { allowFail: true });
@@ -655,10 +657,10 @@ async function pushTask(job, opts, log) {
   const [baseTip, tip] = [tips[`refs/heads/${base}`], tips[`refs/heads/${branch}`]];
   if (!baseTip) throw new HostTrouble(`${host.repo} has no branch ${base} on ${host.label}`, `Push it there once, or set another base branch in Project settings.`);
   // Also brings origin/<base> up to date, which is what new work starts from.
-  await net(['fetch', '-q', '--no-tags', '--no-recurse-submodules', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`, ...(tip ? [`refs/heads/${branch}`] : [])]);
+  await fetchBase(net, base, ...(tip ? [`refs/heads/${branch}`] : []));
   if (await isAncestor(repo, job.commit, baseTip)) {
     log(`already on ${base}`);
-    return { done: { status: 'passed', checks: [], base_sha: baseTip, ...(!review && { merged_sha: baseTip }) } };
+    return { done: { status: 'passed', checks: [], base_sha: baseTip, ...(!review && { merged_sha: baseTip, ...(await earlierPull(job, host)) }) } };
   }
   // Before the review that can still change: the base branch moves on.
   const conflicts = review ? [] : await conflictsWith(repo, baseTip, job.commit);
@@ -694,6 +696,20 @@ async function share(job, opts, log) {
   return done ?? { status: 'passed', checks: [], pull_request: { head_sha: head } };
 }
 
+// What became of the pull request that the board follows for this task, once that is merged: {earlier: {number, ...what look says}}, or {}.
+// The board looks now and then, and a push can come first. Nothing may take its place, or finish the task, before the board knows.
+async function earlierPull(job, host) {
+  const { follows } = job.pull_request;
+  if (!follows) return {};
+  try {
+    const seen = await host.look(follows);
+    return seen.state === 'merged' ? { earlier: { number: follows, ...seen } } : {};
+  } catch (err) {
+    if (err.wait || !/answered 404/.test(err.message)) throw err;
+    return {}; // Gone there: nobody will ever know more.
+  }
+}
+
 async function pullRequest(job, opts, log) {
   const { done, host, base, baseTip, head } = await pushTask(job, opts, log);
   if (done) return done;
@@ -702,6 +718,16 @@ async function pullRequest(job, opts, log) {
   try {
     const known = await host.find(branch);
     const open = known.find((p) => p.state === 'open');
+    const before = open ? {} : await earlierPull(job, host);
+    if (!open && known.some((p) => p.state === 'merged')) {
+      // Somebody may have merged it in the moment since the push, with this work in it. Another one would have nothing to merge.
+      await fetchBase(overNetwork(job.repo_path, host), base);
+      const tip = await revParse(job.repo_path, `refs/remotes/origin/${base}`);
+      if (await isIn(job.repo_path, head, tip)) {
+        log(`already on ${base}`);
+        return { status: 'passed', checks: [], base_sha: tip, merged_sha: tip, ...before };
+      }
+    }
     let pull = null;
     if (open) {
       const text = updatedBody(open.body, body);
@@ -713,7 +739,7 @@ async function pullRequest(job, opts, log) {
       pull ??= { ...(await host.create({ branch, base, title, body })), created: true };
     }
     log(`${pull.created ? 'opened' : 'updated'} ${host.pull} ${pull.number}`);
-    return { status: 'passed', checks: [], base_sha: baseTip, pull_request: { ...pushed, number: pull.number, url: pull.url, created: pull.created === true } };
+    return { status: 'passed', checks: [], base_sha: baseTip, pull_request: { ...pushed, number: pull.number, url: pull.url, created: pull.created === true }, ...before };
   } catch (err) {
     throw Object.assign(err, { pushed });
   }
@@ -764,7 +790,7 @@ async function afterMerge(look, landed, opts, log) {
   const repo = opts.repos?.[look.project] ?? look.repo_path;
   const host = await hostOf(repo, look.host, opts);
   const base = look.base_branch ?? (await host.about()).base;
-  await overNetwork(repo, host)(['fetch', '-q', '--no-tags', '--no-recurse-submodules', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`]);
+  await fetchBase(overNetwork(repo, host), base);
   for (const { task, sha, head_sha: pushed } of landed) {
     await tidy({ repo_path: repo, task: { key: task } }, sha, pushed);
     log(`${task}: merged on ${host.label} as ${sha.slice(0, 10)}`);

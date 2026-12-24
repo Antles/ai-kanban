@@ -63,6 +63,8 @@ Each version says what changed and whether you need to do anything when you upgr
   after five tries as if something were wrong with it. A file that git ignores isn't written over any more either.
 - A merge waits while somebody is in the middle of a merge or rebase of the base branch. One that was cut off, or that finds another runner merging,
   doesn't count as a failed try, and the lock of a runner that was killed holds nobody up any more.
+- With pull requests: when one was merged shortly before the next round of its task was accepted, the board never heard that it was. Now the
+  task says so. When it was merged with that round in it already, the task is done, instead of getting an empty pull request.
 - Restarting the board, for one to update it, could take the task from an agent that had worked for longer than `claim_ttl_minutes` without
   writing on the board. Another one then did the same work again.
 - `npm run loop` runs a runner whenever none does, also later on. Started right after another one had stopped, it took that one to be still

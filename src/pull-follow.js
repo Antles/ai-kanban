@@ -32,8 +32,7 @@ const line = (value, max) => String(value ?? '').replace(/[\s`]+/g, ' ').trim().
 const login = (value) => line(value, 100).replace(/[^\w.@-]/g, '') || null;
 const sha = (value) => (/^[0-9a-f]{40,64}$/.test(String(value ?? '')) ? value : null);
 
-function normSeen(value, i) {
-  const at = `pulls[${i}]`;
+export function normSeen(value, at) {
   const s = obj(value, at);
   const checks = s.checks ? obj(s.checks, `${at}.checks`) : null;
   return {
@@ -121,7 +120,7 @@ export class PullFollower {
     const me = this.kanban.jobs.identity(requireAgent(runnerName), token);
     const [projectId, at] = [...this.projects].find(([, p]) => p.look?.id === id) ?? [];
     if (!at || at.look.by !== me.key || !this.kanban.access.admits(projectId)) throw new ApiError(404, `Look not found: ${id}. It is over, or was handed out again since`);
-    const seen = list(input?.pulls, 'pulls', AT_ONCE).map(normSeen);
+    const seen = list(input?.pulls, 'pulls', AT_ONCE).map((s, i) => normSeen(s, `pulls[${i}]`));
     const problem = text(input?.problem, 'problem', { max: 2000 }) || null;
     const fix = text(input?.fix, 'fix', { max: 2000 }) || null;
     const wait = Math.min(num(input?.wait_seconds, 'wait_seconds', { max: 86_400, fallback: 0 }) * 1000, LIMIT_MAX_MS);
@@ -196,17 +195,15 @@ export class PullFollower {
     };
 
     if (s.state === 'merged') {
+      // A newer round is in review or about to be pushed. What was merged is the one before it.
       if (row.status === 'review' && !current) {
-        // A newer round is in review or about to be pushed. What was merged is the one before it.
-        this.kanban.log(row.project_id, row.id, key, 'runner', 'pull_request_merged_early', detail);
-        this.kanban.results.landedEarly(row, { sha: s.merged_sha ?? pull.head_sha, at: s.at ?? ts, before: pull.base_sha, before_at: pull.based_at }, ts);
-        this.kanban.insertComment(row, `**Merged on ${host.label}**\n\nThe ${link} was merged${s.by ? ` by ${s.by}` : ''} with the round before this one. Once this round is accepted, it gets a ${host.pull} of its own.`, 'runner', ts);
+        this.early(row, pull, s, `Once this round is accepted, it gets a ${host.pull} of its own.`, ts);
         return { event: 'task.updated' };
       }
       this.kanban.jobs.cancel(row.id);
       if (row.status !== 'review') this.kanban.insertComment(row, `**Merged on ${host.label}**\n\nThe ${link} was merged${s.by ? ` by ${s.by}` : ''} as it was last pushed, so this is done. Changes made since then aren't in it.`, 'runner', ts);
       const machine = me.owner ? { machine: me.name, owner: me.owner } : {};
-      this.kanban.finishMerged(row, { ...handoff, merged: { sha: s.merged_sha ?? pull.head_sha, at: s.at ?? ts, accepted_by: handoff.pull_request?.accepted_by ?? null, via: 'pull_request', host: pull.host, number: pull.number, url: pull.url, merged_by: s.by, ...machine } }, ts);
+      this.kanban.finishMerged(row, { ...handoff, merged: { sha: s.merged_sha ?? pull.head_sha, at: s.at ?? ts, accepted_by: handoff.pull_request?.accepted_by ?? null, via: 'pull_request', base_sha: pull.base_sha, based_at: pull.based_at, host: pull.host, number: pull.number, url: pull.url, merged_by: s.by, ...machine } }, ts);
       return { event: 'task.moved', landed: Boolean(s.merged_sha) };
     }
 
@@ -236,6 +233,24 @@ export class PullFollower {
     const turned = s.checks && !['pending', 'unknown'].includes(s.checks.state) && names(before) !== names(s.checks);
     if (turned) this.kanban.log(row.project_id, row.id, key, 'runner', 'pull_request_checks', { ...detail, failed: s.checks.failed.slice(0, 10) });
     return comments.length || JSON.stringify(before) !== JSON.stringify(checks) || !pull.looked_at ? { event: 'task.updated' } : {};
+  }
+
+  // The runner found a task's pull request merged before the board had looked, when it came to push the next round. replaced: that round has
+  // one of its own now. Otherwise it was on the base branch already. In a tx.
+  overtaken(row, seen, { replaced }, ts) {
+    const pull = this.q('SELECT * FROM pull_requests WHERE task_id = ?').get(row.id);
+    if (pull?.number !== seen.number || pull.state === 'merged' || seen.state !== 'merged') return;
+    this.q("UPDATE pull_requests SET state = 'merged', looked_at = ? WHERE task_id = ?").run(ts, row.id);
+    this.early(row, pull, seen, replaced ? `This round has a ${gitHost(pull.host).pull} of its own.` : 'This round was on the base branch already.', ts);
+  }
+
+  // A round of the work was merged while a newer one is on its way.
+  early(row, pull, s, next, ts) {
+    const host = gitHost(pull.host);
+    const by = s.by && { by: s.by };
+    this.kanban.log(row.project_id, row.id, `${row.project_key}-${row.number}`, 'runner', 'pull_request_merged_early', { host: pull.host, number: pull.number, url: pull.url, ...by });
+    this.kanban.results.landedEarly(row, { sha: s.merged_sha ?? pull.head_sha, at: s.at ?? ts, base_sha: pull.base_sha, based_at: pull.based_at }, ts);
+    this.kanban.insertComment(row, `**Merged on ${host.label}**\n\nThe [${host.pull} ${pull.number}](${pull.url}) was merged${s.by ? ` by ${s.by}` : ''} with the round before this one. ${next}`, 'runner', ts);
   }
 
   // Why the board doesn't know what becomes of a project's pull requests, or null.

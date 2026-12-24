@@ -13,6 +13,7 @@
 import crypto from 'node:crypto';
 import { detached } from './caller.js';
 import { matchesAny } from './glob.js';
+import { normSeen } from './pull-follow.js';
 import { gitHost, landsLater, pullRequestText, taskBranch } from './pull-request.js';
 import { ApiError, csv, list, now, num, obj, oneOf, requireAgent, same, text } from './validate.js';
 
@@ -457,13 +458,13 @@ export class RunnerJobs {
   }
 
   // base_branch null: the git host's default branch. ours: commits of this task that a runner may have pushed before, so that it can tell
-  // them from what other people pushed to the branch.
+  // them from what other people pushed to the branch. follows: its pull request so far, unless the board knows that it is merged.
   pullPayload(job, settings, row) {
     // Not getTask: that may read the repo, through the very runner that is asking.
     const task = { ...this.kanban.formatTask(row), reviews: this.kanban.reviewsFor(row.id) };
-    const pushed = this.q('SELECT head_sha FROM pull_requests WHERE task_id = ?').get(row.id)?.head_sha;
+    const { head_sha: pushed, number, state, host } = this.q('SELECT head_sha, number, state, host FROM pull_requests WHERE task_id = ?').get(row.id) ?? {};
     const tried = this.q("SELECT DISTINCT commit_sha FROM runner_jobs WHERE task_id = ? AND kind IN ('pull_request', 'share') AND commit_sha IS NOT NULL").all(row.id).map((j) => j.commit_sha);
-    return { host: settings.pull_requests, branch: taskBranch(task.key), ...(job.kind === 'pull_request' && pullRequestText(task)), ours: [...new Set([...(pushed ? [pushed] : []), ...tried])] };
+    return { host: settings.pull_requests, branch: taskBranch(task.key), ...(job.kind === 'pull_request' && pullRequestText(task)), ours: [...new Set([...(pushed ? [pushed] : []), ...tried])], ...(number && host === settings.pull_requests && state !== 'merged' && { follows: number }) };
   }
 
   landedElsewhere(job) {
@@ -566,7 +567,8 @@ export class RunnerJobs {
   }
 
   // The runner's verdict on a job: {status: "passed"|"failed"|"retry", checks, message?, merged_sha?,
-  // base_sha?, base_broken?: [check names], conflicts?: [files], test_changes?: [...]}. "retry" means the
+  // base_sha?, base_broken?: [check names], conflicts?: [files], test_changes?: [...], pull_request?, earlier?: the task's pull request
+  // before this one, if that is merged, as a look gives it}. "retry" means the
   // runner had trouble, not the work. "not_here" means this machine lacks something: {lacks: "commit"|"base"}.
   finish(id, runnerName, input = {}, { signed = false, signature = null, token = null } = {}) {
     const runner = requireAgent(runnerName);
@@ -589,6 +591,7 @@ export class RunnerJobs {
       ...(input.wait_seconds && { wait_seconds: num(input.wait_seconds, 'wait_seconds', { max: 3900 }) }),
       base_broken: csv(input.base_broken).slice(0, 60),
       conflicts: csv(input.conflicts).slice(0, 100),
+      ...(input.earlier && { earlier: normSeen({ ...obj(input.earlier, 'earlier'), task: 'its own' }, 'earlier') }),
       test_changes: list(input.test_changes, 'test_changes', 200).map((t) => ({
         file: String(t.file ?? '').slice(0, 500),
         added: Number(t.added) || 0,
@@ -621,6 +624,7 @@ export class RunnerJobs {
   settle(job, outcome, result, signature = null) {
     const ts = now();
     const pulls = ON_HOST.includes(job.kind);
+    if (pulls && result.earlier) this.kanban.pulls.overtaken(this.kanban.taskRow(job.task_id), result.earlier, { replaced: Boolean(result.pull_request) }, ts);
     if (pulls && result.pull_request) this.rememberPull(this.kanban.taskRow(job.task_id), this.kanban.settingsFor(job.project_id).pull_requests ?? 'github', { ...result.pull_request, base_sha: result.base_sha }, ts);
     if (outcome === 'retry' && (pulls || result.held || result.busy || job.attempts < MAX_ATTEMPTS)) {
       const notBefore = new Date(Date.now() + (result.held ? Math.max(HELD_MS, (result.wait_seconds ?? 0) * 1000) : Math.max((result.wait_seconds ?? 0) * 1000, Math.min(RETRY_BASE_MS * 2 ** Math.min(job.attempts - 1, 10), RETRY_MAX_MS)))).toISOString();

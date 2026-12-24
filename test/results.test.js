@@ -795,6 +795,17 @@ test('the version before is the one before the first part landed, also when a pa
   }
 });
 
+test('a bet whose only finished work was given up on later is judged all the same, since users have it', async () => {
+  const it = await queued();
+  const { key, sha } = await it.lands({ 'app.js': 'new\n' });
+  await it.reopen(key);
+  sql("UPDATE tasks SET status = 'backlog', shelved = 1 WHERE id = ?", s.app.kanban.taskRow(key).id);
+  const { before, after } = await it.versions();
+  assert.deepEqual([before.commit, after.has], [it.base, [sha]]);
+  assert.match((await betOf(it.key)).note ?? JSON.stringify(await betOf(it.key)), /Built without 1 task given up on/);
+  it.repo.remove();
+});
+
 test('a part that was finished without any code doesn\'t stand for the first change', async () => {
   const it = await queued();
   const { key } = (await post('/api/tasks', { project: it.key, title: 'Ask around', epic: it.epic, status: 'todo' }, 'ann')).body;

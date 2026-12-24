@@ -59,38 +59,114 @@ describe('what becomes of a pull request', { concurrency: 4 }, () => {
       assert.equal(host.calls.length, calls, 'nobody asks about finished work');
     });
 
-    test(`${label}: for a bet, the version before is the one before the first ${pull}, also when that is merged while the next round is on its way`, async (t) => {
-      const { host, repo, run, accepted } = await on(t, 'BET');
-      const { kanban } = s.app;
-      const epic = (await s.call('POST', '/api/tasks', { project: `${short}BET`, title: 'A bet', type: 'epic' })).body;
-      const ts = '2026-01-01T00:00:00.000Z';
-      kanban.q("INSERT INTO bets (project_id, number, epic_id, kind, title, terms, state, authors, starting_point, results, created_at, updated_at, accepted_at) VALUES (?, 1, ?, 'change', 'A bet', '{}', 'accepted', '[]', '{}', '[]', ?, ?, ?)").run(
-        kanban.projectRow(`${short}BET`).id, kanban.taskRow(epic.key).id, ts, ts, ts);
-      const base = repo.git('rev-parse', 'main');
-      const { key } = await accepted({ 'a.txt': 'one\n' });
-      assert.equal((await s.call('PATCH', `/api/tasks/${key}`, { epic: epic.key })).status, 200);
-      host.ask(11, 'octo', 'And the docs?');
-      await run();
-      commitOn(repo, `kanban/${key.toLowerCase()}`, { 'docs.md': 'x\n' });
-      await s.call('POST', `/api/tasks/${key}/claim`, {}, 'ann');
-      const commit = repo.git('rev-parse', `kanban/${key.toLowerCase()}`);
-      assert.equal((await s.call('POST', `/api/tasks/${key}/submit`, { summary: 'With docs', commit, checks: [{ name: 'test', passed: true }] }, 'ann')).status, 200);
-      const early = host.merge(11, 'octo');
-      await run();
-      assert.ok((await activityOf(s, key)).some((a) => a.action === 'pull_request_merged_early'));
-      assert.equal((await review(key, 'accept')).status, 200);
-      await run();
-      const { number } = (await get(key)).pull_request;
-      assert.notEqual(number, 11);
-      const second = host.merge(number, 'octo');
-      await run();
-      assert.equal((await get(key)).status, 'done');
-      const bet = { ...kanban.q('SELECT * FROM bets WHERE project_id = ?').get(kanban.projectRow(`${short}BET`).id), state: 'built', in_hands: JSON.stringify({ at: ts }) };
-      const [part] = kanban.results.landed(bet);
-      assert.deepEqual([part.commits, part.commit, part.by], [[early, second], second, ['ann']]);
-      const [before, after] = kanban.results.turnFor(bet).about.versions;
-      assert.deepEqual([before, after], [{ folder: 'before', commit: base }, { folder: 'after', commit: null, has: [second] }]);
-    });
+    // A task of a bet whose first round is in number 11. Each way ends with all of it on main, and says what it expects.
+    const rounds = {
+      'the board looked in between': async ({ host, run, base, again }) => {
+        await again.submit();
+        const early = host.merge(11, 'octo');
+        await run();
+        await again.accept();
+        return { before: base, commits: [early, await again.merged(12)], says: 'Once this round is accepted' };
+      },
+      'the next round was pushed before the board looked': async ({ host, base, again }) => {
+        await again.submit();
+        const early = host.merge(11, 'octo');
+        await again.accept();
+        return { before: base, commits: [early, await again.merged(12)], says: `This round has a ${pull} of its own` };
+      },
+      'the git host could not say what became of it at first': async ({ host, run, key, base, again }) => {
+        await again.submit();
+        const early = host.merge(11, 'octo');
+        host.broken = /\/11$/;
+        await again.accept();
+        assert.equal(host.pulls.length, 1, 'nothing takes its place until the board knows');
+        s.app.kanban.q('UPDATE runner_jobs SET not_before = NULL WHERE task_id = ?').run(s.app.kanban.taskRow(key).id);
+        host.broken = null;
+        await run();
+        return { before: base, commits: [early, await again.merged(12)] };
+      },
+      'the next round was the same commit': async ({ host, repo, key, base, again }) => {
+        await again.submit(repo.git('rev-parse', `kanban/${key.toLowerCase()}`));
+        const early = host.merge(11, 'octo');
+        await again.accept();
+        return { before: base, commits: [early], says: 'This round was on the base branch already', pulls: 1 };
+      },
+      'it was merged right after the push, with the next round in it': async ({ host, base, again }) => {
+        await again.submit();
+        let early;
+        host.asked = () => (early = host.merge(11, 'octo'));
+        await again.accept();
+        return { before: base, commits: [early], pulls: 1 };
+      },
+      'the same, squashed': async ({ host, base, again }) => {
+        await again.submit();
+        let early;
+        host.asked = () => (early = host.merge(11, 'octo', { squash: true }));
+        await again.accept();
+        return { before: base, commits: [early], pulls: 1 };
+      },
+      'the next round had been sent back': async ({ host, run, key, base, again }) => {
+        await again.submit();
+        assert.equal((await review(key, 'changes')).status, 200);
+        const early = host.merge(11, 'octo');
+        await run();
+        return { before: base, commits: [early], says: 'as it was last pushed', pulls: 1 };
+      },
+      'something else had landed before the next round went into it': async ({ host, run, elsewhere, again }) => {
+        await again.submit();
+        const other = elsewhere('main', { 'other.txt': 'x\n' });
+        await again.accept();
+        assert.equal(host.pulls.length, 1);
+        const merged = host.merge(11, 'octo');
+        await run();
+        return { before: other, commits: [merged], pulls: 1 };
+      },
+    };
+    for (const [i, [way, go]] of Object.entries(rounds).entries()) {
+      test(`${label}: for a bet, the version before has nothing of it in it, when the first ${pull} is merged and ${way}`, async (t) => {
+        const project = `${short}B${i}`;
+        const { host, repo, run, accepted, elsewhere } = await on(t, `B${i}`);
+        const { kanban } = s.app;
+        const epic = (await s.call('POST', '/api/tasks', { project, title: 'A bet', type: 'epic' })).body;
+        const ts = '2026-01-01T00:00:00.000Z';
+        kanban.q("INSERT INTO bets (project_id, number, epic_id, kind, title, terms, state, authors, starting_point, results, created_at, updated_at, accepted_at) VALUES (?, 1, ?, 'change', 'A bet', '{}', 'accepted', '[]', '{}', '[]', ?, ?, ?)").run(
+          kanban.projectRow(project).id, kanban.taskRow(epic.key).id, ts, ts, ts);
+        const base = repo.git('rev-parse', 'main');
+        const { key } = await accepted({ 'new.txt': 'one\n' });
+        assert.equal((await s.call('PATCH', `/api/tasks/${key}`, { epic: epic.key })).status, 200);
+        host.ask(11, 'octo', 'And the docs?');
+        await run();
+        const again = {
+          submit: async (commit = commitOn(repo, `kanban/${key.toLowerCase()}`, { 'docs.md': 'x\n' })) => {
+            await s.call('POST', `/api/tasks/${key}/claim`, {}, 'ann');
+            const res = await s.call('POST', `/api/tasks/${key}/submit`, { summary: 'With docs', commit, checks: [{ name: 'test', passed: true }] }, 'ann');
+            assert.equal(res.status, 200, JSON.stringify(res.body));
+          },
+          accept: async () => {
+            assert.equal((await review(key, 'accept')).status, 200);
+            await run();
+          },
+          merged: async (number) => {
+            assert.equal((await get(key)).pull_request.number, number);
+            const sha = host.merge(number, 'octo');
+            await run();
+            return sha;
+          },
+        };
+        const { before, commits, says, pulls = 2 } = await go({ host, repo, run, key, base, again, elsewhere });
+        assert.deepEqual([(await get(key)).status, host.pulls.length], ['done', pulls]);
+        assert.ok(!host.git('ls-tree', '--name-only', before).includes('new.txt'));
+        // A look and a push can both have seen it.
+        kanban.tx(() => kanban.pulls.overtaken(kanban.taskRow(key), { number: 11, state: 'merged', at: ts, merged_sha: base }, { replaced: false }, ts));
+        if (says) assert.ok((await get(key)).comments.some((c) => c.body.includes(says)), says);
+        assert.equal((await activityOf(s, key)).filter((a) => a.action === 'pull_request_merged_early').length, says?.startsWith('as it') || way.startsWith('something') ? 0 : 1);
+        const bet = { ...kanban.q('SELECT * FROM bets WHERE project_id = ?').get(kanban.projectRow(project).id), state: 'built', in_hands: JSON.stringify({ at: ts }) };
+        const [part] = kanban.results.landed(bet);
+        assert.deepEqual([part.commits.slice(0, commits.length), part.by], [commits, ['ann']]);
+        assert.deepEqual(kanban.results.turnFor(bet).about.versions, [{ folder: 'before', commit: before }, { folder: 'after', commit: null, has: [part.commit] }]);
+        assertGentle({ ...host, pushes: () => host.pushes().filter((p) => p.ref !== 'refs/heads/main') });
+      });
+    }
 
     test(`${label}: a closed ${pull} goes back with the reason, and the next round opens it again`, async (t) => {
       const { host, repo, run, accepted, again } = await on(t, 'SHUT');
