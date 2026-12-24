@@ -407,7 +407,8 @@ test('on every way that a bet can go, each line names the part that it is about 
     'undefined+': { accepted: 'It helped, but not enough. Its follow-up is planned next.', done: 'It helped, but not enough. Its follow-up is being built: 1 of 1 task done.' },
   };
   let walked = 0;
-  const walk = async (start, way, inHands) => {
+  // stopAt: the step at which somebody stops it, as `<how many results it has> <state>`.
+  const walk = async (start, way, inHands, stopAt = null) => {
     walked++;
     const key = await lead({}, { in_hands_when: inHands });
     const b = await bet(key, 'A calendar', start.part ? { big: true, smallest: 'One month' } : {});
@@ -417,7 +418,7 @@ test('on every way that a bet can go, each line names the part that it is about 
     let [at, said, name] = [start, '', ''];
     const later = [];
     const reads = async (state, changed, { needs } = {}) => {
-      const where = `${start.part ?? 'plain'} ${inHands}: ${way.join(', ')} at ${name} ${state}`;
+      const where = `${start.part ?? 'plain'} ${inHands}: ${way.join(', ')} at ${name} ${state}${stopAt ? `, stopped at ${stopAt}` : ''}`;
       const u = await update(key, TODAY());
       const lines = (id) => section(u, id).map((i) => plain(i.text));
       assert.equal(lines('changed')[0], changed === undefined ? undefined : `A calendar. ${changed}`.trim(), where);
@@ -425,25 +426,43 @@ test('on every way that a bet can go, each line names the part that it is about 
       assert.deepEqual(lines('next').filter((l) => l.includes('A calendar. ')), next ? [`${start.part ? 'Something big: ' : ''}A calendar. ${next}`] : [], where);
       if (!changed?.includes('backlog')) later.push(await remember(key, where));
       assert.deepEqual(lines('needs'), needs ? [`Built, and waiting for you to say that users have it: ${needs}.`] : [], where);
-      return lines('changed');
+      return lines(state === 'stopped' ? 'results' : 'changed');
+    };
+    // What the update says once it was stopped here. named: what is stopped, and changed: what was done before that.
+    const stops = async (step, i, changed, named) => {
+      if (stopAt !== `${i} ${step}`) return false;
+      await ok(s.director('POST', `/api/projects/${key}/bets/${b.ref}/stop`, { reason: 'Too much' }));
+      name = 'over';
+      const [line] = await reads('stopped', changed);
+      assert.equal(line.replace(/ Stopped by \S+?: Too much\./, ''), `Stopped: ${named}.${i || step !== 'accepted' ? ' What was built before stays.' : ''}`, stopAt);
+      later.forEach((same) => same());
+      return true;
     };
     for (const [i, r] of way.entries()) {
       name = `${at.part}${at.follow ? '+' : ''}`;
       const it = PART[at.part] ?? 'It';
       const part = at.follow ? (at.part ? `The follow-up of ${small(it)}` : 'Its follow-up') : PART[at.part];
       if (i) await next(key, 'ann');
+      // With its smallest version, the whole of a big bet is stopped.
+      const named = `${at.follow ? 'the follow-up of ' : at.part === 'rest' ? 'the rest of ' : ''}A calendar`;
+      const whole = at.part === 'smallest' ? 'A calendar' : named;
       await reads('accepted', said || undefined);
+      if (await stops('accepted', i, said || undefined, whole)) return;
       await done(key, `Part ${i}`, { epic: b.epic });
-      await reads('done', said ? `${said} Since then 1 task of ${at.follow ? 'its follow-up' : 'the rest'} is done.` : `${part ? `${part}: ` : ''}1 task done so far.`);
+      const some = said ? `${said} Since then 1 task of ${at.follow ? 'its follow-up' : 'the rest'} is done.` : `${part ? `${part}: ` : ''}1 task done`;
+      await reads('done', said ? some : `${some} so far.`);
+      if (await stops('done', i, said ? some : `${some}. Then it was stopped.`, whole)) return;
       await next(key, 'ann');
       const isBuilt = said ? `${said} Since then ${small(part)} was built.` : part ? `${part} is built.` : '';
       if (inHands === 'merged') await reads('built', isBuilt);
       else {
-        const named = `${at.follow ? 'the follow-up of ' : ''}${at.follow ? '' : { smallest: 'the smallest version of ', rest: 'the rest of ' }[at.part] ?? ''}A calendar`;
-        await reads('built', `${isBuilt} Users don't have it yet.`.trim(), { needs: named });
+        const notYet = `${isBuilt} Users don't have it yet.`.trim();
+        await reads('built', notYet, { needs: at.part === 'smallest' && !at.follow ? 'the smallest version of A calendar' : named });
+        if (await stops('built', i, notYet, whole)) return;
         await ok(s.director('POST', `/api/projects/${key}/bets/${b.ref}/delivered`, {}));
         await reads('built', `${isBuilt} Users have it now.`.trim());
       }
+      if (await stops('used', i, inHands === 'merged' ? isBuilt : `${isBuilt} Users have it now.`.trim(), whole)) return;
       await check(key, r, { ...(i && { before: undefined }), after: r === 'cant_tell' ? undefined : { is: `${20 - i} commands`, how: 'counted' }, ...(r === 'not_enough' && { follow_up: 'More' }) });
       said = SAID[r](it);
       at = goesTo(at, r) ?? { over: true, part: at.part };
@@ -467,6 +486,11 @@ test('on every way that a bet can go, each line names the part that it is about 
   };
   for (const start of [{ part: 'smallest', left: true }, { left: true }]) for (const way of ways(start)) for (const inHands of ['merged', 'delivered']) await walk(start, way, inHands);
   assert.equal(walked, 2 * (16 + 7));
+  // And stopped at each step of each part: five that a big bet can come to, and two that another one can.
+  for (const [start, parts] of [[{ part: 'smallest', left: true }, [[], ['helped'], ['not_enough'], ['helped', 'not_enough'], ['not_enough', 'helped']]], [{ left: true }, [[], ['not_enough']]]]) {
+    for (const before of parts) for (const [inHands, steps] of [['merged', ['accepted', 'done', 'used']], ['delivered', ['accepted', 'done', 'built', 'used']]]) for (const step of steps) await walk(start, [...before, 'helped'], inHands, `${before.length} ${step}`);
+  }
+  assert.equal(walked, 2 * (16 + 7) + 7 * (3 + 4));
 });
 
 test('a bet that is stopped, or never built further, says which part that is and that the rest stays', async () => {
@@ -512,7 +536,7 @@ test('a bet that is stopped, or never built further, says which part that is and
   it = await start(true);
   await it.task();
   await it.stop();
-  await it.reads(['1 task of it is done. Then it was stopped.'], [`Stopped: A calendar. ${await why(it)} What was built before stays.`]);
+  await it.reads(['Its smallest version: 1 task done. Then it was stopped.'], [`Stopped: A calendar. ${await why(it)} What was built before stays.`]);
 
   it = await start(true);
   await it.part('helped');
@@ -587,6 +611,18 @@ test('a page about yesterday counts what was finished then, and what the board k
   assert.deepEqual(section(await update(key, TODAY()), 'changed').map((i) => i.text), ['A calendar. Users have it now (v3).']);
 });
 
+test('a task that was finished before it was put into a bet counts there too', async () => {
+  const key = await lead();
+  const b = await bet(key, 'A calendar');
+  const early = await done(key, 'Early');
+  sql('UPDATE tasks SET completed_at = ? WHERE project_id = ? AND number = ?', new Date(Math.max(Date.parse(startOf(TODAY())), Date.now() - HOUR)).toISOString(), idOf(key), Number(early.split('-')[1]));
+  await ok(post('/api/tasks', { project: key, title: 'Another', epic: b.epic, status: 'todo' }, 'ann'));
+  await ok(s.call('PATCH', `/api/tasks/${early}`, { epic: b.epic }, 'ann'));
+  const u = await update(key);
+  assert.deepEqual(section(u, 'changed').map((i) => i.text), ['A calendar. 1 task done so far.']);
+  assert.match(section(u, 'next')[0].text, /Being built: 1 of 2 tasks done\.$/);
+});
+
 test('a bet that users got and that somebody stopped, on a day without work, is told without counting tasks', async () => {
   for (const big of [false, true]) {
     const key = await lead({}, { in_hands_when: 'delivered' });
@@ -599,7 +635,7 @@ test('a bet that users got and that somebody stopped, on a day without work, is 
     await ok(s.director('POST', `/api/projects/${key}/bets/${b.ref}/delivered`, {}));
     await ok(s.director('POST', `/api/projects/${key}/bets/${b.ref}/stop`, {}));
     const u = await update(key);
-    assert.deepEqual(section(u, 'changed').map((i) => i.text), [`A calendar. Users have ${big ? 'its smallest version' : 'it'} now.`]);
+    assert.deepEqual(section(u, 'changed').map((i) => i.text), [`A calendar.${big ? ' Its smallest version is built.' : ''} Users have it now.`]);
     assert.match(section(u, 'results')[0].text, /^Stopped: A calendar\. Stopped by .* What was built before stays\.$/);
   }
 });

@@ -307,17 +307,20 @@ export class Updates {
       const reached = this.reachedIn(at, bet);
       if (!mine.length && !reached) continue;
       // Only what is done, and not of how many: what wasn't finished leaves a bet that goes on or ends, and nothing says when.
-      const done = this.q("SELECT COUNT(*) AS n FROM tasks WHERE epic_id = ? AND status = 'done' AND completed_at >= ? AND completed_at < ?").get(bet.epic_id, bet.stage_since ?? bet.accepted_at, until).n;
+      const done = this.q("SELECT COUNT(*) AS n FROM tasks WHERE epic_id = ? AND status = 'done' AND completed_at >= ? AND completed_at < ?").get(bet.epic_id, bet.stage_since ?? '', until).n;
       const { It, follows } = this.partOf(bet);
-      const built = bet.state === 'accepted' ? ` ${It ? `${It}: ` : ''}${plural(done, 'task')} done so far.` : bet.state === 'built' && It ? ` ${It} is built.` : bet.state === 'stopped' && mine.length ? ` ${plural(mine.length, 'task')} of it ${mine.length === 1 ? 'is' : 'are'} done. Then it was stopped.` : '';
-      const hands = reached ? ` Users have ${It && !built ? lower(It) : 'it'} now${reached.tag ? ` (${reached.tag})` : ''}.` : how !== 'merged' && bet.state === 'built' && !bet.in_hands ? " Users don't have it yet." : '';
+      // One that was stopped after it was built is as much in the product as any other. That it was stopped has a line of its own.
+      const state = bet.state === 'stopped' && bet.built_at ? 'built' : bet.state;
+      const some = ['accepted', 'stopped'].includes(state);
+      const built = some ? ` ${It ? `${It}: ` : ''}${plural(done, 'task')} done${state === 'stopped' ? '. Then it was stopped.' : ' so far.'}` : state === 'built' && It ? ` ${It} is built.` : '';
+      const hands = reached ? ` Users have ${It && !built ? lower(It) : 'it'} now${reached.tag ? ` (${reached.tag})` : ''}.` : how !== 'merged' && state === 'built' && !bet.in_hands ? " Users don't have it yet." : '';
       const result = results.findLast((r) => r.bet.id === bet.id);
       if (result) {
         told.add(result);
         const line = this.resultOf(at, result, mine);
         // What was finished for the next part since then.
         const since = mine.filter((t) => t.completed_at > result.at).length;
-        const next = !since ? '' : bet.state === 'built' ? ` Since then ${lower(It)} was built.${hands}` : ['accepted', 'stopped'].includes(bet.state) ? ` Since then ${plural(since, 'task')} of ${follows ? 'its follow-up' : 'the rest'} ${since === 1 ? 'is' : 'are'} done.` : '';
+        const next = !since ? '' : state === 'built' ? ` Since then ${lower(It)} was built.${hands}` : some ? ` Since then ${plural(since, 'task')} of ${follows ? 'its follow-up' : 'the rest'} ${since === 1 ? 'is' : 'are'} done.` : '';
         items.unshift({ ...line, text: `${line.text}${next}` });
         continue;
       }
