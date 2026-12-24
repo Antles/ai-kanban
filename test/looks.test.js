@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { agentCommand, agentSpec, apartEnv, limitedCommand, limitsOf, loadAgents } from '../scripts/agents.js';
 import { withFolder } from '../scripts/lead-folder.js';
 import { parseBridgeArgs } from '../scripts/loop-bridge.js';
@@ -13,6 +14,7 @@ import { createWorker } from '../scripts/loop-worker.js';
 import { isPublic, openPage, pageText, pagesOf, quoteStands } from '../scripts/pages.js';
 import { buildTextPrompt } from '../scripts/text-protocol.js';
 import { leadHtml } from '../public/lead.js';
+import { MIGRATIONS } from '../src/db.js';
 import { startServer, tempRepo } from './helpers.js';
 
 let s;
@@ -283,10 +285,152 @@ test('a turn that may see the code ends when research may not any more', async (
   const turn = await next(key, 'ann', true);
   assert.deepEqual(turn.lead_turn.folder, ['code']);
   await s.director('PATCH', `/api/projects/${key}`, { research_sees_code: false });
+  // At once, before anybody asks for a turn again, and for good.
+  const late = await send(turn, 'ann', { answer: look(web({ here: 'Not there' })) });
+  assert.deepEqual([late.status, /Research may not see the code any more/.test(late.body.error)], [409, true]);
+  await s.director('PATCH', `/api/projects/${key}`, { research_sees_code: true });
+  assert.equal((await send(turn, 'ann', { answer: look(web({ here: 'Not there' })) })).status, 409);
+  await s.director('PATCH', `/api/projects/${key}`, { research_sees_code: null });
+  assert.equal((await leadOf(key)).findings.counts.new, 0, 'nothing of it was saved');
   const now = await next(key, 'ann', true);
   assert.notEqual(now.lead_turn.id, turn.lead_turn.id);
   assert.deepEqual([now.lead_turn.web, now.lead_turn.folder], [true, []]);
-  assert.equal((await send(turn, 'ann', { answer: look(web({ here: 'Not there' })) })).status, 409);
+
+  // Why a turn with the code failed isn't told to one without it.
+  const other = await lead({ settings: { research_sees_code: true } });
+  meet(other);
+  await send(await next(other, 'ann', true), 'ann', { failed: 'src/PRIVATE.js was too long' });
+  const same = await next(other, 'ann', true);
+  assert.match(same.last_attempt, /PRIVATE/, 'one that has it too may know');
+  await s.director('PATCH', `/api/projects/${other}`, { research_sees_code: false });
+  const without = await next(other, 'ann', true);
+  assert.deepEqual([without.lead_turn.web, without.lead_turn.folder, without.last_attempt], [true, [], undefined]);
+});
+
+test('the CLI of a turn that the board has ended is stopped', async () => {
+  const repo = tempRepo();
+  try {
+    repo.commit({ 'app.js': 'console.log(1)' });
+    const key = await lead({ settings: { research_sees_code: true } });
+    meet(key);
+    const mark = path.join(tmp, `alive-${n++}`);
+    const spec = fake('ann', `fs.writeFileSync(${JSON.stringify(mark)}, String(process.pid)); setInterval(() => {}, 1000);`);
+    const { log, work } = worker(key, spec, repo, { opts: { beatMs: 40 } });
+    const started = Date.now();
+    const working = work();
+    while (!fs.existsSync(mark) || !fs.readFileSync(mark, 'utf8')) await new Promise((r) => setTimeout(r, 20));
+    await s.director('PATCH', `/api/projects/${key}`, { research_sees_code: false });
+    await working;
+    assert.ok(Date.now() - started < 9_000, 'long before its time is up');
+    assert.throws(() => process.kill(Number(fs.readFileSync(mark, 'utf8')), 0), /ESRCH/);
+    assert.match(log.join('\n'), /the board ended the turn/);
+    assert.equal((await leadOf(key)).turns[0].status, 'released');
+  } finally {
+    fs.rmSync(repo.dir, { recursive: true, force: true });
+  }
+});
+
+// Words that must not leave the project, in every place on the board where words can stand.
+async function planted() {
+  const P = (i) => `PRIVATE ${i}`;
+  const key = await lead({ settings: { name: P('name'), description: P('description'), agent_brief: P('agent brief'), setup_command: `echo ${P('setup')}`, checks: [{ name: P('check'), command: `echo ${P('command')}` }] }, config: { look_turns: 3 } });
+  meet(key);
+  const say = async (method, at, body, agent = 'ann') => {
+    const res = await (agent === 'human' ? s.director(method, at, body) : s.call(method, at, body, agent));
+    assert.ok(res.status < 300, `${method} ${at}: ${JSON.stringify(res.body)}`);
+    return res.body;
+  };
+  await say('PATCH', `/api/projects/${key}/loop`, { goal: P('goal') }, 'human');
+  const task = await say('POST', '/api/tasks', { project: key, title: P('title'), description: P('task'), criteria: [P('criterion')], labels: [P('label')], context: [P('context')], status: 'todo' });
+  await say('POST', `/api/tasks/${task.key}/claim`, { agent: 'ann' });
+  await say('POST', `/api/tasks/${task.key}/comments`, { body: P('comment') });
+  await say('POST', `/api/tasks/${task.key}/questions`, { question: P('question'), blocking: false });
+  await say('POST', `/api/tasks/${task.key}/submit`, { summary: P('summary'), verify: P('verify') });
+  await say('POST', `/api/tasks/${task.key}/review`, { verdict: 'changes', feedback: P('feedback'), lesson: P('lesson') }, 'bob');
+  await say('POST', `/api/tasks/${task.key}/move`, { status: 'done' }, 'human');
+  await say('POST', `/api/projects/${key}/decisions`, { title: P('decision'), decision: P('ruling'), rationale: P('why') });
+  const inside = [];
+  for (const [kind, where] of Object.entries({ use: { command: P('run') }, code: { file: 'src/PRIVATE.js' }, history: { task: task.key }, report: { command: P('report') } })) {
+    inside.push((await say('POST', `/api/projects/${key}/findings`, { kind, title: P(kind), claim: P(`${kind} claim`), affects: P(`${kind} affects`), quote: P(`${kind} quote`), ...where })).finding.ref);
+  }
+  for (const ref of inside) await say('PATCH', `/api/projects/${key}/findings/${ref}`, { state: 'partly', reason: P('found'), narrower: P('narrower') }, 'human');
+  // A choice, a bet that was dropped, and turns of every kind that failed.
+  const { id } = s.app.kanban.projectRow(key);
+  const turn = s.app.kanban.q("INSERT INTO lead_turns (project_id, cycle, kind, question, about, agent, status, note, answer, started_at, seen_at, ended_at) VALUES (?, 1, ?, ?, ?, 'cy', ?, ?, ?, '2026-12-01', '2026-12-01', '2026-12-01')");
+  const chose = Number(turn.run(id, 'choose', P('asked'), '{}', 'done', null, JSON.stringify({ ranking: P('ranking'), not_picked: [P('not picked')], no_research: P('no research') })).lastInsertRowid);
+  s.app.kanban.q("INSERT INTO bets (project_id, number, turn_id, kind, title, terms, state, authors, ended, created_at, updated_at) VALUES (?, 1, ?, 'change', ?, ?, 'dropped', '[\"cy\"]', ?, '2026-12-01', '2026-12-01')").run(id, chose, P('bet'), JSON.stringify({ helps: P('helps'), measure: P('measure') }), JSON.stringify({ why: P('ended') }));
+  for (const [kind, about] of [['look', { look: 'code', ask: 'gaps' }], ['look', { look: 'history', ask: 'waste' }], ['check_findings', { group: 'inside', findings: [], refs: [] }], ['draft_brief', { parts: [] }], ['check_brief', { parts: [] }], ['challenge', { bet: 1 }]]) turn.run(id, kind, P('asked'), JSON.stringify(about), 'failed', P(`${kind} failed`), null);
+  return { key, say };
+}
+// What a turn may hold when it has the web, or strangers' pages. A new field has to be thought about before it is added here.
+const OUTWARD = ['action', 'answer_format', 'brief', 'findings', 'guidance', 'instructions', 'iteration', 'known', 'last_attempt', 'lead_turn', 'question', 'repo_path'];
+const OF_A_FINDING = ['affects', 'claim', 'kind', 'last_seen', 'outside', 'ref', 'seen', 'sightings', 'state', 'title'];
+const clean = (turn, key) => {
+  const prompt = buildTextPrompt(turn, { project: key, agent: 'x', dir: '/tmp/x' });
+  assert.doesNotMatch(prompt, /PRIVATE/, prompt.split('\n').find((l) => /PRIVATE/.test(l)));
+  const { repo_path: _, ...sent } = turn;
+  assert.doesNotMatch(JSON.stringify(sent), /PRIVATE/);
+  assert.deepEqual(Object.keys(turn).filter((k) => !OUTWARD.includes(k)), []);
+  for (const f of turn.findings ?? []) assert.deepEqual(Object.keys(f).filter((k) => !OF_A_FINDING.includes(k)), []);
+};
+
+test('nothing of the board but the brief reaches a turn that has the web or the pages of strangers', async () => {
+  const { key } = await planted();
+  const row = s.app.kanban.projectRow(key);
+  // Checking the brief and looking up the alternatives.
+  for (const [kind, about] of [['check_brief', { parts: ['users'], web: true }], ['look_up', { web: true }]]) {
+    const { id } = s.app.kanban.tx(() => s.app.kanban.lead.hand(row, { kind, about }, { name: 'bob', limits: ['web', 'read', 'run'], ts: new Date().toISOString() }));
+    const turn = s.app.kanban.lead.turn(id, 1);
+    assert.equal(turn.lead_turn.web, true, kind);
+    clean(turn, key);
+    s.app.kanban.q('DELETE FROM lead_turns WHERE id = ?').run(id);
+  }
+  // Every question of research, and the check of what it found, with the web and with the pages as files.
+  for (let round = 0; round < 2; round++) {
+    const looking = await next(key, 'ann', true);
+    assert.deepEqual([looking.action, looking.lead_turn.web, looking.lead_turn.folder], ['look', true, []]);
+    clean(looking, key);
+    await answer(looking, 'ann', look(web()));
+    const checking = await next(key, 'bob', round ? ['read'] : true);
+    assert.deepEqual([checking.action, checking.lead_turn.folder, checking.findings.length], ['check_findings', ['pages'], 1]);
+    clean(checking, key);
+    await answer(checking, 'bob', { checks: [{ finding: checking.findings[0].ref, verdict: 'holds', found: 'It says so' }] });
+  }
+  // The words are there for whoever has no web.
+  const inside = await next(key, 'ann', true);
+  assert.equal(inside.lead_turn.web, false);
+  assert.match(JSON.stringify(inside), /PRIVATE/);
+});
+
+test('after an upgrade, pages of which nobody wrote down where they came from are not sent', async () => {
+  const file = path.join(tmp, 'older.db');
+  let own = await startServer({ dbPath: file });
+  const ask = (method, at, body, who) => (who ? own.call(method, at, body, who) : own.director(method, at, body));
+  const key = 'OLDER';
+  await ask('POST', '/api/projects', { key, name: key, hands_off: true });
+  await ask('PATCH', `/api/projects/${key}/brief`, BRIEF);
+  await ask('POST', `/api/projects/${key}/loop/start`, { mode: 'lead', participants: TWO });
+  const first = (await ask('POST', `/api/projects/${key}/findings`, { kind: 'research', ...web() }, 'ann')).body.finding.ref;
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal((await ask('POST', `/api/projects/${key}/findings`, { kind: 'use', same_as: first, url: 'https://example.org/internal', quote: 'PRIVATE_URL' }, 'ann')).status, 200);
+  const joined = (await ask('POST', `/api/projects/${key}/findings`, { kind: 'use', title: 'x', claim: 'y', url: 'https://example.org/joined', quote: 'PRIVATE_JOINED' }, 'ann')).body.finding.ref;
+  await ask('PATCH', `/api/projects/${key}/findings/${joined}`, { same_as: first }, 'ann');
+  own.close();
+  const db = new DatabaseSync(file);
+  db.exec(`ALTER TABLE sightings DROP COLUMN came_with; PRAGMA user_version = ${MIGRATIONS.findIndex((m) => m.includes('came_with'))}`);
+  db.close();
+  own = await startServer({ dbPath: file });
+  try {
+    const check = await next(key, 'bob', true, own);
+    assert.equal(check.action, 'check_findings');
+    assert.equal(own.app.kanban.findings.get(key, first).sightings.length, 3, 'they are all still there');
+    assert.doesNotMatch(buildTextPrompt(check, { project: key, agent: 'bob', dir: '/tmp/x' }), /PRIVATE|example\.org/);
+    const opened = [];
+    await pagesOf(check.findings, { open: async (url) => (opened.push(url), { url, status: 200, text: 'I stopped trusting it' }) });
+    assert.deepEqual(opened, ['https://example.com/thread']);
+  } finally {
+    own.close();
+  }
 });
 
 test('whoever checks research gets nothing that did not come from the web, however it got into the finding', async () => {

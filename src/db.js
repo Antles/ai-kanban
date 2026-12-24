@@ -617,9 +617,11 @@ export const MIGRATIONS = [
   ALTER TABLE bets ADD COLUMN undo_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL;`,
 
   // What kind of finding a sighting came with (KB-97). Joined findings keep their sightings together, and a turn that has the web may only
-  // get those that came from there.
+  // get those that came from there. Of the pages that are there already only the first is sure to be the finding's own. Where the others came
+  // from was never written down, so they count as unknown.
   `ALTER TABLE sightings ADD COLUMN came_with TEXT;
-  UPDATE sightings SET came_with = (SELECT kind FROM findings f WHERE f.id = finding_id) WHERE place <> 'url' OR (SELECT COUNT(*) FROM findings f WHERE f.same_as = finding_id) = 0;`,
+  UPDATE sightings SET came_with = (SELECT kind FROM findings f WHERE f.id = finding_id)
+    WHERE id IN (SELECT MIN(s.id) FROM sightings s JOIN findings f ON f.id = s.finding_id WHERE s.place = 'url' AND s.at = f.created_at AND s.by = f.by GROUP BY s.finding_id);`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

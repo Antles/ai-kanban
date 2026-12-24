@@ -45,8 +45,9 @@ export function killRunning() {
   }
 }
 
-// Runs a CLI to its end, or kills it (and everything it started) at the timeout. apart: its environment opens nothing.
-export function runCli({ bin, args, env, apart }, { cwd, timeoutMs }) {
+// Runs a CLI to its end, or kills it (and everything it started) at the timeout or when `signal` says so. apart: its environment opens
+// nothing.
+export function runCli({ bin, args, env, apart }, { cwd, timeoutMs, signal }) {
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
@@ -68,6 +69,7 @@ export function runCli({ bin, args, env, apart }, { cwd, timeoutMs }) {
       timedOut = true;
       kill();
     }, timeoutMs);
+    signal?.addEventListener('abort', kill, { once: true });
     child.stdout.on('data', (d) => (stdout = (stdout + d).slice(-OUTPUT_KEEP)));
     child.stderr.on('data', (d) => (stderr = (stderr + d).slice(-256 * 1024)));
     let done = false;
@@ -75,6 +77,7 @@ export function runCli({ bin, args, env, apart }, { cwd, timeoutMs }) {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', kill);
       running.delete(child.pid);
       if (child.pid) kill();
       resolve({ stdout, stderr, timedOut, ...out });
@@ -286,11 +289,13 @@ export function createWorker(opts, spec, deps = {}) {
     }
     const wasClean = turn.action === 'review' && turn.task.workspace ? !(await dirty(dir)) : false;
     const held = turn.lead_turn ? leadUrl(turn) : turn.task && taskUrl(turn.task.key);
-    const beat = held ? setInterval(() => ask('POST', `${held}/heartbeat`, {}).catch(() => {}), BEAT_MS) : null;
+    // The board can end a lead turn, for one because the agent may not see the code any more. Then its CLI stops too.
+    const over = new AbortController();
+    const beat = held ? setInterval(() => ask('POST', `${held}/heartbeat`, {}).catch((err) => turn.lead_turn && err.status === 409 && over.abort()), opts.beatMs ?? BEAT_MS) : null;
     const startedAt = now();
     let out;
     try {
-      out = await run(command, { cwd: dir, timeoutMs: opts.turnTimeoutMinutes * 60_000 });
+      out = await run(command, { cwd: dir, timeoutMs: opts.turnTimeoutMinutes * 60_000, signal: over.signal });
     } finally {
       clearInterval(beat);
     }
@@ -298,6 +303,7 @@ export function createWorker(opts, spec, deps = {}) {
     if (parsed.usage) {
       await quietly(api('POST', `${projectUrl}/usage`, { ...parsed.usage, action: turn.action, duration_ms: now() - startedAt, ...(turn.task && { task: turn.task.key }), ...(spec.provider && { provider: spec.provider }) }));
     }
+    if (over.signal.aborted) return { why: 'the board ended the turn' };
     const tail = `${parsed.text}\n${out.stderr}`.trim();
     if (out.error?.code === 'ENOENT') return { missing: `${spec.bin} isn't installed or isn't on the PATH` };
     const failed = out.code !== 0 || parsed.error;

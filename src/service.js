@@ -1303,6 +1303,7 @@ export class Kanban {
         row.id,
       );
       if (before.pull_requests && !settings.pull_requests) this.jobs.stopPushing(row.id);
+      if (before.research_sees_code && !settings.research_sees_code) this.lead.hideCode(row.id);
       this.log(row.id, null, null, actor, 'project_updated', {
         name,
         ...(brief !== row.agent_brief && { brief: 'edited' }),

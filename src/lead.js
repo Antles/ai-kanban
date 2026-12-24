@@ -77,6 +77,9 @@ const KINDS = {
 const mayTake = (limits, kind, about) => (Boolean(limits) || !KINDS[kind].apart?.(about)) && Looks.may(limits, KINDS[kind].needs(about));
 // Whether a turn has the web, or is about what came from there.
 const outward = (kind, about) => KINDS[kind].needs(about) === 'web' || about.group === 'research';
+// Whether a turn may hear why an earlier one came to nothing. That can have words of whatever the earlier one saw, so one with the web only
+// hears it from one that had the web too, and nothing more in its folder.
+const mayHear = (kind, about, before) => !outward(kind, about) || (outward(before.kind, before.about) && KINDS[before.kind].folder(before.about).every((f) => KINDS[kind].folder(about).includes(f)));
 
 export class Lead {
   constructor(kanban) {
@@ -288,9 +291,7 @@ export class Lead {
     const elsewhere = running.filter(({ row, about }) => this.kanban.oneAgent(row.agent, name) && !mayTake(limits, row.kind, about));
     if (!elsewhere.length) this.kanban.looks.heard(project.id, name, limits);
     for (const { row, about } of running) {
-      if (about.sees_code && !this.kanban.looks.seesCode(project.id)) {
-        this.end(row, 'released', 'Research may not see the code any more');
-      } else if (this.kanban.oneAgent(row.agent, name) && !elsewhere.some((x) => x.row === row)) {
+      if (this.kanban.oneAgent(row.agent, name) && !elsewhere.some((x) => x.row === row)) {
         // It asks again without having answered: it lost the turn on the way, so it gets it again.
         if (row.handed < MAX_HANDED) {
           this.q('UPDATE lead_turns SET handed = handed + 1, seen_at = ? WHERE id = ?').run(ts, row.id);
@@ -372,8 +373,7 @@ export class Lead {
       question: row.question,
       guidance,
       brief: this.briefFor(row.project_id),
-      // Why a look inside the project failed can have words from there, so a turn about the web doesn't hear of it.
-      ...(before?.status === 'failed' && before.kind === row.kind && (!outward(row.kind, about) || outward(before.kind, JSON.parse(before.about))) && { last_attempt: `The last attempt came to nothing: ${before.note}` }),
+      ...(before?.status === 'failed' && before.kind === row.kind && mayHear(row.kind, about, { kind: before.kind, about: JSON.parse(before.about) }) && { last_attempt: `The last attempt came to nothing: ${before.note}` }),
       answer_format: kind.format(about),
       repo_path: project.repo_path,
       instructions: `${row.question} ${guidance} ${folder.includes('history') ? `Without a folder board-history/, get its files from GET /api/lead/turns/${row.id}/files. ` : ''}${versions ? `Without the folders, make them outside the repo with git archive: ${versions.map((v) => `${v.folder}/ from ${v.commit ?? 'the base branch'}`).join(', ')}. ` : ''}Answer with lead_answer (turn: ${row.id}, answer: an object like answer_format). If you can't, call it with failed: "why". Then call loop_next_turn again.`,
@@ -402,6 +402,13 @@ export class Lead {
     this.assertTheirs(row, requireAgent(actor));
     const wanted = KINDS[row.kind].folder(JSON.parse(row.about));
     return { turn: row.id, files: wanted.includes('history') ? this.kanban.history.files(this.kanban.projectRow(row.project_key)) : [] };
+  }
+
+  // Research may not see the code any more: that ends the turns that have both, whether or not somebody asks again. In a tx.
+  hideCode(projectId) {
+    for (const row of this.q("SELECT * FROM lead_turns WHERE project_id = ? AND status = 'running'").all(projectId)) {
+      if (JSON.parse(row.about).sees_code) this.end(row, 'released', 'Research may not see the code any more');
+    }
   }
 
   // The turn's agent is still at it.
