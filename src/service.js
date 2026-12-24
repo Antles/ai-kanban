@@ -1216,6 +1216,8 @@ export class Kanban {
 
   // Public mutating methods wrap their work in exactly one tx; helpers never open one.
   tx(fn) {
+    // Before it begins: a sleep that is noticed in here would be forgotten if this is refused.
+    this.awake?.look();
     // A request can wait, or check a repo, before it writes. If its token was revoked by then, it no longer may.
     if (wasCutOff()) throw new ApiError(401, 'Not saved: your access ended while this request was being answered');
     this.db.exec('BEGIN IMMEDIATE');

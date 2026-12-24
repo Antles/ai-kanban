@@ -297,6 +297,16 @@ test('a machine that wakes only to be told to stop doesn\'t count its night', as
   const loop = board.app.kanban.loopRow(board.app.kanban.projectRow('WOK').id);
   assert.equal(Math.round(board.app.kanban.runs.activeMs(loop) / 60_000), 1);
   assert.equal(board.app.kanban.awake.naps.length, 1);
+  // The first thing after the next night is a request that the board refuses.
+  const again = board.app.kanban;
+  again.q('UPDATE project_loops SET active_ms = 0, resumed_at = ?').run(new Date(Date.now() - night - 60_000).toISOString());
+  again.awake.last -= night;
+  assert.throws(() => again.tx(() => {
+    again.awake.look();
+    throw new Error('refused');
+  }), /refused/);
+  assert.equal(Math.round(again.runs.activeMs(again.loopRow(again.projectRow('WOK').id)) / 60_000), 1);
+  assert.equal(again.q('SELECT COUNT(*) AS n FROM naps').get().n, 2);
   // Something that can't be written doesn't keep it from closing.
   board.app.kanban.end = () => {
     throw new Error('disk full');
