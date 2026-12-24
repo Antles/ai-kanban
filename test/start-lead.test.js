@@ -64,7 +64,7 @@ const env = {};
 async function start(folder, { files, fakes, args = [], until = (calls) => calls.some((c) => c.kind === 'look'), ...more }) {
   const lines = [];
   const state = { stopping: false };
-  const poll = setInterval(() => (state.stopping ||= until(fakes.calls())), 100);
+  const poll = setInterval(() => (state.stopping ||= until(fakes.calls(), lines)), 100);
   try {
     const out = await startLead(parseLeadArgs([folder, '--wait', '1', '--poll', '1', ...args], env), { say: (line) => lines.push(line), files, env, state, ...more });
     return { ...out, said: lines.join('\n') };
@@ -123,6 +123,11 @@ test('on a repo that the board has never seen, one command gets to the first loo
   const events = [await board(`/api/activity?project=${first.key}&limit=500`)].flat().flatMap((b) => b.activity ?? b);
   assert.equal(events.filter((a) => a.action === 'loop_started').length, 1, 'it was not started a second time');
   assert.ok((await board(`/api/projects/${first.key}/lead`)).turns.length > turns);
+
+  // One of them is signed out by now. A lead that is under way still starts: that agent joins once somebody signs in.
+  fakes.set('claude', { signed_in: false });
+  const third = await start(repo.dir, { files, fakes, until: (calls, lines) => lines.some((l) => /goes on where it was/.test(l)) });
+  assert.match(third.said, /Agents {3}.*claude.*codex/i);
 });
 
 test('a repo without tests gets a first check, made by one agent and accepted by another, before the lead looks for anything to build', { timeout: 120_000 }, async () => {

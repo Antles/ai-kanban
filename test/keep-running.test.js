@@ -196,6 +196,7 @@ test('it goes on without a window, after a crash and after a restart, and one co
   assert.equal(stopped.code, 0, stopped.out);
   assert.match(stopped.out, /is stopped, and no longer starts at login\. What it was working on is kept/);
   assert.equal(m.plist(), undefined);
+  assert.equal((await m.board(`/api/projects/${key}/loop`)).status, 'paused');
   await sleep(500);
   assert.match((await m.lead('--status')).out, /not running\n/);
   assert.match(m.launchd.calls(), /bootout gui\/\d+\/ai-kanban\.lead\./);
