@@ -199,6 +199,7 @@ export class PullFollower {
       if (row.status === 'review' && !current) {
         // A newer round is in review or about to be pushed. What was merged is the one before it.
         this.kanban.log(row.project_id, row.id, key, 'runner', 'pull_request_merged_early', detail);
+        this.kanban.results.landedEarly(row, { sha: s.merged_sha ?? pull.head_sha, at: s.at ?? ts, before: pull.base_sha, before_at: pull.based_at }, ts);
         this.kanban.insertComment(row, `**Merged on ${host.label}**\n\nThe ${link} was merged${s.by ? ` by ${s.by}` : ''} with the round before this one. Once this round is accepted, it gets a ${host.pull} of its own.`, 'runner', ts);
         return { event: 'task.updated' };
       }

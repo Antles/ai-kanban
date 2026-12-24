@@ -259,7 +259,7 @@ export class Bets {
 
   // The turns about one bet that came to nothing since the last one that did.
   failures(bet) {
-    const rows = this.q("SELECT status, note FROM lead_turns WHERE project_id = ? AND json_extract(about, '$.bet') = ? AND status IN ('done', 'failed') ORDER BY id DESC").all(bet.project_id, bet.id);
+    const rows = this.q("SELECT status, note, ended_at FROM lead_turns WHERE project_id = ? AND json_extract(about, '$.bet') = ? AND status IN ('done', 'failed') ORDER BY id DESC").all(bet.project_id, bet.id);
     const since = rows.findIndex((r) => r.status === 'done');
     return since < 0 ? rows : rows.slice(0, since);
   }

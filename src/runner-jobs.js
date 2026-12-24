@@ -255,13 +255,14 @@ export class RunnerJobs {
   }
 
   // What the runner pushed for a task, also when there is no pull request yet. In a tx.
-  rememberPull(row, host, { number, url, head_sha: head }, ts) {
+  rememberPull(row, host, { number, url, head_sha: head, base_sha: base = null }, ts) {
     this.q(
-      `INSERT INTO pull_requests (task_id, host, branch, head_sha, number, url, state, opened_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO pull_requests (task_id, host, branch, head_sha, number, url, state, opened_at, updated_at, base_sha, based_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (task_id) DO UPDATE SET checks = CASE WHEN excluded.head_sha = head_sha THEN checks END, host = excluded.host, head_sha = excluded.head_sha, updated_at = excluded.updated_at,
+         base_sha = COALESCE(excluded.base_sha, base_sha), based_at = COALESCE(excluded.based_at, based_at),
          opened_at = CASE WHEN excluded.number IS NULL OR excluded.number = number THEN opened_at ELSE excluded.opened_at END,
          number = COALESCE(excluded.number, number), url = COALESCE(excluded.url, url), state = CASE WHEN excluded.number IS NULL THEN state ELSE excluded.state END`,
-    ).run(row.id, host, taskBranch(`${row.project_key}-${row.number}`), head, number, url, number ? 'open' : 'pushed', number ? ts : null, ts);
+    ).run(row.id, host, taskBranch(`${row.project_key}-${row.number}`), head, number, url, number ? 'open' : 'pushed', number ? ts : null, ts, base, base && ts);
   }
 
   waiting(job) {
@@ -620,7 +621,7 @@ export class RunnerJobs {
   settle(job, outcome, result, signature = null) {
     const ts = now();
     const pulls = ON_HOST.includes(job.kind);
-    if (pulls && result.pull_request) this.rememberPull(this.kanban.taskRow(job.task_id), this.kanban.settingsFor(job.project_id).pull_requests ?? 'github', result.pull_request, ts);
+    if (pulls && result.pull_request) this.rememberPull(this.kanban.taskRow(job.task_id), this.kanban.settingsFor(job.project_id).pull_requests ?? 'github', { ...result.pull_request, base_sha: result.base_sha }, ts);
     if (outcome === 'retry' && (pulls || result.held || result.busy || job.attempts < MAX_ATTEMPTS)) {
       const notBefore = new Date(Date.now() + (result.held ? Math.max(HELD_MS, (result.wait_seconds ?? 0) * 1000) : Math.max((result.wait_seconds ?? 0) * 1000, Math.min(RETRY_BASE_MS * 2 ** Math.min(job.attempts - 1, 10), RETRY_MAX_MS)))).toISOString();
       if (pulls && result.message && result.message !== readJson(job.result, null)?.message) {

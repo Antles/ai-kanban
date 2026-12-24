@@ -12,6 +12,7 @@ import { buildTextPrompt } from '../scripts/text-protocol.js';
 import { leadHtml } from '../public/lead.js';
 import { answerRead } from '../src/repo-reads.js';
 import { startServer, tempRepo } from './helpers.js';
+import { runnerKit } from './runner-helpers.js';
 
 let s;
 let n = 0;
@@ -85,6 +86,8 @@ async function chosen(key, refs, bet, { by = ['ann', 'bob'], commit } = {}) {
   await answer(turn, by[1], { verdict: 'accept', reason: 'It carries', questions: GOOD, starting_point: START }, commit && { commits: { code: commit } });
   return { ref: bets[0], epic: (await betOf(key, bets[0])).epic };
 }
+// The tries that failed so far were some time ago.
+const later = (key) => sql("UPDATE lead_turns SET ended_at = ? WHERE project_id = ? AND status = 'failed'", ago(1), idOf(key));
 // A finished task of a bet, submitted by `agent`, at a moment some days ago.
 async function built(key, epic, agent = 'ann', { days = 0, handoff } = {}) {
   const task = (await post('/api/tasks', { project: key, title: `Part ${n++}`, epic, status: 'todo' }, agent)).body;
@@ -211,6 +214,15 @@ test('a bet that never reaches users, or that nobody manages to check, ends with
     const turn = await next(key, 'bob');
     assert.equal(turn.action, 'check_result');
     await post(`/api/lead/turns/${turn.lead_turn.id}/answer`, { failed: 'The version is not here' }, 'bob');
+    if (i === 2) break;
+    // What was missing may be there in a while, so the next try waits: ten minutes, then an hour.
+    assert.equal((await next(key, 'bob')).action, 'wait');
+    assert.match((await betOf(key)).now, /It could not be checked: The version is not here\. The next try is at about \d{4}-/);
+    const minutes = [10, 60][i];
+    const was = (ms) => sql("UPDATE lead_turns SET ended_at = ? WHERE id = ?", new Date(Date.now() - ms).toISOString(), turn.lead_turn.id);
+    was((minutes - 1) * 60_000);
+    assert.equal((await next(key, 'bob')).action, 'wait');
+    was((minutes + 1) * 60_000);
   }
   await next(key, 'bob');
   assert.match((await betOf(key)).now, /Nobody managed to check it\. The last try: The version is not here/);
@@ -445,6 +457,7 @@ test('a number from before that nobody can measure again stands as the board has
   assert.deepEqual((await betOf(key)).results[0].before, { is: '2 of 10', how: 'npm run report', at_the_start: true });
   const html = leadHtml(await leadOf(key), { editing: null, draft: '', bets: { open: new Set(['B-001']), stopping: null, reason: '' }, participants: [], ago: String, fullDate: String, taskLink: (k) => k });
   assert.match(html, /<dt>Before, not measured again<\/dt><dd>2 of 10/);
+  assert.match(html, /Only the version with it was measured\. What it was before had been written down\./);
 });
 
 test('whoever handed in a round of a task has built part of it, also when somebody else took it over', async () => {
@@ -652,6 +665,7 @@ test('a checkout that lacks what was built is never judged as the new version', 
     for (let i = 0; i < 3; i++) {
       await work(key, bob, repo);
       assert.match((await leadOf(key)).turns[0].note, new RegExp(`main in .* is at ${base.slice(0, 10)}, and dddddddddd, which was built for this, isn't in it.*fetch it there`));
+      later(key);
     }
     assert.equal(fs.existsSync(asked), false, 'no agent was asked');
     await next(key, 'ann');
@@ -701,8 +715,125 @@ test('which of the two is newer changes from trial to trial, and a trial does no
   const bet = s.app.kanban.q('SELECT * FROM bets WHERE project_id = ?').get(idOf(key));
   assert.deepEqual([...new Set(Array.from({ length: 40 }, () => results.turnFor(bet, { limits: 'run' }).about.newer))].sort(), [1, 2]);
   await post(`/api/lead/turns/${turn.lead_turn.id}/answer`, { failed: 'version-1 is the old one' }, 'bob');
+  later(key);
   const again = await next(key, 'bob', { isolated: true });
   assert.deepEqual([again.action, again.last_attempt], ['trial', undefined]);
+});
+
+// ------------------------------------------------------------------- work that lands more than once
+
+const kit = runnerKit(() => s);
+// A bet in a project with a merge queue, and what lands for it through the real runner: lands(files, again) → {key, sha}.
+async function queued(bet = {}) {
+  const repo = tempRepo();
+  repo.git('config', 'user.name', 't');
+  repo.git('config', 'user.email', 't@t');
+  const base = repo.commit({ 'app.js': 'old\n' });
+  const it = await accepted({ settings: { repo_path: repo.dir, merge_queue: true, verification: true }, bet, commit: base });
+  const reopen = async (task) => {
+    const res = await s.director('POST', `/api/tasks/${task}/move`, { status: 'todo' });
+    assert.equal(res.status, 200, res.body.error);
+  };
+  const lands = async (files, again = null) => {
+    const key = again ?? (await post('/api/tasks', { project: it.key, title: `Part ${n++}`, epic: it.epic, status: 'todo' }, 'ann')).body.key;
+    if (again) await reopen(again);
+    assert.equal((await post(`/api/tasks/${key}/claim`, {}, 'ann')).status, 200);
+    const commit = kit.commitOn(repo, `kanban/${key.toLowerCase()}`, files);
+    assert.equal((await post(`/api/tasks/${key}/submit`, { summary: 'Done', commit }, 'ann')).status, 200);
+    await kit.run(it.key);
+    assert.equal((await kit.review(key, 'accept')).status, 200);
+    await kit.run(it.key);
+    const task = await get(`/api/tasks/${key}`);
+    assert.equal(task.status, 'done', JSON.stringify(task.merge));
+    return { key, sha: task.merge.sha };
+  };
+  const versions = async () => {
+    const turn = await next(it.key, 'bob');
+    assert.equal(turn.action, 'check_result', JSON.stringify(turn).slice(0, 300));
+    return { turn, ...Object.fromEntries(turn.lead_turn.versions.map((v) => [v.folder, v])) };
+  };
+  return { ...it, repo, base, reopen, lands, versions };
+}
+
+test('the version before is the one before the first part landed, also when a part lands twice or is given up on after that', async () => {
+  const change = { 'app.js': 'new\n' };
+  const cases = {
+    'once': async ({ lands }) => [await lands(change), await lands({ 'b.txt': 'b\n' })],
+    'twice, then another': async ({ lands }) => {
+      const one = await lands(change);
+      return [one, await lands({ 'docs.md': 'x\n' }, one.key), await lands({ 'b.txt': 'b\n' })];
+    },
+    'another between the two': async ({ lands }) => {
+      const one = await lands(change);
+      return [one, await lands({ 'b.txt': 'b\n' }), await lands({ 'docs.md': 'x\n' }, one.key)];
+    },
+    'given up on after it had landed': async ({ lands, reopen }) => {
+      const one = await lands(change);
+      await reopen(one.key);
+      sql("UPDATE tasks SET status = 'backlog', shelved = 1 WHERE id = ?", s.app.kanban.taskRow(one.key).id);
+      return [one, await lands({ 'b.txt': 'b\n' })];
+    },
+    'deleted after it had landed': async ({ key, lands }) => {
+      const one = await lands(change);
+      assert.equal((await s.director('DELETE', `/api/tasks/${one.key}`)).status, 200);
+      const bet = s.app.kanban.q('SELECT * FROM bets WHERE project_id = ?').get(idOf(key));
+      assert.deepEqual(s.app.kanban.results.builders(bet), ['ann'], 'whoever built it does not check it either');
+      return [one, await lands({ 'b.txt': 'b\n' })];
+    },
+  };
+  for (const [name, build] of Object.entries(cases)) {
+    const it = await queued();
+    const landed = await build(it);
+    const { turn, before, after } = await it.versions();
+    assert.equal(before.commit, it.base, name);
+    assert.ok(after.has.includes(landed.at(-1).sha), name);
+    assert.equal((await post(`/api/lead/turns/${turn.lead_turn.id}/answer`, { answer: NO_HELP }, 'bob')).status, 200);
+    const { undo } = await betOf(it.key);
+    const { description } = await get(`/api/tasks/${undo.key}`);
+    for (const { key, sha: commit } of landed) assert.match(description, new RegExp(`- ${key} \\(.*${commit.slice(0, 10)}`), `${name}: whoever takes it back finds every part`);
+    it.repo.remove();
+  }
+});
+
+test('a part that was finished without any code doesn\'t stand for the first change', async () => {
+  const it = await queued();
+  const { key } = (await post('/api/tasks', { project: it.key, title: 'Ask around', epic: it.epic, status: 'todo' }, 'ann')).body;
+  assert.equal((await s.director('POST', `/api/tasks/${key}/move`, { status: 'done' })).status, 200);
+  await it.lands({ 'app.js': 'new\n' });
+  await it.lands({ 'docs.md': 'x\n' }, key);
+  assert.equal((await it.versions()).before.commit, it.base);
+  it.repo.remove();
+});
+
+test('a part of the smallest version that lands again with the rest belongs to both', async () => {
+  const it = await queued({ big: true, smallest: 'One line' });
+  const one = await it.lands({ 'app.js': 'new\n' });
+  const { turn } = await it.versions();
+  await answer(turn, 'bob', RESULT);
+  assert.equal((await betOf(it.key)).stage, 'rest');
+  midnight();
+  await next(it.key, 'ann');
+  await it.lands({ 'docs.md': 'x\n' }, one.key);
+  const { before } = await it.versions();
+  assert.equal(before.commit, one.sha, 'the smallest version, with its first landing in it');
+  it.repo.remove();
+});
+
+test('work that is open again counts only if the runner saw it land', async () => {
+  const { key, epic } = await accepted();
+  const one = await built(key, epic, 'ann', { handoff: { commit: sha('a') } });
+  sql("UPDATE landings SET handoff = json_object('commit', ?) WHERE number = ?", sha('a'), Number(one.split('-')[1]));
+  await s.director('POST', `/api/tasks/${one}/move`, { status: 'todo' });
+  await s.director('POST', `/api/tasks/${one}/move`, { status: 'backlog' });
+  const bet = s.app.kanban.q('SELECT * FROM bets WHERE project_id = ?').get(idOf(key));
+  assert.deepEqual(s.app.kanban.results.landed(bet), []);
+  // Only what lands for a bet is written down.
+  const rows = () => s.app.kanban.q('SELECT COUNT(*) AS n FROM landings').get().n;
+  const before = rows();
+  const other = (await post('/api/tasks', { project: key, title: 'Other', type: 'epic' }, 'ann')).body;
+  const task = (await post('/api/tasks', { project: key, title: 'Apart', epic: other.key, status: 'todo' }, 'ann')).body;
+  assert.equal((await s.director('POST', `/api/tasks/${task.key}/move`, { status: 'done' })).status, 200);
+  assert.equal(rows(), before);
 });
 
 // ------------------------------------------------------------------- measured in the history

@@ -32,7 +32,7 @@ function challengeHtml(c) {
 const RESULT = { helped: 'It helped', not_enough: 'Not enough', no_help: "It didn't help", cant_tell: "Can't tell" };
 const STAGE = { smallest: ' (its smallest version)', follow_up: ' (after its follow-up)', rest: ' (the whole of it)' };
 const WAY = {
-  measure: 'The measure was repeated.',
+  measure: 'The measure was repeated in both versions.',
   history: "Counted in the board's records.",
   trial: 'A trial by an agent, not real use: it shows whether something is easier to do, not whether people want it.',
   none: '',
@@ -48,7 +48,7 @@ function resultHtml(r, { taskLink }, b, last) {
     ${r.side_effects?.length ? `<p class="small"><strong>Side effects, as findings:</strong> ${r.side_effects.map(esc).join(', ')}</p>` : ''}
     ${r.gone?.length ? line('Was worse before', r.gone.join('; ')) : ''}
     ${last && b.undo ? `<p class="small"><strong>Taken back by</strong> ${taskLink(b.undo.key)}</p>` : ''}
-    <p class="muted small">${r.by === 'system' ? 'Decided by the board.' : `Checked by ${esc(r.by)}${r.built_part ? ', who built part of it: weaker, and counted apart' : ''}.`} ${WAY[r.way]}${r.blind ? ' It was not told which version is the newer one.' : ''}</p></div>`;
+    <p class="muted small">${r.by === 'system' ? 'Decided by the board.' : `Checked by ${esc(r.by)}${r.built_part ? ', who built part of it: weaker, and counted apart' : ''}.`} ${r.way === 'measure' && r.before?.at_the_start ? 'Only the version with it was measured. What it was before had been written down.' : WAY[r.way]}${r.blind ? ' It was not told which version is the newer one.' : ''}</p></div>`;
 }
 
 // Asks why a bet is stopped.

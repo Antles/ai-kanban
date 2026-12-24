@@ -5,6 +5,7 @@ import { betRef } from './bets.js';
 import { findingRef, line } from './findings.js';
 import { Looks } from './looks.js';
 import { ReadRefused, RepoUnavailable } from './repo-reads.js';
+import { clock } from './rests.js';
 import { ApiError, agentName, now, requireAgent, text } from './validate.js';
 
 export const RESULTS = ['helped', 'not_enough', 'no_help', 'cant_tell'];
@@ -14,6 +15,8 @@ const MAX_WAIT_DAYS = 90;
 // An agent that asked for a turn within this time counts as here. The check waits for one that built nothing for no longer.
 const HERE_MS = DAY_MS;
 const MAX_FAILURES = 3;
+// How long after a try that failed the next one waits. What was missing, such as a git host that was away or a clone that is behind, may be there by then.
+const TRY_AGAIN_MS = [10 * 60_000, 60 * 60_000];
 const MAX_SIDE_EFFECTS = 5;
 const MAX_ALSO = 30;
 // Fewer results than this say nothing about a kind of evidence.
@@ -26,6 +29,7 @@ const array = (value) => (Array.isArray(value) ? value : []);
 const plural = (n, one) => `${n} ${n === 1 ? one : `${one}s`}`;
 const word = (value) => String(value ?? '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
 const day = (at) => String(at).slice(0, 10);
+const stop = (words) => (/[.!?…]$/.test(words) ? words : `${words}.`);
 const SAYS = { helped: 'It helped', not_enough: "It helped, but not enough", no_help: "It didn't help", cant_tell: "Nobody can tell whether it helped" };
 
 const SIDE_EFFECTS = (place) => [{ title: 'One sentence that somebody could prove wrong', claim: 'What you saw', affects: 'Which users, in what situation', ...place, quote: 'What it printed, or what stands there' }];
@@ -36,6 +40,17 @@ const ELSE =
 const hasBefore = ({ versions }) => Boolean(versions?.some((v) => v.folder === 'before'));
 const isSha = (value) => /^[0-9a-f]{7,64}$/i.test(value ?? '');
 const same = (a, b) => line(a, 1000).toLowerCase() === line(b, 1000).toLowerCase();
+
+const byTime = (a, b) => Date.parse(a.at) - Date.parse(b.at);
+// Where the work of a finished task is, from its handoff: {commit, at, by, proven, before, before_at}. Only the runner's word counts for before. The
+// commit under a merged one won't do: after a rebase it has the first part of the work.
+function landing({ handoff, done_at: done }) {
+  const { merged, pull_request: pull, commit_sha: sha, commit, submitted_by: by } = JSON.parse(handoff ?? '{}');
+  const at = merged?.at ?? done;
+  // It was on the base branch already when the runner came to merge it: then nobody knows since when.
+  const known = merged?.via === 'pull_request' ? { sha: pull?.base_sha, at: pull?.at } : merged?.base_sha === merged?.sha ? null : { sha: merged.base_sha, at };
+  return { commit: merged?.sha ?? sha ?? commit ?? null, at, by, proven: Boolean(merged), ...(known?.sha && { before: known.sha, before_at: known.at ?? at }) };
+}
 
 // The lead turns that check a bet, as KINDS in lead.js has them.
 export const RESULT_TURNS = {
@@ -118,27 +133,50 @@ export class Results {
     return last ? { stage: last.stage ?? null, since: last.since } : { stage: bet.stage ?? null, since: bet.stage_since ?? bet.accepted_at };
   }
 
-  // What was finished for a bet since a moment, in the order it landed: [{key, by, commit, at, before, before_at}]. by: everybody who handed
-  // in a round of it. commit: where it is on the base branch, as far as the board knows. before: the base branch without it, as it was at
-  // before_at. Only the runner's word counts for that. The commit under a merged one won't do: after a rebase it has the first part of the work.
+  // What was finished for a bet since a moment, in the order it was first finished: [{key, by, commit, commits, at, first}]. by: everybody who
+  // handed in a round of it. commit: where it is on the base branch, as far as the board knows. A task that was opened again has several
+  // (commits). first: the first landing that names one. A task that was given up on or deleted after it had landed still counts: what it
+  // brought is there.
   landed(bet, since = bet.accepted_at) {
     if (!bet.epic_id) return [];
-    return this.q("SELECT t.*, p.key AS project_key FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.epic_id = ? AND t.status = 'done' AND t.completed_at >= ? ORDER BY t.completed_at, t.id")
-      .all(bet.epic_id, since)
-      .map((t) => {
-        const { merged, pull_request: pull, commit_sha: sha, commit } = JSON.parse(t.handoff ?? '{}');
-        const at = merged?.at ?? t.completed_at;
-        // It was on the base branch already when the runner came to merge it: then nobody knows since when.
-        const known = merged?.via === 'pull_request' ? { sha: pull?.base_sha, at: pull?.at } : merged?.base_sha === merged?.sha ? null : { sha: merged.base_sha, at };
-        return { key: `${t.project_key}-${t.number}`, by: this.submitters(t), commit: merged?.sha ?? sha ?? commit ?? null, at, ...(known?.sha && { before: known.sha, before_at: known.at ?? at }) };
+    const { key: project } = this.q('SELECT key FROM projects WHERE id = ?').get(bet.project_id);
+    const done = this.q("SELECT id AS task_id, number, handoff, completed_at AS done_at FROM tasks WHERE epic_id = ? AND status = 'done' AND completed_at >= ?").all(bet.epic_id, since);
+    const earlier = this.q('SELECT task_id, number, handoff, done_at FROM landings WHERE epic_id = ? AND done_at >= ?').all(bet.epic_id, since);
+    const parts = new Map(); // number → its landings
+    for (const row of [...earlier, ...done]) {
+      const one = { ...row, ...landing(row) };
+      // Without the runner's word nobody knows whether what is open again had landed.
+      if (one.proven || done.some((t) => t.number === row.number)) parts.set(row.number, [...(parts.get(row.number) ?? []), one]);
+    }
+    return [...parts.values()]
+      .map((all) => {
+        all.sort(byTime);
+        const named = all.filter((l) => l.commit);
+        return {
+          key: `${project}-${all[0].number}`,
+          by: this.submitters(all.at(-1).task_id, all.map((l) => l.by)),
+          commit: named.at(-1)?.commit ?? null,
+          commits: [...new Set(named.map((l) => l.commit))],
+          at: all[0].at,
+          first: named[0] ?? null,
+        };
       })
-      .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+      .sort(byTime);
   }
 
-  // Everybody who handed in a round of a task: whoever took it over after a review didn't build all of it.
-  submitters(task) {
-    const names = this.q("SELECT DISTINCT actor FROM activity WHERE task_id = ? AND action = 'submitted'").all(task.id).map((r) => r.actor);
-    return [...new Set([...names, this.kanban.latestSubmitter(task)])].filter(Boolean);
+  // A round of a task was merged on its git host while the next one was on its way: that one gets a landing of its own. In a tx.
+  landedEarly(task, { sha, at, before, before_at: beforeAt }, ts) {
+    if (!task.epic_id || !this.kanban.bets.ofEpic(task.epic_id)) return;
+    const handoff = { submitted_by: this.kanban.latestSubmitter(task), merged: { sha, at, via: 'pull_request' }, pull_request: { base_sha: before, at: beforeAt } };
+    this.q('INSERT INTO landings (project_id, epic_id, task_id, number, handoff, done_at) VALUES (?, ?, ?, ?, ?, ?)').run(task.project_id, task.epic_id, task.id, task.number, JSON.stringify(handoff), ts);
+  }
+
+  // Everybody who handed in a round of a task: whoever took it over after a review didn't build all of it. names: who is known to have, also for
+  // a task that is deleted.
+  submitters(taskId, names) {
+    const task = taskId && this.q('SELECT * FROM tasks WHERE id = ?').get(taskId);
+    const rounds = task ? this.q("SELECT DISTINCT actor FROM activity WHERE task_id = ? AND action = 'submitted'").all(taskId).map((r) => r.actor) : [];
+    return [...new Set([...rounds, ...names, task && this.kanban.latestSubmitter(task)])].filter(Boolean);
   }
 
   // What was known before anything of the stage that is judged now was built: {is, how, commit, at, had_it}. For the rest of a big bet that is
@@ -171,8 +209,16 @@ export class Results {
     return new Date(Date.parse(at) + (JSON.parse(bet.terms).check_after_days ?? 0) * DAY_MS).toISOString();
   }
 
+  // {note, at}: the last try to check it failed, and the next one is at that time. Or null.
+  again(bet) {
+    const failed = this.kanban.bets.failures(bet);
+    const wait = TRY_AGAIN_MS[failed.length - 1];
+    return wait ? { note: failed[0].note, at: new Date(Date.parse(failed[0].ended_at) + wait).toISOString() } : null;
+  }
+
   due(bet) {
-    return bet.state === 'built' && Boolean(bet.in_hands) && Date.parse(this.dueAt(bet)) <= Date.now();
+    if (bet.state !== 'built' || !bet.in_hands) return false;
+    return [this.dueAt(bet), this.again(bet)?.at ?? ''].sort().at(-1) <= now();
   }
 
   waitingForUsers(projectId) {
@@ -278,9 +324,11 @@ export class Results {
     }
     const { at, tag } = JSON.parse(bet.in_hands);
     const has = `Users have it since ${day(at)}${tag ? ` (${tag})` : ''}.`;
-    if (!this.due(bet)) return `${has} Whether it helped is checked from ${day(this.dueAt(bet))} on.`;
+    if (this.dueAt(bet) > now()) return `${has} Whether it helped is checked from ${day(this.dueAt(bet))} on.`;
     const running = this.kanban.bets.running(bet.project_id, bet.id);
     if (running) return `${has} ${running.agent} is checking whether it helped.`;
+    const again = this.again(bet);
+    if (again?.at > now()) return `${has} It could not be checked: ${stop(line(again.note, 300))} The next try is at about ${clock(again.at)}.`;
     const loop = this.kanban.loopRow(bet.project_id);
     const names = this.checkers({ id: bet.project_id }, bet, loop).map((c) => c.agent);
     return `${has} ${names.length ? `It waits for ${names.join(' or ')} to check whether it helped.` : 'It waits for an agent that reviews to check whether it helped.'}`;
@@ -324,9 +372,9 @@ export class Results {
     const { measured_in: where, counted_by: rule } = JSON.parse(bet.terms);
     const about = { bet: bet.id, ref: betRef(bet.number), measured_in: where, ...(bet.kind === 'experiment' && { experiment: true }), ...(where === 'history' && rule && { counted: true }) };
     if (where === 'history') return { kind: 'check_result', about };
-    // The base branch just before the first part landed, or else the version that was measured then. A part without a commit changed no code. If
-    // the first one that did has no "before", a later one won't do: that has the first in it.
-    const first = this.landed(bet, this.about(bet).since).find((t) => t.commit);
+    // The base branch just before the first part landed for the first time, or else the version that was measured then. A part without a commit
+    // changed no code. If the first one that did has no "before", a later one won't do: that has the first in it.
+    const [first] = this.landed(bet, this.about(bet).since).map((t) => t.first).filter(Boolean).sort(byTime);
     const start = this.start(bet);
     const before = first?.before ? { commit: first.before, at: first.before_at } : { commit: start.commit, at: start.at };
     about.since = before.at;
@@ -590,7 +638,7 @@ export class Results {
     const description = [
       `Users are not better off with ${what}${result.worse ? ', they are worse off' : ''}, so it goes again: what doesn't help only makes the product harder to use and to change.`,
       `**What the check said:** ${result.why}`,
-      `**What it brought in:**\n${parts.map((p) => `- ${p.key}${p.commit ? ` (${p.commit.slice(0, 10)})` : ''}`).join('\n')}`,
+      `**What it brought in:**\n${parts.map((p) => `- ${p.key}${p.commits.length ? ` (${p.commits.map((c) => c.slice(0, 10)).join(', ')})` : ''}`).join('\n')}`,
       ...(stage === 'rest' ? ['Its smallest version, which was built before that, helped. It stays.'] : []),
       'Use `git revert` where it fits. Keep what was built on top of it since, and fixes in it that stand by themselves.',
       ...(result.side_effects?.length ? [`Side effects that the check saw: ${result.side_effects.join(', ')}. They may go away with this.`] : []),

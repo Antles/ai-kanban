@@ -59,6 +59,39 @@ describe('what becomes of a pull request', { concurrency: 4 }, () => {
       assert.equal(host.calls.length, calls, 'nobody asks about finished work');
     });
 
+    test(`${label}: for a bet, the version before is the one before the first ${pull}, also when that is merged while the next round is on its way`, async (t) => {
+      const { host, repo, run, accepted } = await on(t, 'BET');
+      const { kanban } = s.app;
+      const epic = (await s.call('POST', '/api/tasks', { project: `${short}BET`, title: 'A bet', type: 'epic' })).body;
+      const ts = '2026-01-01T00:00:00.000Z';
+      kanban.q("INSERT INTO bets (project_id, number, epic_id, kind, title, terms, state, authors, starting_point, results, created_at, updated_at, accepted_at) VALUES (?, 1, ?, 'change', 'A bet', '{}', 'accepted', '[]', '{}', '[]', ?, ?, ?)").run(
+        kanban.projectRow(`${short}BET`).id, kanban.taskRow(epic.key).id, ts, ts, ts);
+      const base = repo.git('rev-parse', 'main');
+      const { key } = await accepted({ 'a.txt': 'one\n' });
+      assert.equal((await s.call('PATCH', `/api/tasks/${key}`, { epic: epic.key })).status, 200);
+      host.ask(11, 'octo', 'And the docs?');
+      await run();
+      commitOn(repo, `kanban/${key.toLowerCase()}`, { 'docs.md': 'x\n' });
+      await s.call('POST', `/api/tasks/${key}/claim`, {}, 'ann');
+      const commit = repo.git('rev-parse', `kanban/${key.toLowerCase()}`);
+      assert.equal((await s.call('POST', `/api/tasks/${key}/submit`, { summary: 'With docs', commit, checks: [{ name: 'test', passed: true }] }, 'ann')).status, 200);
+      const early = host.merge(11, 'octo');
+      await run();
+      assert.ok((await activityOf(s, key)).some((a) => a.action === 'pull_request_merged_early'));
+      assert.equal((await review(key, 'accept')).status, 200);
+      await run();
+      const { number } = (await get(key)).pull_request;
+      assert.notEqual(number, 11);
+      const second = host.merge(number, 'octo');
+      await run();
+      assert.equal((await get(key)).status, 'done');
+      const bet = { ...kanban.q('SELECT * FROM bets WHERE project_id = ?').get(kanban.projectRow(`${short}BET`).id), state: 'built', in_hands: JSON.stringify({ at: ts }) };
+      const [part] = kanban.results.landed(bet);
+      assert.deepEqual([part.commits, part.commit, part.by], [[early, second], second, ['ann']]);
+      const [before, after] = kanban.results.turnFor(bet).about.versions;
+      assert.deepEqual([before, after], [{ folder: 'before', commit: base }, { folder: 'after', commit: null, has: [second] }]);
+    });
+
     test(`${label}: a closed ${pull} goes back with the reason, and the next round opens it again`, async (t) => {
       const { host, repo, run, accepted, again } = await on(t, 'SHUT');
       const { key } = await accepted({ 'a.txt': 'one\n' });

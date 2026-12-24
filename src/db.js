@@ -670,6 +670,31 @@ export const MIGRATIONS = [
   // KB-112: when the machine slept during a turn, as [[from, to]] in milliseconds. How long alone doesn't say which day a minute belongs to.
   `ALTER TABLE lead_clock DROP COLUMN slept_ms;
   ALTER TABLE lead_clock ADD COLUMN naps TEXT NOT NULL DEFAULT '[]';`,
+
+  // KB-99: each time that work for a bet was finished. A task that is opened again and lands a second time loses what its handoff said about
+  // the first time, and one that is given up on after that, or deleted, is gone from the bet, but what it brought is still in the product.
+  // handoff: what the task's own said then about where its work is. pull_requests.base_sha: the base branch when it was last pushed, at based_at.
+  `CREATE TABLE landings (
+    id         INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    epic_id    INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    task_id    INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    number     INTEGER NOT NULL,
+    handoff    TEXT NOT NULL,
+    done_at    TEXT NOT NULL
+  );
+  CREATE INDEX landings_epic ON landings (epic_id, done_at);
+  CREATE INDEX landings_task ON landings (task_id);
+  CREATE TRIGGER tasks_landed AFTER UPDATE OF status ON tasks
+    WHEN NEW.status = 'done' AND OLD.status <> 'done' AND EXISTS (SELECT 1 FROM bets WHERE epic_id = NEW.epic_id)
+  BEGIN
+    INSERT INTO landings (project_id, epic_id, task_id, number, handoff, done_at)
+    SELECT NEW.project_id, NEW.epic_id, NEW.id, NEW.number,
+      json_object('submitted_by', h ->> 'submitted_by', 'commit', h ->> 'commit', 'commit_sha', h ->> 'commit_sha', 'merged', h -> 'merged', 'pull_request', h -> 'pull_request'), NEW.completed_at
+    FROM (SELECT COALESCE(NEW.handoff, '{}') AS h);
+  END;
+  ALTER TABLE pull_requests ADD COLUMN base_sha TEXT;
+  ALTER TABLE pull_requests ADD COLUMN based_at TEXT;`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.
