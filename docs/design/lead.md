@@ -86,10 +86,13 @@ All of these are new tables, added as migrations. Nothing is added to `tasks`.
 | `number` | `F-012`, counted per project |
 | `kind` | `research`, `use`, `code`, `history` or `report` |
 | `title`, `claim`, `affects` | What was seen, and whom it matters to |
+| `outside` | Its words come from the web or from users. They are cleaned, quoted and marked wherever they are shown |
 | `state` | `new`, `holds`, `partly`, `wrong` or `dismissed` |
-| `narrower`, `checked_by`, `reason` | What the checker made of it |
+| `checked` | Who checked it, the verdict, what they found and the narrower wording |
+| `dismissed` | Who put it away and why. Both keep what they say when the finding comes back |
+| `same_as`, `task_id` | The finding or the task that is the same thing |
 
-A sighting is one place where it was seen: a web address, a file at a commit, a task, or a command and what it printed. It has the date, a quote and who saw it. A finding has at least one.
+A sighting is one place where it was seen: a web address, a file at a commit, a task, or a command and what it printed. It has the date, a quote and who saw it. A finding has at least one. The same words in the same place count once, except for a command that is run again on another day.
 
 **`bets`** (KB-96): one row for an epic. See section 6.
 
@@ -111,7 +114,9 @@ A sighting is one place where it was seen: a web address, a file at a commit, a 
 - **Every finding is checked by another agent before the lead chooses.** In the trial, 13 of 25 held only in a narrower form. The choosing turn sees the narrower wording. A wrong one is kept and marked, so that it isn't found again.
 - **The same thing seen again** adds a sighting. A look turn gets the existing findings that are closest to its question, and an answer can say `same_as`. The checker can say it too. Words alone don't decide: KB-66 and KB-67 are the same bug and share few words.
 - **History without a model** (KB-100): the board finds repeated trouble in its own records by fixed rules. These findings count as checked, because each links to the rows it counted. The look turn about history builds on them.
-- **A dismissed finding** keeps its reason. A new sighting brings it back.
+- **A dismissed finding** keeps its reason. A new sighting brings it back, also when a person dismissed it. So does one of a wrong finding, which then has to be checked again.
+- **A person can say what a check should have said.** Agents can't undo that, or what a person put away, without a new sighting.
+- **The closest ones** are ranked by shared words, with no limit that decides. Two reports of one bug (KB-66 and KB-67) share a quarter of their words, and no other task comes near that.
 
 ## 6. Bets
 
@@ -303,7 +308,7 @@ Findings and bets belong to a project, so the team check on projects covers them
 | `GET /api/projects/:key/lead` | `get_lead` | Mode, cycle, step, rest, brief, open bets, counts |
 | `PATCH /api/projects/:key/brief` | `update_brief` | |
 | `GET`, `POST /api/projects/:key/findings` | `add_finding` | Adding one answers with the closest ones |
-| `PATCH /api/projects/:key/findings/:number` | | Dismiss, or add a sighting |
+| `PATCH /api/projects/:key/findings/:id` | | Dismiss, or add a sighting |
 | `POST /api/lead/turns/:id/answer` | `lead_answer` | |
 | `POST /api/bets/:ref/stop`, `/delivered` | | For people |
 

@@ -1739,6 +1739,18 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `retired lesson ${esc(a.detail.id)}: “${esc(a.detail.text)}”${a.detail.reason ? ` (${esc(a.detail.reason)})` : ''}`;
     case 'loop_started':
       return a.detail.mode === 'lead' ? 'started the project lead' : 'started the loop';
+    case 'finding_added':
+      return `found ${esc(a.detail.finding)}, from ${{ research: 'research', use: 'using the product', code: 'the code', history: 'the history', report: 'a report' }[a.detail.kind]}`;
+    case 'finding_seen':
+      return `saw ${esc(a.detail.finding)} again${a.detail.back ? ', which is back because of it' : ''}`;
+    case 'finding_checked':
+      return `checked ${esc(a.detail.finding)}: ${{ holds: 'it holds', partly: 'it holds partly', wrong: 'it is wrong' }[a.detail.verdict]}`;
+    case 'finding_dismissed':
+      return `put ${esc(a.detail.finding)} away`;
+    case 'finding_back':
+      return `brought ${esc(a.detail.finding)} back`;
+    case 'finding_merged':
+      return `says that ${esc(a.detail.finding)} is the same as ${esc(a.detail.into)}`;
     case 'brief_drafted':
       return `wrote ${parts(a.detail.written)} of the brief${a.detail.guesses?.length ? `; ${parts(a.detail.guesses)} ${a.detail.guesses.length === 1 ? 'is a guess' : 'are guesses'}` : ''}`;
     case 'brief_revised':
@@ -4729,7 +4741,7 @@ function openApiKeyModal() {
 const teamUi = createTeamUi({ $, api, esc, toast, attempt, openModal, modalRoot: els.modalRoot, auth: () => state.auth, onSignedIn });
 const teamSettings = createTeamSettings({ $, $$, api, menuButton, icon, esc, avatar, ago, fullDate, toast, attempt, confirmClick, openModal, modalRoot: els.modalRoot, auth: () => state.auth, projects: () => state.projects, openAccount: teamUi.openAccount });
 const leadView = createLeadView({
-  root: els.lead, api, attempt, toast, ago, fullDate,
+  root: els.lead, api, attempt, toast, ago, fullDate, taskLink,
   projectKey: () => state.projectKey,
   participants: () => (state.loop?.participants?.length ? formatParticipantsInput(state.loop.participants) : 'claude, codex'),
   parseParticipants: parseParticipantsInput,

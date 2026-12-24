@@ -1,5 +1,6 @@
 // The Lead view: what the project lead is doing, and the brief it works from. app.js hands over its helpers, as it does to team.js.
 // The words of the brief can come from an agent or the web, so everything here is escaped or goes through markdown().
+import { findingsHtml, placeOf } from './findings.js';
 import { esc, markdown } from './markdown.js';
 import { menuButton } from './menu.js';
 
@@ -93,21 +94,24 @@ function turnsHtml(turns, { ago, fullDate }) {
       .join('')}</ul></div>`;
 }
 
-// The whole view as HTML. view: {participants, editing, draft, onPick, ago, fullDate}
+// The whole view as HTML. view: {participants, editing, draft, onPick, ago, fullDate}, and findings: {data, ...} as findings.js wants it
 export function leadHtml(lead, view) {
   return `<div class="review-main">${headHtml(lead, view)}
     <div class="review-card"><h2>The brief</h2>
       <p class="muted small">Who the product is for and what counts as better for them. The lead judges every idea by this. What you write here stays: agents can suggest
         something else, but not replace it.</p>
       ${lead.brief.parts.map((p) => partHtml(p, view)).join('')}</div>
+    ${view.findings?.data ? findingsHtml(view.findings.data, { ...view, ...view.findings }) : ''}
     ${turnsHtml(lead.turns, view)}</div>`;
 }
 
-export function createLeadView({ root, api, attempt, toast, ago, fullDate, projectKey, participants, parseParticipants, onLoop, placeholder }) {
+export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskLink, projectKey, participants, parseParticipants, onLoop, placeholder }) {
   let lead = null;
   let editing = null;
   let draft = '';
   let agents = null; // What is typed in the start form, so that a live update doesn't undo it.
+  const noFindings = () => ({ data: null, filter: 'open', open: new Set(), dismissing: null, reason: '', adding: null });
+  let found = noFindings();
   const url = (path) => `/api/projects/${projectKey()}/${path}`;
 
   function render() {
@@ -116,19 +120,26 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, proje
       root.innerHTML = placeholder();
       return;
     }
-    root.innerHTML = leadHtml(lead, { participants: agents ?? participants(), editing, draft, onPick: (value) => patchBrief({ in_hands_when: value }, 'Saved'), ago, fullDate });
+    root.innerHTML = leadHtml(lead, { participants: agents ?? participants(), editing, draft, onPick: (value) => patchBrief({ in_hands_when: value }, 'Saved'), ago, fullDate, taskLink, findings: { ...found, onFilter } });
+  }
+
+  async function onFilter(filter) {
+    found.filter = filter;
+    await load({ force: true });
   }
 
   async function load({ force = false } = {}) {
     const key = projectKey();
     if (!key) return;
     if (lead?.project !== key) {
-      [lead, editing, draft, agents] = [null, null, '', null];
+      [lead, editing, draft, agents, found] = [null, null, '', null, noFindings()];
       render();
     }
-    const fresh = await api(url('lead')).catch(() => null);
-    if (!fresh || key !== projectKey()) return;
+    const { filter } = found;
+    const [fresh, findings] = await Promise.all([api(url('lead')).catch(() => null), api(url(`findings?state=${filter}`)).catch(() => null)]);
+    if (!fresh || key !== projectKey() || filter !== found.filter) return;
     lead = fresh;
+    found.data = findings ?? found.data;
     const typing = root.contains(document.activeElement) && document.activeElement.matches('input, textarea');
     if (!typing || force) render();
   }
@@ -140,11 +151,17 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, proje
     await load({ force: true });
     return true;
   }
+  const patchFinding = (ref, body, done) => change(api(url(`findings/${ref}`), { method: 'PATCH', body }).then((r) => {
+    found.dismissing = null;
+    return r;
+  }), done);
   const patchBrief = (body, done) => change(api(url('brief'), { method: 'PATCH', body }), done);
 
   root.addEventListener('input', (e) => {
     if (e.target.closest('[data-form="brief"]')) draft = e.target.value;
     else if (e.target.name === 'participants') agents = e.target.value;
+    else if (e.target.closest('[data-form="finding"]')) found.adding[e.target.name] = e.target.value;
+    else if (e.target.closest('[data-form="dismiss"]')) found.reason = e.target.value;
   });
 
   root.addEventListener('submit', async (e) => {
@@ -153,6 +170,18 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, proje
     if (form.dataset.form === 'lead') {
       const body = { mode: 'lead', participants: parseParticipants(form.elements.participants.value) };
       if (await change(api(url('loop/start'), { method: 'POST', body }), 'Started the lead')) onLoop();
+      return;
+    }
+    if (form.dataset.form === 'finding') {
+      const { where, ...words } = found.adding;
+      await change(api(url('findings'), { method: 'POST', body: { ...words, ...placeOf(where ?? '') } }).then((r) => {
+        found.adding = null;
+        return r;
+      }), 'Added');
+      return;
+    }
+    if (form.dataset.form === 'dismiss') {
+      await patchFinding(form.dataset.finding, { state: 'dismissed', reason: found.reason }, 'Put away');
       return;
     }
     const { part } = form.dataset;
@@ -167,6 +196,13 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, proje
   });
 
   root.addEventListener('click', async (e) => {
+    const ref = e.target.closest('[data-finding]')?.dataset.finding;
+    if (e.target.closest('[data-finding-toggle]')) {
+      if (!found.open.delete(ref)) found.open.add(ref);
+      render();
+      root.querySelector(`[data-finding="${ref}"] [data-finding-toggle]`)?.focus();
+      return;
+    }
     const action = e.target.closest('[data-lead-action]')?.dataset.leadAction;
     if (!action) return;
     const part = e.target.closest('[data-part]')?.dataset.part;
@@ -178,6 +214,16 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, proje
     } else if (action === 'cancel') {
       editing = null;
       render();
+    } else if (action === 'add' || action === 'add-cancel') {
+      found.adding = action === 'add' ? {} : null;
+      render();
+      root.querySelector('[data-form="finding"] [name="title"]')?.focus();
+    } else if (action === 'dismiss' || action === 'keep') {
+      Object.assign(found, { dismissing: action === 'dismiss' ? ref : null, reason: '' });
+      render();
+      root.querySelector('[data-form="dismiss"] [name="reason"]')?.focus();
+    } else if (action === 'bring-back') {
+      await patchFinding(ref, { state: 'new' }, 'It is back');
     } else if (action === 'take' || action === 'leave') {
       await patchBrief({ [action]: [part] }, action === 'take' ? 'Using the suggestion' : 'Kept yours');
     } else {

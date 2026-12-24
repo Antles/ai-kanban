@@ -499,6 +499,43 @@ export const MIGRATIONS = [
     ended_at   TEXT
   );
   CREATE INDEX lead_turns_project ON lead_turns (project_id, id);`,
+
+  // Findings: something seen that may matter to the product's users. number: F-012. outside: its words come from the web or from
+  // users. checked: {verdict, narrower, found, by, at} and dismissed: {reason, by, at}, both with back_at once something new was
+  // seen. same_as: it turned out to be this other finding, which has its sightings. task_id: the task about the same thing.
+  // sightings: place is url, file, task or command, and source is which. quote: what is there.
+  `CREATE TABLE findings (
+    id         INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    number     INTEGER NOT NULL,
+    kind       TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    claim      TEXT NOT NULL,
+    affects    TEXT,
+    outside    INTEGER NOT NULL DEFAULT 0,
+    by         TEXT NOT NULL,
+    by_person  INTEGER NOT NULL DEFAULT 0,
+    state      TEXT NOT NULL DEFAULT 'new',
+    checked    TEXT,
+    dismissed  TEXT,
+    same_as    INTEGER REFERENCES findings(id) ON DELETE SET NULL,
+    task_id    INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (project_id, number)
+  );
+  CREATE TABLE sightings (
+    id         INTEGER PRIMARY KEY,
+    finding_id INTEGER NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    place      TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    commit_sha TEXT,
+    quote      TEXT NOT NULL,
+    outside    INTEGER NOT NULL DEFAULT 0,
+    by         TEXT NOT NULL,
+    at         TEXT NOT NULL
+  );
+  CREATE INDEX sightings_finding ON sightings (finding_id, at);`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

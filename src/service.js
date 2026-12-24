@@ -11,6 +11,7 @@ import { PullFollower } from './pull-follow.js';
 import { GIT_HOSTS, gitHost, landsLater, taskBranch } from './pull-request.js';
 import { RunnerJobs } from './runner-jobs.js';
 import { Scores, normProvider } from './scores.js';
+import { Findings } from './findings.js';
 import { Lead, LOOP_MODES } from './lead.js';
 import { Lessons } from './lessons.js';
 import { LoopRuns } from './loop-runs.js';
@@ -1095,6 +1096,7 @@ export class Kanban {
     this.scores = new Scores(this);
     this.lessons = new Lessons(this);
     this.lead = new Lead(this);
+    this.findings = new Findings(this);
     this.runs = new LoopRuns(this);
     this.teams = new Teams(this);
     this.tokens = new Tokens(this);

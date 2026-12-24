@@ -113,6 +113,10 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
      A lead has no finish line, so `loop_complete` is refused there. While a turn takes long, send `POST /api/lead/turns/:id/heartbeat`.
    - `product` in a briefing: who the project is for and what counts as better for them. `guesses` names the parts that nobody has
      confirmed. If your work shows that a part is wrong, change it with `update_brief`; where a person wrote it, yours is kept as a proposal.
+   - **Findings** (F-012): something seen that may matter to users and isn't a task. When you notice one while you do something else,
+     record it with `add_finding` (`POST /api/projects/:key/findings`): what was seen, one place (`url`, `file`, `task` or `command`) and
+     the `quote` that shows it. The answer lists the `closest` findings and open tasks. If yours is one of them, say so with `finding` and
+     `same_as`, so that the sightings add up. If you know before that it is there, send `same_as` right away.
 13. **Proof.** In a project with `verification`, a runner checks out the exact commit you submit into a clean folder and
    runs the required checks. If one fails, the task comes back to you with the output, whatever you reported. So commit
    everything, pass the commit's hash, and run the checks on a clean tree first. Work that changes no files says so with
@@ -448,7 +452,7 @@ Tools: `list_projects`, `create_project`, `get_board`, `list_tasks`, `get_task`,
 `update_task`, `move_task`, `claim_task`, `claim_next_task`, `release_task`, `add_comment`, `list_activity`,
 `check_criteria`, `check_prerequisites`, `submit_for_review`, `get_review_queue`, `claim_review`, `review_task`,
 `get_attachment`, `ask_director`, `answer_question`, `list_decisions`, `get_decision`, `create_decision`,
-`loop_status`, `loop_start`, `loop_update`, `loop_swap_agent`, `loop_next_turn`, `loop_complete`, `get_lead`, `update_brief`, `lead_answer`,
+`loop_status`, `loop_start`, `loop_update`, `loop_swap_agent`, `loop_next_turn`, `loop_complete`, `get_lead`, `update_brief`, `add_finding`, `lead_answer`,
 `recheck_context`, `import_tasks`, `export_markdown`,
 `list_epics`, `create_epic`, `get_plan`, `list_sprints`, `create_sprint`, `update_sprint`,
 `list_milestones`, `get_milestone`, `create_milestone`, `update_milestone`.

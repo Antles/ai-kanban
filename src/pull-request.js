@@ -19,7 +19,7 @@ export const BODY_START = '<!-- ai-kanban -->';
 export const BODY_END = '<!-- /ai-kanban -->';
 
 // Code, as git hosts see it: a block starts at the start of a line and may be left open. What only looks like one is not in here.
-const CODE = /^ {0,3}(`{3,}|~{3,})[^`\n]*(?:\n[\s\S]*?(?:^ {0,3}\1[`~]*[ \t]*$|(?![\s\S]))|(?![\s\S]))|`[^`\n]+`/gm;
+const CODE = /^ {0,3}(`{3,}(?![^\n]*`)|~{3,})[^\n]*(?:\n[\s\S]*?(?:^ {0,3}\1[`~]*[ \t]*$|(?![\s\S]))|(?![\s\S]))|`[^`\n]+`/gm;
 
 const harmless = (text) =>
   text
@@ -106,11 +106,14 @@ const UNSEEN = /[\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff
 // What people see of a comment on the git host. An HTML comment is hidden from them there, with whatever is in it, but an agent would read
 // it. In code it isn't one: whichever starts first counts.
 const CODE_OR_HIDDEN = new RegExp(`${CODE.source}|<!--[\\s\\S]*?(?:-->|(?![\\s\\S]))`, 'gm');
+// What follows the marks on the line that opens a block isn't shown there either. Only the name of a language is kept.
+const FENCE_LINE = /^( {0,3}(?:`{3,}|~{3,}))([^\n]*)/;
+const fenceLine = (_, marks, rest) => marks + (rest.trim().match(/^[a-z0-9+#.-]{1,20}(?=\s|$)/i)?.[0] ?? '');
 export const visible = (markdown) =>
   String(markdown ?? '')
     .replace(/\r\n?|[\u2028\u2029]/g, '\n')
     .replace(UNSEEN, '')
-    .replace(CODE_OR_HIDDEN, (part) => (part.startsWith('<!--') ? '' : part))
+    .replace(CODE_OR_HIDDEN, (part) => (part.startsWith('<!--') ? '' : part.replace(FENCE_LINE, fenceLine)))
     .trim();
 export const quoted = (text) => text.split('\n').map((l) => `> ${l}`.trimEnd()).join('\n');
 

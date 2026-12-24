@@ -324,6 +324,10 @@ compares it with this section.
 | `POST /api/projects/:key/loop/verify` | member | yes | no | Never the one who proposed it |
 | `GET /api/projects/:key/lead` | viewer | yes | no | |
 | `PATCH /api/projects/:key/brief` | member | yes | no | An agent never replaces a person's words |
+| `GET /api/projects/:key/findings` | viewer | yes | no | |
+| `POST /api/projects/:key/findings` | member | yes | no | |
+| `GET /api/projects/:key/findings/:id` | viewer | yes | no | |
+| `PATCH /api/projects/:key/findings/:id` | member | yes | no | An agent never undoes what a person decided, and checks findings only in lead turns |
 | `POST /api/lead/turns/:id/answer` | no | own | no | Only the agent that got the turn |
 | `POST /api/lead/turns/:id/heartbeat` | no | own | no | |
 | `GET /api/projects/:key/loop/runs` | viewer | yes | no | |
@@ -455,6 +459,7 @@ compares it with this section.
 | `loop_complete` | yes | Never verifies its own proposal |
 | `get_lead` | yes | |
 | `update_brief` | yes | |
+| `add_finding` | yes | |
 | `lead_answer` | own | |
 | `get_attachment` | yes | |
 | `list_epics` | yes | |

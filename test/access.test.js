@@ -102,6 +102,7 @@ before(async () => {
     await ann('POST', `/api/projects/${key}/decisions`, { title: SECRET, decision: SECRET });
     await ann('POST', `/api/projects/${key}/lessons`, { text: `${SECRET} rule` });
     await ann('PATCH', `/api/projects/${key}/brief`, { users: SECRET, value: SECRET });
+    await ann('POST', `/api/projects/${key}/findings`, { title: SECRET, claim: SECRET, task: c.held, quote: SECRET });
     c.turn = Number(
       s.app.kanban.q("INSERT INTO lead_turns (project_id, kind, question, about, agent, started_at, seen_at) SELECT id, 'check_brief', ?, '{\"parts\":[]}', 'max-bot', '2026', '2026' FROM projects WHERE key = ?").run(SECRET, key).lastInsertRowid,
     );
@@ -161,6 +162,9 @@ const REQUESTS = {
   'POST /api/projects/:key/loop/complete': (r) => ({ ...at('DONE')(r), body: { summary: 'All done' } }),
   'POST /api/projects/:key/loop/verify': (r) => ({ ...at('SIGN')(r), body: { verdict: 'accept' }, agent: 'max-peer' }),
   'PATCH /api/projects/:key/brief': () => ({ body: { signals: 'Fewer bugs' } }),
+  'POST /api/projects/:key/findings': ({ c }) => ({ body: { title: 'T', claim: 'C', task: c.held, quote: 'Q' } }),
+  'GET /api/projects/:key/findings/:id': () => ({ id: 'F-001' }),
+  'PATCH /api/projects/:key/findings/:id': () => ({ id: 'F-001', body: { state: 'dismissed', reason: 'R' } }),
   'POST /api/lead/turns/:id/answer': ({ c }) => ({ id: c.turn, body: { answer: {} } }),
   'POST /api/lead/turns/:id/heartbeat': ({ c }) => ({ id: c.turn }),
   'GET /api/projects/:key/loop/runs/:id': () => ({ id: 'latest' }),
@@ -425,6 +429,8 @@ test("lists, search, activity and links hold nothing of another team's", async (
       post('/api/projects/THEIRS/sprints', { tasks: [ids.OPEN.held] }),
       post('/api/projects/THEIRS/epics', { title: 'E', tasks: [ids.OPEN.held] }),
       post('/api/projects/THEIRS/decisions', { title: 'T', decision: 'D', source_task: ids.OPEN.held }),
+      post('/api/projects/THEIRS/findings', { title: 'T', claim: 'C', task: ids.OPEN.held, quote: 'Q' }),
+      post('/api/projects/THEIRS/findings', { title: 'T', claim: 'C', command: 'x', quote: 'Q', same_as: ids.OPEN.held }),
     ];
     for (const req of hidden) {
       const res = await s.ask('oz', req);
@@ -481,6 +487,7 @@ const CALLS = {
   loop_next_turn: () => ({ wait_seconds: 0 }),
   loop_complete: ({ c }) => ({ project: c.missing ? c.key : 'DONE', mode: 'propose', summary: 'All done' }),
   update_brief: () => ({ parts: { signals: 'Fewer bugs' } }),
+  add_finding: () => ({ title: 'T', claim: 'C', command: 'x', quote: 'Q' }),
   lead_answer: ({ c }) => ({ turn: c.turn, answer: {} }),
   get_attachment: ({ c }) => ({ id: c.attachment }),
   create_epic: () => ({ title: 'E' }),

@@ -2,6 +2,7 @@
 // Every tool maps 1:1 onto a Kanban service method, same as the REST API.
 import { STATUSES, PRIORITIES, TYPES, MILESTONE_STATUSES, SPRINT_STATUSES, LOOP_STATUSES, ApiError } from './service.js';
 import { VERSION } from './version.js';
+import { FINDING_KINDS } from './findings.js';
 import { BRIEF_PARTS, LOOP_MODES } from './lead.js';
 import { TOOLS as ACCESS } from './access.js';
 import { currentRequest, withRule } from './caller.js';
@@ -737,8 +738,8 @@ const TOOLS = [
   {
     name: 'get_lead',
     description: "A project's lead: its brief (who the product is for), what it is doing and its latest turns.",
-    inputSchema: schema({ project }, ['project']),
-    run: (k, a) => k.lead.get(a.project),
+    inputSchema: schema({ project, finding: str('One finding in full instead, e.g. F-012') }, ['project']),
+    run: (k, a) => (a.finding ? k.findings.get(a.project, a.finding) : k.lead.get(a.project)),
   },
   {
     name: 'update_brief',
@@ -748,6 +749,30 @@ const TOOLS = [
       ['project', 'parts'],
     ),
     run: (k, a, actor) => k.lead.updateBrief(a.project, a.parts, a.agent ?? actor),
+  },
+  {
+    name: 'add_finding',
+    description: 'Record something seen that may matter to users: title, claim, quote and one of url, file, task or command. Returns the closest findings and tasks. Is it one of them? Call again with finding and same_as. same_as alone adds a sighting.',
+    inputSchema: schema(
+      {
+        project,
+        agent,
+        title: str('In a line'),
+        claim: str('In a few sentences'),
+        affects: str('Whom it matters to'),
+        kind: { type: 'string', enum: FINDING_KINDS },
+        url: str(),
+        file: str(),
+        commit: str('With file'),
+        task: str(),
+        command: str(),
+        quote: str('What is there that shows it'),
+        finding: str('The one you added'),
+        same_as: str('F-012, or APP-12'),
+      },
+      ['project'],
+    ),
+    run: (k, a, actor) => (a.finding ? k.findings.update(a.project, a.finding, { same_as: a.same_as }, a.agent ?? actor) : k.findings.add(a.project, a, a.agent ?? actor)),
   },
   {
     name: 'lead_answer',

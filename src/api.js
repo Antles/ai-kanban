@@ -120,6 +120,13 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   // The project lead: its brief, its turns and their answers
   router.get('/api/projects/:key/lead', (ctx) => kanban.lead.get(ctx.params.key));
   router.patch('/api/projects/:key/brief', (ctx) => kanban.lead.updateBrief(ctx.params.key, ctx.body, as(ctx), { role: ctx.role }));
+  router.get('/api/projects/:key/findings', (ctx) => kanban.findings.list(ctx.params.key, ctx.query));
+  router.post('/api/projects/:key/findings', (ctx) => {
+    const out = kanban.findings.add(ctx.params.key, ctx.body, as(ctx), { role: ctx.role });
+    return out.added ? created(ctx, out) : out;
+  });
+  router.get('/api/projects/:key/findings/:id', (ctx) => kanban.findings.get(ctx.params.key, ctx.params.id));
+  router.patch('/api/projects/:key/findings/:id', (ctx) => kanban.findings.update(ctx.params.key, ctx.params.id, ctx.body, as(ctx), { role: ctx.role }));
   router.post('/api/lead/turns/:id/answer', (ctx) => kanban.lead.answer(ctx.params.id, ctx.body, as(ctx)));
   router.post('/api/lead/turns/:id/heartbeat', (ctx) => kanban.lead.heartbeat(ctx.params.id, as(ctx)));
 

@@ -175,6 +175,7 @@ export function createWorker(opts, spec, deps = {}) {
   // whether there was anything, which means the turn came to nothing.
   async function settle(turn, { reason, dir, outOfUsage = false, tail = '' }) {
     if (turn.lead_turn) {
+      if (turn.answered) return false;
       // Without an answer by now, there won't be one. If there is, the board says that the turn is over.
       return api('POST', `${leadUrl(turn)}/answer`, { failed: reason.slice(0, 1000), ...(outOfUsage && { out_of_usage: true }) }).then(() => true, (err) => {
         if (err.status === 409) return false;
@@ -289,6 +290,7 @@ export function createWorker(opts, spec, deps = {}) {
         // A CLI may finish its work and still exit badly, so a usable answer counts.
         const nothing = await applyReply(turn, reply, dir);
         why = nothing ? (why ?? nothing) : null;
+        if (!nothing) turn.answered = true;
       } catch (err) {
         why = `the board refused its answer: ${err.message}`;
       }

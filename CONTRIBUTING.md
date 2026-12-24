@@ -73,7 +73,7 @@ To rehearse without publishing, run the Release workflow by hand from the Action
 | `src/access.js` | Who may use each route and tool on a team board. A new one needs a row there and in `docs/design/teams.md`, or the server doesn't start |
 | `src/runner-jobs.js`, `scripts/runner.js` | Proof and merges: the queue on the board, the work on the host |
 | `src/teams.js` | Teams, people and their roles; the design is in `docs/design/teams.md` |
-| `src/lead.js`, `public/lead.js` | The project lead: its brief and its turns. The design is in `docs/design/lead.md` |
+| `src/lead.js`, `src/findings.js`, `public/lead.js`, `public/findings.js` | The project lead: its brief, its turns and what was found. The design is in `docs/design/lead.md` |
 | `src/scores.js`, `src/lessons.js`, `src/loop-runs.js` | Scoreboard and routing, lessons, run reports |
 | `scripts/loop-bridge.js`, `scripts/loop-worker.js` | Runs agent CLIs one turn at a time |
 | `scripts/agents.js`, `scripts/text-protocol.js` | Which CLIs, and how the ones without MCP take part |

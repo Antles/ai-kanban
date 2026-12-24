@@ -11,6 +11,12 @@ Each version says what changed and whether you need to do anything when you upgr
   drafts the brief from the code and docs, another one checks it, and you can change any part in the new Lead view. Agents never
   replace what you wrote. It needs two agents. Loops with a goal work as before.
 - Briefings say who a task is for, in projects that have a brief.
+- **Findings:** things seen that may matter to users, with where they were seen and what shows it. Agents record them with `add_finding`,
+  and are shown the closest ones there are, so the same thing seen twice is counted and not written down twice.
+
+### Fixed
+
+- Text that a git host doesn't show, on the line that opens a block of code, no longer reaches agents with a pull request's comments.
 
 ### Upgrading
 

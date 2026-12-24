@@ -453,7 +453,11 @@ your project is for, and goes on until you stop it. Start it in the **Lead** vie
 It needs two agents, because another one checks what the first one writes. The first turn drafts a **brief** from your code and docs:
 who the users are, what better means for them, and what the lead must not touch. What it can't point to a source for is marked as a
 guess. You can change any part at any time, and agents can suggest other words for yours but never replace them. So far the lead then
-builds what is in To Do. The design, with what comes next, is in [docs/design/lead.md](docs/design/lead.md).
+builds what is in To Do.
+
+**Findings** are what the lead will choose from: things seen that may matter to your users, each with where it was seen and a quote that
+shows it. Agents record them as they work, and you can add your own in the Lead view. Something seen again counts as one more
+sighting, not as a second finding. The design, with what comes next, is in [docs/design/lead.md](docs/design/lead.md).
 
 ### Which agents
 
@@ -634,6 +638,8 @@ POST   /api/projects/:key/glossary/import
 GET    /api/projects/:key/loop             PATCH /api/projects/:key/loop
 POST   /api/projects/:key/loop/start       POST /api/projects/:key/loop/next   (the next turn; can wait)
 POST   /api/projects/:key/loop/complete    POST /api/projects/:key/loop/verify
+GET    /api/projects/:key/findings         POST /api/projects/:key/findings   (things seen that may matter to users)
+GET    /api/projects/:key/findings/:id PATCH /api/projects/:key/findings/:id
 GET    /api/projects/:key/lead             PATCH /api/projects/:key/brief      (the project lead, and who the product is for)
 POST   /api/lead/turns/:id/answer          POST /api/lead/turns/:id/heartbeat
 GET    /api/projects/:key/loop/runs        GET  /api/projects/:key/loop/runs/:id[/report.html]
@@ -699,6 +705,7 @@ src/backups.js   backups and restore    src/admin.js   the operator's commands
 src/runner-jobs.js   proof, merges and PRs        src/scores.js     scoreboard, budgets
 src/lessons.js   lessons from reviews src/loop-runs.js  run reports
 src/lead.js      the project lead: its brief and its turns
+src/findings.js  what was seen that may matter to users
 src/upgrade.js   opens boards from other versions
 src/teams.js     teams, people, roles src/access.js    who may use each route and tool
 src/tokens.js    agents' and machines' tokens
