@@ -227,14 +227,15 @@ export class Updates {
   collect(project, { from, until, scale }) {
     const at = { project, from, until, cut: (words, n) => clip(words, Math.round(n * scale)), first: (words, n) => first(words, Math.round(n * scale)) };
     const tasks = this.q("SELECT * FROM tasks WHERE project_id = ? AND type <> 'epic' AND status = 'done' AND completed_at >= ? AND completed_at < ? ORDER BY completed_at, id").all(project.id, from, until);
-    const bets = this.q('SELECT * FROM bets WHERE project_id = ? ORDER BY number').all(project.id);
+    const now = this.q('SELECT * FROM bets WHERE project_id = ? ORDER BY number').all(project.id);
+    const bets = now.map((b) => this.asOf(b, until));
     // Of each bet the last one: a bet that helped twice is one that helped.
     const results = bets.flatMap((b) => JSON.parse(b.results).filter((r) => r.at >= from && r.at < until).slice(-1).map((r) => ({ bet: b, ...r }))).sort((a, b) => (a.at < b.at ? -1 : 1));
     const told = new Set(); // results that are said where the change itself is
     const changed = this.changed(at, tasks, bets, results, told);
-    const next = this.next(at, bets);
+    const next = this.next(at, now);
     const sections = [
-      { id: 'needs', title: 'What needs you', items: this.needs(at, bets) },
+      { id: 'needs', title: 'What needs you', items: this.needs(at, now) },
       { id: 'changed', title: 'What changed', items: changed },
       { id: 'results', title: 'Did it help?', items: this.results(at, results.filter((r) => !told.has(r)), bets) },
       { id: 'wrong', title: 'What went wrong', items: this.wrong(at) },
@@ -274,6 +275,20 @@ export class Updates {
     return { headline: `${say(` in ${project.name.length > 80 ? `${project.name.slice(0, 80).trim()}…` : project.name}`)}${outcome}`, short: say('').replace(/\..*$/, '') };
   }
 
+  // A bet as it was when the days that are told were over. The lead goes on: an email about yesterday goes out in the morning, a page can be about
+  // last week, and even the update of one day is made a little after midnight. What comes next and what needs a person are told as they are now.
+  asOf(bet, until) {
+    if (!bet.accepted_at) return bet;
+    const results = JSON.parse(bet.results);
+    const later = results.findIndex((r) => r.at >= until);
+    const past = later < 0 ? null : results[later];
+    const then = past ? { ...bet, stage: past.stage, stage_since: results[later - 1]?.at ?? null, built_at: past.built_at ?? past.had_it ?? past.at, in_hands: past.in_hands ? JSON.stringify(past.in_hands) : null, results: JSON.stringify(results.slice(0, later)) } : bet;
+    const hands = JSON.parse(then.in_hands ?? 'null');
+    const had = hands && (hands.seen ?? hands.at) < until ? then.in_hands : null;
+    const open = past || JSON.parse(bet.ended ?? '{}').at >= until || ['accepted', 'built'].includes(bet.state);
+    return { ...then, in_hands: had, ...(open && { state: then.built_at && then.built_at < until ? 'built' : 'accepted', ended: null }) };
+  }
+
   // The part of a bet that is at hand. It: how a sentence about it begins, or null where that is the whole bet. of(title): its name.
   partOf(bet) {
     const { stage } = this.kanban.results.about(bet);
@@ -284,16 +299,17 @@ export class Updates {
 
   // Finished work: once for each bet, with what came of it if that is known by now, and each other task by itself.
   changed(at, tasks, bets, results, told) {
-    const { project, cut } = at;
+    const { project, until, cut } = at;
     const how = this.kanban.results.inHandsWhen(project.id);
     const items = [];
     for (const bet of bets) {
       const mine = tasks.filter((t) => t.epic_id && t.epic_id === bet.epic_id);
       const reached = this.reachedIn(at, bet);
       if (!mine.length && !reached) continue;
-      const { done, total } = this.kanban.bets.tasksOf(bet);
+      // Only what is done, and not of how many: what wasn't finished leaves a bet that goes on or ends, and nothing says when.
+      const done = this.q("SELECT COUNT(*) AS n FROM tasks WHERE epic_id = ? AND status = 'done' AND completed_at >= ? AND completed_at < ?").get(bet.epic_id, bet.stage_since ?? bet.accepted_at, until).n;
       const { It, follows } = this.partOf(bet);
-      const built = bet.state === 'accepted' ? ` ${It ? `${It}: ` : ''}${done} of ${plural(total, 'task')} done.` : bet.state === 'built' && It ? ` ${It} is built.` : bet.state === 'stopped' ? ` ${plural(mine.length, 'task')} of it ${mine.length === 1 ? 'is' : 'are'} done. Then it was stopped.` : '';
+      const built = bet.state === 'accepted' ? ` ${It ? `${It}: ` : ''}${plural(done, 'task')} done so far.` : bet.state === 'built' && It ? ` ${It} is built.` : bet.state === 'stopped' && mine.length ? ` ${plural(mine.length, 'task')} of it ${mine.length === 1 ? 'is' : 'are'} done. Then it was stopped.` : '';
       const hands = reached ? ` Users have ${It && !built ? lower(It) : 'it'} now${reached.tag ? ` (${reached.tag})` : ''}.` : how !== 'merged' && bet.state === 'built' && !bet.in_hands ? " Users don't have it yet." : '';
       const result = results.findLast((r) => r.bet.id === bet.id);
       if (result) {
@@ -316,9 +332,9 @@ export class Updates {
     return items;
   }
 
-  resultOf({ project, cut, first: opening }, { bet, ...r }, tasks = []) {
+  resultOf({ project, until, cut, first: opening }, { bet, ...r }, tasks = []) {
     const numbers = r.after && r.way !== 'trial' ? `Before: ${stop(cut(r.before.is, 80))} After: ${stop(cut(r.after.is, 80))}` : stop(opening(r.why, 160));
-    const undo = r.result === 'no_help' && bet.undo_id && this.q('SELECT number, status, shelved FROM tasks WHERE id = ?').get(bet.undo_id);
+    const undo = r.result === 'no_help' && bet.undo_id && this.q("SELECT number, CASE WHEN completed_at >= ? THEN 'todo' ELSE status END AS status, shelved FROM tasks WHERE id = ?").get(until, bet.undo_id);
     // A follow-up belongs to the part that it follows.
     const before = JSON.parse(bet.results).filter((x) => x.at <= r.at && x.stage !== 'follow_up').at(-1);
     const stage = r.stage === 'follow_up' ? before?.stage : r.stage;
@@ -340,7 +356,7 @@ export class Updates {
     const over = bets.map((b) => ({ b, ended: JSON.parse(b.ended ?? '{}') })).filter(({ b, ended }) => (b.state === 'stopped' || ended.never_built) && ended.at >= from && ended.at < until);
     const what = (b) => { const part = this.partOf(b); return part.stage === 'smallest' && b.state === 'stopped' ? b.title : part.of(b.title); };
     const noRest = (b) => (b.state !== 'stopped' && this.partOf(b).stage === 'smallest' ? " So its rest doesn't follow." : '');
-    const stays = (b) => (this.kanban.results.landed(b).length ? ' What is built of it stays.' : '');
+    const stays = (b) => (this.kanban.results.landed(b).length ? ' What was built before stays.' : '');
     return [...said, ...over.map(({ b, ended }) => ({ text: `${b.state === 'stopped' ? 'Stopped' : 'Never built'}: ${stop(cut(what(b), 90))} ${stop(cut(ended.never_built ?? ended.why, 120))}${noRest(b)}${stays(b)}`, refs: [{ label: betRef(b.number), bet: betRef(b.number) }], bad: true }))];
   }
 

@@ -46,6 +46,21 @@ async function finding(key, title, { kind = 'research', state = 'holds', where =
 }
 const TERMS = { kind: 'change', helps: 'People who mistype. More words.', expected: 'It takes one command', measure: 'Count the commands', measured_in: 'product', check_after_days: 0, gives_up_when: 'Nobody uses it', turns: 5 };
 const GOOD = Object.fromEntries(['carried', 'smaller', 'exists', 'only_copies'].map((q) => [q, { answer: q === 'carried' ? 'yes' : 'no', why: 'I looked' }]));
+// What is told about a time stays what it was, whatever comes after it. Returns what checks that later on.
+async function remember(key, where) {
+  await new Promise((r) => setTimeout(r, 2));
+  const { updates } = s.app.kanban;
+  const span = { from: startOf(TODAY()), until: new Date().toISOString() };
+  await new Promise((r) => setTimeout(r, 2));
+  const told = () => {
+    const u = updates.build(s.app.kanban.projectRow(key), span);
+    return [u.headline, section(u, 'changed'), section(u, 'results')];
+  };
+  const was = told();
+  const { headline, ...u } = await update(key, TODAY());
+  assert.deepEqual([headline, section(u, 'changed'), section(u, 'results')], was, where);
+  return () => assert.deepEqual(told(), was, `${where}, seen later`);
+}
 // The next choice of bets, not yet challenged. Returns their refs.
 async function proposed(key, ...bets) {
   const ref = await finding(key, `Why ${bets[0].title}`);
@@ -400,6 +415,7 @@ test('on every way that a bet can go, each line names the part that it is about 
     sql("INSERT INTO lead_days (project_id, day, data, made_at) VALUES (?, '2026-01-01', ?, ?)", idOf(key), JSON.stringify({ sections: [], announced: [`${key}/${b.ref}`] }), new Date().toISOString());
     const plain = (words) => words.replace(/ Before: .*? commands\. After: .*? commands\.| I counted them again\./g, '').replace(' For: People who mistype.', '');
     let [at, said, name] = [start, '', ''];
+    const later = [];
     const reads = async (state, changed, { needs } = {}) => {
       const where = `${start.part ?? 'plain'} ${inHands}: ${way.join(', ')} at ${name} ${state}`;
       const u = await update(key, TODAY());
@@ -407,6 +423,7 @@ test('on every way that a bet can go, each line names the part that it is about 
       assert.equal(lines('changed')[0], changed === undefined ? undefined : `A calendar. ${changed}`.trim(), where);
       const next = NEXT[name]?.[state] ?? (state === 'done' ? NEXT[name]?.accepted : undefined);
       assert.deepEqual(lines('next').filter((l) => l.includes('A calendar. ')), next ? [`${start.part ? 'Something big: ' : ''}A calendar. ${next}`] : [], where);
+      if (!changed?.includes('backlog')) later.push(await remember(key, where));
       assert.deepEqual(lines('needs'), needs ? [`Built, and waiting for you to say that users have it: ${needs}.`] : [], where);
       return lines('changed');
     };
@@ -417,7 +434,7 @@ test('on every way that a bet can go, each line names the part that it is about 
       if (i) await next(key, 'ann');
       await reads('accepted', said || undefined);
       await done(key, `Part ${i}`, { epic: b.epic });
-      await reads('done', said ? `${said} Since then 1 task of ${at.follow ? 'its follow-up' : 'the rest'} is done.` : `${part ? `${part}: ` : ''}1 of 1 task done.`);
+      await reads('done', said ? `${said} Since then 1 task of ${at.follow ? 'its follow-up' : 'the rest'} is done.` : `${part ? `${part}: ` : ''}1 task done so far.`);
       await next(key, 'ann');
       const isBuilt = said ? `${said} Since then ${small(part)} was built.` : part ? `${part} is built.` : '';
       if (inHands === 'merged') await reads('built', isBuilt);
@@ -432,7 +449,10 @@ test('on every way that a bet can go, each line names the part that it is about 
       at = goesTo(at, r) ?? { over: true, part: at.part };
     }
     name = 'over';
-    if (way.at(-1) !== 'no_help') return reads('over', said);
+    if (way.at(-1) !== 'no_help') {
+      await reads('over', said);
+      return later.forEach((same) => same());
+    }
     const rest = at.part === 'rest';
     const [that, stays] = rest ? ['That part', ', and its smallest version stays'] : ['It', ''];
     await reads('over', `${said} ${that} is being taken back${stays}.`);
@@ -443,6 +463,7 @@ test('on every way that a bet can go, each line names the part that it is about 
     await move('done');
     const lines = await reads('over', `${said} ${that} was taken back${stays}.`);
     assert.equal(lines[1], rest ? 'Taken back: the rest of A calendar. Its smallest version stays.' : 'Taken back: A calendar.');
+    later.forEach((same) => same());
   };
   for (const start of [{ part: 'smallest', left: true }, { left: true }]) for (const way of ways(start)) for (const inHands of ['merged', 'delivered']) await walk(start, way, inHands);
   assert.equal(walked, 2 * (16 + 7));
@@ -463,12 +484,18 @@ test('a bet that is stopped, or never built further, says which part that is and
       const lines = (id) => section(u, id).map((i) => i.text.replace(/ Before: .*? commands\. After: .*? commands\./, '').replace(/^A calendar\. ?/, ''));
       assert.deepEqual([lines('changed'), lines('results')], expected);
       assert.doesNotMatch(section(u, 'next').map((i) => i.text).join(), /A calendar/);
+      later.forEach((same) => same());
     };
-    const stop = () => ok(s.director('POST', `/api/projects/${key}/bets/${b.ref}/stop`, { reason: 'Too much' }));
+    const later = [];
+    const stop = async () => {
+      later.push(await remember(key, 'before it was stopped'));
+      return ok(s.director('POST', `/api/projects/${key}/bets/${b.ref}/stop`, { reason: 'Too much' }));
+    };
     const task = () => done(key, 'One more', { epic: b.epic });
     // Its planning turns come to nothing.
     const neverPlanned = async () => {
       await next(key, 'ann');
+      later.push(await remember(key, 'before it was given up on'));
       sql('UPDATE bets SET planned = 9 WHERE project_id = ?', idOf(key));
       sql("UPDATE project_loops SET active_plan_agent = NULL, active_plan_at = NULL WHERE project_id = ?", idOf(key));
       await next(key, 'ann');
@@ -485,24 +512,95 @@ test('a bet that is stopped, or never built further, says which part that is and
   it = await start(true);
   await it.task();
   await it.stop();
-  await it.reads(['1 task of it is done. Then it was stopped.'], [`Stopped: A calendar. ${await why(it)} What is built of it stays.`]);
+  await it.reads(['1 task of it is done. Then it was stopped.'], [`Stopped: A calendar. ${await why(it)} What was built before stays.`]);
 
   it = await start(true);
   await it.part('helped');
   await it.task();
   await it.stop();
-  await it.reads(['Its smallest version helped. Since then 1 task of the rest is done.'], [`Stopped: the rest of A calendar. ${await why(it)} What is built of it stays.`]);
+  await it.reads(['Its smallest version helped. Since then 1 task of the rest is done.'], [`Stopped: the rest of A calendar. ${await why(it)} What was built before stays.`]);
 
   it = await start(true);
   await it.part('helped');
   await it.neverPlanned();
-  await it.reads(['Its smallest version helped.'], ['Never built: the rest of A calendar. 2 planning turns made no task for it. What is built of it stays.']);
+  await it.reads(['Its smallest version helped.'], ['Never built: the rest of A calendar. 2 planning turns made no task for it. What was built before stays.']);
 
   for (const [big, says] of [[true, 'Its smallest version'], [false, 'It']]) {
     it = await start(big);
     await it.part('not_enough', { after: { is: '14 commands', how: 'counted' }, follow_up: 'More' });
     await it.neverPlanned();
-    await it.reads([`${says} helped, but not enough.`], [`Never built: the follow-up of A calendar. 2 planning turns made no task for it.${big ? " So its rest doesn't follow." : ''} What is built of it stays.`]);
+    await it.reads([`${says} helped, but not enough.`], [`Never built: the follow-up of A calendar. 2 planning turns made no task for it.${big ? " So its rest doesn't follow." : ''} What was built before stays.`]);
+  }
+});
+
+test('an email or a page about days that are over tells what was so then, and not what the night brought', async () => {
+  const key = await lead();
+  const id = idOf(key);
+  const b = await bet(key, 'A calendar', { big: true, smallest: 'One month' });
+  const noon = (days) => new Date(Date.parse(startOf(TODAY())) - (days * 24 - 12) * HOUR).toISOString();
+  const day = (days) => dayOf(noon(days));
+  // Built yesterday, and checked after midnight.
+  await done(key, 'One month', { epic: b.epic });
+  await next(key, 'ann');
+  sql("UPDATE tasks SET created_at = ?1, completed_at = ?1 WHERE project_id = ?2 AND type <> 'epic'", noon(1), id);
+  sql("UPDATE bets SET accepted_at = ?1, built_at = ?2, in_hands = json_set(in_hands, '$.at', ?2) WHERE project_id = ?3", noon(2), noon(1), id);
+  await check(key, 'helped');
+  sql('DELETE FROM lead_days WHERE project_id = ?', id);
+  for (const d of [3, 2, 1]) sql('INSERT INTO lead_days (project_id, day, data) VALUES (?, ?, ?)', id, day(d), d === 3 ? JSON.stringify({ sections: [], announced: [`${key}/${b.ref}`] }) : null);
+  sql('UPDATE project_loops SET mail = ? WHERE project_id = ?', JSON.stringify({ 'receiver-of-the-tests-1': { since: day(2), due: '2026-01-01T00:00:00.000Z', at: '08:00' } }), id);
+  const says = async (d, query) => section(await update(key, day(d), query), 'changed').map((i) => i.text);
+  const claimed = await fetch(`${s.base}/api/runner/mails/claim`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-agent': 'runner', 'x-role': 'runner' }, body: JSON.stringify({ projects: [key], receiver: 'receiver-of-the-tests-1', at: '08:00', due_at: new Date().toISOString() }) });
+  const { mails } = await claimed.json();
+  const changed = /WHAT CHANGED\n((?:- .*\n?)+)/.exec(mails[0].text)[1].trim();
+  assert.match(changed, /^- A calendar\. Its smallest version is built\. \[[^\n]*$/, 'in the email about both days');
+  assert.match(section(await update(key, day(1), `?from=${day(2)}`), 'next')[0].text, /The rest is/, 'what comes next is as it is now');
+  assert.deepEqual(await says(1), ['A calendar. Its smallest version is built.'], 'and in the update that is kept, which is made after midnight');
+  // The rest is built as well, and is no news of yesterday.
+  await next(key, 'ann');
+  await done(key, 'All months', { epic: b.epic });
+  await next(key, 'ann');
+  assert.deepEqual(await says(1, `?from=${day(2)}`), ['A calendar. Its smallest version is built.']);
+  assert.deepEqual(section(await update(key, TODAY()), 'changed').map((i) => i.text.replace(/ Before.*commands\./, '')), ['A calendar. Its smallest version helped. Since then the rest of it was built.']);
+});
+
+test('a page about yesterday counts what was finished then, and what the board knew then', async () => {
+  const key = await lead({}, { in_hands_when: 'delivered' });
+  const id = idOf(key);
+  const b = await bet(key, 'A calendar');
+  const noon = new Date(Date.parse(startOf(TODAY())) - 12 * HOUR).toISOString();
+  const [one, two] = [await done(key, 'One', { epic: b.epic }), await done(key, 'Two', { epic: b.epic })].map((t) => Number(t.split('-')[1]));
+  sql('UPDATE bets SET accepted_at = ? WHERE project_id = ?', noon, id);
+  sql('UPDATE tasks SET created_at = ? WHERE project_id = ? AND number IN (?, ?)', noon, id, one, two);
+  sql('UPDATE tasks SET completed_at = ? WHERE project_id = ? AND number = ?', noon, id, one);
+  await next(key, 'ann');
+  const day = dayOf(noon);
+  sql('INSERT INTO lead_days (project_id, day, data) VALUES (?, ?, ?)', id, dayOf(Date.parse(noon) - 24 * HOUR), '{"sections":[]}');
+  const page = () => update(key, day, `?from=${dayOf(Date.parse(noon) - 24 * HOUR)}`);
+  sql('INSERT INTO lead_days (project_id, day) VALUES (?, ?)', id, day);
+  const says = async () => section(await page(), 'changed').map((i) => i.text);
+  assert.deepEqual(await says(), ['A calendar. 1 task done so far.']);
+  assert.deepEqual(section(await page(), 'needs').map((i) => i.text), ['Built, and waiting for you to say that users have it: A calendar.'], 'what needs a person is as it is now');
+  // All of it was finished yesterday, and a tag of yesterday was noticed today.
+  sql('UPDATE tasks SET completed_at = ? WHERE project_id = ? AND number = ?', noon, id, two);
+  sql("UPDATE bets SET built_at = ?1, in_hands = json_object('how', 'tagged', 'tag', 'v3', 'at', ?1, 'seen', ?2) WHERE project_id = ?3", noon, new Date().toISOString(), id);
+  assert.deepEqual(await says(), ["A calendar. Users don't have it yet."]);
+  assert.deepEqual(section(await update(key, TODAY()), 'changed').map((i) => i.text), ['A calendar. Users have it now (v3).']);
+});
+
+test('a bet that users got and that somebody stopped, on a day without work, is told without counting tasks', async () => {
+  for (const big of [false, true]) {
+    const key = await lead({}, { in_hands_when: 'delivered' });
+    const b = await bet(key, 'A calendar', big ? { big: true, smallest: 'One month' } : {});
+    await done(key, 'Part', { epic: b.epic });
+    await next(key, 'ann');
+    const old = new Date(Date.now() - 48 * HOUR).toISOString();
+    sql('UPDATE tasks SET completed_at = ? WHERE project_id = ?', old, idOf(key));
+    sql('UPDATE bets SET accepted_at = ?1, built_at = ?1 WHERE project_id = ?2', old, idOf(key));
+    await ok(s.director('POST', `/api/projects/${key}/bets/${b.ref}/delivered`, {}));
+    await ok(s.director('POST', `/api/projects/${key}/bets/${b.ref}/stop`, {}));
+    const u = await update(key);
+    assert.deepEqual(section(u, 'changed').map((i) => i.text), [`A calendar. Users have ${big ? 'its smallest version' : 'it'} now.`]);
+    assert.match(section(u, 'results')[0].text, /^Stopped: A calendar\. Stopped by .* What was built before stays\.$/);
   }
 });
 
@@ -523,12 +621,12 @@ test('a part that is built on a later day than the last result, and a result fro
       return text;
     };
     const part = ['Its smallest version', 'The follow-up of its smallest version', 'The rest of it'][i];
-    assert.equal(await says(), `A calendar. ${part}: 1 of 1 task done.`);
+    assert.equal(await says(), `A calendar. ${part}: 1 task done so far.`);
     await next(key, 'ann');
     assert.equal(await says(), `A calendar. ${part} is built.`);
     await check(key, r, { ...(i && { before: undefined }), after: { is: `${20 - i} commands`, how: 'counted' }, ...(r === 'not_enough' && { follow_up: 'More' }) });
   }
-  const at = { project: s.app.kanban.projectRow(key), cut: (words) => words, first: (words) => words };
+  const at = { project: s.app.kanban.projectRow(key), until: new Date(Date.now() + HOUR).toISOString(), cut: (words) => words, first: (words) => words };
   assert.deepEqual(JSON.parse(row().results).map((r) => /^A calendar\. (.*?)\./.exec(updates.resultOf(at, { bet: row(), ...r }).text)[1]), ['Its smallest version helped, but not enough', 'Its smallest version helped', "The rest of it didn't help"]);
   // A page for the day on which users got it, which was before anybody checked it.
   await ok(s.director('PATCH', `/api/projects/${key}/brief`, { in_hands_when: 'delivered' }));

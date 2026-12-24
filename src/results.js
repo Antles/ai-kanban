@@ -640,7 +640,7 @@ export class Results {
     const ref = betRef(bet.number);
     const { stage, since } = this.about(bet);
     const built = this.builtBy(bet, result.by);
-    const one = { stage: bet.stage ?? null, since, ...(bet.in_hands && { had_it: JSON.parse(bet.in_hands).at }), ...result, ...(built && { built_part: built }), at: ts };
+    const one = { stage: bet.stage ?? null, since, built_at: bet.built_at, ...(bet.in_hands && { had_it: JSON.parse(bet.in_hands).at, in_hands: JSON.parse(bet.in_hands) }), ...result, ...(built && { built_part: built }), at: ts };
     const all = [...this.of(bet), one];
     this.q('UPDATE bets SET results = ? WHERE id = ?').run(JSON.stringify(all), bet.id);
     const fresh = { ...bet, results: JSON.stringify(all) };
