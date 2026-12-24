@@ -144,8 +144,10 @@ test('repo_path must be the top of the repository', async () => {
 
 test('a baseline commit that no longer exists is reported, not hidden', async () => {
   const t = await s.call('POST', '/api/tasks', { project: 'SC', title: 'gone', context: ['docs/combat.md'] });
-  s.app.kanban.db.prepare('UPDATE tasks SET context_baseline = ? WHERE id = ?').run(
+  // Git's times are whole seconds: a commit from the same second as the task would count as made after it.
+  s.app.kanban.db.prepare('UPDATE tasks SET context_baseline = ?, created_at = ? WHERE id = ?').run(
     JSON.stringify({ 'docs/combat.md': 'f'.repeat(40) }),
+    new Date(Date.parse(repo.git('log', '-1', '--format=%aI')) + 2000).toISOString(),
     s.app.kanban.taskRow(t.body.key).id,
   );
   const d = (await s.call('GET', `/api/tasks/${t.body.key}`)).body;
