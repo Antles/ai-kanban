@@ -125,7 +125,7 @@ test('two machines working at once never do the same job', async (t) => {
   const did = logs.map((log) => made.filter((m) => log.includes(`${m.key}: verifying`)).map((m) => m.key));
   assert.deepEqual(did.flat().sort(), made.map((m) => m.key).sort(), 'every job was done, by one of them');
   assert.ok(did.every((d) => d.length), 'both had work');
-  assert.deepEqual(db.prepare('SELECT DISTINCT attempts, status FROM runner_jobs').all().map((r) => ({ ...r })), [{ attempts: 1, status: 'passed' }]);
+  assert.deepEqual(db.prepare('SELECT DISTINCT attempts, status FROM runner_jobs').all().map((r) => ({ ...r })), [{ attempts: 1, status: 'passed' }], logs.join('\n---\n'));
 
   // And when both ask for the last job at the same moment, one gets it.
   const { commit } = await submit(annBot, annMac, { 'last.txt': 'x\n' });

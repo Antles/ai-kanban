@@ -192,13 +192,14 @@ export const newShared = () => ({ beats: new Set(), folders: new Map() });
 
 // deps.signal: stop now, and not after the turn. What is waited for then ends at once.
 export function createWorker(opts, spec, deps = {}) {
-  const { log = console.log, run = runCli, signal, sleep = (ms) => waitFor(ms, signal), now = Date.now, api: callBoard = boardApi(opts, spec.agent), shared = newShared(), buildMcpPrompt, fetchFn = fetch, open, signIn = async () => 'ready', online = hasNetwork } = deps;
+  const { log = console.log, run = runCli, signal, sleep = (ms) => waitFor(ms, signal), now = Date.now, api: callBoard = boardApi(opts, spec.agent), shared = newShared(), buildMcpPrompt, fetchFn = fetch, open, signIn = async () => 'ready', noCap = async () => false, online = hasNetwork } = deps;
   const me = spec.agent;
   const note = opts.keep ? new TurnNote({ url: opts.url, project: opts.project, agent: me, dir: opts.notesDir }) : null;
   const mine = (name) => String(name ?? '').toLowerCase() === me.toLowerCase();
   const leadUrl = (turn) => `/api/lead/turns/${turn.lead_turn.id}`;
   const taskUrl = (key) => `/api/tasks/${encodeURIComponent(key)}`;
   const projectUrl = `/api/projects/${encodeURIComponent(opts.project)}`;
+  let untold = false; // Whether it took a turn and hasn't asked for another since.
   const quietly = (promise) => promise.catch((err) => log(`(${err.message})`));
   // Nobody hears from this machine while it sleeps. A board on another one, which doesn't, would then give away what the agents here still
   // work on, at the first question from any of them. So after a while without a word, the claims come first.
@@ -338,6 +339,11 @@ export function createWorker(opts, spec, deps = {}) {
       log(`Dry run: ${command.bin} ${JSON.stringify(command.args).slice(0, 600)} (in ${dir})`);
       return {};
     }
+    // Stopped while its folder was being made. A CLI that began now would go on after this program.
+    if (signal?.aborted) {
+      await settle(turn, { reason: CUT_OFF.stopped, dir, cut: 'stopped' });
+      return { cut: 'stopped', why: CUT_OFF.stopped };
+    }
     const wasClean = turn.action === 'review' && turn.task.workspace ? !(await dirty(dir)) : false;
     note?.add({ dir });
     const held = turn.lead_turn ? leadUrl(turn) : turn.task && taskUrl(turn.task.key);
@@ -445,7 +451,7 @@ export function createWorker(opts, spec, deps = {}) {
     if ((spec.protocol === 'text' || opts.aside) && !opts.dryRun) {
       if (turn.action === 'implement') {
         await api('POST', `${taskUrl(task.key)}/release`, { checkpoint: '', interrupted: 'missing' });
-        return { missing: `${spec.label} needs the project's merge queue, so each task has a folder of its own (npm run loop -- ${opts.project} --enable)` };
+        return { missing: `${spec.label} needs the project's merge queue, so each task has a folder of its own`, fix: `switch it on with npm run loop -- ${opts.project} --enable` };
       }
       return withCheckout(repo, base, READ_DIR, 'read', (dir) => turnIn(turn, dir, opts.aside ? dir : repo));
     }
@@ -473,12 +479,12 @@ export function createWorker(opts, spec, deps = {}) {
   }
 
   // Rests until what keeps this agent from working may be over, and tells the board, so that others and the daily update know.
-  async function sitOut(why, reason, resting, state) {
+  async function sitOut(why, reason, resting, state, known) {
     const [first, longest] = RESTS[why];
     const delayMs = resting?.why === why ? Math.min(resting.delayMs * 2, longest) : first;
-    const fix = { signed_out: spec.signed_out?.fix, missing: `install ${spec.label}, or put ${spec.bin} on the PATH`, uncapped: 'start the lead again with a limit, such as --budget-cost 5 --per day' }[why];
+    const fix = known ?? { signed_out: spec.signed_out?.fix, missing: `install ${spec.label}, or put ${spec.bin} on the PATH`, uncapped: 'start the lead again with a limit, such as --budget-cost 5 --per day' }[why];
     // What can be seen to be over ends the rest at once: somebody signed in, or the connection is back.
-    const seen = FIXABLE.includes(why) && (await signIn(spec)) !== 'ready';
+    const seen = !known && FIXABLE.includes(why) && (await signIn(spec)) !== 'ready';
     const gone = why === 'offline' && !online();
     let asked = now();
     const ready = async () => {
@@ -498,6 +504,15 @@ export function createWorker(opts, spec, deps = {}) {
 
   // Takes turns until the loop stops. Resolves with why it ended.
   async function work(state = {}) {
+    try {
+      return await takeTurns(state);
+    } finally {
+      // The board takes a turn for running until its agent asks for the next one. Said once: whoever leaves doesn't wait for a board that is away.
+      if (untold) await quietly(callBoard('POST', `${projectUrl}/loop/release`, {}));
+    }
+  }
+
+  async function takeTurns(state) {
     // Nothing is waited for any more then, so going on would only spin.
     const end = () => (state.stopping = true);
     if (signal?.aborted) end();
@@ -519,6 +534,10 @@ export function createWorker(opts, spec, deps = {}) {
       if (at !== 'ready') resting = await sitOut(at, at === 'missing' ? `${spec.bin} isn't installed or isn't on the PATH` : CUT_OFF[at], null, state);
     }
     while (!state.stopping) {
+      if (!opts.once && (await noCap(spec))) {
+        resting = await sitOut('uncapped', CUT_OFF.uncapped, resting, state);
+        continue;
+      }
       let turn;
       try {
         turn = await ask('POST', `${projectUrl}/loop/next`, { agent: me, wait_seconds: opts.once ? 0 : opts.waitSeconds, isolated: limitsOf(spec) }, { signal });
@@ -532,6 +551,7 @@ export function createWorker(opts, spec, deps = {}) {
         continue;
       }
       trouble = null;
+      untold = !['stop', 'wait'].includes(turn.action);
       if (turn.action === 'stop') {
         log(`Stopping (${turn.loop_status}): ${turn.reason}`);
         return { ended: turn.loop_status, reason: turn.reason };
@@ -561,10 +581,10 @@ export function createWorker(opts, spec, deps = {}) {
       // When the board couldn't be told, the next start does it.
       if (told) note?.end();
       if (outcome.missing) {
-        log(outcome.missing);
+        log(`${outcome.missing}${outcome.fix ? ` (${outcome.fix})` : ''}`);
         await quietly(settle(turn, { reason: outcome.missing, cut: 'missing' }));
         if (!opts.keep || opts.once) return { ended: 'missing', reason: outcome.missing };
-        resting = await sitOut('missing', outcome.missing, resting, state);
+        resting = await sitOut('missing', outcome.missing, resting, state, outcome.fix);
         continue;
       }
       if (outcome.why) log(`nothing came of it: ${outcome.why.slice(0, 500)}`);

@@ -64,6 +64,11 @@ export function parseLeadArgs(argv = process.argv.slice(2), env = process.env) {
     else if (opts.folder) throw new Stop(`One repo at a time: ${opts.folder} or ${arg}? Quote a path that has spaces in it.`);
     else opts.folder = arg;
   }
+  try {
+    parseBridgeArgs(opts.bridge, {});
+  } catch (err) {
+    throw new Stop(err.message);
+  }
   // npm runs this in its own folder. A relative path is meant from where the person is.
   if (opts.folder) opts.folder = path.resolve(env.INIT_CWD || process.cwd(), opts.folder.replace(/^~(?=$|\/)/, os.homedir()));
   opts.key = opts.key.toUpperCase();

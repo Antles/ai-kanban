@@ -894,9 +894,9 @@ export function buildOpenApi(baseUrl) {
       '/api/projects/{key}/loop/release': {
         parameters: [projectKey],
         post: {
-          summary: "Give back your planning turn when you can't finish it, so that the next agent can plan. With interrupted it doesn't count as a turn that planned nothing",
+          summary: "Say that your turn is over when you don't ask for the next one: a planning turn that you hold goes back, so that the next agent can plan, and a lead's budget in minutes stops counting. With interrupted, a planning turn doesn't count as one that planned nothing",
           requestBody: body({ type: 'object', properties: { agent: { type: 'string' }, interrupted: { type: 'string', enum: INTERRUPTED, description: 'What stopped the agent, when that says nothing about the work' } } }),
-          responses: { 200: json({ type: 'object', properties: { released: { type: 'boolean', description: "false when it wasn't yours, or was over" } } }), ...errors },
+          responses: { 200: json({ type: 'object', properties: { released: { type: 'boolean', description: "Whether you held a planning turn" } } }), ...errors },
         },
       },
       '/api/projects/{key}/loop/resting': {

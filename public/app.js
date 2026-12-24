@@ -4340,7 +4340,7 @@ function renderLoop() {
         <div class="loop-head-row">
           <h2>Autonomous Loop</h2>
           <span class="loop-status loop-status-${esc(l.status)}">${esc(l.status)}</span>
-          <span class="muted small">Iteration ${l.iteration} / ${l.config.max_iterations}</span>
+          ${leads ? '' : `<span class="muted small">Iteration ${l.iteration} / ${l.config.max_iterations}</span>`}
           <span class="spacer"></span>
           ${
             running

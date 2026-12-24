@@ -2,15 +2,17 @@
 // sections 2, 3 and 8.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { capsFor, howItPays, loadAgents, resetAt } from '../scripts/agents.js';
 import { assertCapped, parseBridgeArgs, runAgents } from '../scripts/loop-bridge.js';
+import { parseLeadArgs, Stop } from '../scripts/lead.js';
 import { createWorker } from '../scripts/loop-worker.js';
 import { periodOf } from '../src/calendar.js';
 import { leadHtml } from '../public/lead.js';
-import { startServer } from './helpers.js';
+import { startServer, tempRepo } from './helpers.js';
 
 const HOUR = 3_600_000;
 const TWO = [{ agent: 'ann', roles: ['plan', 'implement'] }, { agent: 'bob', roles: ['review'] }];
@@ -50,6 +52,20 @@ async function lead({ config = {}, brief = BRIEF, on = s, participants = TWO, ke
   if (brief) await ok(on.director('PATCH', `/api/projects/${key}/brief`, brief));
   await ok(on.director('POST', `/api/projects/${key}/loop/start`, { mode: 'lead', participants, config }));
   return key;
+}
+// Everything on the record happened this much earlier, as if that time had gone by since.
+function timeGoesBy(key, hrs) {
+  const { q } = s.app.kanban;
+  const ms = hrs * HOUR;
+  const back = (at) => new Date(Date.parse(at) - ms).toISOString();
+  for (const [table, ...columns] of [['activity', 'created_at'], ['project_loops', 'started_at', 'resumed_at'], ['lead_rests', 'started_at', 'until', 'ended_at'], ['lead_clock', 'started_at', 'ended_at']]) {
+    for (const row of s.app.kanban.q(`SELECT rowid AS at, ${columns.join(', ')} FROM ${table} WHERE project_id = ?`).all(idOf(key))) {
+      for (const c of columns) if (row[c]) s.app.kanban.q(`UPDATE ${table} SET ${c} = ? WHERE rowid = ?`).run(back(row[c]), row.at);
+    }
+  }
+  const out = JSON.parse(s.app.kanban.loopRow(idOf(key)).out_of_usage);
+  for (const o of Object.values(out)) o.until = back(o.until);
+  s.app.kanban.q('UPDATE project_loops SET out_of_usage = ? WHERE project_id = ?').run(JSON.stringify(out), idOf(key));
 }
 const report = (key, extra = {}) => ok(s.director('POST', `/api/projects/${key}/findings`, { title: `It stops halfway ${n++}`, claim: 'The export stops halfway with large files', affects: 'Everyone with large files', kind: 'report', command: 'npm run export', quote: 'stopped at 50%', ...extra }));
 
@@ -198,6 +214,84 @@ test('a review goes before a challenge, a challenge before building, and buildin
   }
   assert.deepEqual(order, ['review', 'challenge', 'implement']);
   assert.equal((await ask(key, 'ann')).action, 'plan', 'the bet is accepted, so its tasks are planned while bob\'s work waits for a review');
+});
+
+test('while a review is open, the agent that waits for it gets no look', async () => {
+  const key = await lead({ config: { look_turns: 1 } });
+  await ok(s.director('POST', '/api/tasks', { project: key, title: 'Do', status: 'todo' }));
+  await act(key, 'ann', await ask(key, 'ann'), s);
+  const open = await ask(key, 'bob');
+  assert.equal(open.action, 'review');
+  const { action, reason } = await ask(key, 'ann');
+  assert.deepEqual([action, /review 1 task/.test(reason)], ['wait', true], reason);
+  await act(key, 'bob', open, s);
+  assert.equal((await ask(key, 'ann')).action, 'look');
+});
+
+// ------------------------------------------------------------------- stuck
+
+// A task in To Do that only a planner can free: what blocks it is in the backlog.
+async function blocked(key) {
+  const first = await ok(s.director('POST', '/api/tasks', { project: key, title: 'First', status: 'backlog' }));
+  await ok(s.director('POST', '/api/tasks', { project: key, title: 'Then', status: 'todo', depends_on: [first.key] }));
+}
+const goesOut = (key, agent, hrs) => ok(s.call('POST', `/api/projects/${key}/loop/resting`, { agent, until: new Date(Date.now() + hrs * HOUR).toISOString(), reason: 'usage limit reached' }, agent));
+
+test('the lead isn\'t stuck while the agent that could clear the way is out of usage or at work', async () => {
+  const key = await lead({ config: { look_turns: 0, stuck_minutes: 30 } });
+  await blocked(key);
+  await goesOut(key, 'ann', 3);
+  for (const hrs of [0, 1, 1.9]) {
+    timeGoesBy(key, hrs);
+    const { action, reason } = await ask(key, 'bob');
+    assert.equal(action, 'wait', reason);
+    assert.match(reason, /Nothing can move: .* is blocked by .*ann is out of usage until/);
+  }
+  timeGoesBy(key, 0.4);
+  assert.equal((await ask(key, 'bob')).action, 'wait', 'it is back since a few minutes, and has yet to ask');
+  const turn = await ask(key, 'ann');
+  assert.deepEqual([turn.action, turn.why], ['plan', 'unblock']);
+
+  // It gives up that turn, and works on something else for longer than anything may be stuck.
+  await ok(s.call('POST', `/api/projects/${key}/loop/release`, {}, 'ann'));
+  s.app.kanban.rests.startClock(s.app.kanban.projectRow(key), 'ann', 'look', new Date().toISOString());
+  timeGoesBy(key, 1);
+  assert.equal((await ask(key, 'bob')).action, 'wait', 'ann is at work');
+  await ok(s.call('POST', `/api/projects/${key}/loop/release`, {}, 'ann'));
+  timeGoesBy(key, 0.4);
+  assert.equal((await ask(key, 'bob')).action, 'wait');
+  // But one that never comes back is something for a person.
+  timeGoesBy(key, 0.2);
+  assert.match((await ask(key, 'bob')).reason, /^Stuck for 30 minutes\. Nothing can move/);
+});
+
+test('the hours of a rest don\'t count as being stuck, whoever asks first after it', async () => {
+  const key = await lead({ config: { look_turns: 0, stuck_minutes: 30, budget_tokens: 100 } });
+  await blocked(key);
+  await ok(s.call('POST', `/api/projects/${key}/usage`, { input_tokens: 200 }, 'ann'));
+  assert.equal((await ask(key, 'bob')).rest.why, 'budget');
+  timeGoesBy(key, 9);
+  s.app.kanban.q('UPDATE usage_reports SET created_at = ? WHERE project_id = ?').run(new Date(Date.parse(periodOf('day').from) - 1000).toISOString(), idOf(key));
+  const { action, reason } = await ask(key, 'bob');
+  assert.equal(action, 'wait', reason);
+  assert.match(reason, /Nothing can move/);
+  assert.equal((await ask(key, 'ann')).why, 'unblock');
+});
+
+test('what no agent could clear stops the lead, also when one of them is out of usage', async () => {
+  const key = await lead({ config: { look_turns: 0, stuck_minutes: 30 }, participants: [{ agent: 'ann', roles: ['plan'] }, { agent: 'bob', roles: ['review'] }] });
+  await ok(s.director('POST', '/api/tasks', { project: key, title: 'Do', status: 'todo' }));
+  await goesOut(key, 'ann', 3);
+  assert.equal((await ask(key, 'bob')).action, 'wait');
+  timeGoesBy(key, 0.6);
+  assert.match((await ask(key, 'bob')).reason, /^Stuck for 30 minutes\. .* has nobody to implement it/);
+
+  // Nor does it help that one is out who couldn't have cleared it, while the one who could never comes.
+  const other = await lead({ config: { look_turns: 0, stuck_minutes: 30 }, participants: [...TWO, { agent: 'cy', roles: ['implement'] }] });
+  await blocked(other);
+  await goesOut(other, 'cy', 3);
+  timeGoesBy(other, 0.6);
+  assert.match((await ask(other, 'bob')).reason, /^Stuck for 30 minutes\. .* is blocked by/);
 });
 
 // ------------------------------------------------------------------- resting
@@ -380,6 +474,84 @@ test('minutes count from handing out a turn until the same agent asks again, who
   assert.deepEqual(periodOf('week', new Date('2026-12-27T23:59:00')), { from: new Date('2026-12-21T00:00:00').toISOString(), until: new Date('2026-12-28T00:00:00').toISOString() });
 });
 
+test('a turn\'s minutes end when its agent asks, is told to stop, leaves or is replaced, and not with the loop', async () => {
+  const minutes = (key) => Math.round(s.app.kanban.rests.minutesOfTurns(idOf(key), new Date(0).toISOString()));
+  const cases = {
+    'asks again': async (key) => assert.equal((await ask(key, 'ann')).action, 'wait'),
+    'asks after a pause': async (key) => {
+      await ok(patchLoop(key, { status: 'paused' }));
+      timeGoesBy(key, 0.1);
+      assert.equal(minutes(key), 12, 'a pause lets the running turn go on, so it still counts');
+      assert.equal((await ask(key, 'ann')).action, 'stop');
+    },
+    'asks after a stop': async (key) => {
+      await ok(patchLoop(key, { status: 'stopped' }));
+      assert.equal((await ask(key, 'ann')).action, 'stop');
+    },
+    leaves: async (key) => assert.deepEqual(await ok(s.call('POST', `/api/projects/${key}/loop/release`, {}, 'ann')), { released: false }),
+    'is replaced': (key) => ok(s.director('POST', `/api/projects/${key}/loop/swap`, { from: 'ann', to: 'cy' })),
+  };
+  for (const [how, end] of Object.entries(cases)) {
+    const key = await lead({ config: { look_turns: 0 } });
+    await ok(s.director('POST', '/api/tasks', { project: key, title: 'Do', status: 'todo' }));
+    const turn = await ask(key, 'ann');
+    assert.equal(turn.action, 'implement');
+    timeGoesBy(key, 0.1);
+    await act(key, 'ann', turn, s);
+    await end(key);
+    const used = minutes(key);
+    assert.ok(used >= 6 && used <= 12, `${how}: ${used}`);
+    timeGoesBy(key, 3);
+    assert.equal(minutes(key), used, how);
+  }
+});
+
+test('a worker that ends after a turn tells the board, so that the turn doesn\'t go on counting', async () => {
+  const key = await lead({ config: { look_turns: 0 } });
+  await ok(s.director('POST', '/api/tasks', { project: key, title: 'Do', status: 'todo' }));
+  const state = {};
+  const seen = [];
+  const w = createWorker({ ...parseBridgeArgs([key], {}), url: s.base, apiKey: '', waitSeconds: 0, repo: tmp }, files('leaves', { ann: { bin: 'ann', protocol: 'mcp', headless: ['{prompt}'] } }).ann, {
+    log: () => {},
+    buildMcpPrompt: () => 'Do it',
+    run: async () => {
+      seen.push(s.app.kanban.q('SELECT ended_at FROM lead_clock WHERE project_id = ?').all(idOf(key)).map((r) => r.ended_at));
+      state.stopping = true; // Ctrl-C, which lets the turn end
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  assert.equal((await w.work(state)).ended, 'asked');
+  assert.deepEqual(seen, [[null]]);
+  assert.ok(s.app.kanban.q('SELECT ended_at FROM lead_clock WHERE project_id = ?').get(idOf(key)).ended_at);
+});
+
+test('closing the window of the bridge ends the turn at once, and hands its work back', async () => {
+  const key = await lead({ config: { look_turns: 0 } });
+  const repo = tempRepo();
+  repo.commit({ 'a.txt': 'a' }, 'Start');
+  await ok(s.director('PATCH', `/api/projects/${key}`, { repo_path: repo.dir, checks: [{ name: 'test', command: 'true', required: true }] }));
+  const { key: task } = await ok(s.director('POST', '/api/tasks', { project: key, title: 'Do', status: 'todo' }));
+  const file = path.join(tmp, 'window.json');
+  fs.writeFileSync(file, JSON.stringify({ ann: { bin: process.execPath, protocol: 'mcp', pays: 'plan', headless: ['-e', 'setTimeout(() => {}, 60_000)', '{prompt}'] }, bob: { bin: process.execPath, protocol: 'mcp', pays: 'plan', roles: ['review'], headless: ['-e', '0', '{prompt}'] } }));
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', new URL('../scripts/loop-bridge.js', import.meta.url).pathname, key, '--url', s.base, '--agents', 'ann,bob', '--agents-file', file, '--enable', '--no-runner', '--wait', '1', '--poll', '1'], { env: { ...process.env, HOME: tmp }, cwd: tmp });
+  let said = '';
+  for (const out of [child.stdout, child.stderr]) out.on('data', (d) => (said += d));
+  const gone = new Promise((r) => child.on('exit', r));
+  const statusOf = async () => (await s.call('GET', `/api/tasks/${task}`)).body.status;
+  try {
+    for (let i = 0; (await statusOf()) !== 'in_progress' || !/implement/.test(said); i++) {
+      assert.ok(i < 200, said);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    child.kill('SIGHUP');
+    await gone;
+    assert.equal(await statusOf(), 'todo', said);
+    assert.ok(s.app.kanban.q('SELECT ended_at FROM lead_clock WHERE project_id = ?').get(idOf(key)).ended_at, said);
+  } finally {
+    child.kill('SIGKILL');
+  }
+});
+
 test('without a budget nothing is counted against it, and a loop with a goal has neither rests nor a clock', async () => {
   const key = `GO${n++}`;
   await ok(s.director('POST', '/api/projects', { key, name: key, hands_off: true }));
@@ -389,6 +561,14 @@ test('without a budget nothing is counted against it, and a loop with a goal has
   assert.equal((await ask(key, 'ann')).action, 'implement');
   for (const table of ['lead_rests', 'lead_clock', 'lead_turns']) assert.equal(s.app.kanban.q(`SELECT COUNT(*) AS n FROM ${table} WHERE project_id = ?`).get(idOf(key)).n, 0, table);
   assert.equal((await patchLoop(key, { budget_period: 'month' })).status, 400);
+
+  // Somebody watches that one, so it pauses as it always did.
+  await ok(s.call('POST', `/api/tasks/${(await s.call('GET', `/api/tasks?project=${key}`)).body[0].key}/submit`, { summary: 'Done' }, 'ann'));
+  await act(key, 'bob', await ask(key, 'bob'), s);
+  await blocked(key);
+  await goesOut(key, 'ann', 3);
+  timeGoesBy(key, 0.6);
+  assert.match((await ask(key, 'bob')).reason, /^Stuck for 30 minutes/);
 });
 
 // ------------------------------------------------------------------- usage limits
@@ -529,6 +709,55 @@ test('npm run loop -- APP --lead starts a lead, joins one that runs without waki
   assert.equal(after.started_at, since);
   assert.equal(after.config.budget_minutes, 90);
   assert.equal(restsOf(key)[0].ended_at, null, 'still resting');
+});
+
+test('a limit that can\'t be read is refused, not dropped', () => {
+  for (const [option, ...value] of [['--budget-cost', '$5'], ['--budget-minutes', '4h'], ['--budget-tokens', '-1'], ['--budget-minutes', ''], ['--budget-cost'], ['--max-cost', 'Infinity'], ['--budget-cost', '--per', 'day']]) {
+    assert.throws(() => parseBridgeArgs(['app', '--lead', option, ...value], {}), { message: `${option} needs a plain number, such as 5${value[0] ? `, not "${value[0]}"` : ''}.` });
+  }
+  assert.deepEqual(parseBridgeArgs(['app', '--budget-minutes', '0', '--budget-cost', '2.5'], {}).budgets, { budget_minutes: 0, budget_cost_usd: 2.5 });
+  assert.throws(() => parseLeadArgs(['.', '--budget-cost', '5usd'], {}), (err) => err instanceof Stop && /--budget-cost needs a plain number/.test(err.message));
+});
+
+test('when somebody takes the limit away while the lead runs, an agent that pays for each use takes no more turns until there is one', async () => {
+  const key = `BR${n++}`;
+  await ok(s.director('POST', '/api/projects', { key, name: key, hands_off: true }));
+  await ok(s.director('PATCH', `/api/projects/${key}/brief`, BRIEF));
+  const cli = { bin: process.execPath, protocol: 'text', headless: ['-e', '0', '{prompt}'] };
+  const agents = files(`capless-${n++}`, { zed: { ...cli, roles: ['plan'], pays: 'use' }, yan: { ...cli, roles: ['review'], pays: 'plan' } });
+  const log = [];
+  const state = {};
+  let at = Date.now();
+  const deps = { now: () => at, sleep: async (ms) => ((at += Math.max(ms, 240_000)), new Promise((r) => setTimeout(r, 2))) };
+  const all = runAgents({ ...parseBridgeArgs([key, '--agents', 'zed,yan', '--no-runner', '--lead', '--budget-minutes', '90'], {}), url: s.base, waitSeconds: 0, notesDir: tmp }, { agents, state, deps, log: (tag, m) => log.push(`${tag}: ${m}`) });
+  const until = async (what) => {
+    for (let i = 0; !(await what()); i++) {
+      assert.ok(i < 500, log.join('\n'));
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+  const out = async () => (await leadOf(key)).out_of_usage.map((o) => `${o.agent}: ${o.why}`).join();
+  const asked = () => JSON.parse(s.app.kanban.loopRow(idOf(key))?.seen ?? '{}');
+  try {
+    await until(() => asked().zed && asked().yan);
+    assert.equal(await out(), '');
+    await ok(patchLoop(key, { budget_minutes: 0 }));
+    await until(async () => (await out()) === 'zed: uncapped');
+    assert.match(log.join('\n'), /zed: it pays for each use, and the lead has no limit .*To put that right: start the lead again with a limit.* or as soon as that is over/);
+    const last = asked().zed;
+    await until(() => at > Date.now() + 9 * HOUR);
+    assert.equal(asked().zed, last, 'also after its longest rest');
+    await ok(patchLoop(key, { budget_minutes: 60 }));
+    await until(() => asked().zed > last);
+    // A lead that is paused without a limit lets its agents go, like any other.
+    await ok(patchLoop(key, { budget_minutes: 0 }));
+    await until(async () => (await out()) === 'zed: uncapped');
+    await ok(patchLoop(key, { status: 'paused' }));
+    assert.deepEqual((await all).map((e) => e.ended), ['paused', 'paused']);
+  } finally {
+    state.stopping = true;
+    await all;
+  }
 });
 
 // ------------------------------------------------------------------- what people see

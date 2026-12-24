@@ -201,7 +201,6 @@ export class Rests {
 
   // An agent asks for its next turn: its last one is over, and it isn't out of usage. In a tx.
   asks(project, loop, name, ts) {
-    this.stopClock(project.id, name, ts);
     const out = JSON.parse(loop.out_of_usage);
     if (out[name.toLowerCase()]) {
       delete out[name.toLowerCase()];
@@ -222,6 +221,18 @@ export class Rests {
 
   stopClock(projectId, name, ts) {
     this.q('UPDATE lead_clock SET ended_at = ? WHERE project_id = ? AND ended_at IS NULL AND LOWER(agent) = LOWER(?)').run(ts, projectId, name);
+  }
+
+  // Since when the lead could have gone on by itself, for one that is stuck: not while it rested because of a budget or usage. planners are
+  // the agents that could clear what is in the way, if one could: not while one of them couldn't work, or was at work. May be in the future.
+  couldGoOnSince(project, loop, planners) {
+    const { rested } = this.q("SELECT MAX(COALESCE(ended_at, until)) AS rested FROM lead_rests WHERE project_id = ? AND why IN ('budget', 'usage')").get(project.id);
+    const out = JSON.parse(loop.out_of_usage);
+    const busy = planners.map((p) => {
+      const turn = this.q('SELECT started_at, ended_at FROM lead_clock WHERE project_id = ? AND LOWER(agent) = LOWER(?) ORDER BY id DESC LIMIT 1').get(project.id, p.agent);
+      return Math.max(Date.parse(out[p.agent.toLowerCase()]?.until ?? 0), turn ? (turn.ended_at ? Date.parse(turn.ended_at) : Date.parse(turn.started_at) + MAX_TURN_MS) : 0);
+    });
+    return Math.max(Date.parse(rested ?? 0), ...busy);
   }
 
   // ------------------------------------------------------------- usage

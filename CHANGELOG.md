@@ -32,7 +32,10 @@ Each version says what changed and whether you need to do anything when you upgr
 - In `agents.json`, `limits` says how to hold a CLI of your own to that. Without it, the CLI gets none of the lead's turns.
 - **The lead goes on for weeks.** `npm run loop -- APP --agents claude,codex --lead` starts it, and joins it again after a restart. With nothing
   worth doing it rests, 6 to 48 hours, and says until when and why. A new finding or task is taken up at once. `--budget-minutes`,
-  `--budget-tokens` and `--budget-cost` with `--per day` or `week` limit what it uses. An agent that pays for each use needs such a cap.
+  `--budget-tokens` and `--budget-cost` with `--per day` or `week` limit what it uses. An agent that pays for each use needs such a cap, and
+  rests if somebody takes it away later.
+- Options of `npm run loop` that limit something, such as `--max-cost`, refuse a value that isn't a plain number. `$5` used to mean no limit.
+- Closing the window of `npm run loop` stops its agents and hands their work back, as Ctrl-C twice does.
 - The board knows when an agent that the bridge runs is out of usage, and until about when. The bridge reads the time from the CLI's own message.
 - **One command starts the lead on any repo:** `npm run lead -- ~/code/my-app`. It starts a board if none is running, makes the project, finds the
   agents that are signed in and the repo's tests, says what is going to happen, and goes. The same command goes on where it was.

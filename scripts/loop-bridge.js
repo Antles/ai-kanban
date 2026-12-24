@@ -36,6 +36,14 @@ export function stopNow(stop) {
 // Where the person is who starts it: a lead's days are theirs, also when the board runs elsewhere.
 export const hereZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 
+// The number of a limit. One that can't be read is refused: without it, everything would go on with no limit at all.
+function limitOf(option, value) {
+  const given = String(value ?? '').trim();
+  const number = given === '' ? NaN : Number(given);
+  if (Number.isFinite(number) && number >= 0) return number;
+  throw new Error(`${option} needs a plain number, such as 5${given ? `, not "${given}"` : ''}.`);
+}
+
 export function parseBridgeArgs(argv = process.argv.slice(2), env = process.env) {
   const opts = {
     project: '',
@@ -94,7 +102,7 @@ export function parseBridgeArgs(argv = process.argv.slice(2), env = process.env)
     else if (arg === '--exit-on-limit') opts.exitOnLimit = true;
     else if (arg === '--turn-timeout') opts.turnTimeoutMinutes = Math.max(0.05, Number(next()) || 90);
     else if (arg === '--retry-minutes') opts.retryMinutes = Math.max(1, Number(next()) || 30);
-    else if (budgetFlags[arg]) opts.budgets[budgetFlags[arg]] = Number(next());
+    else if (budgetFlags[arg]) opts.budgets[budgetFlags[arg]] = limitOf(arg, argv[++i]);
     else if (arg === '--url') opts.url = next().replace(/\/+$/, '');
     else if (arg === '--api-key') opts.apiKey = next();
     else if (arg === '--claude-agent') opts.claudeAgent = next();
@@ -377,6 +385,7 @@ export async function runAgentWorker(opts, driver, state, log) {
   }
 }
 
+const hasCap = (spec, config) => capsFor(spec).some((c) => CAPS[c].some((f) => config[f] > 0));
 const CAPS = { minutes: ['budget_minutes', 'max_minutes'], tokens: ['budget_tokens', 'max_tokens'], cost_usd: ['budget_cost_usd', 'max_cost_usd'] };
 
 // A lead never finishes, so with an agent that costs money each time, only a cap would stop the bill. Subscriptions have their own.
@@ -384,7 +393,7 @@ export async function uncapped(specs, config, exec = execChild) {
   const open = [];
   for (const spec of specs) {
     const caps = capsFor(spec);
-    if (caps.some((c) => CAPS[c].some((f) => config[f] > 0))) continue;
+    if (hasCap(spec, config)) continue;
     const pays = await howItPays(spec, (bin, args) => exec(bin, args, { env: spec.env }));
     if (pays !== 'plan') open.push({ spec, caps, pays });
   }
@@ -489,17 +498,25 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
     }
   };
   const runner = opts.noRunner || opts.dryRun ? null : keepRunner(await lacksRunner(project));
+  // Whether an agent that pays for each use has nothing that stops the bill (any more): somebody can take a limit away while it runs.
+  const plans = new Set();
+  const noCap = async (s) => {
+    if (!opts.keep || plans.has(s.agent)) return false;
+    const { config, status } = await board('GET', `${at}/loop`).catch(() => ({}));
+    // With the board away, no turn comes from it before it is back, and then this is asked again.
+    if (config?.mode !== 'lead' || status !== 'running' || hasCap(s, config)) return false;
+    const open = (await uncapped([s], config, exec)).length > 0;
+    if (!open) plans.add(s.agent);
+    return open;
+  };
   const signIn = async (s) => {
     const is = await askSignIn(s, exec);
-    if (is !== 'ready' || !opts.keep) return is;
-    const { config } = await board('GET', `${at}/loop`).catch(() => ({}));
-    if (!config) return is; // The board is away. No turn comes from it before it is back, and then this is asked again.
-    return (await uncapped([s], config, exec)).length ? 'uncapped' : 'ready';
+    return is === 'ready' && (await noCap(s)) ? 'uncapped' : is;
   };
   // What the agents of this program share, since they work next to each other on one machine.
   const shared = newShared();
   const workers = specs.map((spec) =>
-    createWorker(opts, spec, { signIn, signal, shared, ...deps, log: (msg) => log(spec.agent, msg), buildMcpPrompt: (turn, dir) => `${buildTurnPrompt(opts.project, spec.agent, opts.aside && !turn.task ? { ...turn, repo_path: dir } : turn, opts.url)}${turn.task?.workspace ? `\n\nYou are already in the task's workspace (${dir}).` : opts.aside ? `\n\nYou are in a clean copy of the base branch (${dir}). It is thrown away afterwards, so change nothing. Stay out of the repo's own folder: somebody may have work in it that isn't committed.` : ''}\n\nDo only this turn: don't call loop_next_turn. You're started again for the next one.` }),
+    createWorker(opts, spec, { signIn, noCap, signal, shared, ...deps, log: (msg) => log(spec.agent, msg), buildMcpPrompt: (turn, dir) => `${buildTurnPrompt(opts.project, spec.agent, opts.aside && !turn.task ? { ...turn, repo_path: dir } : turn, opts.url)}${turn.task?.workspace ? `\n\nYou are already in the task's workspace (${dir}).` : opts.aside ? `\n\nYou are in a clean copy of the base branch (${dir}). It is thrown away afterwards, so change nothing. Stay out of the repo's own folder: somebody may have work in it that isn't committed.` : ''}\n\nDo only this turn: don't call loop_next_turn. You're started again for the next one.` }),
   );
   const ended = await Promise.all(
     workers.map(async (w) => {
@@ -576,9 +593,10 @@ async function main() {
   }
   const state = { stopping: false };
   const stop = new AbortController();
-  for (const sig of ['SIGINT', 'SIGTERM']) {
+  // SIGHUP: its window was closed.
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     process.on(sig, () => {
-      if (state.stopping || sig === 'SIGTERM') {
+      if (state.stopping || sig !== 'SIGINT') {
         state.stopping = true;
         stopNow(stop);
         return;

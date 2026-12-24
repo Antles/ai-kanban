@@ -281,14 +281,17 @@ test('a board that stays away is given up on after an hour, and a refusal at onc
   for (const [status, want] of [[undefined, 3601], [403, 1]]) {
     let clock = 0;
     let asked = 0;
+    let left = 0;
     const api = async (method, at) => {
       if (at.endsWith('/loop/next')) return { action: 'verify_completion', instructions: 'Look', proposal: {} };
       if (at.endsWith('/repo')) return { base: 'main' };
-      asked += 1;
+      if (at.endsWith('/loop/release')) left += 1;
+      else asked += 1;
       throw Object.assign(new Error('no'), { status });
     };
     await worker('ann', { opts: { once: true, repo: repo.dir }, api, now: () => clock, sleep: async (ms) => (clock += ms) }).work();
     assert.equal(asked, want, `status ${status}`);
+    assert.equal(left, 1, 'that it leaves is said once');
   }
 });
 

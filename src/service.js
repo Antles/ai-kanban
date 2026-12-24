@@ -5141,16 +5141,18 @@ export class Kanban {
     });
   }
 
-  // The agent that plans can't finish its turn. interrupted: for a reason that says nothing about what there is to plan, such as a lost
-  // connection. The turn then counts neither towards those that changed nothing nor towards those of its bet.
+  // An agent's turn is over, and it won't ask for the next one now. A planning turn that it held goes back. interrupted: for a reason that says
+  // nothing about what there is to plan, such as a lost connection. The turn then counts neither towards those that changed nothing nor
+  // towards those of its bet.
   releasePlan(ref, input = {}, actor) {
     const project = this.projectRow(ref);
     const name = requireAgent(input.agent ?? actor, 'give back a planning turn');
     const why = interruption(input);
     return this.tx(() => {
       const loop = this.loopRow(project.id);
-      if (!loop?.active_plan_agent || !same(loop.active_plan_agent, name)) return { released: false };
       const ts = now();
+      this.rests.stopClock(project.id, name, ts);
+      if (!loop?.active_plan_agent || !same(loop.active_plan_agent, name)) return { released: false };
       const state = JSON.parse(loop.plan_state ?? 'null');
       if (why && state) {
         state.repeats -= 1;
@@ -5169,6 +5171,7 @@ export class Kanban {
   // Its submissions waiting in Review stay put: another agent can still review them. Call inside a tx.
   releaseAgentClaims(project, agent, noteBody, ts = now()) {
     const lower = agent.toLowerCase();
+    this.rests.stopClock(project.id, agent, ts);
     const rows = this.q(
       `${TASK_SELECT} WHERE t.project_id = ? AND ${NOT_EPIC_SQL} AND t.status <> 'done'
          AND (LOWER(t.assignee) = ? OR LOWER(t.review_assignee) = ?) ORDER BY t.id`,
@@ -5413,6 +5416,8 @@ export class Kanban {
         const project = this.projectRow(projectKey);
         const settings = readSettings(project);
         const row = this.loopRow(project.id);
+        // Its last turn is over, also when it gets no other because the loop was paused or stopped meanwhile.
+        if (row) this.rests.stopClock(project.id, name, now());
         if (!row || row.status !== 'running') {
           return {
             _kind: 'stop',
@@ -5635,7 +5640,8 @@ export class Kanban {
         let reason = 'Waiting for other agents to finish or produce new work.';
         if (stuck) {
           reason = `Nothing can move: ${stuck.slice(0, 5).map((r) => `${r.key ?? ''} ${r.why}`.trim()).join('; ')}.`;
-          const since = Math.max(Date.parse(this.lastProgress(project.id)?.created_at ?? 0), Date.parse(fresh.resumed_at ?? 0));
+          const planners = stuck.some((r) => r.fixable) ? participants.filter((p) => p.roles.includes('plan')) : [];
+          const since = Math.max(Date.parse(this.lastProgress(project.id)?.created_at ?? 0), Date.parse(fresh.resumed_at ?? 0), leading ? this.rests.couldGoOnSince(project, fresh, planners) : 0);
           // A lead has nobody who would notice a pause and end it. Where the way gets clear by itself, as when a person commits what a
           // merge is waiting for, it goes on from there.
           const waits = leading && stuck.some((r) => r.landing);
