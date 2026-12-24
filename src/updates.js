@@ -28,7 +28,8 @@ const BIG = {
   rest: 'Its smallest version helped. The rest is built next,',
 };
 const MOST_LEARNED = 3;
-const KEEP = { needs: 3, changed: 3, results: 2, wrong: 1, learned: 1, next: 2, untested: 1 };
+// So many lines of each part stay, whatever else there is. What needs a person and what went wrong stay whole: both are a few lines at most.
+const KEEP = { needs: Infinity, changed: 3, results: 2, wrong: Infinity, learned: 1, next: 2, untested: 1 };
 
 const handoffOf = (task) => JSON.parse(task.handoff ?? 'null') ?? {};
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -55,8 +56,18 @@ const clip = (words, max) => {
   }
   return all;
 };
+// A point that ends no sentence: that of a short form, or one before a small letter.
+const SHORT = /(?:^|[\s(])(?:e\. ?g|i\. ?e|z\. ?B|d\. ?h|vs|cf|ca|approx|incl|Mr|Mrs|Ms|Dr)\.$/i;
 // The first sentence, if it isn't too long.
-const first = (words, max) => clip(/^.+?(?:[.!?](?=\s|$)|[。！？])/u.exec(flat(words))?.[0] ?? words, max);
+const first = (words, max) => {
+  const all = flat(words);
+  for (const { 0: sign, index } of all.matchAll(/[.!?](?=\s|$)|[。！？]/gu)) {
+    const sentence = all.slice(0, index + 1);
+    if (sign !== '.' || !(SHORT.test(sentence) || /^\s+\p{Ll}/u.test(all.slice(index + 1)))) return clip(sentence, max);
+  }
+  return clip(all, max);
+};
+const names = (list) => (list.length > 4 ? `${list.slice(0, 3).join(', ')} and ${list.length - 3} more` : list.join(', ').replace(/, ([^,]*)$/, ' and $1'));
 const stop = (words) => (/[.!?…。！？]$/.test(words) ? words : `${words}.`);
 const segments = new Intl.Segmenter('en', { granularity: 'word' });
 // What there is to read: a very long word takes longer than a short one, and not every language has spaces.
@@ -94,9 +105,14 @@ export class Updates {
     return dayOf(at, this.zoneOf(projectId));
   }
 
+  // From midnight to midnight. But a day that is kept ended when it did, and the next one starts there: otherwise work would be missing from
+  // both, or be in both, once a project gets another time zone.
   span(projectId, day, last = day) {
     const zone = this.zoneOf(projectId);
-    return { from: startOf(day, 0, zone), until: startOf(last, 1, zone) };
+    const ended = (d) => this.q("SELECT json_extract(data, '$.until') AS until FROM lead_days WHERE project_id = ? AND day = ?").get(projectId, d)?.until;
+    const from = ended(new Date(Date.parse(day) - 24 * 3_600_000).toISOString().slice(0, 10)) ?? startOf(day, 0, zone);
+    const until = ended(last) ?? startOf(last, 1, zone);
+    return { from, until: until > from ? until : from };
   }
 
   // The lead ran on this day: an agent asked it for work.
@@ -113,7 +129,8 @@ export class Updates {
     for (const { project_id: id, day } of open) {
       if (day >= this.today(id, at)) continue;
       const project = this.q('SELECT * FROM projects WHERE id = ?').get(id);
-      const data = this.build(project, this.span(id, day));
+      const span = this.span(id, day);
+      const data = { ...this.build(project, span), until: span.until };
       this.q('UPDATE lead_days SET data = ?, made_at = ? WHERE project_id = ? AND day = ?').run(JSON.stringify(data), now(), id, day);
       this.kanban.emit('lead.updated', project.key, null, { actor: 'system' });
     }
@@ -145,7 +162,9 @@ export class Updates {
   }
 
   read(project, row) {
-    return row.data ? JSON.parse(row.data) : this.build(project, this.span(project.id, row.day));
+    if (!row.data) return this.build(project, this.span(project.id, row.day));
+    const { until, ...update } = JSON.parse(row.data);
+    return update;
   }
 
   // One day's update, or with `from` one for all the days up to it. day: such as 2026-12-24, or "latest".
@@ -268,10 +287,10 @@ export class Updates {
       }
       items.push({ text: `${stop(cut(bet.title, 110))}${where}`, refs: [{ label: betRef(bet.number), bet: betRef(bet.number) }, ...mine.slice(0, 3).map((t) => this.key(project, t.number))] });
     }
-    const undone = new Set(bets.map((b) => b.undo_id).filter(Boolean));
     for (const t of tasks.filter((t) => !bets.some((b) => t.epic_id && t.epic_id === b.epic_id))) {
       const handoff = handoffOf(t);
-      items.push({ text: `${undone.has(t.id) ? 'Taken back: ' : ''}${stop(cut(t.title, 110))}${handoff.no_code ? ' It changed no code.' : ''}`, refs: [this.key(project, t.number)] });
+      const undone = bets.find((b) => b.undo_id === t.id);
+      items.push({ text: `${undone ? 'Taken back: ' : ''}${stop(cut((undone ?? t).title, 110))}${handoff.no_code ? ' It changed no code.' : ''}`, refs: [this.key(project, t.number)] });
     }
     return items;
   }
@@ -280,7 +299,7 @@ export class Updates {
     const numbers = r.after && r.way !== 'trial' ? `Before: ${stop(cut(r.before.is, 80))} After: ${stop(cut(r.after.is, 80))}` : stop(opening(r.why, 160));
     const undo = r.result === 'no_help' && bet.undo_id && this.q('SELECT number, status, shelved FROM tasks WHERE id = ?').get(bet.undo_id);
     return {
-      text: `${stop(cut(bet.title, 110))} ${SAYS[r.result]}. ${numbers}${undo ? (undo.status === 'done' ? ' It was taken back.' : undo.shelved ? " Taking it back didn't work, so it is still in." : ' It is being taken back.') : ''}`,
+      text: `${stop(cut(bet.title, 110))} ${SAYS[r.result]}. ${numbers}${undo ? (undo.status === 'done' ? ' It was taken back.' : undo.shelved ? " Taking it back didn't work, so it is still in." : undo.status === 'backlog' ? ' Taking it back waits in the backlog, so it is still in.' : ' It is being taken back.') : ''}`,
       refs: [{ label: betRef(bet.number), bet: betRef(bet.number) }, ...tasks.slice(0, 3).map((t) => this.key(project, t.number)), ...(undo ? [this.key(project, undo.number)] : [])],
       ...(r.result !== 'helped' && { bad: true }),
     };
@@ -333,14 +352,16 @@ export class Updates {
     if (shelved.length) items.push({ text: `Given up after several tries: ${stop(cut(shelved.map((t) => t.title).join('; '), 160))}`, refs: shelved.slice(0, 3).map((t) => this.key(project, t.number)) });
     const failed = this.q("SELECT note, status FROM lead_turns WHERE project_id = ? AND ended_at >= ? AND ended_at < ? AND status = 'failed' ORDER BY id DESC").all(...within);
     if (failed.length) items.push({ text: `${plural(failed.length, 'turn')} of the lead's own came to nothing. The last: ${stop(cut(failed[0].note ?? 'no reason given', 120))}`, refs: [board] });
-    if (this.q("SELECT 1 FROM activity WHERE project_id = ? AND created_at >= ? AND created_at < ? AND action = 'research_skipped' LIMIT 1").get(...within)) items.push({ text: 'No page opened when it wanted to look on the web, so there was no research.', refs: [board] });
+    const web = this.q("SELECT COUNT(*) AS looks, SUM(COALESCE(json_extract(answer, '$.offline'), 0)) AS offline FROM lead_turns WHERE project_id = ? AND ended_at >= ? AND ended_at < ? AND status = 'done' AND kind = 'look' AND json_extract(about, '$.look') = 'research'").get(...within);
+    if (web.offline) items.push({ text: `No page opened at ${web.offline < web.looks ? `${web.offline} of its ${web.looks} looks` : web.looks > 1 ? `any of its ${web.looks} looks` : 'its look'} on the web.`, refs: [board] });
     for (const [why, says] of [['budget', 'its budget was used up'], ['usage', 'no agent could work']]) {
-      const rests = this.q('SELECT started_at, ended_at, until, note FROM lead_rests WHERE project_id = ? AND why = ? AND started_at < ? AND COALESCE(ended_at, until) >= ? ORDER BY id').all(project.id, why, until, from);
+      // A rest is over at the time it was for. ended_at can be much later: it is when an agent next asked for work, such as after a night asleep.
+      const rests = this.q('SELECT started_at, MIN(COALESCE(ended_at, until), until) AS over_at, note FROM lead_rests WHERE project_id = ? AND why = ? AND started_at < ? AND over_at > ? ORDER BY id').all(project.id, why, until, from);
       const shared = ([a, b], [c, d]) => Math.max(0, Math.min(b, d) - Math.max(a, c));
       const day = [Date.parse(from), Math.min(Date.parse(until), Date.now())];
       const off = this.off(project.id, until);
       const ms = rests.reduce((sum, r) => {
-        const rest = [Math.max(day[0], Date.parse(r.started_at)), Math.min(day[1], Date.parse(r.ended_at ?? r.until))];
+        const rest = [Math.max(day[0], Date.parse(r.started_at)), Math.min(day[1], Date.parse(r.over_at))];
         return sum + shared(rest, rest) - off.reduce((n, o) => n + shared(rest, o), 0);
       }, 0);
       if (ms >= 60_000) items.push({ text: `It stood still for ${duration(ms)}, because ${says}. ${stop(cut(rests.at(-1).note, 140))}`, refs: [board] });
@@ -378,7 +399,14 @@ export class Updates {
     if (!loop) return [];
     const lead = { label: 'Lead view', view: 'lead' };
     // One that is broken for a reason that nobody foresaw has only what it said to go by.
-    const items = this.kanban.rests.outOfUsage(loop).filter((o) => o.fix || o.why === 'broken').map((o) => ({ text: !o.fix ? `${o.agent} can't work now, and only tries again now and then: ${stop(cut(o.reason || 'it did not say why', 260))}` : `${o.agent} can't work now${o.why === 'signed_out' ? ', because it is signed out' : ''}. To put that right: ${stop(cut(o.fix, 160))}`, refs: [lead] }));
+    // Agents of one CLI mostly need the same thing done, once.
+    const out = Map.groupBy(this.kanban.rests.outOfUsage(loop).filter((o) => o.fix || o.why === 'broken'), (o) => JSON.stringify(o.fix ? [o.why === 'signed_out', o.fix] : [o.reason]));
+    const items = [...out.values()].map((all) => {
+      const [{ why, fix, reason }] = all;
+      const who = `${names(all.map((o) => o.agent))} can't work now`;
+      const [they, only] = all.length > 1 ? ['they are', 'only try'] : ['it is', 'only tries'];
+      return { text: fix ? `${who}${why === 'signed_out' ? `, because ${they} signed out` : ''}. To put that right: ${stop(cut(fix, 160))}` : `${who}, and ${only} again now and then: ${stop(cut(reason || 'nobody said why', 260))}`, refs: [lead] };
+    });
     if (loop.status === 'paused' && loop.stop_reason) items.unshift({ text: `The lead is paused: ${stop(cut(loop.stop_reason, 220))}`, refs: [lead] });
     const held = this.kanban.jobs.sayHeld(project.id).trim();
     if (held) items.push({ text: stop(cut(held, 260)), refs: this.kanban.jobs.heldMerges(project.id).slice(0, 3).map((m) => this.key(project, m.number)) });

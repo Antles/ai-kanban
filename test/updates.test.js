@@ -95,6 +95,16 @@ test('a day opens with what changed, and shows what did not help as plainly as w
   assert.deepEqual(learned.refs.at(-1), { label: 'example.com', url: 'https://example.com/a?b=1' });
   for (const x of u.sections) for (const i of x.items) assert.ok(i.refs.length, `${x.id}: ${i.text}`);
   assert.deepEqual(u.sections.map((x) => x.id), ['changed', 'learned', 'next', 'untested']);
+
+  // What comes of taking it back.
+  const undo = not.refs.at(-1).task;
+  const says = async () => section(await update(key), 'changed').map((i) => i.text);
+  const move = (status) => ok(s.director('POST', `/api/tasks/${undo}/move`, { status }));
+  await move('backlog');
+  assert.match((await says())[0], /Taking it back waits in the backlog, so it is still in\.$/);
+  await move('done');
+  assert.match((await says())[0], /It was taken back\.$/);
+  assert.ok((await says()).includes('Taken back: Remind them at noon.'), 'the name of the bet, once');
 });
 
 test('a day on which nothing changed says so, and why, and does not pad', async () => {
@@ -200,6 +210,21 @@ test('there is one update for each day on which the lead ran, and one that is ov
   assert.match((await s.call('GET', '/api/projects/NOLEAD/updates/latest')).body.error, /has no update yet/);
 });
 
+const LOOKED = "INSERT INTO lead_turns (project_id, kind, question, about, agent, status, answer, started_at, seen_at, ended_at) VALUES (?1, 'look', 'q', ?2, 'ann', 'done', ?3, ?4, ?4, ?4)";
+test('no internet at one look does not deny what another one found', async () => {
+  const key = await lead();
+  const [id, at] = [idOf(key), new Date().toISOString()];
+  const says = async () => section(await update(key), 'wrong').map((i) => i.text);
+  sql(LOOKED, id, '{"look":"research"}', '{"found":2}', at);
+  sql(LOOKED, id, '{"look":"code"}', '{"found":1}', at);
+  assert.deepEqual(await says(), []);
+  sql(LOOKED, id, '{"look":"research"}', '{"offline":true}', at);
+  assert.deepEqual(await says(), ['No page opened at 1 of its 2 looks on the web.']);
+  sql("DELETE FROM lead_turns WHERE project_id = ? AND json_extract(answer, '$.found') = 2", id);
+  sql(LOOKED, id, '{"look":"research"}', '{"offline":true}', at);
+  assert.deepEqual(await says(), ['No page opened at any of its 2 looks on the web.']);
+});
+
 test('what went wrong is said: work given up, turns that came to nothing, no internet, and standing still', async () => {
   const key = await lead();
   const t = await ok(post('/api/tasks', { project: key, title: 'Sync with a watch', status: 'todo' }, 'ann'));
@@ -208,13 +233,13 @@ test('what went wrong is said: work given up, turns that came to nothing, no int
   const day = new Date(`${TODAY()}T00:00:00`).toISOString();
   sql("UPDATE tasks SET status = 'backlog', shelved = 1 WHERE project_id = ? AND number = ?", id, t.number);
   sql("INSERT INTO activity (project_id, task_id, task_key, actor, action, detail, created_at) SELECT project_id, id, ?, 'system', 'shelved', '{}', ? FROM tasks WHERE project_id = ? AND number = ?", t.key, at, id, t.number);
-  sql("INSERT INTO activity (project_id, actor, action, detail, created_at) VALUES (?, 'ann', 'research_skipped', '{}', ?)", id, at);
+  sql(LOOKED, id, '{"look":"research"}', '{"offline":true}', at);
   sql("INSERT INTO lead_turns (project_id, kind, question, about, agent, status, note, started_at, seen_at, ended_at) VALUES (?, 'look', 'q', '{}', 'ann', 'failed', 'it gave no JSON block', ?, ?, ?)", id, at, at, at);
   sql("INSERT INTO lead_rests (project_id, why, note, started_at, until, ended_at) VALUES (?, 'usage', 'Every agent is out of usage', ?, ?, ?)", id, new Date(Date.parse(day) - 5 * HOUR).toISOString(), at, new Date(Math.min(Date.parse(day) + 30 * 60_000, Date.now())).toISOString());
   const wrong = section(await update(key), 'wrong').map((i) => i.text).join(' | ');
   assert.match(wrong, /Given up after several tries: Sync with a watch\./);
   assert.match(wrong, /1 turn of the lead's own came to nothing\. The last: it gave no JSON block\./);
-  assert.match(wrong, /No page opened when it wanted to look on the web/);
+  assert.match(wrong, /No page opened at its look on the web\./);
   assert.match(wrong, /It stood still for (30|[12]?\d) min, because no agent could work/, 'only the part of it that was on this day');
 });
 
@@ -462,8 +487,110 @@ test('standing still counts until agents could work again, and one agent that is
   assert.equal((await ok(s.call('GET', `/api/projects/${key}/updates`))).days.length, 1);
   // Both are out for 30 hours, and then nobody starts them again.
   await ok(post(`/api/projects/${key}/loop/resting`, { agent: 'bob', until: new Date(Date.now() + 30 * HOUR).toISOString(), reason: 'usage limit' }, 'bob'));
+  // Nor while somebody has paused it.
+  await ok(s.director('PATCH', `/api/projects/${key}/loop`, { status: 'paused' }));
+  for (const d of [1, 2, 3]) s.app.kanban.updates.tick(Date.now() + d * 24 * HOUR);
+  assert.equal((await ok(s.call('GET', `/api/projects/${key}/updates`))).days.length, 1);
+  await ok(s.director('PATCH', `/api/projects/${key}/loop`, { status: 'running' }));
   for (const d of [1, 2, 3]) s.app.kanban.updates.tick(Date.now() + d * 24 * HOUR);
   assert.equal((await ok(s.call('GET', `/api/projects/${key}/updates`))).days.length, 2);
+});
+
+test('a day starts where the one before ended, so another time zone loses no work and tells none twice', async () => {
+  for (const [was, becomes, hours] of [['Europe/Berlin', 'America/Los_Angeles', 9], ['America/Los_Angeles', 'Europe/Berlin', -9]]) {
+    const key = await lead();
+    const id = idOf(key);
+    const zone = (name) => ok(s.director('PATCH', `/api/projects/${key}/loop`, { time_zone: name }));
+    const { updates } = s.app.kanban;
+    await zone(was);
+    sql('DELETE FROM lead_days WHERE project_id = ?', id);
+    for (const day of ['2026-01-05', '2026-01-06', '2026-01-09']) sql('INSERT INTO lead_days (project_id, day) VALUES (?, ?)', id, day);
+    updates.tick(Date.parse(startOf('2026-01-06', 0, was)), id);
+    const ended = startOf('2026-01-06', 0, was);
+    assert.equal(updates.span(id, '2026-01-05').until, ended);
+    await zone(becomes);
+    assert.equal((Date.parse(startOf('2026-01-06', 0, becomes)) - Date.parse(ended)) / HOUR, hours);
+    assert.deepEqual(updates.span(id, '2026-01-06'), { from: ended, until: startOf('2026-01-07', 0, becomes) }, becomes);
+    assert.deepEqual(updates.span(id, '2026-01-05'), { from: startOf('2026-01-05', 0, becomes), until: ended }, 'one that is kept still ends when it did');
+    assert.equal(updates.span(id, '2026-01-09').from, startOf('2026-01-09', 0, becomes), 'after days off it starts at midnight');
+    // Finished between the two midnights: in one of the two updates.
+    await done(key, 'Late work');
+    sql('UPDATE tasks SET completed_at = ? WHERE project_id = ?', new Date(Date.parse(ended) + (hours > 0 ? 1 : -1) * HOUR / 2).toISOString(), id);
+    const changes = (day) => section(updates.build(s.app.kanban.projectRow(key), updates.span(id, day)), 'changed').length;
+    assert.deepEqual([changes('2026-01-05'), changes('2026-01-06')], hours > 0 ? [0, 1] : [1, 0]);
+  }
+  const key = await lead();
+  midnight();
+  assert.equal('until' in (await update(key, TODAY())), false);
+  // As far as it goes: the 6th was over there before the 5th was over here, so it is empty and not back to front.
+  sql("UPDATE lead_days SET day = '2026-01-05', data = json_set(data, '$.until', ?) WHERE project_id = ?", startOf('2026-01-06', 0, 'Pacific/Pago_Pago'), idOf(key));
+  await ok(s.director('PATCH', `/api/projects/${key}/loop`, { time_zone: 'Pacific/Kiritimati' }));
+  assert.deepEqual(s.app.kanban.updates.span(idOf(key), '2026-01-06'), { from: '2026-01-06T11:00:00.000Z', until: '2026-01-06T11:00:00.000Z' });
+});
+
+test('what needs a person and what went wrong are never left out, and agents that need the same thing share a line', async () => {
+  const key = await lead();
+  const id = idOf(key);
+  const long = 'which is a long story that goes on for as long as anybody lets it'.repeat(3);
+  for (let i = 0; i < 15; i++) await done(key, `Change ${i} ${long}`.slice(0, 190), { handoff: { untested: `Not ${i}: ${long}` } });
+  for (let i = 0; i < 5; i++) await finding(key, `Finding ${i} ${long}`.slice(0, 190));
+  const agents = ['ann', 'bob', 'cat', 'dan', 'eve', 'fay'];
+  await ok(s.director('PATCH', `/api/projects/${key}/loop`, { participants: agents.map((agent) => ({ agent, roles: ['plan', 'implement', 'review'] })), status: 'paused', stop_reason: `Somebody stopped it. ${long}` }));
+  const out = (agent, body) => ok(post(`/api/projects/${key}/loop/resting`, { agent, until: new Date(Date.now() + 100 * HOUR).toISOString(), ...body }, agent));
+  for (const agent of agents.slice(0, 5)) await out(agent, { why: 'signed_out', reason: 'x', fix: 'run ann and sign in' });
+  await out('fay', { why: 'broken', reason: `The disk is full. ${long}` });
+  const at = new Date(Date.now() - 1000).toISOString();
+  sql(LOOKED, id, '{"look":"research"}', '{"offline":true}', at);
+  sql("INSERT INTO lead_turns (project_id, kind, question, about, agent, status, note, started_at, seen_at, ended_at) VALUES (?, 'look', 'q', '{}', 'ann', 'failed', ?, ?, ?, ?)", id, long, at, at, at);
+  const t = await ok(post('/api/tasks', { project: key, title: long.slice(0, 190), status: 'todo' }, 'ann'));
+  sql("UPDATE tasks SET status = 'backlog', shelved = 1 WHERE project_id = ? AND number = ?", id, t.number);
+  sql("INSERT INTO activity (project_id, task_id, task_key, actor, action, detail, created_at) SELECT project_id, id, ?, 'system', 'shelved', '{}', ? FROM tasks WHERE project_id = ? AND number = ?", t.key, at, id, t.number);
+  const u = await update(key);
+  assert.ok(wordsToRead(u) <= MAX_WORDS, `${wordsToRead(u)}`);
+  const part = (name) => u.sections.find((x) => x.id === name);
+  assert.deepEqual([part('needs').items.length, part('needs').more, part('wrong').items.length, part('wrong').more], [3, undefined, 3, undefined]);
+  const [paused, signedOut, broken] = part('needs').items.map((i) => i.text);
+  assert.match(paused, /^The lead is paused: Somebody stopped it\./);
+  assert.equal(signedOut, "ann, bob, cat and 2 more can't work now, because they are signed out. To put that right: run ann and sign in.");
+  assert.match(broken, /^fay can't work now, and only tries again now and then: The disk is full\./);
+  assert.ok(part('changed').items.length >= 3 && part('changed').more, 'other parts are shorter for it');
+});
+
+test('a sentence ends at its end, and not at a short form in it', async () => {
+  const key = await lead();
+  const ends = [
+    ['People who drink something else, e.g. Tea or juice. More.', 'People who drink something else, e.g. Tea or juice.'],
+    ['Teams of approx. five people. More.', 'Teams of approx. five people.'],
+    ['Cooks, bakers etc. and their guests! More.', 'Cooks, bakers etc. and their guests!'],
+  ];
+  await proposed(key, ...ends.map(([helps], i) => ({ title: `Idea ${i}`, helps })));
+  assert.deepEqual(section(await update(key), 'next').map((i) => / For: (.*?) (?:Not |Waits |It waits )/.exec(i.text)?.[1] ?? i.text), ends.map(([, first]) => first));
+});
+
+test('a rest is over at the time it was for, also when nobody asks for work until the next morning', async () => {
+  const key = await lead();
+  const project = s.app.kanban.projectRow(key);
+  const at = (day, time) => `2026-01-0${day}T${time}:00.000Z`;
+  const says = (from, until) => s.app.kanban.updates.wrong({ project, from: at(from, '00:00'), until: at(until, '00:00'), cut: (words) => words }).map((i) => i.text);
+  const rest = (why, note, from, until, ended) => sql('INSERT INTO lead_rests (project_id, why, note, started_at, until, ended_at) VALUES (?, ?, ?, ?, ?, ?)', project.id, why, note, from, until, ended);
+  rest('budget', 'the 5th is used up', at(5, '20:00'), at(6, '00:00'), at(6, '08:00'));
+  rest('usage', 'out until 14:00', at(5, '12:00'), at(5, '14:00'), at(6, '09:00'));
+  const first = ['It stood still for 4 h 0 min, because its budget was used up. the 5th is used up.', 'It stood still for 2 h 0 min, because no agent could work. out until 14:00.'];
+  assert.deepEqual(says(5, 6), first);
+  assert.deepEqual(says(6, 7), []);
+  assert.deepEqual(says(5, 7), first, 'and on one page about both days');
+  // One that ended early, by a higher budget, and one of its own on the next day.
+  rest('budget', 'the 6th is used up', at(6, '22:00'), at(7, '00:00'), at(6, '22:30'));
+  assert.deepEqual(says(6, 7), ['It stood still for 30 min, because its budget was used up. the 6th is used up.']);
+});
+
+test('a rest that goes on counts up to now, and not up to its end', async () => {
+  const key = await lead();
+  const now = Date.now();
+  const iso = (hours) => new Date(now + hours * HOUR).toISOString();
+  sql("INSERT INTO lead_rests (project_id, why, note, started_at, until) VALUES (?, 'usage', 'x', ?, ?)", idOf(key), iso(-1), iso(120));
+  const [said] = s.app.kanban.updates.wrong({ project: s.app.kanban.projectRow(key), from: iso(-9), until: iso(15), cut: (words) => words });
+  assert.match(said.text, /^It stood still for 1 h 0 min,/);
 });
 
 test('a lead that somebody stopped while it rested did not stand still because of its budget after that', async () => {
