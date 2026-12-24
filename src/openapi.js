@@ -1,6 +1,7 @@
 import { BET_STATES } from './bets.js';
 import { FINDING_KINDS, FINDING_STATES } from './findings.js';
 import { BRIEF_PARTS } from './lead.js';
+import { INTERRUPTED } from './validate.js';
 import { VERSION } from './version.js';
 import {
   STATUSES,
@@ -892,9 +893,9 @@ export function buildOpenApi(baseUrl) {
       '/api/projects/{key}/loop/resting': {
         parameters: [projectKey],
         post: {
-          summary: "Say that an agent is out of usage until about then, so that the board can say so. Its next loop/next says that it is back. When every agent of a lead is out, the lead rests",
-          requestBody: body({ type: 'object', required: ['until'], properties: { until: { type: 'string', format: 'date-time' }, reason: { type: 'string', description: "The CLI's own words" } } }),
-          responses: { 200: json({ type: 'object', properties: { out_of_usage: { type: 'array', items: { type: 'object', properties: { agent: { type: 'string' }, until: { type: 'string' } } } } } }), ...errors },
+          summary: "Say that an agent is out of usage until about then, or can't work for another reason, so that the board can say so. Its next loop/next says that it is back. When every agent of a lead is out, the lead rests",
+          requestBody: body({ type: 'object', required: ['until'], properties: { until: { type: 'string', format: 'date-time' }, why: { type: 'string', enum: INTERRUPTED, default: 'usage' }, reason: { type: 'string', description: "The CLI's own words" }, fix: { type: 'string', description: 'What a person can do about it' } } }),
+          responses: { 200: json({ type: 'object', properties: { out_of_usage: { type: 'array', items: { type: 'object', properties: { agent: { type: 'string' }, until: { type: 'string' }, why: { type: 'string' } } } } } }), ...errors },
         },
       },
       '/api/projects/{key}/loop/swap': {
@@ -1017,7 +1018,7 @@ export function buildOpenApi(baseUrl) {
         parameters: [pathParam('id', 'lead_turn.id of the turn')],
         post: {
           summary: 'Answer a lead turn, once, by the agent that got it. An incomplete answer is a 400 that lists what is missing, and saves nothing',
-          requestBody: body({ type: 'object', properties: { answer: { type: 'object', description: "In the shape of the turn's answer_format" }, failed: { type: 'string', description: 'Instead of an answer: why there is none' }, out_of_usage: { type: 'boolean', description: "With failed: the agent ran out of usage, so it doesn't count as a failure" } } }),
+          requestBody: body({ type: 'object', properties: { answer: { type: 'object', description: "In the shape of the turn's answer_format" }, failed: { type: 'string', description: 'Instead of an answer: why there is none' }, interrupted: { type: 'string', enum: INTERRUPTED, description: "With failed: what stopped the agent, when that says nothing about the work. It doesn't count as a failure" } } }),
           responses: { 200: json({ type: 'object' }), ...errors },
         },
       },
@@ -1395,6 +1396,7 @@ export function buildOpenApi(baseUrl) {
               status: { type: 'string', enum: STATUSES },
               force: { type: 'boolean', description: 'Release another agent\'s claim (one it abandoned)' },
               checkpoint: { type: 'string', description: 'Resume note (what is done, what is next, branch); replaces the previous one, "" clears it. Submitting clears it too.' },
+              interrupted: { type: 'string', enum: INTERRUPTED, description: 'What stopped the agent, when that says nothing about the task. It then doesn\'t count towards planning the task again' },
             },
           }),
           responses: { 200: json(ref('Task')), ...errors },

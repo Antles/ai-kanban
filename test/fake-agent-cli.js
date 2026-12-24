@@ -15,7 +15,14 @@ export function installFakes(names) {
     fs.writeFileSync(path.join(dir, 'bin', name), `#!/bin/sh\nFAKE_CLIS='${dir}' exec '${process.execPath}' '${fileURLToPath(import.meta.url)}' ${name} "$@"\n`, { mode: 0o755 });
   }
   const calls = () => fs.readFileSync(path.join(dir, 'calls.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
-  return { dir, bin: path.join(dir, 'bin'), calls };
+  // Changes what a CLI says about itself, such as {signed_in: false}, also while a lead runs.
+  const set = (name, state) => {
+    const file = path.join(dir, 'state.json');
+    const all = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(`${file}.new`, JSON.stringify({ ...all, [name]: { ...all[name], ...state } }));
+    fs.renameSync(`${file}.new`, file);
+  };
+  return { dir, bin: path.join(dir, 'bin'), calls, set };
 }
 
 async function main([name, ...args]) {
@@ -30,6 +37,7 @@ async function main([name, ...args]) {
   }
   if (said === 'debug models') return console.log(JSON.stringify({ models: [{ slug: 'm-2-astra' }, { slug: 'm-1-astra' }, { slug: 'm-2-sol' }] }));
 
+  if (!me.signed_in) throw new Error('Not logged in · Please run /login');
   const prompt = args.find((a) => a.length > 200) ?? '';
   const model = args[args.indexOf('--model') + 1] && args.includes('--model') ? args[args.indexOf('--model') + 1] : null;
   const kind = /# Who is this product for/.test(prompt) ? 'draft_brief' : /# Does this brief describe/.test(prompt) ? 'check_brief' : /ACTION: IMPLEMENT/.test(prompt) ? 'implement' : /ACTION: REVIEW/.test(prompt) ? 'review' : 'look';

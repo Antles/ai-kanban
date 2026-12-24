@@ -6,7 +6,7 @@ import { OUTSIDE, line, webAddress } from './findings.js';
 import { LOOK_TURNS, Looks, MAX_ALTERNATIVES } from './looks.js';
 import { quoted } from './pull-request.js';
 import { RESULT_TURNS, readCommits } from './results.js';
-import { ApiError, flag, list, now, obj, oneOf, requireAgent, same, text } from './validate.js';
+import { ApiError, flag, interruption, list, now, obj, oneOf, requireAgent, same, text } from './validate.js';
 
 export const LOOP_MODES = ['goal', 'lead'];
 export const IN_HANDS = ['merged', 'tagged', 'delivered'];
@@ -300,7 +300,7 @@ export class Lead {
         this.end(row, 'failed', `${row.agent} got it ${MAX_HANDED} times and never answered`);
       } else if (!participants.some((p) => this.kanban.oneAgent(p.agent, row.agent))) {
         this.end(row, 'released', `${row.agent} left the loop`);
-      } else if (ttlMinutes > 0 && Date.now() - Date.parse(row.seen_at) >= ttlMinutes * 60_000) {
+      } else if (ttlMinutes > 0 && this.kanban.awake.since(row.seen_at) >= ttlMinutes * 60_000) {
         this.end(row, 'failed', `Nothing was heard from ${row.agent} for ${ttlMinutes} minutes`);
       }
     }
@@ -432,8 +432,9 @@ export class Lead {
       const row = this.turnRow(id);
       this.assertTheirs(row, name);
       if (failed) {
-        this.end(row, input.out_of_usage === true ? 'released' : 'failed', failed);
-        return { project: row.project_key, turn: row.id, status: input.out_of_usage === true ? 'released' : 'failed' };
+        const status = interruption(input) ? 'released' : 'failed';
+        this.end(row, status, failed);
+        return { project: row.project_key, turn: row.id, status };
       }
       const about = JSON.parse(row.about);
       const answer = input.answer === undefined || input.answer === null ? {} : obj(input.answer, 'answer');
@@ -631,7 +632,7 @@ export class Lead {
       project: project.key,
       mode,
       status,
-      ...(mode === 'lead' && status === 'running' && { now: this.now(project.id), rest: this.kanban.rests.format(this.kanban.rests.current(project.id)), out_of_usage: this.kanban.rests.outOfUsage(loop).map(({ agent, until }) => ({ agent, until })) }),
+      ...(mode === 'lead' && status === 'running' && { now: this.now(project.id), rest: this.kanban.rests.format(this.kanban.rests.current(project.id)), out_of_usage: this.kanban.rests.outOfUsage(loop) }),
       ...(mode === 'lead' && { spent: this.kanban.rests.spent(project.id, this.kanban.loopConfig(loop)) }),
       ...(loop?.stop_reason && { stop_reason: loop.stop_reason }),
       // settled: nothing is left to draft or check in it.
@@ -645,10 +646,8 @@ export class Lead {
 
   now(projectId) {
     const { todo, in_progress: doing, review } = this.kanban.boardSummary(projectId);
-    const loop = this.kanban.loopRow(projectId);
     const rest = this.kanban.rests.current(projectId);
-    const out = rest?.why === 'usage' ? '' : this.kanban.rests.sayOut(loop);
-    if (!['budget', 'usage'].includes(rest?.why) && !this.briefStep(projectId) && todo + doing + review) return `Building: ${todo} to do, ${doing} in progress, ${review} in review.${this.kanban.jobs.sayHeld(projectId)}${out}`;
-    return `${this.waiting(projectId)}${out}`;
+    if (!['budget', 'usage'].includes(rest?.why) && !this.briefStep(projectId) && todo + doing + review) return `Building: ${todo} to do, ${doing} in progress, ${review} in review.${this.kanban.jobs.sayHeld(projectId)}`;
+    return this.waiting(projectId);
   }
 }

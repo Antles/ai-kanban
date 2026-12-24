@@ -309,6 +309,17 @@ From a used-up budget, only a higher budget wakes it.
 
 **When only one agent is out of usage,** the others go on. If the next step is for that one alone, the board says so and until when. The worker tells the board (`POST /api/projects/:key/loop/resting`) what its CLI said about the reset. It tries again at that time, and at least every 4 hours, since usage can also be bought.
 
+**Day after day** (KB-112). The lead runs on somebody's Mac, which sleeps, restarts and loses its connection (D-008).
+
+- **Time asleep counts for nobody.** The board looks at the clock every 10 seconds. A gap of a minute or more is a time in which the machine stood still, or the board wasn't running (`src/awake.js`). Claims, the lead's turns, the runner's jobs, budgets in minutes and "nothing can move" leave it out. So do the limits of the bridge and the runner for a session or a check (`scripts/awake.js`). Each program notices by itself, so it makes no difference which one wakes first.
+- **An agent that can't work isn't a task that failed.** The worker tells apart: out of usage, signed out, no connection, cut off by sleep, stopped by a person, CLI gone, no limit to keep to. It says so when it gives the work back (`interrupted`), and that doesn't count towards planning the task again. It reads this from how the CLI ended and what it printed last, and only when the CLI failed.
+- **It rests until that may be over,** and says what a person can do (`why` and `fix` in `loop/resting`). Whether it is signed in again is asked every five minutes with the CLI's own command, which uses no usage. The other agents go on.
+- **What was going on when everything was killed** is in a small file on that machine (`scripts/turn-note.js`). The agent's next worker commits what was unfinished on the task's branch and gives it back, instead of waiting for the claim to run out.
+- **Start at login** is off until somebody asks for it (`--keep-running`). It is one file for launchd, which also starts the lead again after a crash. In the background the lead asks nothing, waits for what isn't there yet, such as a board in Docker, and never starts an empty board in its place. A lead that a person paused stays paused, also after a restart.
+- **No keys in that file.** An agent that gets its key from the terminal's environment has to be signed in by itself, and the command says so.
+- **The Mac may sleep.** `--stay-awake` is there for whoever wants the night used. It is off, because it costs battery and nobody asked.
+- **Turned down:** a program of our own that looks after the lead. launchd does that already, and is there on every Mac. For Linux, `--background` is what a service would run; setting that service up is left to the person for now.
+
 **Waiting costs nothing** for agents that the bridge starts, because the bridge asks and not the model. An open session does make a model call for each question, so the answer says how long nothing will change (`retry_after_seconds`, up to an hour).
 
 **It stops** only when somebody stops or pauses it, or when it is stuck in a way only a person can clear, as today. Accepted work that can't land yet isn't that: the runner notices when the way is clear, so the lead waits, says for what, and goes on by itself. The first real run showed why. One uncommitted line in the only source file held up every task, and after half an hour the lead would have paused and stayed paused after the commit.
@@ -454,3 +465,4 @@ This uses findings that are really on the board or in the trial. The question is
 - **Tidying a long backlog** (KB-102). The choosing turn gets the 30 most relevant tasks and a count of the rest, never all of them.
 - **Changing its own method** (KB-110).
 - **Knowing how much usage is left** on a subscription.
+- **Starting at login on Linux and Windows.**

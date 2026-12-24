@@ -1,5 +1,6 @@
 // All board logic lives here. The REST API and the MCP endpoint are thin
 // adapters over this class, so both behave identically.
+import { Awake } from './awake.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { matchesAny, matchesGlob, globsOverlap } from './glob.js';
@@ -1152,6 +1153,25 @@ export class Kanban {
     this.reads = new RunnerReads(this);
     this.finishing = new Set(); // projects whose skipped checks are being made up for
     this.reads.onRunner = (projects) => this.catchUp(projects);
+    this.awake = new Awake({ from: this.lastSign(), onNap: (nap) => this.slept(nap) });
+  }
+
+  // When the board was last seen running, before it was started now: the latest thing written down that happens again and again.
+  lastSign() {
+    const { at } = this.q('SELECT MAX(at) AS at FROM (SELECT MAX(created_at) AS at FROM activity UNION ALL SELECT MAX(last_seen_at) FROM runners UNION ALL SELECT MAX(seen_at) FROM lead_turns)').get();
+    return at ? Date.parse(at) : null;
+  }
+
+  // The board starts serving. What was handed out before it stopped wasn't worked on by anybody that it could hear.
+  begin() {
+    this.rests.slept(this.awake.naps[0]);
+  }
+
+  // The machine slept: that time belongs to nobody's turn, and to no run.
+  slept({ from, to }) {
+    // from is when the board last looked, so something can have begun after it and before the sleep.
+    this.q("UPDATE project_loops SET active_ms = active_ms - MAX(0, ? - MAX(?, unixepoch(resumed_at, 'subsec') * 1000)) WHERE status = 'running' AND resumed_at IS NOT NULL").run(to, from);
+    this.rests.slept({ from, to });
   }
 
   // ---------------------------------------------------------------- helpers
@@ -1693,7 +1713,7 @@ export class Kanban {
       missing.push('estimate');
     }
     const lastActivity = row.last_activity_at ?? row.updated_at;
-    const idle = Date.now() - Date.parse(lastActivity);
+    const idle = this.awake.since(lastActivity);
     // Waiting on the Director isn't the agent's idleness; answering the question posts a comment,
     // which restarts the clock.
     const stale =
@@ -2478,7 +2498,7 @@ export class Kanban {
   reclaimExpiredClaims(projectId, overrideTtl = null) {
     const ttlMinutes = this.effectiveClaimTtl(projectId, overrideTtl);
     if (!ttlMinutes || ttlMinutes <= 0) return [];
-    const cutoff = Date.now() - ttlMinutes * 60000;
+    const quiet = (at) => this.awake.since(at) >= ttlMinutes * 60_000;
     const project = this.q('SELECT key FROM projects WHERE id = ?').get(projectId);
     if (!project) return [];
     const released = [];
@@ -2491,7 +2511,7 @@ export class Kanban {
     for (const row of inProg) {
       if (row.waiting_question !== null) continue;
       const lastAt = Math.max(Date.parse(row.last_activity_at ?? row.updated_at), this.beats.get(row.id) ?? 0);
-      if (Number.isNaN(lastAt) || lastAt > cutoff) continue;
+      if (!quiet(lastAt)) continue;
       const next = this.missingFields(row).length ? 'backlog' : 'todo';
       const note =
         row.checkpoint ??
@@ -2516,7 +2536,7 @@ export class Kanban {
     ).all(projectId);
     for (const row of reviews) {
       const claimedAt = Math.max(Date.parse(row.review_claimed_at ?? row.updated_at), this.beats.get(row.id) ?? 0);
-      if (Number.isNaN(claimedAt) || claimedAt > cutoff) continue;
+      if (!quiet(claimedAt)) continue;
       this.q('UPDATE tasks SET review_assignee = NULL, review_claimed_at = NULL, updated_at = ? WHERE id = ?').run(ts, row.id);
       this.log(projectId, row.id, taskKey(row), 'system', 'review_claim_expired', {
         previous_reviewer: row.review_assignee,
@@ -2530,8 +2550,7 @@ export class Kanban {
       `${TASK_SELECT} WHERE t.project_id = ? AND t.status = 'todo' AND t.rework = 1 AND t.assignee IS NOT NULL AND ${NOT_EPIC_SQL}`,
     ).all(projectId);
     for (const row of reworks) {
-      const lastAt = Date.parse(row.last_activity_at ?? row.updated_at);
-      if (Number.isNaN(lastAt) || lastAt > cutoff) continue;
+      if (!quiet(row.last_activity_at ?? row.updated_at)) continue;
       this.q('UPDATE tasks SET assignee = NULL, updated_at = ? WHERE id = ?').run(ts, row.id);
       this.log(projectId, row.id, taskKey(row), 'system', 'rework_unpinned', {
         previous_assignee: row.assignee,
@@ -2542,7 +2561,7 @@ export class Kanban {
 
     // 4. Expired planning lock on project_loops
     const loop = this.q('SELECT active_plan_agent, active_plan_at FROM project_loops WHERE project_id = ?').get(projectId);
-    if (loop?.active_plan_agent && loop.active_plan_at && Date.parse(loop.active_plan_at) <= cutoff) {
+    if (loop?.active_plan_agent && loop.active_plan_at && quiet(loop.active_plan_at)) {
       this.q('UPDATE project_loops SET active_plan_agent = NULL, active_plan_at = NULL, updated_at = ? WHERE project_id = ?').run(ts, projectId);
       released.push({ kind: 'plan', previous: loop.active_plan_agent });
     }
@@ -2907,7 +2926,7 @@ export class Kanban {
     return { key: taskKey(row), claimed_by: holder };
   }
 
-  releaseTask(ref, agent, { status, force = false, checkpoint, out_of_usage: outOfUsage = false, role = 'agent' } = {}) {
+  releaseTask(ref, agent, { status, force = false, checkpoint, interrupted = null, role = 'agent' } = {}) {
     const name = agentName(agent);
     const note = checkpoint === undefined ? undefined : makeCheckpoint(checkpoint, name ?? 'anonymous');
     // On a team board people take over from an agent that went quiet, or its token is revoked. Claims also run out by themselves.
@@ -2949,7 +2968,7 @@ export class Kanban {
         changes: { status: [row.status, next], assignee: [row.assignee, null] },
         ...(note && { checkpoint: JSON.parse(note).body.slice(0, 300) }),
         // Not the task's fault, so it doesn't count towards replanning it (see handedBack).
-        ...(outOfUsage && { out_of_usage: true }),
+        ...(interrupted && { interrupted }),
       });
       const released = this.formatTask(this.taskRow(row.id));
       return !status && next === 'backlog' && row.status === 'in_progress'
@@ -5240,7 +5259,7 @@ export class Kanban {
   handedBack(row, since) {
     return this.q(
       `SELECT COUNT(*) AS n FROM activity WHERE task_id = ? AND created_at > ?
-         AND (action = 'claim_expired' OR (action = 'released' AND actor <> 'system' AND detail NOT LIKE '%"out_of_usage":true%'))
+         AND (action = 'claim_expired' OR (action = 'released' AND actor <> 'system' AND detail NOT LIKE '%"out_of_usage":true%' AND detail NOT LIKE '%"interrupted":%'))
          AND id > COALESCE((SELECT MAX(id) FROM activity WHERE task_id = ? AND action = 'submitted'), 0)`,
     ).get(row.id, readEscalation(row)?.at ?? since ?? '', row.id).n;
   }
@@ -5582,7 +5601,7 @@ export class Kanban {
           // A lead has nobody who would notice a pause and end it. Where the way gets clear by itself, as when a person commits what a
           // merge is waiting for, it goes on from there.
           const waits = leading && stuck.some((r) => r.landing);
-          if (!waits && config.stuck_minutes > 0 && Date.now() - since >= config.stuck_minutes * 60_000) {
+          if (!waits && config.stuck_minutes > 0 && this.awake.since(since) >= config.stuck_minutes * 60_000) {
             return pause(`Stuck for ${config.stuck_minutes} minutes. ${reason}`);
           }
         } else if (proposal) {

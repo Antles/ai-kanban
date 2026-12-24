@@ -5,9 +5,11 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agentCommand, agentEnv, apartEnv, findUsageLimit, keyFor, limitPatterns, limitedCommand, limitsOf, parseOutput, resetAt } from './agents.js';
+import { agentCommand, agentEnv, apartEnv, cutOffBy, findUsageLimit, keyFor, limitPatterns, limitedCommand, limitsOf, parseOutput, resetAt } from './agents.js';
+import { afterAwake } from './awake.js';
 import { boardFetch, boardIsAway } from './board-fetch.js';
 import { sweep, withFolder } from './lead-folder.js';
+import { TurnNote } from './turn-note.js';
 import { restAfter } from './loop-agent-runner.js';
 import { fromHost, git, withCheckout } from './runner.js';
 import { applyPlan, buildTextPrompt, parseReply, repairPrompt } from './text-protocol.js';
@@ -16,10 +18,31 @@ const OUTPUT_KEEP = 4 * 1024 * 1024;
 const BEAT_MS = 60_000;
 const MAX_FRUITLESS = 5;
 const MAX_REST_MS = 4 * 60 * 60_000;
+const MINUTE = 60_000;
+// An agent that can't work for a reason of its own rests: [the first time, the longest]. Its work goes back without a mark against it.
+const RESTS = { signed_out: [30 * MINUTE, MAX_REST_MS], offline: [MINUTE, 15 * MINUTE], missing: [10 * MINUTE, MAX_REST_MS], uncapped: [30 * MINUTE, MAX_REST_MS], broken: [30 * MINUTE, MAX_REST_MS] };
+const SIGN_IN_MS = 5 * MINUTE;
+const FIXABLE = ['signed_out', 'missing', 'uncapped'];
+const CUT_OFF = {
+  usage: 'it ran out of usage',
+  signed_out: 'its CLI is signed out',
+  offline: 'it had no connection',
+  asleep: 'the machine slept, and that ended its session',
+  stopped: 'the lead was stopped',
+  uncapped: 'it pays for each use, and the lead has no limit that it could keep to',
+};
 // How long a finished turn waits for a board that isn't there. A claim lasts longer than this without a heartbeat.
 const OUTAGE_MS = 60 * 60_000;
 const LOOP_OVER = new Set(['completed', 'stopped', 'idle', 'paused']);
 const realSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Whether this machine has any connection at all. Asks nobody.
+const hasNetwork = () => {
+  try {
+    return Object.values(os.networkInterfaces()).flat().some((i) => !i.internal && !/^(fe80:|169\.254\.)/i.test(i.address));
+  } catch {
+    return true; // Not allowed to look, as in some sandboxes.
+  }
+};
 
 export function boardApi({ url, apiKey }, agent, fetchFn = fetch) {
   const key = keyFor(agent, apiKey);
@@ -36,9 +59,10 @@ export function boardApi({ url, apiKey }, agent, fetchFn = fetch) {
 }
 
 // Processes to end if the bridge itself is stopped.
-const running = new Set();
+const running = new Map();
 export function killRunning() {
-  for (const pid of running) {
+  for (const [pid, how] of running) {
+    how.stopped = true;
     try {
       process.kill(-pid, 'SIGKILL');
     } catch {}
@@ -47,8 +71,9 @@ export function killRunning() {
 
 // Runs a CLI to its end, or kills it (and everything it started) at the timeout or when `signal` says so. apart: its environment opens
 // nothing.
-export function runCli({ bin, args, env, apart }, { cwd, timeoutMs, signal }) {
+export function runCli({ bin, args, env, apart }, { cwd, timeoutMs, signal, started = () => {} }) {
   return new Promise((resolve) => {
+    const how = { stopped: false };
     let stdout = '';
     let stderr = '';
     let timedOut = false;
@@ -59,16 +84,19 @@ export function runCli({ bin, args, env, apart }, { cwd, timeoutMs, signal }) {
       resolve({ code: null, stdout, stderr: error.message, error });
       return;
     }
-    if (child.pid) running.add(child.pid);
+    if (child.pid) {
+      running.set(child.pid, how);
+      started(child.pid);
+    }
     const kill = () => {
       try {
         process.kill(-child.pid, 'SIGKILL');
       } catch {}
     };
-    const timer = setTimeout(() => {
+    const limit = afterAwake(timeoutMs, () => {
       timedOut = true;
       kill();
-    }, timeoutMs);
+    });
     signal?.addEventListener('abort', kill, { once: true });
     child.stdout.on('data', (d) => (stdout = (stdout + d).slice(-OUTPUT_KEEP)));
     child.stderr.on('data', (d) => (stderr = (stderr + d).slice(-256 * 1024)));
@@ -76,11 +104,12 @@ export function runCli({ bin, args, env, apart }, { cwd, timeoutMs, signal }) {
     const finish = (out) => {
       if (done) return;
       done = true;
-      clearTimeout(timer);
+      const slept = limit.slept();
+      limit.clear();
       signal?.removeEventListener('abort', kill);
       running.delete(child.pid);
       if (child.pid) kill();
-      resolve({ stdout, stderr, timedOut, ...out });
+      resolve({ stdout, stderr, timedOut, slept, stopped: how.stopped, ...out });
     };
     child.on('error', (error) => finish({ code: null, error, stderr: stderr || error.message }));
     child.on('exit', (code, signal) => setTimeout(() => finish({ code, signal }), 100));
@@ -155,8 +184,9 @@ export async function commitAll(dir, message, agent) {
 // ------------------------------------------------------------------- turns
 
 export function createWorker(opts, spec, deps = {}) {
-  const { log = console.log, run = runCli, sleep = realSleep, now = Date.now, api: ask = boardApi(opts, spec.agent), buildMcpPrompt, fetchFn = fetch, open } = deps;
+  const { log = console.log, run = runCli, sleep = realSleep, now = Date.now, api: ask = boardApi(opts, spec.agent), buildMcpPrompt, fetchFn = fetch, open, signIn = async () => 'ready', online = hasNetwork } = deps;
   const me = spec.agent;
+  const note = opts.keep ? new TurnNote({ url: opts.url, project: opts.project, agent: me, dir: opts.notesDir }) : null;
   const mine = (name) => String(name ?? '').toLowerCase() === me.toLowerCase();
   const leadUrl = (turn) => `/api/lead/turns/${turn.lead_turn.id}`;
   const taskUrl = (key) => `/api/tasks/${encodeURIComponent(key)}`;
@@ -164,12 +194,13 @@ export function createWorker(opts, spec, deps = {}) {
   const quietly = (promise) => promise.catch((err) => log(`(${err.message})`));
   // A turn can take an hour and cost money, so what came of it isn't thrown away because the board is restarting just then.
   async function api(method, at, body) {
-    const until = now() + OUTAGE_MS;
+    // Counted in tries and not by the clock, which goes on while the machine sleeps.
+    const enough = OUTAGE_MS / (opts.pollSeconds * 1000);
     for (let tries = 0; ; tries++) {
       try {
         return await ask(method, at, body);
       } catch (err) {
-        if (!boardIsAway(err) || now() >= until) throw err;
+        if (!boardIsAway(err) || tries >= enough) throw err;
         if (!tries) log(`Can't reach the board (${err.message}); keeping what this turn did until it is back`);
         await sleep(opts.pollSeconds * 1000);
       }
@@ -178,11 +209,11 @@ export function createWorker(opts, spec, deps = {}) {
 
   // Gives back whatever of this turn the agent still holds, with a note for whoever is next. Returns
   // whether there was anything, which means the turn came to nothing.
-  async function settle(turn, { reason, dir, outOfUsage = false, tail = '' }) {
+  async function settle(turn, { reason, dir, cut = null, tail = '' }) {
     if (turn.lead_turn) {
       if (turn.answered) return false;
       // Without an answer by now, there won't be one. If there is, the board says that the turn is over.
-      return api('POST', `${leadUrl(turn)}/answer`, { failed: reason.slice(0, 1000), ...(outOfUsage && { out_of_usage: true }) }).then(() => true, (err) => {
+      return api('POST', `${leadUrl(turn)}/answer`, { failed: reason.slice(0, 1000), ...(cut && { interrupted: cut }) }).then(() => true, (err) => {
         if (err.status === 409) return false;
         throw err;
       });
@@ -204,7 +235,7 @@ export function createWorker(opts, spec, deps = {}) {
     }
     await api('POST', `${taskUrl(task.key)}/release`, {
       checkpoint: `${me} stopped without submitting: ${reason}.${kept}${tail ? `\n\nThe end of its output:\n${tail.slice(-1500)}` : ''}`,
-      ...(outOfUsage && { out_of_usage: true }),
+      ...(cut && { interrupted: cut }),
     });
     return true;
   }
@@ -289,6 +320,7 @@ export function createWorker(opts, spec, deps = {}) {
       return {};
     }
     const wasClean = turn.action === 'review' && turn.task.workspace ? !(await dirty(dir)) : false;
+    note?.add({ dir });
     const held = turn.lead_turn ? leadUrl(turn) : turn.task && taskUrl(turn.task.key);
     // The board can end a lead turn, for one because the agent may not see the code any more. Then its CLI stops too.
     const over = new AbortController();
@@ -296,7 +328,7 @@ export function createWorker(opts, spec, deps = {}) {
     const startedAt = now();
     let out;
     try {
-      out = await run(command, { cwd: dir, timeoutMs: opts.turnTimeoutMinutes * 60_000, signal: over.signal });
+      out = await run(command, { cwd: dir, timeoutMs: opts.turnTimeoutMinutes * 60_000, signal: over.signal, started: (pid) => note?.add({ cli: pid }) });
     } finally {
       clearInterval(beat);
     }
@@ -309,8 +341,10 @@ export function createWorker(opts, spec, deps = {}) {
     if (out.error?.code === 'ENOENT') return { missing: `${spec.bin} isn't installed or isn't on the PATH` };
     const failed = out.code !== 0 || parsed.error;
     const limit = failed && !out.timedOut ? findUsageLimit(tail.slice(-4000), limitPatterns(spec)) : null;
-    let why = out.timedOut ? `it ran longer than ${opts.turnTimeoutMinutes} minutes` : failed ? `its CLI failed (${out.signal ?? `status ${out.code}`})` : null;
-    if (text && !limit && !out.timedOut) {
+    const text4k = tail.slice(-4000);
+    const cut = limit ? 'usage' : out.stopped ? 'stopped' : !failed || out.timedOut ? null : (cutOffBy(text4k) ?? (online() ? (out.slept > 0 ? 'asleep' : null) : 'offline'));
+    let why = cut ? CUT_OFF[cut] : out.timedOut ? `it ran longer than ${opts.turnTimeoutMinutes} minutes` : failed ? `its CLI failed (${out.signal ?? `status ${out.code}`})` : null;
+    if (text && !cut && !out.timedOut) {
       const reply = parseReply(parsed.text, prompt);
       try {
         // A CLI may finish its work and still exit badly, so a usable answer counts.
@@ -331,8 +365,8 @@ export function createWorker(opts, spec, deps = {}) {
       await git(dir, ['reset', '--hard', '--quiet']);
       await git(dir, ['clean', '-fdq']);
     }
-    const left = await settle(turn, { reason: limit ? 'it ran out of usage' : (why ?? 'its session ended'), dir, outOfUsage: Boolean(limit), tail: limit ? '' : tail });
-    return { limit, reset: limit && resetAt(tail.slice(-4000), limitPatterns(spec), now()), why: why ?? (left ? 'its session ended without finishing' : null) };
+    const left = await settle(turn, { reason: why ?? 'its session ended', dir, cut, tail: cut ? '' : tail });
+    return { cut, limit, reset: limit && resetAt(tail.slice(-4000), limitPatterns(spec), now()), why: why ?? (left ? 'its session ended without finishing' : null) };
   }
 
   async function runTurn(turn) {
@@ -359,7 +393,7 @@ export function createWorker(opts, spec, deps = {}) {
     // Planning and audits read the base branch as it is, in a checkout where a stray edit does no harm.
     if ((spec.protocol === 'text' || opts.aside) && !opts.dryRun) {
       if (turn.action === 'implement') {
-        await api('POST', `${taskUrl(task.key)}/release`, { checkpoint: '', out_of_usage: true });
+        await api('POST', `${taskUrl(task.key)}/release`, { checkpoint: '', interrupted: 'missing' });
         return { missing: `${spec.label} needs the project's merge queue, so each task has a folder of its own (npm run loop -- ${opts.project} --enable)` };
       }
       return withCheckout(repo, base, path.join(os.homedir(), '.cache', 'ai-kanban', 'loop'), 'read', (dir) => turnIn(turn, dir, opts.aside ? dir : repo));
@@ -367,15 +401,39 @@ export function createWorker(opts, spec, deps = {}) {
     return turnIn(turn, opts.cwd && !task ? opts.cwd : repo, repo);
   }
 
-  // Waits, unless the loop ends first.
-  async function rest(ms, state) {
+  // Waits, unless the loop ends first, or ready() says that there is no need to wait any longer.
+  async function rest(ms, state, ready = async () => false) {
     const until = now() + ms;
-    while (now() < until && !state.stopping) {
+    while (now() < until && !state.stopping && !(await ready())) {
       const loop = await ask('GET', `${projectUrl}/loop`).catch(() => null);
       if (loop && LOOP_OVER.has(loop.status)) return loop.status !== 'paused' ? 'over' : 'paused';
-      await sleep(Math.min(60_000, Math.max(0, until - now())));
+      await sleep(Math.min(10_000, Math.max(0, until - now()))); // Soon enough for whoever stops or pauses it.
     }
     return null;
+  }
+
+  // Rests until what keeps this agent from working may be over, and tells the board, so that others and the daily update know.
+  async function sitOut(why, reason, resting, state) {
+    const [first, longest] = RESTS[why];
+    const delayMs = resting?.why === why ? Math.min(resting.delayMs * 2, longest) : first;
+    const fix = { signed_out: spec.signed_out?.fix, missing: `install ${spec.label}, or put ${spec.bin} on the PATH`, uncapped: 'start the lead again with a limit, such as --budget-cost 5 --per day' }[why];
+    // What can be seen to be over ends the rest at once: somebody signed in, or the connection is back.
+    const seen = FIXABLE.includes(why) && (await signIn(spec)) !== 'ready';
+    const gone = why === 'offline' && !online();
+    let asked = now();
+    const ready = async () => {
+      if (gone) return online();
+      if (!seen || now() - asked < SIGN_IN_MS) return false;
+      asked = now();
+      return (await signIn(spec)) === 'ready';
+    };
+    await quietly(api('POST', `${projectUrl}/loop/resting`, { agent: me, until: new Date(now() + delayMs).toISOString(), reason: reason.slice(0, 300), why, ...(fix && { fix }) }));
+    log(`${reason.slice(0, 500)}${fix ? `. To put that right: ${fix}` : ''}. Trying again in ${Math.round(delayMs / MINUTE)} min${seen || gone ? ', or as soon as that is over' : ''}.`);
+    const ended = await rest(delayMs, state, ready);
+    // Still the same, as far as can be seen, so a turn would only fail. After the longest rest it takes one anyway: a CLI can be wrong about itself.
+    const still = async () => (gone ? !online() : seen && (await signIn(spec)) !== 'ready');
+    if (ended === null && !state.stopping && delayMs < longest && (await still())) return sitOut(why, reason, { why, delayMs }, state);
+    return { why, delayMs };
   }
 
   // Takes turns until the loop stops. Resolves with why it ended.
@@ -383,18 +441,31 @@ export function createWorker(opts, spec, deps = {}) {
     sweep();
     let resting = null;
     let waitsFor = null;
+    let trouble = null;
     let fruitless = 0;
+    // What a worker before this one was doing when it was killed, or the machine was restarted.
+    const before = await note?.left(spec.bin);
+    if (before) {
+      if (await settle(before, { reason: CUT_OFF.stopped, dir: before.dir, cut: 'stopped' }).catch((err) => (log(`(${err.message})`), false))) log(`gave back ${before.task.key}, which it was working on when it was stopped`);
+      note.end();
+    }
+    if (opts.keep) {
+      const at = await signIn(spec);
+      if (at !== 'ready') resting = await sitOut(at, at === 'missing' ? `${spec.bin} isn't installed or isn't on the PATH` : CUT_OFF[at], null, state);
+    }
     while (!state.stopping) {
       let turn;
       try {
         turn = await ask('POST', `${projectUrl}/loop/next`, { agent: me, wait_seconds: opts.once ? 0 : opts.waitSeconds, isolated: limitsOf(spec) });
       } catch (err) {
         if (err.status >= 400 && err.status < 500) return { ended: 'refused', reason: err.message };
-        log(`Board error: ${err.message}; retrying in ${opts.pollSeconds}s`);
+        if (err.message !== trouble) log(`Board error: ${err.message}; retrying every ${opts.pollSeconds}s`);
+        trouble = err.message;
         if (opts.once) return { ended: 'error', reason: err.message };
         await sleep(opts.pollSeconds * 1000);
         continue;
       }
+      trouble = null;
       if (turn.action === 'stop') {
         log(`Stopping (${turn.loop_status}): ${turn.reason}`);
         return { ended: turn.loop_status, reason: turn.reason };
@@ -410,16 +481,20 @@ export function createWorker(opts, spec, deps = {}) {
       log(`${turn.action.replaceAll('_', ' ')}${turn.task ? ` ${turn.task.key}: ${turn.task.title}` : ''}`);
       const startedAt = now();
       let outcome;
+      note?.begin(turn);
       try {
         outcome = await runTurn(turn);
       } catch (err) {
         outcome = { why: err.message };
         await quietly(settle(turn, { reason: err.message }));
       }
+      note?.end();
       if (outcome.missing) {
         log(outcome.missing);
-        await quietly(settle(turn, { reason: outcome.missing, outOfUsage: true }));
-        return { ended: 'missing', reason: outcome.missing };
+        await quietly(settle(turn, { reason: outcome.missing, cut: 'missing' }));
+        if (!opts.keep || opts.once) return { ended: 'missing', reason: outcome.missing };
+        resting = await sitOut('missing', outcome.missing, resting, state);
+        continue;
       }
       if (outcome.why) log(`nothing came of it: ${outcome.why.slice(0, 500)}`);
       if (opts.once) return { ended: 'once', turn };
@@ -432,10 +507,21 @@ export function createWorker(opts, spec, deps = {}) {
         await quietly(api('POST', `${projectUrl}/loop/resting`, { agent: me, until, reason: outcome.limit }));
         log(`out of usage ("${outcome.limit}"); trying again in ${Math.round(resting.delayMs / 60_000)} min. Its work went back to the board.`);
         if ((await rest(resting.delayMs, state)) !== null) continue;
-      } else resting = null;
+      } else if (['asleep', 'stopped'].includes(outcome.cut)) continue; // Awake again: the same work, right away.
+      else if (outcome.cut) {
+        resting = await sitOut(outcome.cut, CUT_OFF[outcome.cut], resting, state);
+        continue;
+      } else if (!outcome.why) resting = null;
       // An agent whose turns come to nothing slows down, so a broken setup doesn't burn through the loop.
       fruitless = outcome.why && !outcome.limit ? fruitless + 1 : 0;
-      if (fruitless >= MAX_FRUITLESS) return { ended: 'broken', reason: `${MAX_FRUITLESS} turns in a row came to nothing; the last: ${outcome.why}` };
+      if (fruitless >= MAX_FRUITLESS) {
+        const reason = `${MAX_FRUITLESS} turns in a row came to nothing; the last: ${outcome.why}`;
+        if (!opts.keep) return { ended: 'broken', reason };
+        // Nobody is there to start it again, so it doesn't leave.
+        resting = await sitOut('broken', reason, resting, state);
+        fruitless = MAX_FRUITLESS - 1;
+        continue;
+      }
       if (fruitless) await sleep(Math.min(120_000, opts.pollSeconds * 1000 * 2 ** (fruitless - 1)));
     }
     return { ended: 'asked' };

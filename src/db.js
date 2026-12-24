@@ -635,6 +635,9 @@ export const MIGRATIONS = [
   // For what is there already nobody wrote that down, so it has no such row.
   `ALTER TABLE lesson_tasks ADD COLUMN at TEXT;
   ALTER TABLE lesson_tasks ADD COLUMN by TEXT;`,
+
+  // KB-112: the time in which the machine slept during a turn, which nobody used.
+  "ALTER TABLE lead_clock ADD COLUMN slept_ms INTEGER NOT NULL DEFAULT 0;",
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

@@ -489,12 +489,23 @@ address where you can watch: `http://localhost:8080`, or the next free port. Fro
 | limit it | `--budget-minutes 240 --per day`, or `--budget-tokens`, or `--budget-cost`. Otherwise it uses what your AI plans give, and rests when that is used up. If an agent pays for each use (an API key), it asks for a limit first |
 | choose who works | `--agents claude,codex`, or two models of one: `--agents a=claude:opus,b=claude:sonnet` |
 | say how to test | `--test "make check"`, and `--setup "npm ci"` for what a clean copy needs first |
+| have it go on without the window (macOS) | add `--keep-running`. It runs in the background, and starts again when you log in and after a crash |
+| see how it's doing | `npm run lead -- --status`: whether it runs, what it is doing, and what needs you |
+| stop it for good | `npm run lead -- --stop ~/code/my-app`: now, and at login. What it was working on is kept |
 | stop the board too | `npm run lead -- --stop-board`. Everything on it is kept |
 
 If a finished change touches a file that you have uncommitted work in, its merge waits until you have committed that, and so does what builds
 on it. The Inbox and the Lead view say so. It goes on by itself then. The board's data is in `~/ai-kanban/data`, and its key and port in `~/ai-kanban/.env`. In your project, the lead only adds branches
 that start with `kanban/` and the folder `.kanban/`, which git ignores. Other options: `npm run lead -- --help`. On a [team board](#work-as-a-team), or to use a project that you have set up yourself, start the lead in the
 **Lead** view, or with `npm run loop -- APP --agents claude,codex --lead`.
+
+**When the Mac sleeps, so does the lead.** After waking it goes on by itself. The time asleep uses up no limit and no budget, and work that was cut
+off is done again. `--stay-awake` keeps the Mac from going to sleep by itself while the lead runs; closing the lid still puts it to sleep. When an agent runs
+out of usage, is signed out or has no connection, the others go on. The Lead view and `--status` say what to do about it, and the agent is back soon
+after you did it. If your board is in Docker, let Docker start at login too: the lead waits for it.
+
+Pausing the lead in the **Lead** view also holds for the background: it goes on when you resume it there, and not before. macOS may tell you
+once that `node` runs in the background. If your project is in Documents, Desktop or Downloads, macOS may also ask whether `node` may look there.
 
 The first turn drafts a **brief** from your code and docs:
 who the users are, what better means for them, and what the lead must not touch. What it can't point to a source for is marked as a
@@ -729,7 +740,7 @@ POST   /api/projects/:key/findings/history (looks for trouble that keeps coming 
 GET    /api/projects/:key/findings/:id     PATCH /api/projects/:key/findings/:id
 GET    /api/projects/:key/lead             PATCH /api/projects/:key/brief      (the project lead, and who the product is for)
 POST   /api/lead/turns/:id/answer          POST /api/lead/turns/:id/heartbeat      GET /api/lead/turns/:id/files
-POST   /api/projects/:key/loop/resting     (an agent is out of usage until about then)
+POST   /api/projects/:key/loop/resting     (an agent is out of usage, or can't work for another reason, until about then)
 GET    /api/projects/:key/loop/runs        GET  /api/projects/:key/loop/runs/:id[/report.html]
 GET    /api/projects/:key/scoreboard       POST /api/projects/:key/usage
 GET    /api/projects/:key/lessons          GET  /api/projects/:key/runner

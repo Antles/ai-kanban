@@ -551,9 +551,9 @@ export class RunnerJobs {
 
   // Jobs whose runner died. In a tx; returns the tasks that moved.
   reapExpired() {
-    const cutoff = new Date(Date.now() - LEASE_MS).toISOString();
     const moved = [];
-    for (const job of this.q("SELECT * FROM runner_jobs WHERE status = 'running' AND heartbeat_at < ?").all(cutoff)) {
+    for (const job of this.q("SELECT * FROM runner_jobs WHERE status = 'running'").all()) {
+      if (this.kanban.awake.since(job.heartbeat_at) <= LEASE_MS) continue;
       const out = this.settle(job, 'retry', { checks: [], message: `The runner (${job.runner}) stopped responding.` });
       if (out.moved) moved.push(out.moved);
     }

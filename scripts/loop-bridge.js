@@ -18,7 +18,7 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { agentEnv, capsFor, ensureMcp, howItPays, keyFor, loadAgents, parseAgentList } from './agents.js';
+import { agentEnv, askSignIn, capsFor, ensureMcp, howItPays, keyFor, loadAgents, parseAgentList } from './agents.js';
 import { boardFetch, rest } from './board-fetch.js';
 import { boardApi, createWorker, killRunning } from './loop-worker.js';
 import { loadRepos } from './repos.js';
@@ -427,9 +427,14 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
   }
   const now = await board('GET', `${at}/loop`);
   const leads = now.config?.mode === 'lead' && ['running', 'paused'].includes(now.status);
-  if (opts.lead || (leads && !opts.start)) await assertCapped(specs, { ...now.config, ...opts.budgets }, exec);
+  const isLead = opts.lead || (leads && !opts.start);
+  // One that is signed out can't spend anything, and doesn't say how it pays. It is asked again once it is back.
+  const signedIn = isLead ? await Promise.all(specs.map(async (s) => (await askSignIn(s, exec)) === 'ready')) : [];
+  if (isLead) await assertCapped(leads ? specs.filter((s, i) => signedIn[i]) : specs, { ...now.config, ...opts.budgets }, exec);
   // A lead works for weeks next to somebody who works in the same repo, so its agents stay out of that folder also when they plan.
-  opts.aside ??= opts.lead || (leads && !opts.start);
+  opts.aside ??= isLead;
+  // And nobody watches it, so an agent that can't work for now stays and tries again, instead of leaving for good.
+  opts.keep ??= opts.aside && !opts.once;
   const participants = participantsOf(specs);
   if (opts.lead && leads && now.status === 'running') {
     // It goes on where it was: starting it again would end its rest and begin a new round.
@@ -470,8 +475,14 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
     }
   };
   const runner = opts.noRunner || opts.dryRun ? null : keepRunner(await lacksRunner(project));
+  const signIn = async (s) => {
+    const is = await askSignIn(s, exec);
+    if (is !== 'ready' || !opts.keep) return is;
+    const { config } = await board('GET', `${at}/loop`);
+    return (await uncapped([s], config, exec)).length ? 'uncapped' : 'ready';
+  };
   const workers = specs.map((spec) =>
-    createWorker(opts, spec, { ...deps, log: (msg) => log(spec.agent, msg), buildMcpPrompt: (turn, dir) => `${buildTurnPrompt(opts.project, spec.agent, opts.aside && !turn.task ? { ...turn, repo_path: dir } : turn, opts.url)}${turn.task?.workspace ? `\n\nYou are already in the task's workspace (${dir}).` : opts.aside ? `\n\nYou are in a clean copy of the base branch (${dir}). It is thrown away afterwards, so change nothing. Stay out of the repo's own folder: somebody may have work in it that isn't committed.` : ''}\n\nDo only this turn: don't call loop_next_turn. You're started again for the next one.` }),
+    createWorker(opts, spec, { signIn, ...deps, log: (msg) => log(spec.agent, msg), buildMcpPrompt: (turn, dir) => `${buildTurnPrompt(opts.project, spec.agent, opts.aside && !turn.task ? { ...turn, repo_path: dir } : turn, opts.url)}${turn.task?.workspace ? `\n\nYou are already in the task's workspace (${dir}).` : opts.aside ? `\n\nYou are in a clean copy of the base branch (${dir}). It is thrown away afterwards, so change nothing. Stay out of the repo's own folder: somebody may have work in it that isn't committed.` : ''}\n\nDo only this turn: don't call loop_next_turn. You're started again for the next one.` }),
   );
   const ended = await Promise.all(
     workers.map(async (w) => {

@@ -16,6 +16,7 @@ import {
 } from './service.js';
 import { LOOP_MODES } from './lead.js';
 import { MAX_ANSWER_BYTES } from './repo-reads.js';
+import { interruption } from './validate.js';
 import { VERSION } from './version.js';
 
 export function registerApi(router, kanban, { guide, openapi, directorLocked = false, backups = null }) {
@@ -223,7 +224,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
       status: ctx.body.status,
       force: ctx.body.force === true,
       checkpoint: ctx.body.checkpoint,
-      out_of_usage: ctx.body.out_of_usage === true,
+      interrupted: interruption(ctx.body),
       role: ctx.role,
     }),
   );

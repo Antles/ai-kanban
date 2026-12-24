@@ -24,6 +24,7 @@ import { GitReader } from '../src/git.js';
 import { ReadRefused, answerRead } from '../src/repo-reads.js';
 import { gitHost } from '../src/pull-request.js';
 import { signedHeaders } from '../src/runner-auth.js';
+import { afterAwake } from './awake.js';
 import { boardFetch, boardIsAway, rest } from './board-fetch.js';
 import { CERT_FIX, HOSTS, HostTrouble } from './git-hosts.js';
 import { loadRepos, parseRepo } from './repos.js';
@@ -179,10 +180,10 @@ export function runCommand(command, cwd, { timeoutMs, signal } = {}) {
         process.kill(-child.pid, 'SIGKILL');
       } catch {}
     };
-    const timer = setTimeout(() => {
+    const limit = afterAwake(timeoutMs, () => {
       timedOut = true;
       kill();
-    }, timeoutMs);
+    });
     signal?.addEventListener('abort', kill, { once: true });
     const keep = (chunk) => {
       output = (output + chunk).slice(-OUTPUT_KEEP);
@@ -190,7 +191,7 @@ export function runCommand(command, cwd, { timeoutMs, signal } = {}) {
     child.stdout.on('data', keep);
     child.stderr.on('data', keep);
     const done = (code, error) => {
-      clearTimeout(timer);
+      limit.clear();
       signal?.removeEventListener('abort', kill);
       kill();
       resolve({

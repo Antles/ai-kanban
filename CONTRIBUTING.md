@@ -77,6 +77,8 @@ To rehearse without publishing, run the Release workflow by hand from the Action
 | `src/scores.js`, `src/lessons.js`, `src/loop-runs.js` | Scoreboard and routing, lessons, run reports |
 | `scripts/loop-bridge.js`, `scripts/loop-worker.js` | Runs agent CLIs one turn at a time |
 | `scripts/lead.js`, `scripts/find-checks.js` | The one command that starts a lead on a repo, and how it finds the repo's tests |
+| `src/awake.js`, `scripts/awake.js` | Time asleep doesn't count. Compare times with `awake.since`, and end a program with `afterAwake`, whenever something runs out because nobody was heard |
+| `scripts/at-login.js`, `scripts/turn-note.js` | A lead that starts at login (launchd), and what it was doing when it was killed. The tests use `test/fake-launchctl.js` and never the real launchd |
 | `scripts/agents.js`, `scripts/text-protocol.js` | Which CLIs, and how the ones without MCP take part |
 | `scripts/lead-folder.js`, `scripts/pages.js` | Where the lead's turns run, and how the pages they cite get there. What each CLI is held to is `limits` in `scripts/agents.js`: when you change it, try the real CLI with a prompt that asks it to get out |
 | `scripts/release.js`, `release/`, `.github/workflows/release.yml` | Releases and the offline bundle |

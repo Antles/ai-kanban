@@ -39,6 +39,12 @@ Each version says what changed and whether you need to do anything when you upgr
 - **A first check comes first.** In a project without a check that has to pass, a lead has one made before anything else is accepted. The agent
   hands in the command with the work (`first_check`), the runner tries it on that commit, and once it is merged all work has to pass it.
 - `--agents` takes a model: `ann=claude:opus,bob=claude:sonnet`.
+- **The lead runs day after day.** `npm run lead -- ~/code/my-app --keep-running` has it go on in the background, and start again at login and after
+  a crash (macOS). `--status` shows each lead and what needs you, `--stop` ends one for good, and `--stay-awake` keeps the Mac from going to sleep by itself.
+- **Time asleep doesn't count.** When the machine slept, no agent loses its claim or its turn for having been silent, and no time limit or budget in
+  minutes is used up. Work that sleep cut off starts again at once.
+- **An agent that can't work rests, and the others go on:** when its sign-in ran out, when there is no connection, or when its CLI is gone. The Lead view
+  says what to do. Its work goes back without counting as a failed try, and it is back soon after somebody put it right.
 
 ### Fixed
 
@@ -47,6 +53,8 @@ Each version says what changed and whether you need to do anything when you upgr
   after five tries as if something were wrong with it. A file that git ignores isn't written over any more either.
 - `npm run loop` runs a runner whenever none does, also later on. Started right after another one had stopped, it took that one to be still
   there, and nothing was checked or merged from then on.
+
+- Stopping `npm run loop` while an agent works no longer counts against the task. Three times used to send it back to be planned again.
 
 ### Upgrading
 

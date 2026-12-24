@@ -168,6 +168,20 @@ export const USAGE_LIMIT_PATTERNS = [
   /429[\s:]*too many requests/i,
 ];
 
+// What a CLI says when it ends because of its login or the connection, and not because of its work.
+const SIGNED_OUT = /not logged in|(please|must|need to) (run|use)[^.\n]{0,30}(\/login|log ?in|sign ?in)|please (log|sign) ?in|authentication_error|invalid (api key|authentication credentials|bearer token)|(oauth|access|refresh|session) ?(token|session)?[^.\n]{0,40}(has expired|expired|revoked)|\b401\b[^\n]{0,40}unauthori[sz]ed|unauthori[sz]ed[^\n]{0,20}\b401\b/i;
+const NO_CONNECTION = /\b(ENOTFOUND|EAI_AGAIN|ENETUNREACH|ENETDOWN|EHOSTUNREACH)\b|getaddrinfo|network is (down|unreachable)|(internet|network) connection|connection error|fetch failed|(could ?n[o']t|cannot|can't|unable to|failed to) (connect|resolve|reach)|dns error|error sending request|no route to host/i;
+
+// Why a CLI's session ended early although nothing was wrong with its work: "signed_out", "offline" or null. text: the end of its output.
+export const cutOffBy = (text) => (SIGNED_OUT.test(text) ? 'signed_out' : NO_CONNECTION.test(text) ? 'offline' : null);
+
+// "missing" | "signed_out" | "ready", from a command that asks about the login and costs no usage.
+export async function askSignIn(spec, exec) {
+  const { ask = ['--version'], says } = spec.signed_out ?? {};
+  const said = await exec(spec.bin, ask, { env: spec.env, timeout: 30_000 }).then((r) => `${r.stdout}\n${r.stderr}`, (err) => (err.code === 'ENOENT' ? null : String(err.message)));
+  return said === null ? 'missing' : says && new RegExp(says, 'i').test(said) ? 'signed_out' : 'ready';
+}
+
 // The latest line that says the agent is out of usage, or null.
 export function findUsageLimit(screen, patterns = USAGE_LIMIT_PATTERNS) {
   const lines = String(screen ?? '').split('\n');

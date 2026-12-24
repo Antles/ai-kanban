@@ -84,6 +84,7 @@ sidebar (without Docker the name is `DIRECTOR_KEY`, and it goes before `npm star
 - **Upgrade:** `git pull && docker compose up -d --build`. Without Docker: stop it, `git pull`, and start it. It makes a backup first if it has to
   change how things are stored.
 - **Let a lead work on a project by itself:** `npm run lead -- ~/code/my-app` in the board's folder. It makes the project too, so you can skip steps
-  2 and 3. [What it does](../../README.md#let-a-lead-decide-what-to-build).
+  2 and 3. [What it does](../../README.md#let-a-lead-decide-what-to-build). With `--keep-running` it goes on without a window and after a restart
+  (macOS). Then also let Docker start at login: Docker Desktop, Settings, General.
 - **Let agents work on their own** and check each other: [Run agents unattended](../../README.md#run-agents-unattended).
 - **Work with others:** move to a [team server](team-server.md) or [your own cloud](cloud.md). A backup of this board can be restored there.

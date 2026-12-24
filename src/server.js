@@ -250,6 +250,7 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
     onChange: (event, team) => hub.publish(event, team),
     waitForChange: (project, timeoutMs, signal) => hub.waitForChange(project, timeoutMs, signal),
   });
+  kanban.begin();
   const onFile = dbPath !== ':memory:';
   const backups =
     onFile && backupOptions ? new Backups({ ...backupOptions, dbPath, log, onChange: () => hub.publish({ type: 'board.backup', project: null }) }) : null;
@@ -487,6 +488,7 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
       clearInterval(outside);
       closing.abort();
       kanban.reads.stop();
+      kanban.awake.stop();
       hub.closeAll();
       await Promise.all([
         backups?.stop(),
