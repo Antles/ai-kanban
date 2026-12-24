@@ -29,16 +29,21 @@ const lasted = (ms) => (ms < 2 * HOUR ? plural(Math.round(ms / 60_000), 'minute'
 const tasksIn = (events) => new Set(events.map((e) => e.task)).size;
 const casesIn = (events, perTask) => (perTask ? tasksIn(events) : new Set(events.map((e) => e.id)).size);
 // How long a task waited for the answer to a question of its agent, and why it doesn't any more if it was never answered: {ms, over, again}.
-// changes: what happened to the status of the task, in order. Nobody waits while it is done, or put away in the backlog. An agent that hands
-// it back puts nothing away, although a task that lacks something then goes to the backlog too.
-function waited(question, changes, ts) {
+// q runs SQL. Nobody waits while the task is done, or put away: somebody chose the backlog for it. It isn't put away when the board
+// puts it there by itself, because its agent let go of it and a field is missing.
+export function waited(question, q, ts) {
+  // Some entries name a status that stayed the same: letting go of a task in the backlog doesn't take it out of there.
+  const changes = q(
+    `SELECT created_at AS at, json_extract(detail, '$.changes.status[1]') AS went, action = 'released' AND json_extract(detail, '$.chosen') IS NULL AS let_go
+     FROM activity WHERE task_id = ? AND went IS NOT NULL AND went <> json_extract(detail, '$.changes.status[0]') ORDER BY id`,
+  ).all(question.task_id);
   const until = question.answered_at ?? '9';
   const later = [...changes, ...(question.done_at ? [{ at: question.done_at, went: 'done' }] : [])].filter((c) => c.at > question.asked_at && c.at <= until);
   let from = question.asked_at;
   let [ms, over, again] = [0, null, false];
   const add = (to) => (ms += Math.max(0, Date.parse(to) - Date.parse(from)));
-  for (const { at, went, action } of later) {
-    const ends = went === 'done' ? 'done' : went === 'backlog' && !HANDED_BACK.includes(action) ? 'put away' : null;
+  for (const { at, went, let_go: letGo } of later) {
+    const ends = went === 'done' ? 'done' : went === 'backlog' && !letGo ? 'put away' : null;
     if (from && ends) {
       add(at);
       [from, over] = [null, ends];
@@ -47,7 +52,6 @@ function waited(question, changes, ts) {
   if (from) add(question.answered_at ?? ts);
   return { ms, over, again };
 }
-const HANDED_BACK = ['released', 'claim_expired'];
 const median = (list) => [...list].sort((a, b) => a - b)[Math.floor((list.length - 1) / 2)];
 
 // Each rule: least (how many cases it takes), of (what one case is), and find(h), which gives [{key?, title, claim, events}] for one
@@ -191,8 +195,7 @@ const RULES = {
            FROM questions q JOIN tasks t ON t.id = q.task_id WHERE t.project_id = ? AND q.blocking = 1 AND q.asked_at >= ? ORDER BY q.id`,
         )
         .all(h.project.id, h.since);
-      const changes = h.q("SELECT action, created_at AS at, json_extract(detail, '$.changes.status[1]') AS went FROM activity WHERE task_id = ? AND went IS NOT NULL ORDER BY id");
-      const long = asked.map((q) => ({ q, ...waited(q, changes.all(q.task_id), h.ts) })).filter((x) => x.ms > LONG_ANSWER);
+      const long = asked.map((q) => ({ q, ...waited(q, h.q, h.ts) })).filter((x) => x.ms > LONG_ANSWER);
       const said = ({ q, ms, over, again }) => {
         const after = again ? `after it had waited ${lasted(ms)} in all` : `${lasted(ms)} later`;
         return over ? `The task was ${over} ${after}${again ? ',' : ''} without an answer` : q.answered_at ? `The answer came ${again ? `after the task had waited ${lasted(ms)} for it in all` : after}` : 'There was no answer yet when this was counted';

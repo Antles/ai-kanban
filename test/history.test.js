@@ -1,7 +1,7 @@
 // Findings that fixed rules count in the board's own records (src/history.js).
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { HISTORY_RULES } from '../src/history.js';
+import { HISTORY_RULES, waited } from '../src/history.js';
 import { startServer } from './helpers.js';
 
 let s;
@@ -518,6 +518,132 @@ test('a question waits for as long as its task does: not while that is put away,
     'The task was put away after it had waited 12 hours in all, without an answer.',
     'There was no answer yet when this was counted.',
   ]);
+});
+
+test('letting go of a task that was put away doesn\'t take it up again, and a release to the backlog on purpose puts it away', async () => {
+  const key = await project({ hands_off: false });
+  const ok = async (res) => assert.ok((await res).status < 300, JSON.stringify((await res).body));
+  // Three of each, so that one kind alone would make a finding.
+  for (const [i, how] of ['ann lets go', 'the Director lets go', 'ann chooses the backlog', 'the Director chooses it'].flatMap((x, i) => Array(3).fill([i, x]))) {
+    const t = await task(key);
+    await ok(s.director('PATCH', `/api/tasks/${t}`, { status: 'todo' }));
+    await ok(s.call('POST', `/api/tasks/${t}/claim`, {}, 'ann'));
+    await ok(s.call('POST', `/api/tasks/${t}/questions`, { question: 'Which?' }, 'ann'));
+    const from = s.app.kanban.q('SELECT MAX(id) AS n FROM activity').get().n;
+    if (i < 2) await ok(s.director('PATCH', `/api/tasks/${t}`, { status: 'backlog' }));
+    await ok(how.startsWith('ann') ? s.call('POST', `/api/tasks/${t}/release`, i < 2 ? {} : { status: 'backlog' }, 'ann') : s.director('POST', `/api/tasks/${t}/release`, i < 2 ? {} : { status: 'backlog' }));
+    const row = s.app.kanban.taskRow(t);
+    assert.deepEqual([row.status, row.assignee], ['backlog', null], how);
+    s.app.kanban.q('UPDATE questions SET asked_at = ? WHERE task_id = ?').run(ago(3), row.id);
+    s.app.kanban.q('UPDATE activity SET created_at = ? WHERE task_id = ? AND id > ?').run(ago(3, -1), row.id, from);
+  }
+  assert.deepEqual((await read(key)).added, [], 'each of them waited one hour');
+});
+
+test('how long a question waited is the same in the log as on the board, whatever happens to its task', async () => {
+  // Random things are done to tasks through the API. After each, the board is asked what state the task is in, and the waiting is added up
+  // from that. The rule sees only the log.
+  let seed = 20261224;
+  const random = (max) => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let x = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+    return ((x ^ (x >>> 14)) >>> 0) % max;
+  };
+  const { kanban } = s.app;
+  const both = [await project({ hands_off: false, required_fields: ['labels'] }), await project({ hands_off: false })];
+  const by = { ann: (...x) => s.call(...x, 'ann'), bob: (...x) => s.call(...x, 'bob'), director: s.director };
+  const call = (who, method, path, body) => (t) => by[who](method, `/api/tasks/${t}${path}`, body);
+  const labels = (list) => call('director', 'PATCH', '', { labels: list });
+  const as = (who, method, path, body) => ({ name: `${who} ${path || 'edit'} ${JSON.stringify(body)}`, chosen: Boolean(body.status), run: [call(who, method, path, body)] });
+  // run: one call after the other. chosen: whoever does it says which status the task gets.
+  const DEEDS = [
+    ...['backlog', 'todo', 'in_progress', 'done'].flatMap((status) => [as('director', 'PATCH', '', { status }), as('director', 'POST', '/move', { status })]),
+    ...['backlog', 'todo'].map((status) => as('ann', 'PATCH', '', { status })),
+    ...['ann', 'director'].flatMap((who) => [{}, {}, { status: 'backlog' }, { status: 'todo' }].map((body) => as(who, 'POST', '/release', body))),
+    as('bob', 'POST', '/release', { force: true }),
+    ...Array(9).fill({ name: 'ann takes it up', chosen: true, run: [labels(['ui']), call('ann', 'POST', '/claim', {})] }),
+    as('director', 'PATCH', '', { priority: 'high' }),
+    { name: 'handed in', chosen: true, run: [call('ann', 'POST', '/submit', { summary: 'Done', no_code: true })] },
+    ...['accept', 'accept', 'request_changes', 'request_changes'].map((verdict) => ({ name: `handed in, and then ${verdict}`, chosen: true, run: [call('ann', 'POST', '/submit', { summary: 'Done', no_code: true }), call('director', 'POST', '/review', { verdict, feedback: 'No' })] })),
+    ...['ann', 'ann', 'director'].map((who) => ({ name: `a field is emptied, and ${who} lets go`, chosen: false, run: [labels([]), call(who, 'POST', '/release', {})] })),
+    { name: 'the loop gives up on it', chosen: true, run: [(t) => kanban.tx(() => [1, 2, 3].forEach(() => kanban.escalate(kanban.taskRow(t), 'sent back 3 times', 'ann')))] },
+    ...[[], [], [], ['ui']].map((list) => ({ name: 'its agent is swapped out', chosen: false, run: [labels(list), (t) => kanban.tx(() => kanban.releaseAgentClaims(kanban.projectRow(kanban.taskRow(t).project_key), 'ann', 'Swapped'))] })),
+  ];
+  const seen = new Set();
+  const all = new Map(both.map((key) => [key, []]));
+  for (let i = 0; i < 200; i++) {
+    const key = both[i % 2];
+    const t = await task(key, `T${i}`);
+    const { id: row } = kanban.taskRow(t);
+    const last = () => kanban.q('SELECT MAX(id) AS n FROM activity WHERE task_id = ?').get(row).n;
+    const state = () => kanban.taskRow(t).status;
+    let at = Date.now() - 25 * 24 * HOUR;
+    const stamp = (from) => {
+      const time = new Date(at).toISOString();
+      kanban.q('UPDATE activity SET created_at = ? WHERE task_id = ? AND id > ?').run(time, row, from);
+      kanban.q('UPDATE tasks SET completed_at = ? WHERE id = ? AND completed_at > ?').run(time, row, time);
+      return time;
+    };
+    const did = [];
+    let question = null;
+    let [ms, over, again, waits, answered] = [0, null, false, false, false];
+    const [asks, answers, steps] = [random(4), 4 + random(14), 6 + random(8)];
+    await s.director('PATCH', `/api/tasks/${t}`, { labels: ['ui'], status: 'todo' });
+    stamp(0);
+    for (let step = 0; step < steps; step++) {
+      const passed = (1 + random(30)) * HOUR;
+      at += passed;
+      if (waits && !answered) ms += passed;
+      const from = last();
+      // Refused while the task is done.
+      const asked = !question && step >= asks && (await s.call('POST', `/api/tasks/${t}/questions`, { question: 'Which?' }, 'ann')).body.id;
+      if (asked) {
+        question = asked;
+        kanban.q('UPDATE questions SET asked_at = ? WHERE id = ?').run(stamp(from), question);
+        waits = true; // Also in the backlog: whoever asks then wants to know.
+        did.push('ASKED');
+        continue;
+      }
+      if (question && !answered && step >= answers) {
+        await s.director('POST', `/api/questions/${question}/answer`, { answer: 'Blue' });
+        kanban.q('UPDATE questions SET answered_at = ? WHERE id = ?').run(stamp(from), question);
+        answered = true;
+        did.push('ANSWERED');
+        continue;
+      }
+      const deed = DEEDS[random(DEEDS.length)];
+      did.push(`${passed / HOUR} h, ${deed.name}`);
+      for (const act of deed.run) {
+        const before = state();
+        await act(t);
+        const now = state();
+        did.push(`  ${before} → ${now}`);
+        seen.add(`${deed.name}: ${before} → ${now}`);
+        if (!question || answered || now === before) continue;
+        const ends = now === 'done' ? 'done' : now === 'backlog' && deed.chosen ? 'put away' : null;
+        if (ends && waits) [waits, over] = [false, ends];
+        else if (now !== 'backlog' && !ends && !waits) [waits, over, again] = [true, null, true];
+      }
+      stamp(from);
+    }
+    if (!question) continue;
+    at += HOUR;
+    if (waits && !answered) ms += HOUR;
+    const asked = kanban.q("SELECT q.*, CASE WHEN t.status = 'done' THEN t.completed_at END AS done_at FROM questions q JOIN tasks t ON t.id = q.task_id WHERE q.id = ?").get(question);
+    assert.deepEqual(waited(asked, (sql) => kanban.q(sql), new Date(at).toISOString()), { ms, over, again }, `${t}\n${did.join('\n')}`);
+    all.get(key).push({ ms: ms + (waits && !answered ? Date.now() - at : 0), open: !answered && !over });
+  }
+  // What it is about did happen.
+  for (const one of [/ann \/release {}: backlog → backlog$/, /director \/release {}: backlog → backlog$/, /ann lets go: in_progress → backlog$/, /ann \/release {"status":"backlog"}: in_progress → backlog$/, /director \/release {"status":"backlog"}: in_progress → backlog$/,
+    /gives up on it: \w+ → backlog$/, /swapped out: in_progress → backlog$/, /done → todo$/, /then accept: review → done$/, /then request_changes: review → todo$/]) assert.ok([...seen].some((x) => one.test(x)), `${one} never happened: do it more often, or run more histories`);
+  // And the finding counts the same.
+  for (const [key, list] of all) {
+    const long = list.filter((x) => x.ms > 8 * HOUR);
+    await read(key);
+    const { claim } = (await found(key)).find((f) => /^Questions wait long/.test(f.title));
+    assert.match(claim, new RegExp(`^${long.length} of ${list.length} blocking questions waited more than eight hours\\. ${long.filter((x) => x.open).length} of them had no answer yet\\.`));
+  }
 });
 
 test('one task doesn\'t make a lesson active, whatever words the lesson has by then', async () => {

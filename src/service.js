@@ -2981,6 +2981,8 @@ export class Kanban {
       this.log(row.project_id, row.id, key, name ?? 'anonymous', 'released', {
         changes: { status: [row.status, next], assignee: [row.assignee, null] },
         ...(note && { checkpoint: JSON.parse(note).body.slice(0, 300) }),
+        // Somebody said where it goes, and not the board.
+        ...(status && next !== row.status && { chosen: true }),
         // Not the task's fault, so it doesn't count towards replanning it (see handedBack).
         ...(interrupted && { interrupted }),
       });
