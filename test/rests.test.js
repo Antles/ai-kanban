@@ -554,6 +554,45 @@ test('closing the window of the bridge ends the turn at once, and hands its work
   }
 });
 
+test('one Ctrl-C through npm lets the bridge finish its turn, and the runner give back what it does', async () => {
+  const key = await lead({ config: { look_turns: 0 } });
+  const repo = tempRepo();
+  repo.commit({ 'a.txt': 'a' }, 'Start');
+  await ok(s.director('PATCH', `/api/projects/${key}`, { repo_path: repo.dir, verification: true, merge_queue: true, checks: [{ name: 'test', command: 'true', required: true }] }));
+  await ok(s.director('POST', '/api/tasks', { project: key, title: 'Do', status: 'todo' }));
+  const marks = path.join(tmp, 'marks');
+  const file = path.join(tmp, 'ctrl-c.json');
+  const turn = `const fs = require('node:fs'); fs.appendFileSync(${JSON.stringify(marks)}, 'begun '); setTimeout(() => fs.appendFileSync(${JSON.stringify(marks)}, 'finished '), 1500)`;
+  fs.writeFileSync(file, JSON.stringify(Object.fromEntries(['ann', 'bob'].map((name) => [name, { bin: process.execPath, protocol: 'mcp', pays: 'plan', headless: ['-e', turn, '{prompt}'] }]))));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(npm_|KANBAN_|API_KEY)/i.test(k)));
+  const cases = [
+    [['loop', '--', key, '--url', s.base, '--agents', 'ann,bob', '--agents-file', file, '--poll', '1', '--wait', '1'], () => fs.existsSync(marks), /Stopping loop bridge after active turns finish/g],
+    [['runner', '--', key, '--url', s.base, '--work-dir', path.join(tmp, 'ctrl-c')], (said) => /serving/.test(said), /Stopping…/g],
+  ];
+  for (const [args, ready, says] of cases) {
+    // In a group of its own, as in a terminal. The signal goes to npm and to what it runs, and npm passes it on as well.
+    const child = spawn('npm', ['run', '--silent', ...args], { cwd: path.resolve(import.meta.dirname, '..'), env, detached: true });
+    let said = '';
+    for (const out of [child.stdout, child.stderr]) out.on('data', (d) => (said += d));
+    const gone = new Promise((r) => child.on('close', r));
+    try {
+      for (let i = 0; !ready(said); i++) {
+        assert.ok(i < 200, said);
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      process.kill(-child.pid, 'SIGINT');
+      assert.equal(await gone, 0, said);
+      assert.equal(said.match(says)?.length, 1, said);
+    } finally {
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {}
+    }
+  }
+  const words = fs.readFileSync(marks, 'utf8').trim().split(' ');
+  assert.equal(words.filter((w) => w === 'finished').length, words.filter((w) => w === 'begun').length);
+});
+
 test('without a budget nothing is counted against it, and a loop with a goal has neither rests nor a clock', async () => {
   const key = `GO${n++}`;
   await ok(s.director('POST', '/api/projects', { key, name: key, hands_off: true }));

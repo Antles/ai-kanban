@@ -21,7 +21,7 @@ import { pathToFileURL } from 'node:url';
 import { agentEnv, askSignIn, capsFor, ensureMcp, howItPays, keyFor, loadAgents, parseAgentList } from './agents.js';
 import { boardFetch, rest } from './board-fetch.js';
 import { boardApi, createWorker, killRunning, newShared } from './loop-worker.js';
-import { outliveReader } from './processes.js';
+import { onStop, outliveReader } from './processes.js';
 import { loadRepos } from './repos.js';
 import { enabledMessage, hasRunnerHere, parseRunnerArgs, runRunner, runnerClient } from './runner.js';
 
@@ -611,17 +611,11 @@ async function main() {
   const state = { stopping: false };
   const stop = new AbortController();
   // SIGHUP: its window was closed.
-  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
-    process.on(sig, () => {
-      if (state.stopping || sig !== 'SIGINT') {
-        state.stopping = true;
-        stopNow(stop);
-        return;
-      }
-      state.stopping = true;
-      console.log('\nStopping loop bridge after active turns finish… (Ctrl-C again to stop now)');
-    });
-  }
+  onStop(['SIGINT', 'SIGTERM', 'SIGHUP'], (signal, again) => {
+    state.stopping = true;
+    if (again || signal !== 'SIGINT') return stopNow(stop);
+    console.log('\nStopping loop bridge after active turns finish… (Ctrl-C again to stop now)');
+  });
   if (opts.agents) {
     const ended = await runAgents(opts, { state, signal: stop.signal });
     const limit = ended.find((e) => e.ended === 'limit');

@@ -32,6 +32,22 @@ export async function isStill({ pid, started } = {}) {
   return at === null || Math.abs(at - started) <= NEAR_MS;
 }
 
+// Calls fn(signal, again) when somebody ends this program. again: they did before. Under "npm run" one Ctrl-C arrives twice, from the
+// terminal and passed on by npm, so what comes right after another of its kind is the same one.
+const SAME_MS = 500;
+export function onStop(signals, fn) {
+  let last = null;
+  for (const signal of signals) {
+    process.on(signal, () => {
+      const at = performance.now();
+      if (last?.signal === signal && at - last.at < SAME_MS) return;
+      const again = last !== null;
+      last = { signal, at };
+      fn(signal, again);
+    });
+  }
+}
+
 // Whatever read this program's output can go before it: a window that is closed, or "tee" at Ctrl-C. It still has work to hand back then.
 export function outliveReader() {
   for (const out of [process.stdout, process.stderr]) out.on('error', () => {});

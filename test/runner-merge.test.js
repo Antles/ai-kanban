@@ -195,6 +195,62 @@ test('a file that git does not know about, ignored or not, is not written over e
   assert.match((await get(key)).merge.problem, /work in local\.env/);
 });
 
+test('nothing that git does not know is lost where a folder and a file change places', async () => {
+  const repo = await project('PLACES', { merge_queue: true });
+  repo.commit({ 'old/a.js': '1\n' }, 'a folder');
+  const cases = [
+    ['notes', { 'notes/n.md': 'theirs\n' }, 'notes'],
+    ['old/x.log', { 'old/a.js': null, old: 'now a file\n' }, 'old/x\\.log'],
+  ];
+  for (const [mine, files, named] of cases) {
+    const { key } = await work(repo, 'PLACES', files);
+    await run('PLACES');
+    await review(key, 'accept');
+    fs.appendFileSync(path.join(repo.dir, '.git', 'info', 'exclude'), `/${mine}\n`);
+    fs.writeFileSync(path.join(repo.dir, mine), 'mine\n');
+    await run('PLACES');
+    const held = await get(key);
+    assert.match(held.merge.problem, new RegExp(`there is work in ${named} that isn't committed`));
+    assert.equal(fs.readFileSync(path.join(repo.dir, mine), 'utf8'), 'mine\n');
+    fs.rmSync(path.join(repo.dir, mine));
+    s.app.kanban.q("UPDATE runner_jobs SET not_before = NULL WHERE status = 'queued'").run();
+    await run('PLACES');
+    assert.equal((await get(key)).status, 'done', `without ${mine} it lands`);
+  }
+});
+
+test('a file of which only the case of the name changes is not in its own way', async () => {
+  const repo = await project('CASE', { merge_queue: true });
+  repo.commit({ 'Readme.md': 'x\n' }, 'readme');
+  const { key } = await work(repo, 'CASE', { 'b.txt': 'b\n' });
+  const dir = path.join(repo.dir, '..', `${path.basename(repo.dir)}-case`);
+  repo.git('worktree', 'add', '-q', dir, `kanban/${key.toLowerCase()}`);
+  repo.git('-C', dir, 'mv', 'Readme.md', 'README.md');
+  repo.git('-C', dir, 'commit', '-q', '-m', 'louder');
+  const commit = repo.git('-C', dir, 'rev-parse', 'HEAD');
+  repo.git('worktree', 'remove', '--force', dir);
+  assert.equal((await s.call('POST', `/api/tasks/${key}/submit`, { summary: 'again', commit }, 'ann')).status, 200);
+  await run('CASE');
+  await review(key, 'accept');
+  await run('CASE');
+  assert.equal((await get(key)).status, 'done', JSON.stringify((await get(key)).merge));
+  assert.ok(fs.readdirSync(repo.dir).includes('README.md'));
+});
+
+test('what a person has staged stays staged, whatever their git is set to do before a merge', async () => {
+  const repo = await project('STAGED', { merge_queue: true });
+  repo.git('config', 'merge.autoStash', 'true');
+  const { key } = await work(repo, 'STAGED', { 'b.txt': 'b\n' });
+  await run('STAGED');
+  await review(key, 'accept');
+  fs.writeFileSync(path.join(repo.dir, 'a.txt'), 'staged\n');
+  repo.git('add', 'a.txt');
+  fs.writeFileSync(path.join(repo.dir, 'a.txt'), 'newer\n');
+  await run('STAGED');
+  assert.equal((await get(key)).status, 'done');
+  assert.deepEqual([repo.git('status', '--porcelain'), repo.git('show', ':a.txt'), fs.readFileSync(path.join(repo.dir, 'a.txt'), 'utf8')], ['MM a.txt', 'staged', 'newer\n']);
+});
+
 test('a base branch that broke gets one fix task, and other work waits for it instead of being blamed', async () => {
   const repo = await project('BROKE', { merge_queue: true });
   const first = await work(repo, 'BROKE', { 'one.txt': '1\n' });

@@ -29,7 +29,7 @@ import { boardFetch, boardIsAway, rest } from './board-fetch.js';
 import { readJson, readText } from './files.js';
 import { CERT_FIX, HOSTS, HostTrouble } from './git-hosts.js';
 import { sendUpdates } from './mailer.js';
-import { isStill, newProcess, outliveReader, thisProcess } from './processes.js';
+import { isStill, newProcess, onStop, outliveReader, thisProcess } from './processes.js';
 import { loadRepos, parseRepo } from './repos.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -404,9 +404,26 @@ async function homeOf(repo, branch) {
   return null;
 }
 
+// What lies where a merge puts a new file, or where one of its folders goes, and isn't in git. known: the files in git that the merge changes.
+async function inPlaceOf(home, file, known) {
+  const look = (f) => fs.lstatSync(path.join(home, f), { throwIfNoEntry: false });
+  const parts = file.split('/');
+  for (let i = 1; i <= parts.length; i++) {
+    const place = parts.slice(0, i).join('/');
+    const there = look(place);
+    if (!there) return [];
+    if (there.isDirectory()) continue;
+    // It may be one that the merge takes away. On most Macs, Readme.md is found as README.md too.
+    const same = (f) => f.toLowerCase() === place.toLowerCase() && look(f)?.ino === there.ino;
+    return known.some(same) ? [] : [place];
+  }
+  // A folder is there. What git knows in it goes with the merge.
+  return (await git(home, ['--literal-pathspecs', 'ls-files', '-z', '--others', '--', file])).stdout.split('\0').filter(Boolean);
+}
+
 // Why the merge can't be brought to where the base branch is checked out, as {message, fix}, or null: somebody is in the middle of something
 // there, or has work in a file that it would change. That is one that is changed and not committed, also when git was told to look away from
-// it, or one that git doesn't know. Git itself would write over one that is ignored.
+// it, or one that git doesn't know, there or where the merge needs a folder. Git itself would write over one that is ignored.
 async function inTheWay(job, baseSha, mergedSha) {
   const home = await homeOf(job.repo_path, job.base_branch);
   if (!home) return null;
@@ -423,7 +440,10 @@ async function inTheWay(job, baseSha, mergedSha) {
     const [here, known] = await Promise.all([['hash-object', '--', f], ['rev-parse', `HEAD:${f}`]].map((args) => git(home.path, args, { allowFail: true })));
     if (here.stdout !== known.stdout) theirs.push(f);
   }
-  const files = changed.filter((f) => theirs.includes(f) || (added.includes(f) && fs.existsSync(path.join(home.path, f))));
+  const known = changed.filter((f) => !added.includes(f));
+  const unknown = [];
+  for (const f of added) unknown.push(...(await inPlaceOf(home.path, f, known)));
+  const files = [...new Set([...changed.filter((f) => theirs.includes(f)), ...unknown])];
   if (files.length) {
     return {
       message: `${job.base_branch} is checked out in ${home.path}, and there is work in ${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''} that isn't committed`,
@@ -450,7 +470,8 @@ async function land(job, baseSha, mergedSha) {
   if (theirs) return { held: true, ...theirs };
   const home = await homeOf(job.repo_path, job.base_branch);
   if (home) {
-    const out = await git(home.path, ['merge', '--ff-only', mergedSha], { allowFail: true });
+    // With autostash, git would put back what they had staged as if they hadn't.
+    const out = await git(home.path, ['-c', 'merge.autoStash=false', 'merge', '--ff-only', '--no-overwrite-ignore', mergedSha], { allowFail: true });
     // Not foreseen, so the checks would run again each time.
     return out.ok ? null : { held: true, wait_seconds: 900, ...refused(job, home, out) };
   }
@@ -1072,13 +1093,11 @@ async function main() {
       console.log(enabledMessage(project));
     }
   }
-  for (const sig of ['SIGINT', 'SIGTERM']) {
-    process.on(sig, () => {
-      if (stop.signal.aborted) process.exit(1);
-      console.log('\nStopping…');
-      stop.abort();
-    });
-  }
+  onStop(['SIGINT', 'SIGTERM'], (_, again) => {
+    if (again) process.exit(1);
+    console.log('\nStopping…');
+    stop.abort();
+  });
   console.log(`Runner "${opts.name}" serving ${opts.projects.join(', ') || Object.keys(opts.repos).join(', ') || 'every project whose folder is on this machine,'} on ${opts.url}${opts.runnerKey ? ' (signed results)' : ''}`);
   await runRunner(opts, { client, log: (line) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${line}`) });
   process.exit(0);

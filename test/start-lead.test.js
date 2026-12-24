@@ -144,7 +144,7 @@ test('a repo without tests gets a first check, made by one agent and accepted by
   saveMail(path.join(files.data, 'mail.json'), { boards: [], to: 'ann@example.org', from: 'ann@example.com', password: 'x', host: '127.0.0.1', port: 465, at: '23:59' });
   const out = await start(repo.dir, { files, fakes });
   assert.match(out.said, /Codex, with two models: what m-2-astra builds, m-2-sol checks, and the other way round/);
-  assert.match(out.said, /npm test fails in a clean copy of main/);
+  assert.match(out.said, /npm test fails in a clean copy of main[^\n]*The end of what it printed:\n(?: {4}[^\n]*\n)+ {2}If a clean copy only needs something first, .*--setup "<command>" or --test "<command>"/);
   assert.match(out.said, /So the first thing that gets built is a check, and nothing else is accepted before it is in/);
   assert.doesNotMatch(out.said, /--email/);
   assert.equal((await boardOf(files)(`/api/projects/${out.key}/updates`)).emails[0].at, '23:59', 'its runner offers to send the daily update');
@@ -215,6 +215,13 @@ test('what is wrong with the folder is said in words, and an address that is tak
   repo.git('branch', '-m', 'trunk');
   assert.equal((await lookAtRepo(path.join(repo.dir, 'src'))).base, 'trunk', 'a folder inside it stands for the repo');
   await assert.rejects(lookAtRepo(repo.dir, 'gone'), /has no branch gone/);
+  // As in a home folder with its settings in git: whoever gives a folder in it doesn't mean all of that.
+  for (const outer of [repoWith({ '.zshrc': 'x', '.gitignore': 'code/\n' }), repoWith({ '.zshrc': 'x' }), repoWith(null)]) {
+    const app = path.join(outer.dir, 'code', 'my-app');
+    fs.mkdirSync(app, { recursive: true });
+    fs.writeFileSync(path.join(app, 'a.js'), '1');
+    await assert.rejects(lookAtRepo(app), /code\/my-app isn't a git repo of its own\. It lies inside another one, .*Run git init in .*code\/my-app and commit/);
+  }
 
   // Not one of those that the system hands out: the next one could be a board of another test.
   const other = createServer((req, res) => res.end('{"ok":true}')).unref();

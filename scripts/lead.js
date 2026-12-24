@@ -14,6 +14,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { Writable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
 import { mailOf as mailText } from '../src/update-page.js';
 import { askSignIn, loadAgents, parseAgentList, twoModels } from './agents.js';
 import { Login, labelOf, nodePath } from './at-login.js';
@@ -22,7 +23,7 @@ import { readJson, writeJson } from './files.js';
 import { findChecks, ranNothing } from './find-checks.js';
 import { assertNotKept, execChild, hereZone, parseBridgeArgs, participantsOf, runAgents, stopNow, uncapped, unknownOption } from './loop-bridge.js';
 import { NotSetUp, addBoard, readMail, setUpMail } from './mailer.js';
-import { isStill, newProcess, outliveReader, thisProcess } from './processes.js';
+import { isStill, newProcess, onStop, outliveReader, thisProcess } from './processes.js';
 import { loadRepos } from './repos.js';
 import { git, parseRunnerArgs, readEnvFile, runCommand, runnerClient, withCheckout } from './runner.js';
 
@@ -94,6 +95,12 @@ export async function lookAtRepo(folder, wanted = '') {
   if (!top && (await ask('rev-parse', '--is-bare-repository')) === 'true') throw new Stop(`${folder} is a bare repo: it has no files to work with. Make a clone of it (git clone ${typed(folder)} <new folder>), and give that folder.`);
   if (!top) throw new Stop(`${folder} isn't a git repo. The lead builds each change on a branch of its own, so it needs one. Run git init there, commit what belongs in it, and try again.`);
   const dir = fs.realpathSync(top);
+  // The folder may lie inside another repo, such as a home folder with its settings in git. Without a file in there, that one isn't meant.
+  const inside = await ask('rev-parse', '--show-prefix');
+  const knows = async (at) => Boolean((await git(dir, ['ls-tree', '--name-only', at, '--', inside], { allowFail: true })).stdout);
+  if (inside && !(await knows('HEAD')) && !(wanted && (await knows(`refs/heads/${wanted}`)))) {
+    throw new Stop(`${folder} isn't a git repo of its own. It lies inside another one, ${dir}, which has none of its files. Run git init in ${folder} and commit what belongs in it, and try again. If you mean the other one, give that folder.`);
+  }
   if (!(await ask('rev-parse', '--verify', '--quiet', 'HEAD^{commit}'))) throw new Stop(`${dir} has no commit yet. Commit what belongs in it, and try again.`);
   const isBranch = async (name) => Boolean(name && (await ask('rev-parse', '--verify', '--quiet', `refs/heads/${name}^{commit}`)));
   let base = wanted;
@@ -586,7 +593,8 @@ AI Kanban lead for ${short(repo.dir)}
     tried = await tryTests(repo, { test: opts.test, setup: opts.setup || project.setup_command || '', workDir: saved.workDir, timeoutMs: saved.checkTimeoutMinutes * 60_000, signal, say: (line) => say(`Tests: ${line}…`) });
     goOn();
     for (const t of tried.passed) say(`Tests: ${t.command} passes (${t.seconds} s). All work has to pass it.`);
-    for (const t of tried.failed) say(`Tests: ${t.command} ${t.why} in a clean copy of ${repo.base}, so it can't show yet whether a change is sound.`);
+    for (const t of tried.failed) say(`Tests: ${t.command} ${t.why} in a clean copy of ${repo.base}, so it can't show yet whether a change is sound.${t.output ? ` The end of what it printed:\n${lastLines(stripVTControlCharacters(t.output), 8).replace(/^/gm, '    ')}` : ''}`);
+    if (tried.failed.length) say('  If a clean copy only needs something first, or the tests run another way: stop this, and start it again with --setup "<command>" or --test "<command>".');
     if (!tried.passed.length) say(`Tests: ${tried.failed.length ? 'none that pass' : 'none found'}. So the first thing that gets built is a check, and nothing else is accepted before it is in.`);
     if (tried.passed.length) {
       const names = tried.passed.map((t) => t.name.toLowerCase());
@@ -877,19 +885,16 @@ async function main() {
   const state = { stopping: false };
   const stop = new AbortController();
   let working = false;
-  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
-    process.on(sig, () => {
-      const again = state.stopping;
-      state.stopping = true;
-      if (again || !working || sig !== 'SIGINT') {
-        stopNow(stop);
-        // Nothing to hand back yet, only a copy to remove that the tests ran in.
-        if (!working) setTimeout(() => process.exit(1), 1500);
-        return;
-      }
-      console.log('\nStopping after the turns that are running. Ctrl-C again to stop now.');
-    });
-  }
+  onStop(['SIGINT', 'SIGTERM', 'SIGHUP'], (signal, again) => {
+    state.stopping = true;
+    if (again || !working || signal !== 'SIGINT') {
+      stopNow(stop);
+      // Nothing to hand back yet, only a copy to remove that the tests ran in.
+      if (!working) setTimeout(() => process.exit(1), 1500);
+      return;
+    }
+    console.log('\nStopping after the turns that are running. Ctrl-C again to stop now.');
+  });
   if (opts.background) return keepLead(opts, { state, signal: stop.signal, run: (...args) => ((working = true), runAgents(...args)) });
   const out = await startLead(opts, { ask: terminal ? askFor(false) : null, pause: terminal ? 5 : 0, state, signal: stop.signal, run: (...args) => ((working = true), runAgents(...args)) });
   if (out.already || out.kept) return out.undone ? 1 : 0;

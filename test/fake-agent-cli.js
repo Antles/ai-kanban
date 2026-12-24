@@ -1,6 +1,6 @@
 // Pretend `claude`, `codex` and `agy`, found on the PATH like the real ones. They answer whether they are signed in, and take turns: they
 // write a brief, make a first check, accept each other's work, and find nothing when they look for evidence. FAKE_CLIS is a folder with
-// state.json ({claude: {signed_in, pays}}) and calls.jsonl, where each call is written down.
+// state.json ({claude: {signed_in, pays, slow (ms for each turn)}}) and calls.jsonl, where each call is written down.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -42,6 +42,10 @@ async function main([name, ...args]) {
   const model = args[args.indexOf('--model') + 1] && args.includes('--model') ? args[args.indexOf('--model') + 1] : null;
   const kind = /# Who is this product for/.test(prompt) ? 'draft_brief' : /# Does this brief describe/.test(prompt) ? 'check_brief' : /ACTION: IMPLEMENT/.test(prompt) ? 'implement' : /ACTION: REVIEW/.test(prompt) ? 'review' : 'look';
   note({ kind, model, asked: prompt.slice(0, 200), prompt });
+  if (me.slow) {
+    await new Promise((r) => setTimeout(r, me.slow));
+    note({ finished: kind });
+  }
   const reply = (value) => {
     const text = typeof value === 'string' ? value : `\`\`\`json\n${JSON.stringify(value)}\n\`\`\``;
     if (name === 'codex') console.log(`${JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text } })}\n${JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 5, output_tokens: 5 } })}`);

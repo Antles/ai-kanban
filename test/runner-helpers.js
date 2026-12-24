@@ -44,7 +44,11 @@ export function runnerKit(getServer) {
     const dir = path.join(repo.dir, '..', `${path.basename(repo.dir)}-${branch.replaceAll('/', '-')}`);
     const exists = repo.git('branch', '--list', branch);
     repo.git('worktree', 'add', '-q', ...(exists ? [dir, branch] : ['-b', branch, dir, from]));
-    for (const [file, content] of Object.entries(files)) content === null ? fs.rmSync(path.join(dir, file)) : fs.writeFileSync(path.join(dir, file), content);
+    for (const file of Object.keys(files).filter((f) => files[f] === null)) repo.git('-C', dir, 'rm', '-q', '--', file); // with its folder, if that is empty then
+    for (const [file, content] of Object.entries(files).filter(([, c]) => c !== null)) {
+      fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      fs.writeFileSync(path.join(dir, file), content);
+    }
     repo.git('-C', dir, 'add', '-A');
     repo.git('-C', dir, 'commit', '-q', '-m', 'work');
     const sha = repo.git('-C', dir, 'rev-parse', 'HEAD');

@@ -93,6 +93,13 @@ test('a board that a lead worked with before is waited for, and never replaced b
   await assert.rejects(ensureBoard({ url, ours: true }, { files, exec: volume, server: never }), /The board didn't start/);
 });
 
+// As the terminal does it: everything that the command started gets the signal.
+function endGroup(child, signal) {
+  try {
+    process.kill(-child.pid, signal);
+  } catch {}
+}
+
 // A copy of this repo, a repo to work on, pretend CLIs and a pretend launchd, as on somebody's Mac.
 async function machine({ url } = {}) {
   const home = fs.mkdtempSync(path.join(tmp, 'mac-'));
@@ -121,8 +128,10 @@ async function machine({ url } = {}) {
     });
   // As in a window that stays open: {child, out(), done}. A test that fails leaves none behind.
   const windows = [];
-  const open = (...args) => {
-    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(kanban, 'scripts', 'lead.js'), ...args], { cwd: home, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const open = (...args) => inWindow(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(kanban, 'scripts', 'lead.js'), ...args], home);
+  const openWithNpm = (...args) => inWindow('npm', ['run', '--silent', 'lead', '--', ...args], kanban);
+  const inWindow = (bin, args, cwd) => {
+    const child = spawn(bin, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     windows.push(child);
     let said = '';
     for (const stream of [child.stdout, child.stderr]) stream.on('data', (d) => (said += d));
@@ -148,7 +157,7 @@ async function machine({ url } = {}) {
   };
   const login = () => execFileSync(path.join(bin, 'launchctl'), ['bootstrap', 'gui/501', plist()], { env });
   ends.push(async () => {
-    for (const child of windows) child.kill('SIGKILL');
+    for (const child of windows) endGroup(child, 'SIGKILL');
     if (plist()) await lead('--stop');
     await lead('--stop-board');
   });
@@ -157,7 +166,7 @@ async function machine({ url } = {}) {
     const res = await fetch(`${url ?? `http://localhost:${saved.KANBAN_PORT}`}${at}`, { ...options, headers: { 'content-type': 'application/json', 'x-role': 'director', authorization: `Bearer ${saved.KANBAN_API_KEY ?? ''}` } });
     return res.json();
   };
-  return { home, repo, fakes, launchd, lead, open, plist, entry, log, crash, login, board, boardPid, data };
+  return { home, repo, fakes, launchd, lead, open, openWithNpm, plist, entry, log, crash, login, board, boardPid, data };
 }
 const looks = (m) => m.fakes.calls().filter((c) => c.kind === 'look').length;
 
@@ -257,6 +266,31 @@ test('of two that start on one repo in the same moment, one goes on, and it hand
   assert.ok(Date.now() - began < 5000, 'also while it waits for the board to have something');
   assert.equal(fs.readdirSync(path.join(m.home, '.cache', 'ai-kanban', 'turns')).length, 0, 'nothing is left for the next start to do');
   assert.equal(m.entry().pid, undefined);
+});
+
+test('one Ctrl-C through npm finishes the turns that run, and another one ends them', { timeout: 120_000 }, async () => {
+  const m = await machine();
+  const finished = () => m.fakes.calls().filter((c) => c.finished).length;
+  const begun = () => m.fakes.calls().filter((c) => c.kind).length;
+  for (const name of ['claude', 'codex']) m.fakes.set(name, { slow: 2500 });
+  const first = m.openWithNpm(m.repo.dir);
+  await until('a turn', () => begun() > 0);
+  endGroup(first.child, 'SIGINT');
+  await first.done;
+  assert.ok(begun() > 0 && finished() === begun(), first.out());
+  assert.equal(first.out().match(/Stopping after the turns that are running/g)?.length, 1, first.out());
+
+  for (const name of ['claude', 'codex']) m.fakes.set(name, { slow: 60_000 });
+  const before = [begun(), finished()];
+  const second = m.openWithNpm(m.repo.dir);
+  await until('another turn', () => begun() > before[0]);
+  endGroup(second.child, 'SIGINT');
+  await sleep(800);
+  const began = Date.now();
+  endGroup(second.child, 'SIGINT');
+  await second.done;
+  assert.ok(Date.now() - began < 10_000, second.out());
+  assert.equal(finished(), before[1]);
 });
 
 test('after a restart it waits until the board is there, as with Docker, and starts none of its own', { skip: !mac && 'launchd is only on a Mac', timeout: 240_000 }, async () => {
