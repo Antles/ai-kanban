@@ -33,6 +33,10 @@ const ELSE =
   'Then the open question: what else changed for users, better or worse? A measure only sees what it was made to see, so look beyond it: other commands and screens, wrong input, speed, the docs. ' +
   'Say in what_else what you looked at and what you found, also if that is nothing. Name each side effect that users would notice under side_effects; it becomes a finding, and another agent checks it. ';
 
+const hasBefore = ({ versions }) => Boolean(versions?.some((v) => v.folder === 'before'));
+const isSha = (value) => /^[0-9a-f]{7,64}$/i.test(value ?? '');
+const same = (a, b) => line(a, 1000).toLowerCase() === line(b, 1000).toLowerCase();
+
 // The lead turns that check a bet, as KINDS in lead.js has them.
 export const RESULT_TURNS = {
   check_result: {
@@ -43,19 +47,19 @@ export const RESULT_TURNS = {
     versions: ({ versions }) => versions,
     question: ({ ref }) => `Did ${ref} help the people it was built for?`,
     guidance: ({ measured_in: where, versions, experiment, counted }) => {
-      const both = versions?.some((v) => v.folder === 'before');
+      const both = hasBefore({ versions });
       return (
         'What was to be measured, and what it was before, was written down before anything was built. Repeat exactly that, and don\'t replace it with a measure that gives a nicer answer. ' +
         (where === 'history'
-          ? `${counted ? 'The board counted it by the same rule before and after: see "counted". ' : 'Do what "measure" says in the folder board-history/ (read board-history/README.md first), once for the time in "periods.before" and once for the time in "periods.after". '}The two periods can differ in length and in how much was done, so compare shares, not only numbers. `
-          : `${both ? 'The folder before/ has the version without it, and after/ the version that users have now. Do what "measure" says in both, in the same way' : 'The version without it is not there, so compare with "starting_point". The version that users have now is in after/. Do what "measure" says there'}. "also_changed" lists what else was finished in between: don't count its effect as this bet's. ${where === 'trial' ? 'The measure is a task of a user: do it as they would, and say where it was slow or confusing. ' : ''}`) +
+          ? `${counted ? 'The board counted it by the same rule before and after: see "counted". It writes both numbers down itself, so leave "before" and "after" out. ' : 'Do what "measure" says in the folder board-history/ (read board-history/README.md first), once for the time in "periods.before" and once for the time in "periods.after". '}The two periods can differ in length and in how much was done, so compare shares, not only numbers. `
+          : `${both ? 'The folder before/ has the version without it, and after/ the version that users have now. Do what "measure" says in both, in the same way' : 'The version without it is not there, so compare with "starting_point". Nobody can measure that again, so it stands: leave "before" out. The version that users have now is in after/. Do what "measure" says there'}. "also_changed" lists what else was finished in between: don't count its effect as this bet's. ${where === 'trial' ? 'The measure is a task of a user: do it as they would, and say where it was slow or confusing. ' : ''}`) +
         'helped: what was expected happened, at least for the most part. not_enough: it moved the right way, but by less than expected, and one small follow-up could change that; say which in follow_up. no_help: nothing changed for users, or it got worse. cant_tell: the measure could not be repeated, or shows too little to say. An honest cant_tell is worth more than a guess. ' +
         `${experiment ? 'It was an experiment: say in outcome which of its outcomes came true, by number. ' : ''}${ELSE}You change no files that matter: the folder is thrown away.`
       );
     },
-    format: ({ measured_in: where, experiment }) => ({
-      before: { is: 'A number, or what you saw', how: 'The command, or what you counted', printed: 'What it printed' },
-      after: { is: '…', how: '…', printed: '…' },
+    format: ({ measured_in: where, experiment, versions, counted }) => ({
+      ...((where === 'history' ? !counted : hasBefore({ versions })) && { before: { is: 'A number, or what you saw', how: 'The command, or what you counted', printed: 'What it printed' } }),
+      ...(!counted && { after: { is: 'A number, or what you saw', how: 'The command, or what you counted', printed: 'What it printed' } }),
       result: 'helped, not_enough, no_help or cant_tell',
       why: 'In a few sentences, from the two above',
       ...(experiment && { outcome: 1 }),
@@ -114,27 +118,46 @@ export class Results {
     return last ? { stage: last.stage ?? null, since: last.since } : { stage: bet.stage ?? null, since: bet.stage_since ?? bet.accepted_at };
   }
 
-  // What was finished for a bet since a moment, the first one first: [{key, by, commit, before}]. commit: where it is on the base branch, as
-  // far as the board knows. before: the base branch without it.
+  // What was finished for a bet since a moment, in the order it landed: [{key, by, commit, at, before, before_at}]. by: everybody who handed
+  // in a round of it. commit: where it is on the base branch, as far as the board knows. before: the base branch without it, as it was at
+  // before_at. Only the runner's word counts for that. The commit under a merged one won't do: after a rebase it has the first part of the work.
   landed(bet, since = bet.accepted_at) {
     if (!bet.epic_id) return [];
     return this.q("SELECT t.*, p.key AS project_key FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.epic_id = ? AND t.status = 'done' AND t.completed_at >= ? ORDER BY t.completed_at, t.id")
       .all(bet.epic_id, since)
       .map((t) => {
-        const { merged, commit } = JSON.parse(t.handoff ?? '{}');
-        return { key: `${t.project_key}-${t.number}`, by: this.kanban.latestSubmitter(t), commit: merged?.sha ?? commit ?? null, before: merged?.base_sha ?? (merged?.sha ? `${merged.sha}^` : null) };
-      });
+        const { merged, pull_request: pull, commit_sha: sha, commit } = JSON.parse(t.handoff ?? '{}');
+        const at = merged?.at ?? t.completed_at;
+        // It was on the base branch already when the runner came to merge it: then nobody knows since when.
+        const known = merged?.via === 'pull_request' ? { sha: pull?.base_sha, at: pull?.at } : merged?.base_sha === merged?.sha ? null : { sha: merged.base_sha, at };
+        return { key: `${t.project_key}-${t.number}`, by: this.submitters(t), commit: merged?.sha ?? sha ?? commit ?? null, at, ...(known?.sha && { before: known.sha, before_at: known.at ?? at }) };
+      })
+      .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   }
 
-  // Who built how many tasks of a bet.
+  // Everybody who handed in a round of a task: whoever took it over after a review didn't build all of it.
+  submitters(task) {
+    const names = this.q("SELECT DISTINCT actor FROM activity WHERE task_id = ? AND action = 'submitted'").all(task.id).map((r) => r.actor);
+    return [...new Set([...names, this.kanban.latestSubmitter(task)])].filter(Boolean);
+  }
+
+  // What was known before anything of the stage that is judged now was built: {is, how, commit, at, had_it}. For the rest of a big bet that is
+  // what was found about its smallest version, or the rest would get the credit for that. had_it: since when users had that version.
+  start(bet) {
+    if (this.about(bet).stage !== 'rest') return { ...JSON.parse(bet.starting_point), at: bet.accepted_at };
+    const all = this.of(bet);
+    const rest = all.findIndex((r) => r.stage === 'rest');
+    const last = all.slice(0, rest < 0 ? all.length : rest).at(-1);
+    return { ...last.after, at: last.at, had_it: last.had_it ?? last.at };
+  }
+
   builders(bet) {
-    const out = new Map();
-    for (const { by } of this.landed(bet)) if (by) out.set(by, (out.get(by) ?? 0) + 1);
-    return out;
+    return [...new Set(this.landed(bet).flatMap((t) => t.by))];
   }
 
+  // How many tasks of a bet `name` had a part in.
   builtBy(bet, name) {
-    return [...this.builders(bet)].filter(([by]) => this.kanban.oneAgent(by, name)).reduce((n, [, tasks]) => n + tasks, 0);
+    return this.landed(bet).filter((t) => t.by.some((by) => this.kanban.oneAgent(by, name))).length;
   }
 
   // ------------------------------------------------------------- when users have it
@@ -275,7 +298,7 @@ export class Results {
   // the result says so (D-019).
   checkers(project, bet, loop) {
     const seen = JSON.parse(loop?.seen ?? '{}');
-    const builders = [...this.builders(bet).keys()];
+    const builders = this.builders(bet);
     const authors = JSON.parse(bet.authors);
     const needs = RESULT_TURNS.check_result.needs(JSON.parse(bet.terms));
     const here = JSON.parse(loop?.participants ?? '[]')
@@ -301,16 +324,20 @@ export class Results {
     const { measured_in: where, counted_by: rule } = JSON.parse(bet.terms);
     const about = { bet: bet.id, ref: betRef(bet.number), measured_in: where, ...(bet.kind === 'experiment' && { experiment: true }), ...(where === 'history' && rule && { counted: true }) };
     if (where === 'history') return { kind: 'check_result', about };
-    const { stage, since } = this.about(bet);
-    // Of the rest of a big bet, the starting point was measured on a version without its smallest version, so that one won't do.
-    const before = this.landed(bet, since)[0]?.before ?? (stage === 'rest' ? null : (JSON.parse(bet.starting_point)?.commit ?? null));
-    const after = JSON.parse(bet.in_hands).commit ?? null; // null: the base branch as it is.
+    // The base branch just before the first part landed, or else the version that was measured then. A part without a commit changed no code. If
+    // the first one that did has no "before", a later one won't do: that has the first in it.
+    const first = this.landed(bet, this.about(bet).since).find((t) => t.commit);
+    const start = this.start(bet);
+    const before = first?.before ? { commit: first.before, at: first.before_at } : { commit: start.commit, at: start.at };
+    about.since = before.at;
+    // commit null: the base branch as it is. has: what must be in it. Whoever makes the folder looks, since a clone can be behind.
+    const after = { commit: JSON.parse(bet.in_hands).commit ?? null, has: this.landed(bet).map((t) => t.commit).filter(isSha) };
     // Only a worker can keep from its agent which version is which.
-    if (where === 'trial' && before && limits) {
+    if (where === 'trial' && before.commit && limits) {
       const newer = randomInt(1, 3);
-      return { kind: 'trial', about: { ...about, newer, versions: [1, 2].map((n) => ({ folder: `version-${n}`, commit: n === newer ? after : before })) } };
+      return { kind: 'trial', about: { ...about, newer, versions: [1, 2].map((n) => ({ folder: `version-${n}`, ...(n === newer ? after : { commit: before.commit }) })) } };
     }
-    return { kind: 'check_result', about: { ...about, versions: [...(before ? [{ folder: 'before', commit: before }] : []), { folder: 'after', commit: after }] } };
+    return { kind: 'check_result', about: { ...about, versions: [...(before.commit ? [{ folder: 'before', commit: before.commit }] : []), { folder: 'after', ...after }] } };
   }
 
   // Whether to offer a bet's tasks to `name` last: it has built nothing of that bet and somebody else has, so it could check it later.
@@ -318,24 +345,18 @@ export class Results {
     const bet = task.epic_id ? this.kanban.bets.ofEpic(task.epic_id) : null;
     if (!bet) return false;
     const on = this.q("SELECT assignee FROM tasks WHERE epic_id = ? AND status = 'in_progress' AND assignee IS NOT NULL").all(bet.epic_id).map((t) => t.assignee);
-    const builders = [...this.builders(bet).keys(), ...on];
+    const builders = [...this.builders(bet), ...on];
     return builders.length > 0 && !builders.some((b) => this.kanban.oneAgent(b, name));
   }
 
   // ------------------------------------------------------------- what the turns get
 
-  // Two periods of the same kind to count in: before the first part of the bet landed, and since users have it.
+  // Two periods of the same kind to count in: before the first part of the bet landed, and since users have it. Before the rest of a big bet
+  // is the time in which users had its smallest version.
   periods(bet, ts = now()) {
-    const { since } = this.about(bet);
-    const [first] = this.landedAt(bet, since);
-    const { at } = JSON.parse(bet.in_hands);
-    const to = first ?? bet.built_at;
-    const most = (from, until) => (Date.parse(until) - Date.parse(from) > HISTORY_DAYS * DAY_MS ? new Date(Date.parse(until) - HISTORY_DAYS * DAY_MS).toISOString() : from);
-    return { before: { from: new Date(Date.parse(to) - HISTORY_DAYS * DAY_MS).toISOString(), to }, after: { from: most(at, ts), to: ts } };
-  }
-
-  landedAt(bet, since) {
-    return this.q("SELECT completed_at FROM tasks WHERE epic_id = ? AND status = 'done' AND completed_at >= ? ORDER BY completed_at").all(bet.epic_id, since).map((t) => t.completed_at);
+    const to = this.landed(bet, this.about(bet).since)[0]?.at ?? bet.built_at;
+    const most = (from, until) => new Date(Math.max(Date.parse(from), Date.parse(until) - HISTORY_DAYS * DAY_MS)).toISOString();
+    return { before: { from: most(this.start(bet).had_it ?? 0, to), to }, after: { from: most(JSON.parse(bet.in_hands).at, ts), to: ts } };
   }
 
   material(row, about, project) {
@@ -344,16 +365,19 @@ export class Results {
     if (row.kind === 'trial') return { user_task: terms.measure };
     const { id } = this.kanban.projectRow(project.key);
     const { now: _, created_at: __, tasks: ___, epic: ____, challenge: _____, not_picked: ______, in_hands: hands, ...words } = this.kanban.bets.format(bet);
-    const { since } = this.about(bet);
-    const own = this.landed(bet, since).map((t) => t.key);
+    const { stage, since } = this.about(bet);
+    const parts = this.landed(bet, since);
+    const all = this.landed(bet).map((t) => t.key);
+    // What is in one of the two and not in the other.
     const also = this.q("SELECT p.key || '-' || t.number AS key, t.title FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.project_id = ? AND t.status = 'done' AND t.type <> 'epic' AND t.completed_at >= ? ORDER BY t.completed_at DESC")
-      .all(id, this.landedAt(bet, since)[0] ?? since)
-      .filter((t) => !own.includes(t.key));
+      .all(id, about.since ?? parts[0]?.at ?? since)
+      .filter((t) => !all.includes(t.key));
     const history = about.measured_in === 'history';
     const periods = history && this.periods(bet);
+    const start = this.start(bet);
     return {
-      bet: words,
-      built: own,
+      bet: stage === 'rest' ? { ...words, starting_point: { is: start.is, how: start.how, from: 'when its smallest version was checked' } } : words,
+      built: parts.map((t) => t.key),
       users_have_it_since: day(hands.at),
       ...(also.length && { also_changed: also.slice(0, MAX_ALSO).map((t) => `${t.key}: ${line(t.title, 160)}`), ...(also.length > MAX_ALSO && { left_out: { also_changed: also.length - MAX_ALSO } }) }),
       ...(history && { periods }),
@@ -414,6 +438,24 @@ export class Results {
     return bet;
   }
 
+  // The two numbers of a check. twice: the checker could measure both. Otherwise the one from before stands as it was written down then: nobody
+  // may put another in its place, from memory or from a guess.
+  points(problems, bet, answer, { tell, twice, commits }) {
+    const start = this.start(bet);
+    const given = this.point(problems, answer.before, 'before', tell && twice);
+    if (!twice && given && !same(given.is, start.is)) problems.push(`before: nobody can measure that again, so what was found then stands: "${line(start.is, 200)}". Compare with that, and leave "before" out`);
+    const after = this.point(problems, answer.after, 'after', tell);
+    return {
+      before: twice && given ? { ...given, ...(commits.before && { commit: commits.before }) } : { is: start.is, how: start.how, ...(start.commit && { commit: start.commit }), at_the_start: true },
+      after: after && { ...after, ...(commits.after && { commit: commits.after }) },
+    };
+  }
+
+  countedPoints(counted) {
+    const point = ({ count, days, submitted }) => ({ is: `${count} in ${days} days, with ${plural(submitted, 'piece')} of work submitted`, how: 'Counted by the board' });
+    return { before: point(counted.before), after: point(counted.after) };
+  }
+
   check_result(turn, about, answer, problems, ts, { commits = {} } = {}) {
     const project = this.kanban.projectRow(turn.project_key);
     const bet = this.betOf(turn, about);
@@ -421,13 +463,11 @@ export class Results {
     const result = word(answer.result);
     if (!RESULTS.includes(result)) problems.push(`result must be one of ${RESULTS.join(', ')}`);
     const tell = result !== 'cant_tell';
-    const start = JSON.parse(bet.starting_point);
     const history = terms.measured_in === 'history';
-    const twice = history ? !about.counted : about.versions.some((v) => v.folder === 'before');
-    const before = this.point(problems, answer.before, 'before', tell && twice) ?? { is: start.is, how: start.how, ...(start.commit && { commit: start.commit }), at_the_start: true };
-    const after = this.point(problems, answer.after, 'after', tell);
+    const counted = about.counted && this.kanban.history.compare(project, this.kanban.findings.row(project.id, terms.counted_by).rule, this.periods(bet, ts));
+    const { before, after } = counted ? this.countedPoints(counted) : this.points(problems, bet, answer, { tell, twice: history || hasBefore(about), commits });
     const why = this.kanban.bets.say(problems, answer.why, 'why', 3000, 'what the two say, in a few sentences');
-    if (after && ['helped', 'not_enough'].includes(result) && line(before.is, 1000).toLowerCase() === line(after.is, 1000).toLowerCase()) problems.push(`result: before and after are the same ("${line(after.is, 80)}"), so nothing moved. Then it is no_help or cant_tell`);
+    if (after && ['helped', 'not_enough'].includes(result) && same(before.is, after.is)) problems.push(`result: before and after are the same ("${line(after.is, 80)}"), so nothing moved. Then it is no_help or cant_tell`);
     const followUp = this.kanban.bets.say(problems, answer.follow_up, 'follow_up', 1000, result === 'not_enough' && this.mayFollow(bet) && 'what one small follow-up should change');
     let outcome = null;
     if (about.experiment) {
@@ -436,15 +476,14 @@ export class Results {
     }
     const beyond = this.sideEffects(project, turn, bet, answer, problems, history ? ['task', 'file'] : ['command', 'file'], ts);
     if (problems.length) return {};
-    const counted = about.counted && this.kanban.history.compare(project, this.kanban.findings.row(project.id, terms.counted_by).rule, this.periods(bet, ts));
     return this.save(
       project,
       bet,
       {
         result,
         way: terms.measured_in === 'history' ? 'history' : terms.measured_in === 'trial' ? 'trial' : 'measure',
-        before: { ...before, ...(twice && commits.before && { commit: commits.before }) },
-        ...(after && { after: { ...after, ...(commits.after && { commit: commits.after }) } }),
+        before,
+        ...(after && { after }),
         ...(counted && { counted }),
         why,
         ...(followUp && result === 'not_enough' && { follow_up: followUp }),
@@ -521,7 +560,7 @@ export class Results {
     const ref = betRef(bet.number);
     const { stage, since } = this.about(bet);
     const built = this.builtBy(bet, result.by);
-    const one = { stage: bet.stage ?? null, since, ...result, ...(built && { built_part: built }), at: ts };
+    const one = { stage: bet.stage ?? null, since, ...(bet.in_hands && { had_it: JSON.parse(bet.in_hands).at }), ...result, ...(built && { built_part: built }), at: ts };
     const all = [...this.of(bet), one];
     this.q('UPDATE bets SET results = ? WHERE id = ?').run(JSON.stringify(all), bet.id);
     const fresh = { ...bet, results: JSON.stringify(all) };

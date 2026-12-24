@@ -82,7 +82,7 @@ const aBet = (turn) => ({
   expected: 'Every report names it', measure: 'Count the last ten reports', measured_in: 'product', check_after_days: 0, gives_up_when: 'Nobody reads it', turns: 4,
 });
 const ANSWERS = {
-  check_result: () => ({ before: { is: 'Not there', how: 'npm start' }, after: { is: 'There', how: 'npm start' }, result: 'helped', why: 'It is there now', what_else: 'The other pages look the same', side_effects: [] }),
+  check_result: () => ({ after: { is: '9 of 10', how: 'npm run report' }, result: 'helped', why: 'It is there now', what_else: 'The other pages look the same', side_effects: [] }),
   draft_brief: (turn) => ({ parts: Object.fromEntries(Object.keys(turn.answer_format.parts).map((p) => [p, { text: p === 'in_hands_when' ? 'merged' : `About ${p}`, source: 'README.md' }])) }),
   check_brief: (turn) => ({ parts: Object.fromEntries(Object.keys(turn.answer_format.parts).map((p) => [p, { verdict: 'holds' }])), alternatives: [{ name: 'Other', url: 'https://example.com', note: 'Does it too' }] }),
   look: looked,

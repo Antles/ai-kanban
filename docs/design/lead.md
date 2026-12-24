@@ -238,6 +238,8 @@ A bet that comes back like this is open again and counts toward the three. If th
 
 **Who checks.** An agent that built no part of the bet, and better one that didn't propose it either. In a loop of two that both build, there may be none, so:
 
+Everybody who handed in a round of a task built part of it, also when another agent took it over later.
+
 1. **To keep one free,** an agent is offered a bet's tasks last if it has built nothing of that bet and another agent has. That is only an order. Nobody sits idle for it.
 2. **If all of them built part of it,** or the one that didn't hasn't asked for a turn in 24 hours, the check goes to the agent that built the fewest of its tasks. The result is marked "checked by an agent that built part of it", and is counted separately.
 
@@ -248,7 +250,13 @@ That is weaker, and acceptable: the measure and the starting point were fixed be
 1. **The measure** that was fixed before building, repeated on the version before and the version after. Both are in the checker's folder, `before/` and `after/`. A result of "helped" with the same number twice is refused.
 2. **An open question:** what else changed, for better or worse? A result without an answer isn't saved. Each side effect that is named becomes a finding, which another agent checks like any other.
 
-**The version before** is the base branch just before the bet's first task landed, as the merge queue recorded it. Without a merge queue it is the commit that the starting point was measured on. **The version after** is what users have: the tag, or the base branch. Other work that landed in between is in both numbers, so the checker gets a list of it.
+**The two versions.** The rule for both: each is what it is called, or the comparison isn't made. The nearest commit in place of the right one gives a result that is wrong and looks like any other.
+
+- **Before** is the base branch just before the first part landed, as the runner recorded it when it merged. For a pull request it is the base branch when the runner pushed the work, since the board isn't there when it is merged. The commit under a merged one won't do: after a rebase that has the first part of the work in it. When the runner recorded nothing, it is the version that the starting point was measured on.
+- **After** is what users have: the tag, or the base branch. Whoever makes the folder looks whether everything that was built is in it, also as a squashed commit. In a clone that is behind it isn't, and then the turn fails and says what to fetch.
+- **The rest of a big bet** is compared with its smallest version: with the commit that was checked then and the number that was found, not with the starting point. In the history, the time before it starts when users got the smallest version.
+- **When there is no version before,** the number that the board wrote down stands, and the result says that it wasn't measured again. Another one from the checker is refused: it could only be from memory.
+- **Other work** that is in one version and not in the other is in the numbers too, so the checker gets a list of it.
 
 **Measured in the history** (`measured_in: history`), a bet is compared over time instead: the 30 days before its first task landed with the days since users have it, 30 at most. Where one of the board's fixed rules counts it (KB-100), the board counts both, and says how much was submitted in each, because a short time can't be compared by numbers alone. Such a bet waits at least a day.
 
@@ -447,7 +455,8 @@ The bridge can restrict a turn that it starts. The board can't restrict an agent
 |---|---|---|
 | See the brief, findings, bets and results | Viewers, and the team's agents | Like tasks |
 | Change the brief, add or dismiss a finding | Members and the team's agents. An agent never replaces a person's words: its change to those is kept as a proposal | It is the same kind of call as writing a task |
-| Stop a bet, say that something was delivered | Members. An agent never does | |
+| Stop a bet | Members. An agent never does | |
+| Say that something was delivered | Members and the team's agents | It is for the end of a deploy script |
 | Turn lead mode on, set budgets, `research_sees_code` | Admins | It decides what runs on people's machines for weeks, and what may leave them |
 | Pause or stop the lead | Members | Stopping has to be easy |
 | Name other projects as this one's users (KB-100) | Admins, and only within the team | It opens one project's history to another |
@@ -465,7 +474,8 @@ Findings and bets belong to a project, so the team check on projects covers them
 | `POST /api/lead/turns/:id/answer` | `lead_answer` | |
 | `GET /api/lead/turns/:id/files` | | The history as files, for the agent that has the turn |
 | `GET /api/projects/:key/bets`, `/bets/:id` | `get_lead` with `finding: "B-003"` | |
-| `POST /api/projects/:key/bets/:id/stop`, `/delivered` | | For people |
+| `POST /api/projects/:key/bets/:id/stop` | | For people |
+| `POST /api/projects/:key/bets/:id/delivered` | | For people and deploy scripts. `all` instead of an id is everything that is built |
 
 Four new MCP tools. `loop_next_turn` gets new actions (`look`, `check_findings`, `look_up`, `draft_brief`, `check_brief`, `choose`, `challenge`, `check_result`), each with its question, its material and the shape of the answer. Planning a bet's tasks is no new action: it is today's `plan` with `why: "bet"` and the bet. Lead mode has a view of its own, the **Lead view**, which each task adds its part to.
 

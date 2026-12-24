@@ -188,7 +188,8 @@ test('users of a project that tags its versions have a bet once a tag contains a
   const turn = await next(key, 'bob');
   assert.equal(turn.action, 'check_result');
   assert.deepEqual((await betOf(key)).in_hands.tag, 'v1.2');
-  assert.deepEqual(turn.lead_turn.versions, [{ folder: 'before', commit: base }, { folder: 'after', commit: three }], 'users have the tag, not the branch');
+  assert.deepEqual(turn.lead_turn.versions, [{ folder: 'before', commit: base }, { folder: 'after', commit: three, has: [one, two] }], 'users have the tag, not the branch');
+  assert.ok(turn.instructions.includes(`after/ from ${three}, which must contain ${one}, ${two} (git merge-base --is-ancestor)`), 'an open session has to look itself');
   assert.deepEqual((await answerRead(repo.dir, { op: 'tagsWith', args: [one] })).map((t) => t.name), ['v1.1', 'v1.2'], 'a runner answers it too');
   await assert.rejects(answerRead(repo.dir, { op: 'tagsWith', args: ['--format=x'] }), /doesn't answer/);
   fs.rmSync(repo.dir, { recursive: true, force: true });
@@ -346,13 +347,68 @@ test('a big bet goes on to its rest once its smallest version helped, and only t
   await next(key, 'ann');
   const turn = await next(key, 'bob');
   assert.deepEqual(turn.built, rest, 'the check is about the rest');
-  await answer(turn, 'bob', NO_HELP);
+  await answer(turn, 'bob', { ...NO_HELP, before: undefined, after: { is: '9 of 10', how: 'npm run report' } });
   const bet = await betOf(key);
   assert.equal(bet.state, 'no_help');
   assert.match(bet.now, /Its smallest version helped and stays/);
   const undo = await get(`/api/tasks/${bet.undo.key}`);
   assert.ok(rest.every((k) => undo.description.includes(k)) && !undo.description.includes(`- ${small}`));
   assert.match(undo.title, /Take back the rest of B-001/);
+});
+
+// A big bet whose smallest version went from 2 to 9 of 10, and whose rest is being built: {key, epic}. commits: what the worker had then. delivered: how
+// many days ago users got it.
+async function resting({ commits, delivered, ...options } = {}) {
+  const { key, epic } = await accepted({ ...options, bet: { big: true, smallest: 'One line', ...options.bet } });
+  await built(key, epic);
+  if (delivered) await hand(key, delivered);
+  await answer(await next(key, 'bob'), 'bob', RESULT, commits && { commits });
+  midnight();
+  assert.equal((await next(key, 'ann')).bet?.stage, 'rest');
+  return { key, epic };
+}
+async function hand(key, days) {
+  await next(key, 'ann');
+  sql('UPDATE bets SET in_hands = ? WHERE project_id = ?', JSON.stringify({ how: 'delivered', by: 'x', at: ago(days) }), idOf(key));
+}
+const sha = (letter) => letter.repeat(40);
+const merged = (from, to) => ({ merged: { sha: sha(to), base_sha: sha(from) } });
+const checkOf = async (key) => (await next(key, 'ann'), next(key, 'bob'));
+const beforeOf = (turn) => turn.lead_turn.versions.find((v) => v.folder === 'before')?.commit;
+
+test('the rest of a big bet is compared with its smallest version, and never gets the credit for that', async () => {
+  const cases = [
+    ['no merge queue: the version that was checked then', { commits: { before: sha('a'), after: sha('b') } }, [{ commit: sha('c') }], sha('b')],
+    ['the first task changed no code', { commits: { after: sha('b') } }, [{}, merged('c', 'd')], sha('c')],
+    ['the first that did does not say what was there before, and the next one has it in it', { commits: { after: sha('b') } }, [{ commit: sha('c') }, merged('c', 'd')], sha('b')],
+    ['nobody knows a version', { commit: sha('a') }, [{}], undefined],
+  ];
+  for (const [what, options, parts, wanted] of cases) {
+    const { key, epic } = await resting(options);
+    for (const handoff of parts) await built(key, epic, 'ann', { handoff });
+    const turn = await checkOf(key);
+    assert.equal(beforeOf(turn), wanted, what);
+    assert.deepEqual(turn.bet.starting_point, { is: '9 of 10', how: 'npm run report', from: 'when its smallest version was checked' }, what);
+    const said = { ...RESULT, before: wanted && RESULT.after };
+    assert.match((await send(turn, 'bob', said)).body.error, /before and after are the same \("9 of 10"\)/, what);
+    if (!wanted) assert.match((await send(turn, 'bob', RESULT)).body.error, /before: nobody can measure that again.*"9 of 10"/, 'not what it was before the smallest version');
+    const { state } = await answer(turn, 'bob', { ...said, result: 'not_enough', after: { is: '9.5 of 10', how: 'x' }, follow_up: 'More' });
+    // Its follow-up is judged with it, so from the same start.
+    assert.equal(state, 'accepted', what);
+    await built(key, epic, 'ann', { handoff: { commit: sha('e') } });
+    const last = await checkOf(key);
+    assert.equal(last.bet.starting_point.is, '9 of 10', what);
+    assert.equal((await answer(last, 'bob', { ...RESULT, before: wanted && RESULT.after, after: { is: '10 of 10', how: 'x' } })).state, 'helped', 'there is no second rest');
+    assert.equal((await betOf(key)).results.at(-1).before.is, '9 of 10', what);
+  }
+});
+
+test('in the history, the time before the rest of a big bet is the time with its smallest version', async () => {
+  const { key, epic } = await resting({ brief: { in_hands_when: 'delivered' }, bet: { measured_in: 'history', check_after_days: 1 }, delivered: 5 });
+  await built(key, epic);
+  await hand(key, 2);
+  const { periods } = await next(key, 'bob');
+  assert.equal(Math.round((Date.now() - Date.parse(periods.before.from)) / DAY), 5, 'and not thirty days');
 });
 
 test('what was built before a result stays that, also when the clock was put back a little in between', async () => {
@@ -374,6 +430,70 @@ test('the rest of a big bet is never planned when nobody can tell, or when it di
     assert.equal((await answer(await next(key, 'bob'), 'bob', said)).state, state);
     assert.match((await post('/api/tasks', { project: key, title: 'More', epic, status: 'todo' }, 'ann')).body.error, new RegExp(`is over \\(${state}\\)`));
   }
+});
+
+test('a number from before that nobody can measure again stands as the board has it', async () => {
+  const { key, epic } = await accepted();
+  await built(key, epic);
+  const turn = await next(key, 'bob');
+  assert.deepEqual([beforeOf(turn), Object.keys(turn.answer_format)[0]], [undefined, 'after'], 'it is not asked for');
+  assert.match(turn.guidance, /leave "before" out/);
+  const res = await send(turn, 'bob', { ...RESULT, before: { is: '0 of 10', how: 'from memory' }, after: { is: '2 of 10', how: 'npm run report' } });
+  assert.match(res.body.error, /before: nobody can measure that again, so what was found then stands: "2 of 10"/);
+  assert.match((await send(turn, 'bob', { ...RESULT, before: undefined, after: { is: '2 of 10', how: 'npm run report' } })).body.error, /before and after are the same/);
+  await answer(turn, 'bob', { ...RESULT, before: { is: '2 of 10', how: 'as it says' } });
+  assert.deepEqual((await betOf(key)).results[0].before, { is: '2 of 10', how: 'npm run report', at_the_start: true });
+  const html = leadHtml(await leadOf(key), { editing: null, draft: '', bets: { open: new Set(['B-001']), stopping: null, reason: '' }, participants: [], ago: String, fullDate: String, taskLink: (k) => k });
+  assert.match(html, /<dt>Before, not measured again<\/dt><dd>2 of 10/);
+});
+
+test('whoever handed in a round of a task has built part of it, also when somebody else took it over', async () => {
+  const { key, epic } = await accepted({ participants: THREE });
+  const task = await built(key, epic, 'cat');
+  sql("INSERT INTO activity (project_id, task_id, task_key, actor, action, detail, created_at) VALUES (?, (SELECT id FROM tasks WHERE project_id = ? AND number = ?), ?, 'bob', 'submitted', '{}', ?)", idOf(key), idOf(key), Number(task.split('-')[1]), task, ago(1));
+  assert.equal((await next(key, 'bob')).lead_turn, undefined);
+  assert.equal((await next(key, 'cat')).lead_turn, undefined);
+  // Only ann is free of it. After a day without her, one of the others does it, and says so.
+  sql('UPDATE project_loops SET seen = ? WHERE project_id = ?', JSON.stringify({ ann: ago(2), bob: ago(0), cat: ago(0) }), idOf(key));
+  await answer(await next(key, 'bob'), 'bob', { ...RESULT, before: undefined });
+  const [result] = (await betOf(key)).results;
+  assert.deepEqual([result.by, result.built_part], ['bob', 1]);
+});
+
+test('the version before a pull request is the base branch when it was pushed, and the first to land comes first', async () => {
+  const pull = (from, to, days, handoff) => ({ ...handoff, pull_request: { number: 1, base_sha: from && sha(from), at: ago(days + 1) }, merged: { via: 'pull_request', sha: sha(to), at: ago(days) } });
+  // The board heard of both at once. The one with the higher number was merged first.
+  const both = await accepted({ commit: sha('a') });
+  sql('UPDATE bets SET accepted_at = ? WHERE project_id = ?', ago(9), idOf(both.key));
+  const other = await built(both.key, null, 'ann', { days: 2.5 });
+  const late = await built(both.key, both.epic, 'ann', { handoff: pull('d', 'e', 1) });
+  const early = await built(both.key, both.epic, 'ann', { handoff: pull('b', 'c', 2) });
+  const turn = await checkOf(both.key);
+  assert.deepEqual([beforeOf(turn), turn.built], [sha('b'), [early, late]]);
+  assert.deepEqual(turn.also_changed?.map((t) => t.split(':')[0]), [other], 'it landed after the push, so only one of the two versions has it');
+  // Pushed by an older version of the board, which did not write it down. What is under the merged commit can have half of the work.
+  const old = await accepted({ commit: sha('a') });
+  await built(old.key, old.epic, 'ann', { handoff: pull(null, 'c', 1) });
+  assert.equal(beforeOf(await checkOf(old.key)), sha('a'));
+  // On the base branch already when the runner came: nobody knows since when.
+  const there = await accepted({ commit: sha('a') });
+  await built(there.key, there.epic, 'ann', { handoff: merged('c', 'c') });
+  assert.equal(beforeOf(await checkOf(there.key)), sha('a'));
+});
+
+test('a pull request that was rebased is compared with the version before all of it', async () => {
+  const repo = tempRepo();
+  const old = repo.commit({ 'app.js': 'old' });
+  const base = repo.commit({ 'other.js': '1' });
+  const { key, epic } = await accepted({ settings: { repo_path: repo.dir }, commit: old });
+  repo.commit({ 'app.js': 'new' });
+  const last = repo.commit({ 'README.md': 'It is new' });
+  await built(key, epic, 'ann', { handoff: { pull_request: { number: 1, base_sha: base, at: ago(0) }, merged: { via: 'pull_request', sha: last, at: ago(0) } } });
+  const bob = fake('bob', "const at = (v) => ({ is: fs.readFileSync(v + '/app.js', 'utf8'), how: 'cat' }); say({ before: at('before'), after: at('after'), result: 'helped', why: 'x', what_else: 'Nothing', side_effects: [] });");
+  const log = await work(key, bob, repo);
+  const { state, results } = await betOf(key);
+  assert.deepEqual([state, results[0]?.before.is, results[0]?.before.commit, results[0]?.after.is], ['helped', 'old', base, 'new'], log);
+  repo.remove();
 });
 
 // ------------------------------------------------------------------- a trial
@@ -520,6 +640,71 @@ test('a version that is not in this checkout fails the turn and says so', async 
   fs.rmSync(repo.dir, { recursive: true, force: true });
 });
 
+test('a checkout that lacks what was built is never judged as the new version', async () => {
+  for (const bet of [{}, TRIAL]) {
+    const repo = tempRepo();
+    const base = repo.commit({ 'app.js': 'old' });
+    const { key, epic } = await accepted({ settings: { repo_path: repo.dir }, bet, commit: base });
+    // Another machine merged it, and this one hasn't fetched that.
+    await built(key, epic, 'ann', { handoff: { merged: { sha: sha('d'), base_sha: base } } });
+    const asked = path.join(tmp, `asked-${n++}`);
+    const bob = fake('bob', `fs.writeFileSync(${JSON.stringify(asked)}, ''); say({});`);
+    for (let i = 0; i < 3; i++) {
+      await work(key, bob, repo);
+      assert.match((await leadOf(key)).turns[0].note, new RegExp(`main in .* is at ${base.slice(0, 10)}, and dddddddddd, which was built for this, isn't in it.*fetch it there`));
+    }
+    assert.equal(fs.existsSync(asked), false, 'no agent was asked');
+    await next(key, 'ann');
+    const { state, undo, now } = await betOf(key);
+    assert.deepEqual([state, undo], ['cant_tell', undefined]);
+    assert.match(now, /Nobody managed to check it\. The last try: main in .* fetch it there/);
+    repo.remove();
+  }
+});
+
+test('work that was squashed is in the new version, work on a branch that nobody merged is not', async () => {
+  const bob = () => fake('bob', "say({ before: { is: fs.readFileSync('before/app.js', 'utf8'), how: 'cat' }, after: { is: fs.readFileSync('after/app.js', 'utf8'), how: 'cat' }, result: 'helped', why: 'x', what_else: 'Nothing', side_effects: [] });");
+  for (const squashed of [true, false]) {
+    const repo = tempRepo();
+    const base = repo.commit({ 'app.js': 'old' });
+    const { key, epic } = await accepted({ settings: { repo_path: repo.dir }, commit: base });
+    repo.git('checkout', '-q', '-b', 'work');
+    repo.commit({ 'app.js': 'half' });
+    const work_ = repo.commit({ 'app.js': 'new' });
+    repo.git('checkout', '-q', 'main');
+    if (squashed) repo.commit({ 'app.js': 'new' });
+    const last = repo.commit({ 'other.js': '1' });
+    await built(key, epic, 'ann', { handoff: { commit: work_ } });
+    const log = await work(key, bob(), repo);
+    const { state, results } = await betOf(key);
+    if (squashed) assert.deepEqual([state, results[0].before.is, results[0].after.is, results[0].after.commit], ['helped', 'old', 'new', last], log);
+    else assert.match((await leadOf(key)).turns[0].note, /isn't in it\..*If nobody did, merge it first/);
+    repo.remove();
+  }
+});
+
+test('a version is never compared with itself', async () => {
+  const repo = tempRepo();
+  const base = repo.commit({ 'app.js': 'x' });
+  const { key, epic } = await accepted({ settings: { repo_path: repo.dir }, commit: base });
+  await built(key, epic); // It names no commit, so the board can't know that nothing was merged.
+  await work(key, fake('bob', 'say({});'), repo);
+  assert.match((await leadOf(key)).turns[0].note, /are the same commit, .* so there is nothing to compare/);
+  repo.remove();
+});
+
+test('which of the two is newer changes from trial to trial, and a trial does not hear why the last one failed', async () => {
+  const { key, epic } = await accepted({ bet: TRIAL, commit: sha('a') });
+  await built(key, epic, 'ann', { handoff: merged('b', 'c') });
+  const { results } = s.app.kanban;
+  const turn = await next(key, 'bob', { isolated: true });
+  const bet = s.app.kanban.q('SELECT * FROM bets WHERE project_id = ?').get(idOf(key));
+  assert.deepEqual([...new Set(Array.from({ length: 40 }, () => results.turnFor(bet, { limits: 'run' }).about.newer))].sort(), [1, 2]);
+  await post(`/api/lead/turns/${turn.lead_turn.id}/answer`, { failed: 'version-1 is the old one' }, 'bob');
+  const again = await next(key, 'bob', { isolated: true });
+  assert.deepEqual([again.action, again.last_attempt], ['trial', undefined]);
+});
+
 // ------------------------------------------------------------------- measured in the history
 
 test('a bet measured in the history compares the time before with the time after, by the same rule', async () => {
@@ -545,8 +730,10 @@ test('a bet measured in the history compares the time before with the time after
   assert.deepEqual([turn.counted.before.count, turn.counted.before.submitted, turn.counted.after.count, turn.counted.after.submitted], [2, 3, 1, 1]);
   assert.deepEqual([turn.counted.before.days, turn.counted.after.days], [30, 6]);
   assert.match(buildTextPrompt(turn, { project: key, agent: 'bob', dir: '/tmp/x' }), /before: 2 in 30 days, in which 3 pieces of work were submitted\n- after: 1 in 6 days/);
-  await answer(turn, 'bob', { ...RESULT, before: undefined, after: { is: '1 of 1', how: 'counted' }, result: 'cant_tell', why: 'Too little happened since' });
+  assert.ok(!('before' in turn.answer_format || 'after' in turn.answer_format), 'the board writes both down itself');
+  await answer(turn, 'bob', { ...RESULT, before: { is: '9', how: 'from memory' }, after: undefined, result: 'cant_tell', why: 'Too little happened since' });
   const [result] = (await betOf(key)).results;
+  assert.deepEqual([result.before.is, result.after.is], ['2 in 30 days, with 3 pieces of work submitted', '1 in 6 days, with 1 piece of work submitted']);
   assert.deepEqual([result.way, result.counted.before.count, result.counted.after.count], ['history', 2, 1]);
 });
 

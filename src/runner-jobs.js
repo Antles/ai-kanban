@@ -684,7 +684,8 @@ export class RunnerJobs {
     if (status === 'passed' && pulls && !result.merged_sha) {
       const { number, url, head_sha: head, created } = result.pull_request;
       const host = this.kanban.settingsFor(row.project_id).pull_requests;
-      handoff.pull_request = { host, number, url, head_sha: head, at: ts, accepted_by: job.requested_by, ...from(result) };
+      // base_sha: the base branch without this work, for whoever compares later (src/results.js).
+      handoff.pull_request = { host, number, url, head_sha: head, base_sha: result.base_sha, at: ts, accepted_by: job.requested_by, ...from(result) };
       this.q('UPDATE tasks SET handoff = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(handoff), ts, row.id);
       this.kanban.log(row.project_id, row.id, key, 'runner', created ? 'pull_request_opened' : 'pull_request_updated', { host, number, url, commit: head, ...from(result) });
       return { status, task: key, next: `${gitHost(host).pull} ${number}` };

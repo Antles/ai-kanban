@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { apartEnv } from './agents.js';
 import { pagesOf } from './pages.js';
-import { git } from './runner.js';
+import { git, isIn } from './runner.js';
 
 const PREFIX = 'ai-kanban-lead-';
 const DEPTH = 200;
@@ -69,10 +69,16 @@ export async function withFolder(turn, { repo, base, spec, files, open }, fn) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), PREFIX)));
   try {
     if (folder.includes('code')) commits.code = await copyCode(repo, base, dir);
-    for (const { folder: name, commit, blind } of folder.includes('versions') ? versions : []) {
+    for (const { folder: name, commit, blind, has = [] } of folder.includes('versions') ? versions : []) {
       fs.mkdirSync(path.join(dir, name));
       commits[name] = await copyCode(repo, commit ?? base, path.join(dir, name), { bare: blind });
+      for (const part of has) {
+        if (await isIn(repo, part, commits[name])) continue;
+        throw new Error(`${commit ?? base} in ${repo} is at ${commits[name].slice(0, 10)}, and ${part.slice(0, 10)}, which was built for this, isn't in it. If another machine merged it, fetch it there (git fetch). If nobody did, merge it first`);
+      }
     }
+    // Whatever led to this: comparing a version with itself would say that nothing helped.
+    if (versions.length === 2 && commits[versions[0].folder] === commits[versions[1].folder]) throw new Error(`The version before and the version after are the same commit, ${commits[versions[0].folder].slice(0, 10)}, so there is nothing to compare`);
     if (folder.includes('history')) put(dir, (await files()).files);
     if (folder.includes('pages')) put(dir, await pagesOf(turn.findings, { ...(open && { open }) }));
     put(dir, Object.entries(spec.limits.files ?? {}).map(([name, text]) => ({ path: name, text })));

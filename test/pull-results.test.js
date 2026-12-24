@@ -27,6 +27,7 @@ describe('what becomes of a pull request', { concurrency: 4 }, () => {
     test(`${label}: a merged ${pull} finishes its task, and new work starts from it`, async (t) => {
       const { host, repo, run, accepted } = await on(t, 'DONE');
       const { key } = await accepted({ 'a.txt': 'one\n' });
+      const before = repo.git('rev-parse', 'refs/remotes/origin/main');
       const next = (await s.call('POST', '/api/tasks', { project: `${short}DONE`, title: 'Next', status: 'todo', depends_on: [key] })).body;
       // The agent's own worktree is still there.
       const tree = path.join(repo.dir, '.kanban', 'worktrees', key);
@@ -38,6 +39,7 @@ describe('what becomes of a pull request', { concurrency: 4 }, () => {
       await run();
       const task = await get(key);
       assert.deepEqual([task.status, task.merge.state, task.merge.sha, task.merge.merged_by, task.merge.accepted_by, task.pull_request.state], ['done', 'merged', sha, 'octo', 'bob', 'merged']);
+      assert.equal(task.handoff.pull_request.base_sha, before, 'the base branch without it, for whoever compares the two later');
       assert.equal((await get(next.key)).blocked, false);
       assert.equal(repo.git('rev-parse', 'refs/remotes/origin/main'), sha);
       assert.deepEqual([fs.existsSync(tree), repo.git('branch', '--list', `kanban/${key.toLowerCase()}`)], [false, '']);
@@ -48,7 +50,8 @@ describe('what becomes of a pull request', { concurrency: 4 }, () => {
       const two = await accepted({ 'b.txt': 'two\n' });
       host.merge(12, 'octo', { squash: true });
       await run();
-      assert.equal((await get(two.key)).status, 'done');
+      const squashed = await get(two.key);
+      assert.deepEqual([squashed.status, squashed.handoff.pull_request.base_sha], ['done', sha]);
       assert.equal(repo.git('branch', '--list', `kanban/${two.key.toLowerCase()}`), '');
 
       const calls = host.calls.length;

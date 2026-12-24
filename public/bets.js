@@ -42,7 +42,7 @@ function resultHtml(r, { taskLink }, b, last) {
   const point = (label, p) => (p ? `<div><dt>${label}</dt><dd>${esc(p.is)}${p.how ? ` <span class="muted">${esc(p.how)}</span>` : ''}</dd></div>` : '');
   const count = (label, c) => `<div><dt>${label}, counted by the board</dt><dd>${c.count} in ${c.days} days, with ${c.submitted} pieces of work submitted</dd></div>`;
   return `<div class="loop-banner"><p class="small"><strong>${RESULT[r.result]}${STAGE[r.stage] ?? ''}.</strong> ${esc(r.why)}</p>
-    ${r.after || r.counted ? `<dl class="small bet-numbers">${point('Before', r.before)}${point('After', r.after)}${r.counted ? `${count('Before', r.counted.before)}${count('After', r.counted.after)}` : ''}</dl>` : ''}
+    ${r.after || r.counted ? `<dl class="small bet-numbers">${r.counted ? '' : `${point(r.before?.at_the_start ? 'Before, not measured again' : 'Before', r.before)}${point('After', r.after)}`}${r.counted ? `${count('Before', r.counted.before)}${count('After', r.counted.after)}` : ''}</dl>` : ''}
     ${r.outcome ? line('What the experiment showed', `${r.outcome.if}. What follows: ${r.outcome.then}`) : ''}
     ${line('What else changed', r.what_else)}
     ${r.side_effects?.length ? `<p class="small"><strong>Side effects, as findings:</strong> ${r.side_effects.map(esc).join(', ')}</p>` : ''}
