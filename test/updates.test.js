@@ -374,6 +374,39 @@ test('three big bets on a busy day are all named, and only a bet that is decided
   assert.match((await post('/api/tasks', { project: other, title: 'More friends', epic: 'B-001', status: 'todo' }, 'ann')).body.error, /once a daily update has named it/);
 });
 
+test('when only the rest of a big bet is taken back, the update says so, also after a follow-up of the rest', async () => {
+  for (const followUp of [false, true]) {
+    const key = await lead();
+    const b = await bet(key, 'A calendar', { big: true, smallest: 'One month' });
+    const part = async (title, result, extra) => {
+      await done(key, title, { epic: b.epic });
+      await next(key, 'ann');
+      return check(key, result, extra);
+    };
+    const later = { before: undefined }; // What the part before it came to stands.
+    const lines = async () => section(await update(key, TODAY()), 'changed').map((i) => i.text);
+    await part('One month', 'helped');
+    assert.match((await lines())[0], /^A calendar\. Its smallest version helped\. /);
+    midnight();
+    sql('DELETE FROM lead_days WHERE project_id = ? AND day = ?', idOf(key), TODAY());
+    sql("INSERT INTO lead_days (project_id, day, data, made_at) VALUES (?, '2026-01-01', ?, ?)", idOf(key), JSON.stringify({ sections: [], announced: [`${key}/${b.ref}`] }), new Date().toISOString());
+    await next(key, 'ann');
+    if (followUp) {
+      await part('All months', 'not_enough', { ...later, after: { is: '14 commands', how: 'counted' }, follow_up: 'Show the weeks too' });
+      assert.match((await lines())[0], /^A calendar\. The rest of it helped, but not enough\. /);
+      await part('The weeks', 'no_help', later);
+    } else await part('All months', 'no_help', later);
+    assert.match((await lines())[0], /^A calendar\. The rest of it didn't help\. .* That part is being taken back, and its smallest version stays\.$/);
+    const undo = (await ok(s.call('GET', `/api/projects/${key}/bets/${b.ref}`))).undo.key;
+    const move = (status) => ok(s.director('POST', `/api/tasks/${undo}/move`, { status }));
+    await move('backlog');
+    assert.match((await lines())[0], / Taking that part back waits in the backlog, so it is still in\.$/);
+    await move('done');
+    assert.match((await lines())[0], / That part was taken back, and its smallest version stays\.$/);
+    assert.ok((await lines()).includes('Taken back: the rest of A calendar. Its smallest version stays.'), JSON.stringify(await lines()));
+  }
+});
+
 test('a big bet says where it is, also in a follow-up, and is not held up for good by updates that cannot be made', async () => {
   const key = await lead();
   const b = await bet(key, 'A calendar', { big: true, smallest: 'One month' });
@@ -534,11 +567,14 @@ test('what needs a person and what went wrong are never left out, and agents tha
   const long = 'which is a long story that goes on for as long as anybody lets it'.repeat(3);
   for (let i = 0; i < 15; i++) await done(key, `Change ${i} ${long}`.slice(0, 190), { handoff: { untested: `Not ${i}: ${long}` } });
   for (let i = 0; i < 5; i++) await finding(key, `Finding ${i} ${long}`.slice(0, 190));
-  const agents = ['ann', 'bob', 'cat', 'dan', 'eve', 'fay'];
+  const agents = ['ann', 'bob', 'cat', 'dan', 'eve', 'fay', 'gus', 'hal'];
   await ok(s.director('PATCH', `/api/projects/${key}/loop`, { participants: agents.map((agent) => ({ agent, roles: ['plan', 'implement', 'review'] })), status: 'paused', stop_reason: `Somebody stopped it. ${long}` }));
   const out = (agent, body) => ok(post(`/api/projects/${key}/loop/resting`, { agent, until: new Date(Date.now() + 100 * HOUR).toISOString(), ...body }, agent));
   for (const agent of agents.slice(0, 5)) await out(agent, { why: 'signed_out', reason: 'x', fix: 'run ann and sign in' });
   await out('fay', { why: 'broken', reason: `The disk is full. ${long}` });
+  const fixes = ['start the lead again with a limit, such as npm run lead -- . --budget-tokens 2000000, or sign in with a plan', 'switch it on with npm run loop -- APP --enable, and then start the lead once more'];
+  await out('gus', { why: 'uncapped', reason: 'x', fix: fixes[0] });
+  await out('hal', { why: 'missing', reason: 'x', fix: fixes[1] });
   const at = new Date(Date.now() - 1000).toISOString();
   sql(LOOKED, id, '{"look":"research"}', '{"offline":true}', at);
   sql("INSERT INTO lead_turns (project_id, kind, question, about, agent, status, note, started_at, seen_at, ended_at) VALUES (?, 'look', 'q', '{}', 'ann', 'failed', ?, ?, ?, ?)", id, long, at, at, at);
@@ -548,12 +584,23 @@ test('what needs a person and what went wrong are never left out, and agents tha
   const u = await update(key);
   assert.ok(wordsToRead(u) <= MAX_WORDS, `${wordsToRead(u)}`);
   const part = (name) => u.sections.find((x) => x.id === name);
-  assert.deepEqual([part('needs').items.length, part('needs').more, part('wrong').items.length, part('wrong').more], [3, undefined, 3, undefined]);
-  const [paused, signedOut, broken] = part('needs').items.map((i) => i.text);
+  assert.deepEqual([part('needs').items.length, part('needs').more, part('wrong').items.length, part('wrong').more], [5, undefined, 3, undefined]);
+  const [paused, signedOut, broken, ...others] = part('needs').items.map((i) => i.text);
   assert.match(paused, /^The lead is paused: Somebody stopped it\./);
   assert.equal(signedOut, "ann, bob, cat and 2 more can't work now, because they are signed out. To put that right: run ann and sign in.");
   assert.match(broken, /^fay can't work now, and only tries again now and then: The disk is full\./);
+  assert.deepEqual(others.map((o) => o.split('To put that right: ')[1]), fixes.map((f) => `${f}.`), 'what to do is said in full');
   assert.ok(part('changed').items.length >= 3 && part('changed').more, 'other parts are shorter for it');
+});
+
+test('a merge that waits for a person has a short reason and the whole of what to do', async (t) => {
+  const key = await lead();
+  const fix = 'Commit it, or move it away. The merge is tried again by itself.';
+  t.mock.method(s.app.kanban.jobs, 'heldMerges', () => [{ number: 7, problem: `There is work that isn't committed in ${'a/long/folder '.repeat(30)}`, fix }, { number: 8, problem: 'x' }]);
+  const [held] = section(await update(key), 'needs');
+  assert.match(held.text, /^2 accepted tasks wait for you: There is work that isn't committed in (a\/long\/folder ?)+… Commit it, or move it away\. The merge is tried again by itself\.$/);
+  assert.ok(held.text.length < 280, `${held.text.length}`);
+  assert.deepEqual(held.refs.map((r) => r.task), [`${key}-7`, `${key}-8`]);
 });
 
 test('a sentence ends at its end, and not at a short form in it', async () => {

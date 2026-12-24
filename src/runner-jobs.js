@@ -228,11 +228,12 @@ export class RunnerJobs {
     return this.q("SELECT * FROM tasks WHERE project_id = ? AND status = 'review' ORDER BY number").all(projectId).map((r) => ({ number: r.number, ...this.mergeOf(r) })).filter((m) => m.problem);
   }
 
-  sayHeld(projectId) {
+  // say: how to shorten the problem, which can be long. What to do about it stays whole.
+  sayHeld(projectId, say = (problem) => problem) {
     const held = this.heldMerges(projectId);
     if (!held.length) return '';
     const [{ problem, fix }] = held;
-    return ` ${held.length === 1 ? 'One accepted task waits' : `${held.length} accepted tasks wait`} for you: ${problem.replace(/\.$/, '')}.${fix ? ` ${fix}` : ''}`;
+    return ` ${held.length === 1 ? 'One accepted task waits' : `${held.length} accepted tasks wait`} for you: ${say(problem).replace(/([^….])\.?$/, '$1.')}${fix ? ` ${fix}` : ''}`;
   }
 
   // What accepted work waits for, for whoever wants to do something else with it.

@@ -17,7 +17,9 @@ const MAIL_WAIT_MS = 24 * 3_600_000;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 // After this many updates that should have named a big bet and didn't, it goes on all the same.
 const MAX_UNNAMED = 3;
-const SAYS = { helped: 'It helped', not_enough: 'It helped, but not enough', no_help: "It didn't help", cant_tell: "Nobody can tell whether it helped" };
+const SAYS = { helped: (it) => `${it} helped`, not_enough: (it) => `${it} helped, but not enough`, no_help: (it) => `${it} didn't help`, cant_tell: (it) => `Nobody can tell whether ${it[0].toLowerCase()}${it.slice(1)} helped` };
+// A big bet has a result for each of its parts, and only the part that didn't help is taken back.
+const PARTS = { smallest: 'Its smallest version', rest: 'The rest of it' };
 const HOLDS = { holds: 'checked, and it holds', partly: 'checked, and it holds only in part', wrong: 'checked, and it is wrong', new: 'not checked yet' };
 // What a decided big bet does next, before "unless you stop it".
 const BIG = {
@@ -290,7 +292,8 @@ export class Updates {
     for (const t of tasks.filter((t) => !bets.some((b) => t.epic_id && t.epic_id === b.epic_id))) {
       const handoff = handoffOf(t);
       const undone = bets.find((b) => b.undo_id === t.id);
-      items.push({ text: `${undone ? 'Taken back: ' : ''}${stop(cut((undone ?? t).title, 110))}${handoff.no_code ? ' It changed no code.' : ''}`, refs: [this.key(project, t.number)] });
+      const rest = undone && this.kanban.results.about(undone).stage === 'rest';
+      items.push({ text: `${undone ? `Taken back: ${rest ? 'the rest of ' : ''}` : ''}${stop(cut((undone ?? t).title, 110))}${rest ? ' Its smallest version stays.' : ''}${handoff.no_code ? ' It changed no code.' : ''}`, refs: [this.key(project, t.number)] });
     }
     return items;
   }
@@ -298,8 +301,13 @@ export class Updates {
   resultOf({ project, cut, first: opening }, { bet, ...r }, tasks = []) {
     const numbers = r.after && r.way !== 'trial' ? `Before: ${stop(cut(r.before.is, 80))} After: ${stop(cut(r.after.is, 80))}` : stop(opening(r.why, 160));
     const undo = r.result === 'no_help' && bet.undo_id && this.q('SELECT number, status, shelved FROM tasks WHERE id = ?').get(bet.undo_id);
+    // A follow-up belongs to the part that it follows.
+    const before = JSON.parse(bet.results).filter((x) => x.at <= r.at && x.stage !== 'follow_up').at(-1);
+    const stage = r.stage === 'follow_up' ? before?.stage : r.stage;
+    const [it, that, stays] = stage === 'rest' ? ['that part', 'That part', ', and its smallest version stays'] : ['it', 'It', ''];
+    const back = undo && (undo.status === 'done' ? `${that} was taken back${stays}.` : undo.shelved ? `Taking ${it} back didn't work, so it is still in.` : undo.status === 'backlog' ? `Taking ${it} back waits in the backlog, so it is still in.` : `${that} is being taken back${stays}.`);
     return {
-      text: `${stop(cut(bet.title, 110))} ${SAYS[r.result]}. ${numbers}${undo ? (undo.status === 'done' ? ' It was taken back.' : undo.shelved ? " Taking it back didn't work, so it is still in." : undo.status === 'backlog' ? ' Taking it back waits in the backlog, so it is still in.' : ' It is being taken back.') : ''}`,
+      text: `${stop(cut(bet.title, 110))} ${SAYS[r.result](PARTS[stage] ?? 'It')}. ${numbers}${back ? ` ${back}` : ''}`,
       refs: [{ label: betRef(bet.number), bet: betRef(bet.number) }, ...tasks.slice(0, 3).map((t) => this.key(project, t.number)), ...(undo ? [this.key(project, undo.number)] : [])],
       ...(r.result !== 'helped' && { bad: true }),
     };
@@ -399,17 +407,17 @@ export class Updates {
     if (!loop) return [];
     const lead = { label: 'Lead view', view: 'lead' };
     // One that is broken for a reason that nobody foresaw has only what it said to go by.
-    // Agents of one CLI mostly need the same thing done, once.
+    // What to do is never cut, since half of it is of no use. Agents of one CLI mostly need the same thing done, once.
     const out = Map.groupBy(this.kanban.rests.outOfUsage(loop).filter((o) => o.fix || o.why === 'broken'), (o) => JSON.stringify(o.fix ? [o.why === 'signed_out', o.fix] : [o.reason]));
     const items = [...out.values()].map((all) => {
       const [{ why, fix, reason }] = all;
       const who = `${names(all.map((o) => o.agent))} can't work now`;
       const [they, only] = all.length > 1 ? ['they are', 'only try'] : ['it is', 'only tries'];
-      return { text: fix ? `${who}${why === 'signed_out' ? `, because ${they} signed out` : ''}. To put that right: ${stop(cut(fix, 160))}` : `${who}, and ${only} again now and then: ${stop(cut(reason || 'nobody said why', 260))}`, refs: [lead] };
+      return { text: fix ? `${who}${why === 'signed_out' ? `, because ${they} signed out` : ''}. To put that right: ${stop(flat(fix))}` : `${who}, and ${only} again now and then: ${stop(cut(reason || 'nobody said why', 260))}`, refs: [lead] };
     });
     if (loop.status === 'paused' && loop.stop_reason) items.unshift({ text: `The lead is paused: ${stop(cut(loop.stop_reason, 220))}`, refs: [lead] });
-    const held = this.kanban.jobs.sayHeld(project.id).trim();
-    if (held) items.push({ text: stop(cut(held, 260)), refs: this.kanban.jobs.heldMerges(project.id).slice(0, 3).map((m) => this.key(project, m.number)) });
+    const held = this.kanban.jobs.sayHeld(project.id, (problem) => cut(problem, 160)).trim();
+    if (held) items.push({ text: stop(flat(held)), refs: this.kanban.jobs.heldMerges(project.id).slice(0, 3).map((m) => this.key(project, m.number)) });
     if (this.kanban.results.inHandsWhen(project.id) === 'delivered') {
       const mine = bets.filter((b) => b.state === 'built' && !b.in_hands);
       if (mine.length) items.push({ text: `Built, and waiting for you to say that users have it: ${stop(cut(mine.map((b) => b.title).join('; '), 160))}`, refs: mine.slice(0, 3).map((b) => ({ label: betRef(b.number), bet: betRef(b.number) })) });
