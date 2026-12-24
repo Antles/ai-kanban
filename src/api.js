@@ -123,6 +123,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   router.patch('/api/projects/:key/brief', (ctx) => kanban.lead.updateBrief(ctx.params.key, ctx.body, as(ctx), { role: ctx.role }));
   router.get('/api/projects/:key/bets', (ctx) => kanban.bets.list(ctx.params.key, ctx.query));
   router.get('/api/projects/:key/bets/:id', (ctx) => kanban.bets.get(ctx.params.key, ctx.params.id));
+  router.post('/api/projects/:key/bets/:id/delivered', (ctx) => kanban.results.delivered(ctx.params.key, ctx.params.id, ctx.body, as(ctx), { role: ctx.role }));
   router.post('/api/projects/:key/bets/:id/stop', (ctx) => kanban.bets.stop(ctx.params.key, ctx.params.id, ctx.body, as(ctx), { role: ctx.role }));
   router.get('/api/projects/:key/findings', (ctx) => kanban.findings.list(ctx.params.key, ctx.query));
   router.post('/api/projects/:key/findings', (ctx) => {

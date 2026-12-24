@@ -5,8 +5,8 @@ import { findingsHtml, placeOf } from './findings.js';
 import { esc, markdown } from './markdown.js';
 import { menuButton } from './menu.js';
 
-const TURN_NAMES = { draft_brief: 'Drafted the brief', check_brief: 'Checked the brief', choose: 'Chose what to build', challenge: 'Challenged a bet', look: 'Looked for evidence', check_findings: 'Checked what was found', look_up: 'Looked up what users could use instead' };
-const NOW_NAMES = { draft_brief: 'Drafting the brief', check_brief: 'Checking the brief', choose: 'Choosing what to build', challenge: 'Challenging a bet', look: 'Looking for evidence', check_findings: 'Checking what was found', look_up: 'Looking up what users could use instead' };
+const TURN_NAMES = { draft_brief: 'Drafted the brief', check_brief: 'Checked the brief', choose: 'Chose what to build', challenge: 'Challenged a bet', look: 'Looked for evidence', check_findings: 'Checked what was found', look_up: 'Looked up what users could use instead', check_result: 'Checked whether a bet helped', trial: 'Tried two versions as a user' };
+const NOW_NAMES = { draft_brief: 'Drafting the brief', check_brief: 'Checking the brief', choose: 'Choosing what to build', challenge: 'Challenging a bet', look: 'Looking for evidence', check_findings: 'Checking what was found', look_up: 'Looking up what users could use instead', check_result: 'Checking whether a bet helped', trial: 'Trying two versions as a user' };
 const TURN_STATE = { running: ['chip-waiting', 'now'], done: ['chip-proven', 'done'], failed: ['chip-blocked', 'failed'], released: ['chip-pending', 'given back'] };
 const IN_HANDS = [
   { value: 'merged', label: 'Merged', hint: 'They use the base branch' },
@@ -276,6 +276,8 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
       Object.assign(found, { dismissing: action === 'dismiss' ? ref : null, reason: '' });
       render();
       root.querySelector('[data-form="dismiss"] [name="reason"]')?.focus();
+    } else if (action === 'bet-delivered') {
+      await change(api(url(`bets/${bet}/delivered`), { method: 'POST', body: {} }), 'Noted. Whether it helped is checked next, or after the days it names');
     } else if (action === 'bet-stop' || action === 'bet-keep') {
       Object.assign(bets, { stopping: action === 'bet-stop' ? bet : null, reason: '' });
       render();

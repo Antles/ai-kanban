@@ -924,7 +924,7 @@ export function buildOpenApi(baseUrl) {
       '/api/projects/{key}/bets': {
         parameters: [projectKey],
         get: {
-          summary: 'Bets: what a lead builds because it expects it to help users, with the findings behind each, the challenge by another agent, and the starting point it measured. The newest comes first. Agents propose and challenge bets only as answers to lead turns',
+          summary: 'Bets: what a lead builds because it expects it to help users, with the findings behind each, the challenge by another agent, the starting point it measured, and once users have it, whether it helped (results: before, after, what else changed). The newest comes first. Agents propose and challenge bets only as answers to lead turns',
           parameters: [queryParam('state', `all (the default), open (proposed and accepted), or one of ${BET_STATES.join(', ')}`), queryParam('limit', 'At most 200, 50 by default')],
           responses: { 200: json({ type: 'object' }), ...errors },
         },
@@ -932,6 +932,13 @@ export function buildOpenApi(baseUrl) {
       '/api/projects/{key}/bets/{id}': {
         parameters: [projectKey, pathParam('id', 'B-003, or 3')],
         get: { summary: 'One bet', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/projects/{key}/bets/{id}/delivered': {
+        parameters: [projectKey, pathParam('id', 'B-003, or all: every bet that is built and that users do not have yet')],
+        post: {
+          summary: 'Say that users have a bet that is built, from now on. Whether it helped is checked the days after that the bet names. A project whose brief says in_hands_when "delivered" needs this, for example at the end of its deploy script; for one that tags its versions the board sees it by itself',
+          responses: { 200: json({ type: 'object' }), ...errors },
+        },
       },
       '/api/projects/{key}/bets/{id}/stop': {
         parameters: [projectKey, pathParam('id', 'B-003, or 3')],

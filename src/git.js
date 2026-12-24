@@ -8,7 +8,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const READ_ONLY = new Set(['rev-parse', 'log', 'diff', 'merge-base', 'show']);
+const READ_ONLY = new Set(['rev-parse', 'log', 'diff', 'merge-base', 'show', 'for-each-ref']);
 // Options that would make a query write a file or run an external program.
 const UNSAFE_ARG = /^--(output|ext-diff|textconv|exec|upload-pack|open-files-in-pager)/;
 export const GIT_TIMEOUT_MS = 5000;
@@ -161,6 +161,17 @@ export class GitReader {
     return out.split('\n').map((line) => {
       const [sha, subject, date] = line.split(SEP);
       return { sha, subject, date };
+    });
+  }
+
+  // The tags that contain a commit, the oldest first: [{name, sha, date}]. sha is the tagged commit.
+  async tagsWith(rev) {
+    if (!(await this.resolve(rev))) return [];
+    const out = await this.tryRun('for-each-ref', '--sort=creatordate', `--contains=${rev}`, `--format=%(refname:short)${SEP}%(*objectname)${SEP}%(objectname)${SEP}%(creatordate:iso-strict)`, 'refs/tags');
+    if (!out) return [];
+    return out.split('\n').map((line) => {
+      const [name, inside, own, date] = line.split(SEP);
+      return { name, sha: inside || own, date: new Date(date).toISOString() };
     });
   }
 

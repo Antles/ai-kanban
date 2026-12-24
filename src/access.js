@@ -50,6 +50,7 @@ export const ROUTES = {
   'GET /api/projects/:key/bets': row('viewer', 'yes', 'no'),
   'GET /api/projects/:key/bets/:id': row('viewer', 'yes', 'no'),
   'POST /api/projects/:key/bets/:id/stop': row('member', 'no', 'no'),
+  'POST /api/projects/:key/bets/:id/delivered': row('member', 'yes', 'no'),
   'GET /api/projects/:key/findings': row('viewer', 'yes', 'no'),
   'POST /api/projects/:key/findings': row('member', 'yes', 'no'),
   'POST /api/projects/:key/findings/history': row('member', 'yes', 'no'),

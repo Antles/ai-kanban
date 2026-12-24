@@ -66,6 +66,7 @@ const aBet = (turn) => ({
   expected: 'Every report names it', measure: 'Count the last ten reports', measured_in: 'product', check_after_days: 0, gives_up_when: 'Nobody reads it', turns: 4,
 });
 const ANSWERS = {
+  check_result: () => ({ before: { is: 'Not there', how: 'npm start' }, after: { is: 'There', how: 'npm start' }, result: 'helped', why: 'It is there now', what_else: 'The other pages look the same', side_effects: [] }),
   draft_brief: (turn) => ({ parts: Object.fromEntries(Object.keys(turn.answer_format.parts).map((p) => [p, { text: p === 'in_hands_when' ? 'merged' : `About ${p}`, source: 'README.md' }])) }),
   check_brief: (turn) => ({ parts: Object.fromEntries(Object.keys(turn.answer_format.parts).map((p) => [p, { verdict: 'holds' }])), alternatives: [{ name: 'Other', url: 'https://example.com', note: 'Does it too' }] }),
   look: looked,
@@ -137,15 +138,16 @@ test('three cycles in a row, with the board restarted in every step: no goal, no
       await act(key, name, turn, boards.now, nothing);
       await restart();
     }
-    assert.deepEqual([...kinds].sort(), ['challenge', 'check_brief', 'check_findings', 'choose', 'draft_brief', 'implement', 'look', 'plan', 'review']);
+    assert.deepEqual([...kinds].sort(), ['challenge', 'check_brief', 'check_findings', 'check_result', 'choose', 'draft_brief', 'implement', 'look', 'plan', 'review']);
     for (const cycle of [1, 2, 3]) {
       const mine = did.filter((d) => d.startsWith(`${cycle} `)).map((d) => d.slice(2));
       assert.equal(mine.filter((d) => d === 'look').length, 3, `cycle ${cycle} looks three times: ${did.join(', ')}`);
       assert.equal(mine.filter((d) => d === 'choose').length, 1);
       assert.equal(mine.filter((d) => d === 'challenge').length, 1);
+      assert.equal(mine.filter((d) => d === 'check_result').length, 1);
     }
     const lead4 = await leadOf(key, boards.now);
-    assert.equal(lead4.bets.counts.built, 3);
+    assert.equal(lead4.bets.counts.helped, 3);
     assert.equal(lead4.status, 'running');
     assert.match(lead4.now, /Resting until .*Nothing was worth building: Everything seen helps too few people/);
     const loop = await ok(boards.now.call('GET', `/api/projects/${key}/loop`));

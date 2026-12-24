@@ -608,6 +608,13 @@ export const MIGRATIONS = [
     ended_at   TEXT
   );
   CREATE INDEX lead_clock_project ON lead_clock (project_id, started_at);`,
+
+  // Whether bets helped (KB-99). in_hands: since when users have one, and how we know. results: what each check said, the oldest first: a
+  // bet can go on after one (stage), and what is built counts from stage_since on. undo_id: the task that takes it back.
+  `ALTER TABLE bets ADD COLUMN in_hands TEXT;
+  ALTER TABLE bets ADD COLUMN results TEXT NOT NULL DEFAULT '[]';
+  ALTER TABLE bets ADD COLUMN stage_since TEXT;
+  ALTER TABLE bets ADD COLUMN undo_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL;`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

@@ -15,6 +15,7 @@ import { Bets, isBet } from './bets.js';
 import { Findings } from './findings.js';
 import { History } from './history.js';
 import { BUDGET_FIELDS, PERIODS, Rests } from './rests.js';
+import { Results } from './results.js';
 import { Lead, LOOP_MODES } from './lead.js';
 import { Looks } from './looks.js';
 import { Lessons } from './lessons.js';
@@ -1140,6 +1141,7 @@ export class Kanban {
     this.bets = new Bets(this);
     this.looks = new Looks(this);
     this.rests = new Rests(this);
+    this.results = new Results(this);
     this.runs = new LoopRuns(this);
     this.teams = new Teams(this);
     this.tokens = new Tokens(this);
@@ -4396,6 +4398,14 @@ export class Kanban {
     this.insertComment(row, note, by, ts);
   }
 
+  // A bet goes on after a result, so its epic is open again. In a tx.
+  reopenBetEpic(epicId, { note, by, ts }) {
+    const row = this.taskRow(String(epicId));
+    this.q("UPDATE tasks SET status = 'in_progress', completed_at = NULL, updated_at = ? WHERE id = ?").run(ts, row.id);
+    this.log(row.project_id, row.id, taskKey(row), by, 'updated', { changes: { status: [row.status, 'in_progress'] } });
+    this.insertComment(row, note, by, ts);
+  }
+
   // Takes the unfinished tasks of an epic back to the backlog and out of it: running ones are released, submitted ones aren't merged.
   // Those made since `madeSince` have no use without it, so they count as given up on. In a tx. The keys.
   letGoOfTasks(epicId, { note, madeSince, by, ts }) {
@@ -5312,6 +5322,7 @@ export class Kanban {
 
     while (true) {
       if (signal?.aborted) return { action: 'wait', reason: 'The request was cancelled.', retry_after_seconds: 2 };
+      await this.results.lookForTags(projectKey);
       let autoPaused = false;
       const nextStep = () => {
         const project = this.projectRow(projectKey);
@@ -5499,7 +5510,10 @@ export class Kanban {
               return !spent && matchesFilter(r) && !this.leaveTask(r, name, participants, seen);
             });
           const partners = participants.filter((p) => p.roles.includes('implement') && !same(p.agent, name)).map((p) => p.agent);
-          const pick = candidates.find((r) => r.rework && r.assignee === name) ?? (config.routing ? this.scores.pick(project.id, name, candidates, partners) : candidates[0]);
+          // So that a bet can be checked by an agent that didn't build it, one that hasn't yet gets its tasks last.
+          const first = leading ? candidates.filter((r) => !this.results.keepFree(r, name)) : candidates;
+          const offered = first.length ? first : candidates;
+          const pick = candidates.find((r) => r.rework && r.assignee === name) ?? (config.routing ? this.scores.pick(project.id, name, offered, partners) : offered[0]);
           if (pick) {
             this.claimRow(pick, name, false, 'agent');
             const iteration = bump();

@@ -181,8 +181,8 @@ export class History {
   }
 
   // What the rules read of one project, since a moment.
-  records(project, ts) {
-    const since = new Date(Date.parse(ts) - DAYS * 24 * HOUR).toISOString();
+  records(project, ts, { from, to } = {}) {
+    const since = from ?? new Date(Date.parse(ts) - DAYS * 24 * HOUR).toISOString();
     const q = (sql) => this.q(sql);
     const runs = q('SELECT id, first_activity_id, last_activity_id FROM loop_runs WHERE project_id = ?').all(project.id);
     return {
@@ -191,8 +191,8 @@ export class History {
       since,
       q,
       events: (...actions) =>
-        q(`SELECT id, task_key, actor, action, detail, created_at FROM activity WHERE project_id = ? AND created_at >= ? AND action IN (${actions.map(() => '?')}) ORDER BY id`)
-          .all(project.id, since, ...actions)
+        q(`SELECT id, task_key, actor, action, detail, created_at FROM activity WHERE project_id = ? AND created_at >= ? AND created_at < ? AND action IN (${actions.map(() => '?')}) ORDER BY id`)
+          .all(project.id, since, to ?? '9', ...actions)
           .map((e) => ({ ...e, detail: JSON.parse(e.detail) })),
       event: (e, quote, task = null) => {
         const run = task ? null : runs.find((r) => e.id > r.first_activity_id && e.id <= (r.last_activity_id ?? Infinity));
@@ -214,21 +214,38 @@ export class History {
     return { rule, count: c?.events.length ?? 0, days: DAYS, ...(c && { claim: c.claim }) };
   }
 
+  // What one rule counts in each of these periods, and how much was submitted in it, so that a short one can be compared with a long one:
+  // {before: {from, to, days, count, submitted}, after}.
+  compare(project, rule, periods) {
+    return {
+      rule,
+      ...Object.fromEntries(
+        Object.entries(periods).map(([name, { from, to }]) => {
+          const c = this.count(project, to, { all: true, from, to }).find((x) => x.rule === rule);
+          const own = [project, ...(rule.split(':')[1] === 'users' ? this.users(project) : [])].slice(rule.split(':')[1] === 'users' ? 1 : 0);
+          const submitted = own.reduce((n, p) => n + this.q("SELECT COUNT(*) AS n FROM activity WHERE project_id = ? AND action = 'submitted' AND created_at >= ? AND created_at < ?").get(p.id, from, to).n, 0);
+          return [name, { from, to, days: Math.round(((Date.parse(to) - Date.parse(from)) / (24 * HOUR)) * 10) / 10, count: c?.n ?? 0, submitted }];
+        }),
+      ),
+    };
+  }
+
   // What the rules find now: this project's own trouble, and apart from it that of the projects that use it. all: also what is too little
   // to be a finding.
-  count(project, ts, { all = false } = {}) {
+  count(project, ts, { all = false, from, to } = {}) {
     const users = this.users(project);
     const scopes = [
       { scope: 'own', from: [project], affects: `The agents that build ${project.key}` },
       ...(users.length ? [{ scope: 'users', from: users, affects: `Agents in ${users.map((p) => p.key).join(', ')}, who use what this project makes` }] : []),
     ];
     const out = [];
-    for (const { scope, from, affects } of scopes) {
-      const records = from.map((p) => this.records(p, ts));
+    for (const { scope, from: projects, affects } of scopes) {
+      const records = projects.map((p) => this.records(p, ts, { from, to }));
       for (const [rule, { least, share = 0, of, find }] of Object.entries(RULES)) {
         const cases = new Map();
         for (const h of records) {
           for (const c of find(h)) {
+            if (to) c.events = c.events.filter((e) => e.at < to);
             if (!c.events.length || (!all && share && c.events.length / c.base < share)) continue;
             const one = cases.get(c.key ?? '') ?? { ...c, claims: [], events: [] };
             one.claims.push(scope === 'users' ? `${h.project.key}: ${c.claim}` : c.claim);
@@ -240,7 +257,7 @@ export class History {
           const n = new Set(c.events.map((e) => (rule === 'sent_back' || rule === 'check' || rule === 'replanned' ? e.task : e.id))).size;
           const days = new Set(c.events.map((e) => e.at.slice(0, 10))).size;
           if (!all && (n < least || days < 2)) continue;
-          out.push({ rule: [rule, scope, ...(key ? [key] : [])].join(':'), title: c.title, claim: `${c.claims.join('\n')}\nCounted over the last ${DAYS} days.`, affects, found: `Counted by a fixed rule: ${of}. It takes at least ${least}, on two days or more.`, events: c.events, least });
+          out.push({ rule: [rule, scope, ...(key ? [key] : [])].join(':'), title: c.title, claim: `${c.claims.join('\n')}\nCounted over the last ${DAYS} days.`, affects, found: `Counted by a fixed rule: ${of}. It takes at least ${least}, on two days or more.`, events: c.events, least, n });
         }
       }
     }

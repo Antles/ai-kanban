@@ -167,6 +167,7 @@ const REQUESTS = {
   'POST /api/projects/:key/findings': ({ c }) => ({ body: { title: 'T', claim: 'C', task: c.held, quote: 'Q' } }),
   'GET /api/projects/:key/bets/:id': () => ({ id: 'B-001' }),
   'POST /api/projects/:key/bets/:id/stop': () => ({ id: 'B-001', body: { reason: 'R' } }),
+  'POST /api/projects/:key/bets/:id/delivered': () => ({ id: 'all' }),
   'GET /api/projects/:key/findings/:id': () => ({ id: 'F-001' }),
   'PATCH /api/projects/:key/findings/:id': () => ({ id: 'F-001', body: { state: 'dismissed', reason: 'R' } }),
   'GET /api/lead/turns/:id/files': ({ c }) => ({ id: c.turn }),

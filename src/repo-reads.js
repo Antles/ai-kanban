@@ -66,6 +66,7 @@ export async function inTurns(items, fn, atOnce = 6) {
 const isSha = (v) => string(v, 64) && /^[0-9a-f]{40,64}$/.test(v);
 const isCommit = (v) => Boolean(v) && isSha(v.sha) && string(v.subject, 5000) && string(v.date, 40);
 const commit = ({ sha, subject, date }) => ({ sha, subject, date });
+const isTag = (v) => Boolean(v) && isSha(v.sha) && ARGS.rev(v.name) && ARGS.date(v.date);
 // Each takes what a runner sent and returns it with nothing extra, or undefined when it isn't an answer to the question.
 const ANSWERS = {
   sha: (v) => (v === null || isSha(v) ? v : undefined),
@@ -75,6 +76,7 @@ const ANSWERS = {
   files: (v) => (v === null || (Array.isArray(v) && v.length <= MAX_FILES && v.every((f) => string(f, 4096))) ? v : undefined),
   commit: (v) => (v === null ? null : isCommit(v) ? commit(v) : undefined),
   commits: (v) => (Array.isArray(v) && v.length <= MAX_COMMITS && v.every(isCommit) ? v.map(commit) : undefined),
+  tags: (v) => (Array.isArray(v) && v.length <= MAX_COMMITS && v.every(isTag) ? v.map(({ name, sha, date }) => ({ name, sha, date })) : undefined),
   media: (v) => (v && string(v.data, Math.ceil(MAX_MEDIA_BYTES / 3) * 4 + 4) ? { data: v.data } : undefined),
 };
 
@@ -92,6 +94,7 @@ export const READS = {
   lastCommit: { args: ['path', 'rev?'], answer: 'sha', none: null },
   commitsSince: { args: ['rev', 'path', 'rev?'], answer: 'commits', none: [] },
   commitsAfter: { args: ['date', 'path', 'rev?'], answer: 'commits', none: [] },
+  tagsWith: { args: ['rev'], answer: 'tags', none: [] },
   exists: { args: ['rev', 'path'], answer: 'flag', none: false },
   showFile: { args: ['rev', 'path'], answer: 'text', none: null },
   media: { args: ['path'], answer: 'media' },
@@ -142,6 +145,7 @@ export async function answerRead(dir, { op, args }) {
   }
   const out = await git[op](...args.map((a) => a ?? undefined));
   if (READS[op].answer === 'commits') return out.slice(0, MAX_COMMITS).map((c) => ({ ...c, subject: c.subject.slice(0, 500) }));
+  if (READS[op].answer === 'tags') return out.slice(0, MAX_COMMITS);
   if (op === 'head') return out && { ...out, subject: out.subject.slice(0, 500) };
   if (READS[op].answer === 'text' && out?.length > MAX_TEXT) throw new ReadRefused(`${args[1]} is too large to read through a runner`);
   return out;

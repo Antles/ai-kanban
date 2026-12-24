@@ -320,7 +320,7 @@ export class Findings {
       if (no) throw new ApiError(403, `${by} can't check what ${row.by} found: ${no}`);
       this.assertNotAPersons(row, by);
     }
-    this.save(row, { state: verdict, checked: { verdict, ...(verdict === 'partly' && { narrower }), ...(found && { found }), ...(here && { compared: true, here }), by, ...(person && { by_person: true }), at: ts }, dismissed: JSON.parse(row.dismissed ?? 'null') }, ts);
+    this.save(row, { state: verdict, checked: { verdict, ...(verdict === 'partly' && { narrower }), ...(found && { found }), ...(here && { compared: true, here }), ...(input.caused_by && { caused_by: input.caused_by }), by, ...(person && { by_person: true }), at: ts }, dismissed: JSON.parse(row.dismissed ?? 'null') }, ts);
     this.kanban.log(row.project_id, null, null, by, 'finding_checked', { finding: findingRef(row.number), verdict });
   }
 

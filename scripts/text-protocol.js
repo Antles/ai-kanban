@@ -60,15 +60,22 @@ const betText = ({ evidence, ...bet }) =>
   [...clean(bet).map(([k, v]) => `${k}: ${flat(v)}`), ...(evidence ?? []).map((e) => `rests on ${e.finding} (${e.kind}, ${e.state})${e.here ? `. In this product today: ${e.here}` : ''}`)].join('\n');
 const boardText = (list) => (has(list) ? bullets(list.map((t) => `${t.ref ?? t.key} (${[t.priority, t.type, t.state ?? t.status].filter(Boolean).join(' ')}): ${t.title}${t.description ? ` — ${t.description}` : ''}`)) : '');
 
+const resultsText = (k) =>
+  `${k.from}: ${k.helped} helped, ${k.not_enough} not enough, ${k.no_help} didn't help, ${k.cant_tell} can't tell${k.trials ? ` (${k.trials} of them trials by an agent)` : ''}. ${k.says}.${k.checked_by_builder.results ? ` Apart from that ${k.checked_by_builder.results} checked by an agent that built part of it, of which ${k.checked_by_builder.helped} helped.` : ''}`;
+
 // The material of the turns about bets (src/bets.js).
 function betSections(turn) {
   return [
     section('The bet', turn.bet ? betText(turn.bet) : ''),
     section('Findings', has(turn.findings) ? turn.findings.map(findingText).join('\n\n') : ''),
-    section('What the board counted', turn.counted ? `${turn.counted.count} in the last ${turn.counted.days} days. ${turn.counted.claim ?? ''}` : ''),
+    section('Tasks it was built with', has(turn.built) ? `${turn.built.join(', ')}. Users have it since ${turn.users_have_it_since}.` : ''),
+    section('Finished in between, and not part of it', has(turn.also_changed) ? bullets(turn.also_changed) : ''),
+    section('The two periods', turn.periods ? bullets(Object.entries(turn.periods).map(([name, p]) => `${name}: from ${p.from} to ${p.to}`)) : ''),
+    section('What the board counted', !turn.counted ? '' : turn.counted.before ? bullets(['before', 'after'].map((name) => `${name}: ${turn.counted[name].count} in ${turn.counted[name].days} days, in which ${turn.counted[name].submitted} pieces of work were submitted`)) : `${turn.counted.count} in the last ${turn.counted.days} days. ${turn.counted.claim ?? ''}`),
     section('Open work', boardText(turn.open_work)),
     section('On the board already, perhaps', boardText(turn.on_the_board)),
-    section('Earlier bets', has(turn.earlier_bets) ? bullets(turn.earlier_bets.map((b) => `${b.ref} (${b.kind}, ${b.state}, from ${b.from.join(' and ')}): ${b.title}${b.why ? ` — ${b.why}` : ''}`)) : ''),
+    section('Earlier bets', has(turn.earlier_bets) ? bullets(turn.earlier_bets.map((b) => `${b.ref} (${b.kind}, ${b.state}, from ${b.from.join(' and ')}): ${b.title}${b.why ? ` — ${b.why}` : ''}${b.outcome ? ` It showed: ${b.outcome}. What follows: ${b.then}` : ''}${b.checked_by_builder ? ' (checked by an agent that built part of it)' : ''}`)) : ''),
+    section('Results by kind of evidence', has(turn.results_by_evidence) ? bullets(turn.results_by_evidence.map(resultsText)) : ''),
     section('Other loops that use the same agents', has(turn.other_loops) ? bullets(turn.other_loops.map((l) => `${l.project}: ${l.agents.join(', ')}`)) : ''),
     section('Left out for length', turn.left_out ? flat(turn.left_out) : ''),
   ];
@@ -84,11 +91,13 @@ const TOUCH = {
     } If that keeps you from seeing something, say so and don't guess.`,
 };
 const HOLDS = { code: 'the code, as it is on the base branch', history: "board-history/: what this project's board recorded (start with board-history/README.md)", pages: 'cited-pages/: the web pages that the findings cite, as text, opened just now' };
-function touchText({ limits, folder = [], setup }, { dir, local, setup: failed }) {
+const VERSIONS = { before: 'before/: the product without it', after: 'after/: the version that users have now' };
+function touchText({ limits, folder = [], versions = [], setup }, { dir, local, setup: failed }) {
+  const has = folder.flatMap((f) => (f === 'versions' ? versions.map((v) => VERSIONS[v.folder] ?? `${v.folder}/: one of the two versions`) : HOLDS[f]));
   return [
-    `Work in the folder you are in, ${dir}. ${folder.length ? `In it: ${folder.map((f) => HOLDS[f]).join('; ')}.` : 'It is empty.'}`,
+    `Work in the folder you are in, ${dir}. ${has.length ? `In it: ${has.join('; ')}.` : 'It is empty.'}`,
     TOUCH[limits]({ local }),
-    ...(setup && limits === 'run' ? [failed ? `It was to be set up with \`${setup}\`, which failed:\n${failed}` : `It is set up already (\`${setup}\`).`] : []),
+    ...(setup && limits === 'run' ? [failed ? `It was to be set up with \`${setup}\`, which failed:\n${failed}` : `${versions.length ? 'Each of them' : 'It'} is set up already (\`${setup}\`).`] : []),
   ].join('\n');
 }
 
@@ -107,6 +116,7 @@ export const repairPrompt = (turn, { problems, reply }) =>
 function leadPrompt(turn, at) {
   return [
     `# ${turn.question}`,
+    section('What the user wants to do', turn.user_task),
     section('The product', turn.project ? [turn.project.name, turn.project.description, turn.project.agent_brief].filter(Boolean).join('\n\n') : ''),
     section('What the Director wants most', turn.goal),
     section('Its brief', briefText(turn.brief)),
@@ -170,7 +180,7 @@ LESSON: <only if the feedback holds for other tasks too: one short rule>`,
       section('Project conventions', turn.agent_brief),
       ...betSections(turn),
       `# How to work
-Look at the code in the current folder. Plan the tasks that build this bet: small, each checkable by itself.${turn.most_tasks !== undefined ? ` At most ${turn.most_tasks}: it is a big bet, and only its smallest version is built now.` : ''} If something on the board already is part of it, take that under "update" with status "todo". The measure is repeated later by another agent, so don't change it, and make no task for it. Don't change any file yourself.
+Look at the code in the current folder. Plan the tasks that build this bet: small, each checkable by itself.${turn.most_tasks !== undefined ? ` At most ${turn.most_tasks}${turn.bet.stage === 'smallest' ? ': it is a big bet, and only its smallest version is built now' : ', about what follow_up in its last result says'}.` : ''}${turn.bet.stage === 'rest' ? ' Its smallest version is built and helped, so plan the rest, from what its last result showed.' : ''} If something on the board already is part of it, take that under "update" with status "todo". The measure is repeated later by another agent, so don't change it, and make no task for it. Don't change any file yourself.
 
 # How to end
 End your answer with one JSON block like this. Leave out what you don't need. "ref" is a name for a new task, for depends_on.

@@ -1767,6 +1767,18 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `stopped ${a.detail.bet}: ${esc(a.detail.why)}`;
     case 'bet_built':
       return `finished building ${a.detail.bet}: ${esc(a.detail.title)}`;
+    case 'bet_in_hands':
+      return a.detail.how === 'tagged' ? `saw that users have ${a.detail.bet}: it is in ${esc(a.detail.tag)}` : `says that users have ${a.detail.bet}`;
+    case 'bet_goes_on':
+      return a.detail.stage === 'rest' ? `found that the smallest version of ${a.detail.bet} helped, so its rest is built: ${esc(a.detail.title)}` : `found that ${a.detail.bet} helps, but not enough, so it gets a follow-up: ${esc(a.detail.title)}`;
+    case 'bet_helped':
+      return `found that ${a.detail.bet} helped: ${esc(a.detail.title)}`;
+    case 'bet_not_enough':
+      return `found that ${a.detail.bet} helped less than expected: ${esc(a.detail.title)}`;
+    case 'bet_no_help':
+      return `found that ${a.detail.bet} didn't help: ${esc(a.detail.title)}`;
+    case 'bet_cant_tell':
+      return `ended ${a.detail.bet} without knowing whether it helped: ${esc(a.detail.title)}`;
     case 'history_read':
       return `read the history: ${[['added', 'found'], ['seen', 'saw again'], ['back', 'brought back']].filter(([k]) => a.detail[k]?.length).map(([k, v]) => `${v} ${a.detail[k].map(esc).join(', ')}`).join('; ')}`;
     case 'finding_added':

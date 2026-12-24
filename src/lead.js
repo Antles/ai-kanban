@@ -5,6 +5,7 @@ import { BET_TURNS } from './bets.js';
 import { OUTSIDE, line, webAddress } from './findings.js';
 import { LOOK_TURNS, Looks, MAX_ALTERNATIVES } from './looks.js';
 import { quoted } from './pull-request.js';
+import { RESULT_TURNS, readCommits } from './results.js';
 import { ApiError, flag, list, now, obj, oneOf, requireAgent, same, text } from './validate.js';
 
 export const LOOP_MODES = ['goal', 'lead'];
@@ -69,6 +70,7 @@ const KINDS = {
   },
   ...BET_TURNS,
   ...LOOK_TURNS,
+  ...RESULT_TURNS,
 };
 
 export class Lead {
@@ -302,10 +304,11 @@ export class Lead {
     return this.hand(project, { ...step, about: { ...step.about, ...(step.kind === 'check_brief' && { web: Boolean(limits?.includes('web')) }) } }, asked);
   }
 
-  // After the reviews: what another agent proposed is challenged, and what it found is checked, before more is built. In a tx.
+  // After the reviews: what another agent proposed is challenged, whether a bet helped is checked, and what others found too, before more is
+  // built. A rest for want of ideas holds none of it up. In a tx.
   judge(project, asked) {
     if (!asked.roles.includes('review') || this.briefStep(project.id)) return null;
-    return this.hand(project, this.kanban.bets.challengeFor(project, asked.name), asked) ?? this.hand(project, this.kanban.looks.checkFor(project, asked), asked);
+    return this.hand(project, this.kanban.bets.challengeFor(project, asked.name), asked) ?? this.hand(project, this.kanban.results.checkFor(project, asked), asked) ?? this.hand(project, this.kanban.looks.checkFor(project, asked), asked);
   }
 
   // After building: rework what was sent back. With nothing left to work on (idle), look for evidence, and once that is checked, choose what
@@ -351,17 +354,18 @@ export class Lead {
     const guidance = kind.guidance(about);
     const limits = kind.needs(about);
     const folder = kind.folder(about);
+    const versions = folder.includes('versions') ? kind.versions(about) : null;
     const turn = {
       action: row.kind,
       iteration,
-      lead_turn: { id: row.id, kind: row.kind, cycle: row.cycle, web: limits === 'web', limits, folder, ...(limits === 'run' && project.setup_command && { setup: project.setup_command }) },
+      lead_turn: { id: row.id, kind: row.kind, cycle: row.cycle, web: limits === 'web', limits, folder, ...(versions && { versions }), ...(limits === 'run' && project.setup_command && { setup: project.setup_command }) },
       question: row.question,
       guidance,
       brief: this.briefFor(row.project_id),
       ...(before?.status === 'failed' && before.kind === row.kind && { last_attempt: `The last attempt came to nothing: ${before.note}` }),
       answer_format: kind.format(about),
       repo_path: project.repo_path,
-      instructions: `${row.question} ${guidance} ${folder.includes('history') ? `Without a folder board-history/, get its files from GET /api/lead/turns/${row.id}/files. ` : ''}Answer with lead_answer (turn: ${row.id}, answer: an object like answer_format). If you can't, call it with failed: "why". Then call loop_next_turn again.`,
+      instructions: `${row.question} ${guidance} ${folder.includes('history') ? `Without a folder board-history/, get its files from GET /api/lead/turns/${row.id}/files. ` : ''}${versions ? `Without the folders, make them outside the repo with git archive: ${versions.map((v) => `${v.folder}/ from ${v.commit ?? 'the base branch'}`).join(', ')}. ` : ''}Answer with lead_answer (turn: ${row.id}, answer: an object like answer_format). If you can't, call it with failed: "why". Then call loop_next_turn again.`,
     };
     return { ...turn, ...this.material(row, about, project, JSON.stringify(turn).length) };
   }
@@ -369,6 +373,7 @@ export class Lead {
   material(row, about, project, used) {
     if (row.kind in BET_TURNS) return this.kanban.bets.material(row, about, project, used);
     if (row.kind in LOOK_TURNS) return this.kanban.looks.material(row, about, project);
+    if (row.kind in RESULT_TURNS) return this.kanban.results.material(row, about, project);
     if (row.kind !== 'draft_brief') return {};
     const rows = this.briefRows(row.project_id);
     const goal = this.kanban.loopRow(row.project_id)?.goal;
@@ -415,7 +420,7 @@ export class Lead {
       const about = JSON.parse(row.about);
       const answer = input.answer === undefined || input.answer === null ? {} : obj(input.answer, 'answer');
       const problems = [];
-      const result = this[row.kind](row, about, answer, problems, now());
+      const result = this[row.kind](row, about, answer, problems, now(), { commits: readCommits(input.commits) });
       if (problems.length) {
         throw new ApiError(400, `The answer isn't complete, so nothing was saved: ${problems.join('; ')}. Send all of it again`, { missing: problems });
       }
@@ -452,6 +457,14 @@ export class Lead {
 
   challenge(...args) {
     return this.kanban.bets.challenge(...args);
+  }
+
+  check_result(...args) {
+    return this.kanban.results.check_result(...args);
+  }
+
+  trial(...args) {
+    return this.kanban.results.trial(...args);
   }
 
   // An answer's text, or undefined with the reason in problems.
@@ -540,9 +553,10 @@ export class Lead {
     // During a rest for want of ideas, a report that came in is still checked and chosen from.
     if (held && held.why !== 'nothing') return this.kanban.rests.say(held);
     const why = this.whyWaiting(projectId);
-    if (why || held) return why ?? this.kanban.rests.say(held);
+    const built = this.kanban.results.say(projectId);
+    if (why || held) return `${why ?? this.kanban.rests.say(held)}${built}`;
     const seen = this.kanban.bets.lastChoice(projectId);
-    return `${seen ? 'It has chosen from all the evidence that is checked.' : 'The brief is ready, and there is no checked finding to choose from.'} New evidence starts it again: add a finding, or put work in To Do.`;
+    return `${seen ? 'It has chosen from all the evidence that is checked.' : 'The brief is ready, and there is no checked finding to choose from.'} New evidence starts it again: add a finding, or put work in To Do.${built}`;
   }
 
   // In words, or null when only a rest is left.

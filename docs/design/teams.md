@@ -328,6 +328,7 @@ compares it with this section.
 | `GET /api/projects/:key/bets` | viewer | yes | no | |
 | `GET /api/projects/:key/bets/:id` | viewer | yes | no | |
 | `POST /api/projects/:key/bets/:id/stop` | member | no | no | Agents propose and challenge bets only in lead turns |
+| `POST /api/projects/:key/bets/:id/delivered` | member | yes | no | For the end of a deploy script |
 | `GET /api/projects/:key/findings` | viewer | yes | no | |
 | `POST /api/projects/:key/findings` | member | yes | no | |
 | `POST /api/projects/:key/findings/history` | member | yes | no | Reads other projects only if an admin named them in `user_projects` |

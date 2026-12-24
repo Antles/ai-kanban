@@ -9,7 +9,7 @@ import { pagesOf } from './pages.js';
 import { git } from './runner.js';
 
 const PREFIX = 'ai-kanban-lead-';
-const DEPTH = 50;
+const DEPTH = 200;
 const SETUP_MS = 10 * 60_000;
 const LEFT_MS = 24 * 60 * 60_000;
 
@@ -38,18 +38,21 @@ export function put(dir, files) {
   }
 }
 
-// The code at base, with its latest history, and without a way back.
-async function copyCode(repo, base, dir) {
+// The code at base, with its latest history, and without a way back. Returns the commit. bare: without any history either, for an agent that
+// must not know which version it has.
+async function copyCode(repo, base, dir, { bare = false } = {}) {
   const commit = (await git(repo, ['rev-parse', '--verify', '--quiet', `${base}^{commit}`], { allowFail: true })).stdout;
   // A project that was only just started has no commit yet.
   if (!commit && base === 'HEAD' && (await git(repo, ['rev-parse', '--git-dir'], { allowFail: true })).ok) return;
-  if (!commit) throw new Error(`${base} isn't in ${repo}`);
+  if (!commit) throw new Error(`${base} isn't in ${repo}${/^[0-9a-f]{40}/.test(base) ? '. Another machine merged it: fetch it there (git fetch)' : ''}`);
   const ref = (await git(repo, ['rev-parse', '--symbolic-full-name', base], { allowFail: true })).stdout || commit;
   await git(dir, ['init', '--quiet']);
   await git(dir, ['fetch', '--quiet', '--no-tags', '--depth', String(DEPTH), repo, ref]);
   // Large files that git keeps elsewhere stay there: fetching them could take a login.
   await git(dir, ['checkout', '--quiet', '--detach', 'FETCH_HEAD'], { env: { GIT_LFS_SKIP_SMUDGE: '1' } });
   fs.rmSync(path.join(dir, '.git', 'FETCH_HEAD'), { force: true });
+  if (bare) fs.rmSync(path.join(dir, '.git'), { recursive: true, force: true });
+  return commit;
 }
 
 const setUp = (dir, command) =>
@@ -57,18 +60,27 @@ const setUp = (dir, command) =>
     execFile('/bin/sh', ['-c', command], { cwd: dir, env: apartEnv(), timeout: SETUP_MS, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => resolve(err ? `${stdout}\n${stderr}`.trim().slice(-600) || err.message : null));
   });
 
-// Makes the folder for a turn, runs fn(dir, {setup}) in it, and removes it. files() asks the board for what else belongs in it.
+// Makes the folder for a turn, runs fn(dir, {setup, commits}) in it, and removes it. files() asks the board for what else belongs in it.
+// commits: which one is in which folder, for the board. The agent isn't told.
 export async function withFolder(turn, { repo, base, spec, files, open }, fn) {
-  const { folder = [], setup, limits } = turn.lead_turn;
+  const { folder = [], versions = [], setup, limits } = turn.lead_turn;
+  const commits = {};
   // Outside the home folder, which is closed to the agent, and by its real name, since sandboxes compare names.
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), PREFIX)));
   try {
-    if (folder.includes('code')) await copyCode(repo, base, dir);
+    if (folder.includes('code')) commits.code = await copyCode(repo, base, dir);
+    for (const { folder: name, commit, blind } of folder.includes('versions') ? versions : []) {
+      fs.mkdirSync(path.join(dir, name));
+      commits[name] = await copyCode(repo, commit ?? base, path.join(dir, name), { bare: blind });
+    }
     if (folder.includes('history')) put(dir, (await files()).files);
     if (folder.includes('pages')) put(dir, await pagesOf(turn.findings, { ...(open && { open }) }));
     put(dir, Object.entries(spec.limits.files ?? {}).map(([name, text]) => ({ path: name, text })));
-    const failed = setup && limits === 'run' ? await setUp(dir, setup) : null;
-    return await fn(dir, { ...(failed && { setup: failed }) });
+    const places = folder.includes('versions') ? versions.map((v) => path.join(dir, v.folder)) : [dir];
+    // One after the other: two installs at once can get in each other's way.
+    let failed = null;
+    for (const at of setup && limits === 'run' ? places : []) failed ??= await setUp(at, setup);
+    return await fn(dir, { ...(failed && { setup: failed }), commits });
   } finally {
     // Programs that the agent started may still be ending.
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });

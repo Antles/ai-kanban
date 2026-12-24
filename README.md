@@ -488,7 +488,16 @@ A finding you add, or a task you put in To Do, is taken up at once. When all age
 `--budget-cost`, with `--per day` or `--per week`, make it rest until the next day or week. An agent that pays for each use (an API key)
 needs one before the lead starts. Costs are what the agents report, and a turn that is ended for taking too long reports none.
 
-So far nothing checks yet whether a bet helped. The design, with what comes next, is in [docs/design/lead.md](docs/design/lead.md).
+**Whether a bet helped** is checked once your users have it: when it is merged, when a tag contains it, or when somebody says so
+(`curl -X POST …/api/projects/APP/bets/all/delivered -H 'x-agent: deploy'` at the end of a deploy script). The brief says which. An agent
+that built no part of it repeats the check that was fixed before building, on the version before and the version after, and says what else
+changed. What nobody can count gets a trial: an agent does a user's task in both versions, without being told which one is newer. That shows
+whether something is easier to do, not whether people want it.
+
+What helped stays. What helped too little gets one follow-up. What didn't help is taken back, by a task that is reviewed like any other.
+The Lead view shows how many bets went which way and what evidence they rested on, and the lead sees the same when it chooses again.
+
+The design, with what comes next, is in [docs/design/lead.md](docs/design/lead.md).
 
 ### Which agents
 
@@ -671,6 +680,7 @@ POST   /api/projects/:key/loop/start       POST /api/projects/:key/loop/next   (
 POST   /api/projects/:key/loop/complete    POST /api/projects/:key/loop/verify
 GET    /api/projects/:key/bets             GET /api/projects/:key/bets/:id     (what the lead builds, and why)
 POST   /api/projects/:key/bets/:id/stop    (people only: work on it stops)
+POST   /api/projects/:key/bets/:id/delivered   (users have it now; "all" for every built one)
 GET    /api/projects/:key/findings         POST /api/projects/:key/findings   (things seen that may matter to users)
 POST   /api/projects/:key/findings/history (looks for trouble that keeps coming back in the board's records)
 GET    /api/projects/:key/findings/:id     PATCH /api/projects/:key/findings/:id
@@ -743,6 +753,7 @@ src/lead.js      the project lead: its brief and its turns
 src/findings.js  what was seen that may matter to users
 src/looks.js     looking for evidence, and having it checked
 src/bets.js      what the lead builds, the challenge before it, and when it is over
+src/results.js   whether a bet helped, and what follows from that
 src/rests.js     when the lead rests, and what it may use per day or week
 src/history.js   findings counted in the board's own records
 src/upgrade.js   opens boards from other versions

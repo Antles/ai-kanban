@@ -1,0 +1,597 @@
+// Whether a bet helped, and what follows from it. docs/design/lead.md, section 7.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { loadAgents } from '../scripts/agents.js';
+import { parseBridgeArgs } from '../scripts/loop-bridge.js';
+import { createWorker } from '../scripts/loop-worker.js';
+import { buildTextPrompt } from '../scripts/text-protocol.js';
+import { leadHtml } from '../public/lead.js';
+import { answerRead } from '../src/repo-reads.js';
+import { startServer, tempRepo } from './helpers.js';
+
+let s;
+let n = 0;
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'results-test-'));
+before(async () => {
+  s = await startServer();
+});
+after(() => {
+  s.close();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+const DAY = 24 * 60 * 60_000;
+const ago = (days) => new Date(Date.now() - days * DAY).toISOString();
+const ALL = ['plan', 'implement', 'review'];
+const TWO = [{ agent: 'ann', roles: ['plan', 'implement'] }, { agent: 'bob', roles: ['review'] }];
+const BOTH = [{ agent: 'ann', roles: ALL }, { agent: 'bob', roles: ALL }];
+const THREE = [...BOTH, { agent: 'cat', roles: ALL }];
+const BRIEF = { users: 'Solo builders with several agents', value: 'They come back to work they can trust' };
+const post = (at, body, agent) => s.call('POST', at, body, agent);
+const next = async (key, agent, extra = {}) => (await post(`/api/projects/${key}/loop/next`, { agent, ...extra }, agent)).body;
+const send = (turn, agent, body, extra = {}) => post(`/api/lead/turns/${turn.lead_turn.id}/answer`, { answer: body, ...extra }, agent);
+const answer = async (turn, agent, body, extra) => {
+  const res = await send(turn, agent, body, extra);
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  return res.body;
+};
+const get = async (at) => (await s.call('GET', at)).body;
+const leadOf = (key) => get(`/api/projects/${key}/lead`);
+const betOf = (key, ref = 'B-001') => get(`/api/projects/${key}/bets/${ref}`);
+const sql = (q, ...args) => s.app.kanban.q(q).run(...args);
+const idOf = (key) => s.app.kanban.projectRow(key).id;
+
+async function finding(key, kind = 'use') {
+  const where = kind === 'research' ? { url: 'https://example.com/a' } : { command: 'npm test' };
+  const { ref } = (await s.director('POST', `/api/projects/${key}/findings`, { kind, title: `Seen ${n++}`, claim: 'The report leaves out what was not tested', quote: `Words ${n}`, ...where })).body.finding;
+  await s.director('PATCH', `/api/projects/${key}/findings/${ref}`, { state: 'holds', reason: 'Looked' });
+  return ref;
+}
+const words = (refs, extra) => ({
+  title: 'The report says what was not tested',
+  kind: 'change',
+  helps: 'Builders who come back see what to look at first',
+  evidence: refs.map((ref) => ({ finding: ref, here: 'Not there' })),
+  expected: 'Every report names it',
+  measure: 'Count the reports that name it',
+  measured_in: 'product',
+  check_after_days: 0,
+  gives_up_when: 'Builders never say it',
+  turns: 6,
+  ...extra,
+});
+const GOOD = { carried: { answer: 'yes', why: 'F-001 says so' }, smaller: { answer: 'no', why: 'One line' }, exists: { answer: 'no', why: 'Not there' }, only_copies: { answer: 'no', why: 'Users say it' } };
+const START = { is: '2 of 10', how: 'npm run report', printed: '2 of 10 name it' };
+
+// A lead whose first bet is accepted: {key, epic}. by: who proposes, and who challenges.
+async function accepted({ participants = TWO, settings = {}, brief = {}, bet = {}, kind = 'use', by = ['ann', 'bob'], commit } = {}) {
+  const key = `RE${String.fromCharCode(65 + (n % 26))}${n++}`;
+  assert.equal((await s.director('POST', '/api/projects', { key, name: key, hands_off: true, ...settings })).status, 201);
+  await s.director('PATCH', `/api/projects/${key}/brief`, { ...BRIEF, ...brief });
+  const ref = await finding(key, kind);
+  assert.equal((await s.director('POST', `/api/projects/${key}/loop/start`, { mode: 'lead', participants, config: { look_turns: 0 } })).status, 200);
+  return { key, ...(await chosen(key, [ref], bet, { by, commit })) };
+}
+async function chosen(key, refs, bet, { by = ['ann', 'bob'], commit } = {}) {
+  const choose = await next(key, by[0]);
+  assert.equal(choose.action, 'choose', JSON.stringify(choose).slice(0, 400));
+  const { bets } = await answer(choose, by[0], { ranking: 'Trust first', bets: [words(refs, bet)], not_picked: ['Speed: nobody asked'], no_research: 'None is there' });
+  const turn = await next(key, by[1]);
+  assert.equal(turn.action, 'challenge', JSON.stringify(turn).slice(0, 400));
+  await answer(turn, by[1], { verdict: 'accept', reason: 'It carries', questions: GOOD, starting_point: START }, commit && { commits: { code: commit } });
+  return { ref: bets[0], epic: (await betOf(key, bets[0])).epic };
+}
+// A finished task of a bet, submitted by `agent`, at a moment some days ago.
+async function built(key, epic, agent = 'ann', { days = 0, handoff } = {}) {
+  const task = (await post('/api/tasks', { project: key, title: `Part ${n++}`, epic, status: 'todo' }, agent)).body;
+  assert.ok(task.key, JSON.stringify(task));
+  await s.director('POST', `/api/tasks/${task.key}/move`, { status: 'done' });
+  sql('UPDATE tasks SET handoff = ?, completed_at = ? WHERE project_id = ? AND number = ?', JSON.stringify({ submitted_by: agent, ...handoff }), ago(days), idOf(key), task.number);
+  return task.key;
+}
+const RESULT = {
+  before: START,
+  after: { is: '9 of 10', how: 'npm run report', printed: '9 of 10 name it' },
+  result: 'helped',
+  why: 'Nearly every report names it now',
+  what_else: 'I looked at the start and at the other pages: nothing',
+  side_effects: [],
+};
+const NOT_ENOUGH = { ...RESULT, after: { is: '5 of 10', how: 'npm run report' }, result: 'not_enough', follow_up: 'Ask for it in the form' };
+const NO_HELP = { ...RESULT, after: { is: '2 of 10', how: 'npm run report' }, result: 'no_help', why: 'Nobody fills it in' };
+
+// ------------------------------------------------------------------- the check
+
+test('another agent repeats the check that the bet was accepted with, and the result shows both numbers and what else changed', async () => {
+  const { key, epic } = await accepted();
+  const task = await built(key, epic);
+  assert.equal((await next(key, 'ann')).action, 'wait', 'the agent that built it does not check it');
+  assert.match((await leadOf(key)).now, /B-001: Users have it since .* It waits for bob to check/, 'the lead says what it waits for');
+  assert.match((await betOf(key)).now, /Users have it since .* It waits for bob to check whether it helped\./);
+  const turn = await next(key, 'bob');
+  assert.equal(turn.action, 'check_result');
+  assert.deepEqual([turn.bet.ref, turn.bet.starting_point.is, turn.bet.measure, turn.built], ['B-001', '2 of 10', 'Count the reports that name it', [task]]);
+  assert.equal(turn.lead_turn.limits, 'run');
+  assert.equal(turn.bet.challenge, undefined, 'what others thought of it stays out');
+  assert.match((await betOf(key)).now, /bob is checking whether it helped/);
+
+  const refused = async (change, why) => {
+    const res = await send(turn, 'bob', { ...RESULT, ...change });
+    assert.equal(res.status, 400, JSON.stringify(res.body));
+    assert.match(res.body.error, why);
+  };
+  await refused({ what_else: '' }, /what_else: what else changed for users.*A result without it is not saved/);
+  await refused({ result: 'great' }, /result must be one of helped, not_enough, no_help, cant_tell/);
+  await refused({ after: { is: '2 of 10', how: 'x' } }, /before and after are the same/);
+  await refused({ after: {} }, /after\.is/);
+  await refused({ side_effects: [{ title: 'Slower', claim: 'It takes 9 s', quote: '9 s' }] }, /side_effects\[0\]: command or file says where you saw it/);
+  await refused({ side_effects: [{ title: 'Slower', claim: 'It takes 9 s', command: 'npm start' }] }, /side_effects\[0\]\.quote/);
+  assert.equal((await betOf(key)).state, 'built', 'nothing was saved');
+
+  const out = await answer(turn, 'bob', { ...RESULT, side_effects: [{ title: 'The start is slower', claim: 'It takes 9 seconds instead of 2', affects: 'Everybody', command: 'npm start', quote: 'ready in 9012 ms' }] });
+  assert.deepEqual([out.state, out.side_effects], ['helped', ['F-002']]);
+  const bet = await betOf(key);
+  const [result] = bet.results;
+  assert.deepEqual([bet.state, result.before.is, result.after.is, result.by, result.built_part, result.way], ['helped', '2 of 10', '9 of 10', 'bob', undefined, 'measure']);
+  const side = await get(`/api/projects/${key}/findings/F-002`);
+  assert.deepEqual([side.state, side.kind, side.by], ['new', 'use', 'bob']);
+  assert.match(side.claim, /Seen when B-001 was checked/);
+  assert.match((await get(`/api/tasks/${epic}`)).comments.at(-1).body, /B-001:.*It helped\. Before: 2 of 10\. After: 9 of 10\./);
+  assert.ok((await get(`/api/activity?project=${key}`)).some((a) => a.action === 'bet_helped'));
+  assert.equal((await send(turn, 'bob', RESULT)).status, 409, 'one result');
+
+  const html = leadHtml(await leadOf(key), { editing: null, draft: '', bets: { open: new Set(['B-001']), stopping: null, reason: '' }, participants: [], ago: String, fullDate: String, taskLink: (k) => k });
+  for (const part of ['It helped', '2 of 10', '9 of 10', 'Results so far: 1 helped, 0 not enough', 'Side effects, as findings', 'Too few to conclude anything (1 of 5)']) assert.ok(html.includes(part), part);
+});
+
+test('a bet is checked only once users have it, and the days it names have passed', async () => {
+  const { key, epic } = await accepted({ brief: { in_hands_when: 'delivered' }, bet: { check_after_days: 3 } });
+  await built(key, epic);
+  assert.notEqual((await next(key, 'bob')).action, 'check_result');
+  assert.match((await betOf(key)).now, /Built, but users don't have it yet\. It waits for somebody to say that they do/);
+  assert.match((await leadOf(key)).now, /B-001: Built, but users don't have it yet/);
+  const html = leadHtml(await leadOf(key), { editing: null, draft: '', bets: { open: new Set(['B-001']), stopping: null, reason: '' }, participants: [], ago: String, fullDate: String, taskLink: (k) => k });
+  assert.match(html, /Built, waiting for a result[\s\S]*Users have it now/);
+  const said = await post(`/api/projects/${key}/bets/all/delivered`, {}, 'deploy');
+  assert.deepEqual([said.status, said.body.delivered], [200, ['B-001']]);
+  assert.match((await post(`/api/projects/${key}/bets/B-001/delivered`, {}, 'deploy')).body.error, /Users have B-001 already/);
+  assert.deepEqual((await post(`/api/projects/${key}/bets/all/delivered`, {}, 'deploy')).body.delivered, [], 'nothing is left');
+  assert.notEqual((await next(key, 'bob')).action, 'check_result', 'three days have to pass');
+  assert.match((await betOf(key)).now, new RegExp(`Whether it helped is checked from ${ago(-3).slice(0, 10)} on`));
+  sql('UPDATE bets SET in_hands = ? WHERE project_id = ?', JSON.stringify({ how: 'delivered', by: 'deploy', at: ago(3.1) }), idOf(key));
+  assert.equal((await next(key, 'bob')).action, 'check_result');
+});
+
+test('users of a project that tags its versions have a bet once a tag contains all of it', async () => {
+  const repo = tempRepo();
+  const base = repo.commit({ 'a.js': '1' });
+  const { key, epic } = await accepted({ brief: { in_hands_when: 'tagged' }, settings: { repo_path: repo.dir } });
+  const one = repo.commit({ 'a.js': '2' });
+  repo.git('tag', 'v1.1');
+  const two = repo.commit({ 'a.js': '3' });
+  await built(key, epic, 'ann', { handoff: { merged: { sha: one, base_sha: base } } });
+  await built(key, epic, 'ann', { handoff: { merged: { sha: two, base_sha: one } } });
+  const again = () => s.app.kanban.results.tagsLookedAt.clear();
+  assert.notEqual((await next(key, 'bob')).action, 'check_result', 'v1.1 has only the first part');
+  again();
+  await next(key, 'bob');
+  assert.match((await betOf(key)).now, /It waits for a tag that contains it/);
+  const three = repo.commit({ 'b.js': '1' });
+  repo.git('tag', '-a', 'v1.2', '-m', 'Second');
+  repo.commit({ 'c.js': '1' });
+  assert.notEqual((await next(key, 'bob')).action, 'check_result', 'it looks only now and then');
+  again();
+  const turn = await next(key, 'bob');
+  assert.equal(turn.action, 'check_result');
+  assert.deepEqual((await betOf(key)).in_hands.tag, 'v1.2');
+  assert.deepEqual(turn.lead_turn.versions, [{ folder: 'before', commit: base }, { folder: 'after', commit: three }], 'users have the tag, not the branch');
+  assert.deepEqual((await answerRead(repo.dir, { op: 'tagsWith', args: [one] })).map((t) => t.name), ['v1.1', 'v1.2'], 'a runner answers it too');
+  await assert.rejects(answerRead(repo.dir, { op: 'tagsWith', args: ['--format=x'] }), /doesn't answer/);
+  fs.rmSync(repo.dir, { recursive: true, force: true });
+});
+
+test('a bet that never reaches users, or that nobody manages to check, ends without a result', async () => {
+  const never = await accepted({ brief: { in_hands_when: 'delivered' } });
+  await built(never.key, never.epic);
+  await next(never.key, 'ann');
+  sql('UPDATE bets SET built_at = ? WHERE project_id = ?', ago(91), idOf(never.key));
+  await next(never.key, 'ann');
+  const gone = await betOf(never.key);
+  assert.deepEqual([gone.state, gone.results[0].way], ['cant_tell', 'none']);
+  assert.match(gone.now, /never reached users: 90 days/);
+
+  const { key, epic } = await accepted();
+  await built(key, epic);
+  for (let i = 0; i < 3; i++) {
+    const turn = await next(key, 'bob');
+    assert.equal(turn.action, 'check_result');
+    await post(`/api/lead/turns/${turn.lead_turn.id}/answer`, { failed: 'The version is not here' }, 'bob');
+  }
+  await next(key, 'bob');
+  assert.match((await betOf(key)).now, /Nobody managed to check it\. The last try: The version is not here/);
+});
+
+// ------------------------------------------------------------------- who checks
+
+test('the check goes to an agent that built no part of the bet, and is not taken by one that did', async () => {
+  const { key, epic } = await accepted({ participants: THREE });
+  await built(key, epic, 'ann');
+  await built(key, epic, 'bob');
+  assert.equal((await next(key, 'cat')).action, 'check_result');
+  const { key: other, epic: its } = await accepted({ participants: THREE });
+  await next(other, 'cat');
+  await built(other, its, 'ann');
+  await built(other, its, 'bob');
+  for (const agent of ['ann', 'bob']) assert.notEqual((await next(other, agent)).action, 'check_result', agent);
+  assert.match((await betOf(other)).now, /waits for cat to check/);
+});
+
+test('when everybody built part of it, or the free one has not been here for a day, the one that built least checks, and it is marked and counted apart', async () => {
+  const { key, epic } = await accepted({ participants: THREE });
+  await next(key, 'cat');
+  await built(key, epic, 'ann');
+  await built(key, epic, 'ann');
+  await built(key, epic, 'bob');
+  assert.notEqual((await next(key, 'bob')).action, 'check_result', 'cat is free');
+  const seen = JSON.parse(s.app.kanban.loopRow(idOf(key)).seen);
+  sql('UPDATE project_loops SET seen = ? WHERE project_id = ?', JSON.stringify({ ...seen, cat: ago(1.1) }), idOf(key));
+  assert.notEqual((await next(key, 'ann')).action, 'check_result', 'ann built more than bob');
+  const turn = await next(key, 'bob');
+  assert.equal(turn.action, 'check_result');
+  await answer(turn, 'bob', RESULT);
+  const { results, now } = await betOf(key);
+  assert.equal(results[0].built_part, 1);
+  assert.match(now, /bob checked it, who built part of it/);
+  const [track] = (await leadOf(key)).bets.results_by_evidence;
+  assert.deepEqual([track.results, track.helped, track.checked_by_builder.results, track.checked_by_builder.helped], [0, 0, 1, 1]);
+});
+
+test('a bet is offered last to an agent that built nothing of it, but nobody sits idle for that', async () => {
+  const { key, epic } = await accepted({ participants: BOTH });
+  const task = async (extra) => (await post('/api/tasks', { project: key, title: `Part ${n++}`, status: 'todo', ...extra }, 'ann')).body.key;
+  await built(key, epic, 'ann');
+  const part = await task({ epic, priority: 'urgent' });
+  const other = await task({ priority: 'low' });
+  assert.equal((await next(key, 'bob')).task.key, other, 'something else first');
+  await post(`/api/tasks/${other}/release`, { checkpoint: 'x' }, 'bob');
+  assert.equal((await next(key, 'ann')).task.key, part, 'ann has built some of it already');
+  await post(`/api/tasks/${part}/release`, { checkpoint: 'x' }, 'ann');
+  await s.director('POST', `/api/tasks/${other}/move`, { status: 'done' });
+  assert.equal((await next(key, 'bob')).task.key, part, 'with nothing else, bob builds it');
+});
+
+// ------------------------------------------------------------------- what follows
+
+test('not enough gets one follow-up of at most three tasks, and the second result is final', async () => {
+  const { key, epic } = await accepted();
+  await built(key, epic);
+  const first = await next(key, 'bob');
+  assert.match((await send(first, 'bob', { ...NOT_ENOUGH, follow_up: '' })).body.error, /follow_up: what one small follow-up should change/);
+  assert.equal((await answer(first, 'bob', NOT_ENOUGH)).state, 'accepted');
+  const open = await betOf(key);
+  assert.deepEqual([open.stage, open.tasks.total, (await get(`/api/tasks/${epic}`)).status], ['follow_up', 0, 'in_progress']);
+  const plan = await next(key, 'ann');
+  assert.deepEqual([plan.action, plan.why, plan.most_tasks], ['plan', 'bet', 3]);
+  assert.match(plan.instructions, /helps, but not enough.*one follow-up in at most 3 tasks/);
+  assert.match(buildTextPrompt(plan, { project: key, agent: 'ann' }), /At most 3, about what follow_up in its last result says[\s\S]*/);
+  for (let i = 0; i < 3; i++) await built(key, epic);
+  assert.match((await post('/api/tasks', { project: key, title: 'A fourth', epic, status: 'todo' }, 'ann')).body.error, /3 tasks that a follow-up may take/);
+  await next(key, 'ann');
+  const second = await next(key, 'bob');
+  assert.deepEqual([second.action, second.bet.results.length], ['check_result', 1]);
+  assert.equal((await answer(second, 'bob', NOT_ENOUGH)).state, 'not_enough', 'there is no second follow-up');
+  const done = await betOf(key);
+  assert.deepEqual([done.results.map((r) => r.stage), done.undo, (await get(`/api/tasks/${epic}`)).status], [[null, 'follow_up'], undefined, 'done']);
+});
+
+test('a follow-up that nobody builds leaves the bet as it was found', async () => {
+  const { key, epic } = await accepted();
+  await built(key, epic);
+  await answer(await next(key, 'bob'), 'bob', NOT_ENOUGH);
+  for (let i = 0; i < 3; i++) await next(key, 'ann');
+  const bet = await betOf(key);
+  assert.equal(bet.state, 'not_enough');
+  assert.match(bet.now, /Its follow-up was never built: 2 planning turns made no task/);
+  assert.equal((await get(`/api/tasks/${epic}`)).title.startsWith('Stopped'), false);
+});
+
+test('what did not help is taken back by a normal task, not by a change to the base branch', async () => {
+  const repo = tempRepo();
+  const base = repo.commit({ 'a.js': '1' });
+  const { key, epic } = await accepted({ settings: { repo_path: repo.dir } });
+  const sha = repo.commit({ 'a.js': '2' });
+  const part = await built(key, epic, 'ann', { handoff: { merged: { sha, base_sha: base } } });
+  const out = await answer(await next(key, 'bob'), 'bob', NO_HELP);
+  assert.equal(out.state, 'no_help');
+  const { undo } = await betOf(key);
+  const task = await get(`/api/tasks/${undo.key}`);
+  assert.deepEqual([task.status, task.type, task.epic, task.criteria.length], ['todo', 'chore', null, 2]);
+  assert.match(task.description, new RegExp(`Nobody fills it in[\\s\\S]*${part} \\(${sha.slice(0, 10)}\\)`));
+  assert.equal(repo.git('rev-parse', 'main'), sha, 'the board changed nothing');
+  const turn = await next(key, 'ann');
+  assert.deepEqual([turn.action, turn.task.key], ['implement', undo.key]);
+  assert.ok((await post(`/api/tasks/${undo.key}/move`, { status: 'done' }, 'ann')).status >= 400, 'it takes a review like any other');
+  fs.rmSync(repo.dir, { recursive: true, force: true });
+});
+
+test('a big bet goes on to its rest once its smallest version helped, and only the rest is taken back if that did not', async () => {
+  const { key, epic } = await accepted({ bet: { big: true, smallest: 'One line' } });
+  const small = await built(key, epic);
+  assert.equal((await answer(await next(key, 'bob'), 'bob', RESULT)).state, 'accepted');
+  const plan = await next(key, 'ann');
+  assert.deepEqual([plan.why, plan.bet.stage, plan.most_tasks], ['bet', 'rest', undefined]);
+  assert.match(plan.instructions, /smallest version is built and has helped.*Plan the rest now/);
+  const rest = [];
+  for (let i = 0; i < 4; i++) rest.push(await built(key, epic));
+  await next(key, 'ann');
+  const turn = await next(key, 'bob');
+  assert.deepEqual(turn.built, rest, 'the check is about the rest');
+  await answer(turn, 'bob', NO_HELP);
+  const bet = await betOf(key);
+  assert.equal(bet.state, 'no_help');
+  assert.match(bet.now, /Its smallest version helped and stays/);
+  const undo = await get(`/api/tasks/${bet.undo.key}`);
+  assert.ok(rest.every((k) => undo.description.includes(k)) && !undo.description.includes(`- ${small}`));
+  assert.match(undo.title, /Take back the rest of B-001/);
+});
+
+test('the rest of a big bet is never planned when nobody can tell, or when it did not help', async () => {
+  for (const [said, state] of [[{ ...RESULT, result: 'cant_tell', why: 'The script is gone', after: {} }, 'cant_tell'], [NO_HELP, 'no_help']]) {
+    const { key, epic } = await accepted({ bet: { big: true, smallest: 'One line' } });
+    await built(key, epic);
+    assert.equal((await answer(await next(key, 'bob'), 'bob', said)).state, state);
+    assert.match((await post('/api/tasks', { project: key, title: 'More', epic, status: 'todo' }, 'ann')).body.error, new RegExp(`is over \\(${state}\\)`));
+  }
+});
+
+// ------------------------------------------------------------------- a trial
+
+const TRIAL = { measured_in: 'trial', measure: 'Find out what the last task left untested' };
+const tried = (better, much = 'clearly', extra = {}) => ({
+  versions: [{ version: 1, went: 'Found it on the first page' }, { version: 2, went: 'Searched for five minutes' }],
+  better,
+  how_much: much,
+  why: 'In version 1 it is on the first page, in version 2 it is nowhere. Version 1 also says why',
+  what_else: 'I tried the start and a wrong name: version 2 starts faster',
+  side_effects: [],
+  ...extra,
+});
+
+test('a trial does not say which version is newer or what changed, and only the board turns the answer into a result', async () => {
+  for (const [better, much, state] of [['newer', 'clearly', 'helped'], ['newer', 'slightly', 'accepted'], ['older', 'clearly', 'no_help'], ['same', '', 'no_help'], ['cant_tell', '', 'cant_tell']]) {
+    const { key, epic } = await accepted({ bet: TRIAL, commit: 'a'.repeat(40) });
+    await built(key, epic, 'ann', { handoff: { merged: { sha: 'c'.repeat(40), base_sha: 'b'.repeat(40) } } });
+    const turn = await next(key, 'bob', { isolated: true });
+    assert.equal(turn.action, 'trial');
+    const prompt = buildTextPrompt(turn, { project: key, agent: 'bob', dir: '/tmp/x' });
+    for (const secret of ['B-001', 'b'.repeat(8), 'c'.repeat(8), 'says what was not tested', '9 of 10', '2 of 10', epic]) assert.ok(!prompt.includes(secret), secret);
+    assert.match(prompt, /What the user wants to do\nFind out what the last task left untested/);
+    assert.match(prompt, /version-1\/: one of the two versions; version-2\/: one of the two versions/);
+    assert.deepEqual([...turn.lead_turn.versions.map((v) => v.commit)].map(String).sort(), ['b'.repeat(40), 'null']);
+    const newer = turn.lead_turn.versions.findIndex((v) => v.commit === null) + 1;
+    const said = { newer: String(newer), older: `version ${3 - newer}` }[better] ?? better;
+    assert.match((await send(turn, 'bob', tried('the first'))).body.error, /better must be 1, 2, same or cant_tell/);
+    assert.match((await send(turn, 'bob', { ...tried(said, much), what_else: null })).body.error, /what_else/);
+    const old = 3 - newer;
+    const effect = (version, for_users, title) => ({ version, for_users, title, claim: `Version ${version} takes 9 s, the version ${3 - version} takes 2 s`, affects: `Users of version ${version}`, command: 'npm start', quote: 'version 1: 9 s' });
+    assert.match((await send(turn, 'bob', tried(said, much, { side_effects: [{ ...effect(1), for_users: 'nice' }] }))).body.error, /side_effects\[0\]\.for_users: better or worse/);
+    const out = await answer(turn, 'bob', tried(said, much, { side_effects: [effect(newer, 'worse', `Version ${newer}'s start is slower`), effect(old, 'better', `Dates are only in version-${old}/list.js`), effect(old, 'worse', `version ${old} forgets the name`)] }));
+    assert.equal(out.state, state);
+    const [result] = (await betOf(key)).results;
+    assert.deepEqual([result.way, result.blind, result.worse], ['trial', true, better === 'older' ? true : undefined]);
+    assert.equal(result.after.is, tried(said).versions[newer - 1].went);
+    assert.equal(result.why, newer === 1 ? 'In the new version it is on the first page, in the old version it is nowhere. The new version also says why' : 'In the old version it is on the first page, in the new version it is nowhere. The old version also says why');
+    assert.deepEqual([result.side_effects, result.gone], [['F-002', 'F-003'], ['The old version forgets the name']], 'what was only wrong before is no finding');
+    const [slow, lost] = [await get(`/api/projects/${key}/findings/F-002`), await get(`/api/projects/${key}/findings/F-003`)];
+    assert.equal(slow.title, "The new version's start is slower");
+    assert.equal(slow.claim, 'The new version takes 9 s, the old version takes 2 s\n\nSeen when B-001 was checked.');
+    assert.deepEqual([slow.affects, slow.sightings[0].quote], ['Users of the new version', 'version 1: 9 s'], 'a quote stays as it was');
+    assert.equal(lost.title, "Dates are only in the old version's list.js");
+    assert.match(lost.claim, /in the old version\. The new one is worse there\.$/);
+  }
+});
+
+test('a trial counts as a trial, and one that cannot be blind says so', async () => {
+  const { key, epic } = await accepted({ bet: TRIAL });
+  await built(key, epic);
+  const turn = await next(key, 'bob', { isolated: true });
+  assert.equal(turn.action, 'check_result', 'without the version before there is nothing to compare it with blindly');
+  assert.match(turn.guidance, /The version without it is not there, so compare with "starting_point".*a task of a user/);
+  await answer(turn, 'bob', { ...RESULT, before: undefined });
+  const bet = await betOf(key);
+  assert.deepEqual([bet.results[0].way, bet.results[0].blind, bet.results[0].before.at_the_start], ['trial', undefined, true]);
+  const lead = await leadOf(key);
+  assert.equal(lead.bets.results_by_evidence[0].trials, 1);
+  const html = leadHtml(lead, { editing: null, draft: '', bets: { open: new Set(['B-001']), stopping: null, reason: '' }, participants: [], ago: String, fullDate: String, taskLink: (k) => k });
+  assert.match(html, /A trial by an agent, not real use/);
+});
+
+// ------------------------------------------------------------------- what the agent gets in its folder
+
+const FENCE = '```';
+// A CLI that does what `body` says and answers with say({…}).
+function fake(name, body) {
+  const file = path.join(tmp, `${name}-${n++}.mjs`);
+  const config = path.join(tmp, `agents-${n++}.json`);
+  fs.writeFileSync(file, `import fs from 'node:fs';\nimport { execFileSync } from 'node:child_process';\nconst prompt = process.argv[2];\nconst say = (x) => console.log('${FENCE}json\\n' + JSON.stringify(x) + '\\n${FENCE}');\n${body}\n`);
+  fs.writeFileSync(config, JSON.stringify({ [name]: { bin: process.execPath, headless: [file, '{prompt}'], limits: { read: [file, '{prompt}'], run: [file, '{prompt}'] } } }));
+  return loadAgents({ file: config })[name];
+}
+async function work(key, spec, repo) {
+  const log = [];
+  await createWorker({ ...parseBridgeArgs([key, '--poll', '1', '--turn-timeout', '0.5'], {}), url: s.base, apiKey: '', waitSeconds: 0, once: true, repo: repo.dir }, spec, { log: (m) => log.push(m), sleep: async () => {} }).work();
+  return log.join('\n');
+}
+
+test('the checker has both versions in its folder, each set up, and the board learns which commits they were', async () => {
+  const repo = tempRepo();
+  const base = repo.commit({ 'report.js': 'console.log("2 of 10")' });
+  const { key, epic } = await accepted({ settings: { repo_path: repo.dir, setup_command: 'echo ready > installed' }, commit: base });
+  const sha = repo.commit({ 'report.js': 'console.log("9 of 10")' });
+  await built(key, epic, 'ann', { handoff: { merged: { sha, base_sha: base } } });
+  const other = (await post('/api/tasks', { project: key, title: 'Something else' }, 'ann')).body.key;
+  await s.director('POST', `/api/tasks/${other}/move`, { status: 'done' });
+  const last = repo.commit({ 'other.js': '1' });
+  const bob = fake(
+    'bob',
+    `const run = (dir) => ({ is: execFileSync('node', [dir + '/report.js'], { encoding: 'utf8' }).trim() + (fs.existsSync(dir + '/installed') ? ', set up' : ''), how: 'node report.js' });
+    say({ before: run('before'), after: run('after'), result: 'helped', why: prompt.includes('Finished in between, and not part of it') && prompt.includes('Something else') ? 'It is told what else changed' : 'no', what_else: fs.readdirSync('.').sort().join(' '), side_effects: [] });`,
+  );
+  const log = await work(key, bob, repo);
+  const bet = await betOf(key);
+  assert.equal(bet.state, 'helped', `${log}\n${bet.now}`);
+  const [result] = bet.results;
+  assert.deepEqual([result.before.is, result.after.is, result.what_else, result.why], ['2 of 10, set up', '9 of 10, set up', 'after before', 'It is told what else changed']);
+  assert.deepEqual([result.before.commit, result.after.commit], [base, last]);
+  fs.rmSync(repo.dir, { recursive: true, force: true });
+});
+
+test('the two versions of a trial have no git history that would tell which is newer', async () => {
+  const repo = tempRepo();
+  const base = repo.commit({ 'app.js': 'old' });
+  const { key, epic } = await accepted({ settings: { repo_path: repo.dir }, bet: TRIAL, commit: base });
+  // Without a merge queue there is only the commit that the starting point was measured on.
+  repo.commit({ 'app.js': 'new' });
+  await built(key, epic);
+  const bob = fake(
+    'bob',
+    `const at = (v) => fs.readFileSync('version-' + v + '/app.js', 'utf8');
+    const better = at(1) === 'new' ? 1 : 2;
+    say({ versions: [1, 2].map((version) => ({ version, went: at(version) + ' ' + fs.readdirSync('version-' + version).join(' ') })), better, how_much: 'clearly', why: 'It shows more', what_else: 'Nothing', side_effects: [] });`,
+  );
+  const log = await work(key, bob, repo);
+  const bet = await betOf(key);
+  assert.equal(bet.state, 'helped', `${log}\n${bet.now}`);
+  assert.deepEqual([bet.results[0].before.is, bet.results[0].after.is], ['old app.js', 'new app.js']);
+  assert.equal(bet.results[0].before.commit, base);
+  fs.rmSync(repo.dir, { recursive: true, force: true });
+});
+
+test('a version that is not in this checkout fails the turn and says so', async () => {
+  const repo = tempRepo();
+  repo.commit({ 'app.js': 'x' });
+  const { key, epic } = await accepted({ settings: { repo_path: repo.dir } });
+  await built(key, epic, 'ann', { handoff: { merged: { sha: 'd'.repeat(40), base_sha: 'e'.repeat(40) } } });
+  await work(key, fake('bob', 'say({});'), repo);
+  const { turns } = await leadOf(key);
+  assert.deepEqual([turns[0].kind, turns[0].status], ['check_result', 'failed']);
+  assert.match(turns[0].note, /eeee.* isn't in .*Another machine merged it: fetch it there/);
+  fs.rmSync(repo.dir, { recursive: true, force: true });
+});
+
+// ------------------------------------------------------------------- measured in the history
+
+test('a bet measured in the history compares the time before with the time after, by the same rule', async () => {
+  const { key, epic } = await accepted({ brief: { in_hands_when: 'delivered' }, bet: { measured_in: 'history', check_after_days: 5, measure: 'Tasks sent back twice' } });
+  const id = idOf(key);
+  // Counted by a rule of the board, as if the choice had named it.
+  sql("UPDATE findings SET rule = 'sent_back:own', kind = 'history' WHERE project_id = ?", id);
+  sql("UPDATE bets SET terms = json_set(terms, '$.counted_by', 'F-001'), accepted_at = ? WHERE project_id = ?", ago(11), id);
+  await built(key, epic, 'ann', { days: 10 });
+  await next(key, 'ann');
+  sql('UPDATE bets SET built_at = ?, in_hands = ? WHERE project_id = ?', ago(10), JSON.stringify({ how: 'delivered', by: 'x', at: ago(6) }), id);
+  const event = (action, task, days, detail = {}) => sql("INSERT INTO activity (project_id, task_id, task_key, actor, action, detail, created_at) VALUES (?, NULL, ?, 'bob', ?, ?, ?)", id, task, action, JSON.stringify(detail), ago(days));
+  const back = (task, ...days) => days.forEach((d) => event('reviewed', task, d, { verdict: 'changes_requested', feedback: 'x' }));
+  for (const [i, days] of [20, 19, 18, 5].entries()) event('submitted', `${key}-9${i}`, days);
+  back(`${key}-90`, 20, 19);
+  back(`${key}-91`, 18, 17);
+  back(`${key}-92`, 9, 8); // Between the two periods: it was built, but users didn't have it.
+  back(`${key}-93`, 5, 4);
+  back(`${key}-94`, 12, 3); // Once in each: twice in neither.
+  const turn = await next(key, 'bob');
+  assert.equal(turn.action, 'check_result');
+  assert.deepEqual([turn.lead_turn.limits, turn.lead_turn.folder], ['read', ['code', 'history']]);
+  assert.deepEqual([turn.counted.before.count, turn.counted.before.submitted, turn.counted.after.count, turn.counted.after.submitted], [2, 3, 1, 1]);
+  assert.deepEqual([turn.counted.before.days, turn.counted.after.days], [30, 6]);
+  assert.match(buildTextPrompt(turn, { project: key, agent: 'bob', dir: '/tmp/x' }), /before: 2 in 30 days, in which 3 pieces of work were submitted\n- after: 1 in 6 days/);
+  await answer(turn, 'bob', { ...RESULT, before: undefined, after: { is: '1 of 1', how: 'counted' }, result: 'cant_tell', why: 'Too little happened since' });
+  const [result] = (await betOf(key)).results;
+  assert.deepEqual([result.way, result.counted.before.count, result.counted.after.count], ['history', 2, 1]);
+});
+
+test('a bet measured in the history gives it at least a day', async () => {
+  const { key } = await accepted();
+  await s.director('POST', `/api/projects/${key}/bets/B-001/stop`, {});
+  await finding(key);
+  const turn = await next(key, 'ann');
+  const res = await send(turn, 'ann', { ranking: 'x', bets: [words(['F-002'], { measured_in: 'history' })], not_picked: ['y'], no_research: 'z' });
+  assert.match(res.body.error, /check_after_days: how many days .*something has to happen first.*from 1 to 90/);
+});
+
+// ------------------------------------------------------------------- what the lead learns
+
+test('choosing turns get earlier results and counts by kind of evidence, and no conclusion below five', async () => {
+  const { key, epic } = await accepted();
+  await built(key, epic);
+  await answer(await next(key, 'bob'), 'bob', RESULT);
+  let turn;
+  for (let i = 2; i <= 5; i++) {
+    const ref = await finding(key);
+    turn = await next(key, 'ann');
+    assert.equal(turn.action, 'choose');
+    assert.deepEqual(turn.results_by_evidence.map((k) => [k.from, k.results, k.says]), [['use', i - 1, `Too few to conclude anything (${i - 1} of 5)`]]);
+    const { bets } = await answer(turn, 'ann', { ranking: 'x', bets: [words([ref])], not_picked: ['y'], no_research: 'z' });
+    await answer(await next(key, 'bob'), 'bob', { verdict: 'accept', reason: 'x', questions: GOOD, starting_point: START });
+    await built(key, (await betOf(key, bets[0])).epic);
+    await answer(await next(key, 'bob'), 'bob', i === 5 ? { ...RESULT, result: 'cant_tell' } : RESULT);
+  }
+  await finding(key);
+  turn = await next(key, 'ann');
+  assert.deepEqual(turn.results_by_evidence.map((k) => [k.results, k.helped, k.cant_tell, k.says]), [[5, 4, 1, '4 of 5 helped']]);
+  assert.deepEqual([turn.earlier_bets.at(-1).result, turn.earlier_bets.at(-1).before, turn.earlier_bets.at(-1).after], ['helped', '2 of 10', '9 of 10']);
+  assert.match(buildTextPrompt(turn, { project: key, agent: 'ann', dir: '/tmp/x' }), /use: 4 helped, 0 not enough, 0 didn't help, 1 can't tell\. 4 of 5 helped/);
+});
+
+test('an experiment says which of its outcomes came true, and the lead chooses again from that', async () => {
+  const outcomes = [{ if: 'Builders use it', then: 'We put it on every page' }, { if: 'They ignore it', then: 'We drop the idea' }];
+  const { key, epic } = await accepted({ bet: { kind: 'experiment', outcomes } });
+  await built(key, epic);
+  await next(key, 'ann');
+  const turn = await next(key, 'bob');
+  assert.match((await send(turn, 'bob', RESULT)).body.error, /outcome: the number of the outcome that came true, 1 to 2: 1\. Builders use it 2\. They ignore it/);
+  await answer(turn, 'bob', { ...RESULT, outcome: 1 });
+  assert.equal((await betOf(key)).results[0].outcome.then, 'We put it on every page');
+  const choose = await next(key, 'ann');
+  assert.equal(choose.action, 'choose', 'there is no new finding, and still something new');
+  assert.deepEqual([choose.earlier_bets[0].outcome, choose.earlier_bets[0].then], ['Builders use it', 'We put it on every page']);
+  await answer(choose, 'ann', { nothing: 'Later' });
+  assert.equal((await next(key, 'ann')).action, 'wait', 'once');
+});
+
+test('a check says which finished task brought a fault in, and the fix carries that', async () => {
+  const { key } = await accepted();
+  await s.director('POST', `/api/projects/${key}/bets/B-001/stop`, {});
+  const done = (await post('/api/tasks', { project: key, title: 'The report' }, 'ann')).body.key;
+  await s.director('POST', `/api/tasks/${done}/move`, { status: 'done' });
+  for (const name of ['One', 'Two']) await post(`/api/projects/${key}/findings`, { kind: 'use', title: `${name} is broken`, claim: 'It prints nothing', command: 'npm start', quote: `${name}: nothing` }, 'ann');
+  const turn = await next(key, 'bob');
+  assert.equal(turn.action, 'check_findings');
+  assert.match(turn.guidance, /say in caused_by which task brought it in: .*git blame/);
+  const check = (caused_by) => ({ checks: turn.findings.map((f, i) => ({ finding: f.ref, verdict: 'holds', found: 'I saw it', caused_by: i ? 'unknown' : caused_by })) });
+  assert.match((await send(turn, 'bob', check('B-1'))).body.error, /F-002\.caused_by: there is no task B-1/);
+  await answer(turn, 'bob', check(done));
+  const choose = await next(key, 'ann');
+  assert.deepEqual(choose.findings.map((f) => [f.ref, f.caused_by]).filter(([, c]) => c).sort(), [['F-002', done], ['F-003', 'unknown']]);
+  const fix = (finding) => ({ finding, title: 'It prints again', criteria: ['It prints'] });
+  const { fixes } = await answer(choose, 'ann', { nothing: 'Only fixes', fixes: [fix('F-002'), fix('F-003')] });
+  assert.equal((await get(`/api/tasks/${fixes[0]}`)).caused_by, done);
+  assert.match((await get(`/api/tasks/${fixes[1]}`)).description, /Which finished task brought this bug in is not known/);
+});
+
+test('a result that is due is checked during a rest, and a person can stop a bet that waits for one', async () => {
+  const { key, epic } = await accepted({ brief: { in_hands_when: 'delivered' } });
+  await built(key, epic);
+  await next(key, 'ann');
+  await next(key, 'ann');
+  assert.equal((await leadOf(key)).rest?.why, 'nothing', 'with nothing else to do it rests');
+  await post(`/api/projects/${key}/bets/B-001/delivered`, {}, 'deploy');
+  const turn = await next(key, 'bob');
+  assert.equal(turn.action, 'check_result');
+  await s.director('POST', `/api/projects/${key}/bets/B-001/stop`, { reason: 'Enough' });
+  assert.equal((await send(turn, 'bob', RESULT)).status, 409);
+  assert.equal((await betOf(key)).state, 'stopped');
+});

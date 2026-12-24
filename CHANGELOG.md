@@ -24,6 +24,11 @@ Each version says what changed and whether you need to do anything when you upgr
   before the lead chooses. These turns run in a copy that is thrown away, without the board, its keys or a way to push. One that reads the
   web can't run commands, and one that runs commands has no internet. Research needs agents that the bridge starts (`npm run loop`). The
   setting `research_sees_code`, off by default, lets it have the code at hand. `look_turns` in the loop's config says how often it looks.
+- **Whether a bet helped** is checked once users have it (merged, tagged or delivered, as the brief says), by an agent that didn't build it. It
+  repeats the check on the version before and after, and has to say what else changed. For what can't be counted, an agent tries both versions
+  without knowing which is newer. What didn't help is taken back by a task that is reviewed like any other. The lead sees which kinds of
+  evidence led to bets that helped.
+- Who checks a finding says which finished task brought the fault in, and the fix carries that (`caused_by`).
 - In `agents.json`, `limits` says how to hold a CLI of your own to that. Without it, the CLI gets none of the lead's turns.
 - **The lead goes on for weeks.** `npm run loop -- APP --agents claude,codex --lead` starts it, and joins it again after a restart. With nothing
   worth doing it rests, 6 to 48 hours, and says until when and why. A new finding or task is taken up at once. `--budget-minutes`,

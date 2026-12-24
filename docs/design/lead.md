@@ -142,12 +142,13 @@ A sighting is one place where it was seen: a web address, a file at a commit, a 
 | `helps`, `evidence` | Who it helps and how, and the findings behind it. At least one that holds, at least partly |
 | `kind` | `change` or `experiment` |
 | `expected`, `measure`, `starting_point` | What should change, how to see it, and what it is today |
-| `measured_in` | `product` (run it and look) or `history` (count in the board's records). It decides what the turns that measure can do (section 9) |
+| `measured_in` | `product` (run it and look), `history` (count in the board's records) or `trial` (nothing can be counted: an agent does a user's task on both versions, section 7). It decides what the turns that measure can do (section 9) |
 | `counted_by` | For `history`, if there is one: the finding whose rule counts it (KB-100). The board then does the counting, before and after. Otherwise the turn that measures counts what `measure` says, in the files of the history |
-| `check_after_days`, `gives_up_when` | When to look, and what would make us stop |
+| `check_after_days`, `gives_up_when` | When to look, at least a day later for `history`, and what would make us stop |
 | `turns` | How many agent turns it needs, at most 20 for an experiment |
 | `big`, `smallest` | For something big, the smallest version that shows whether the idea works |
 | `stage` | What is being built: `smallest`, `rest` or `follow_up`. Empty for a bet that is built in one go |
+| `in_hands`, `results` | Since when users have it and how we know, and what each check said (section 7) |
 | `outcomes` | For an experiment: what we do for each outcome, at least two |
 | `not_picked` | What else was considered, in a line each |
 | `state` | `proposed`, `accepted`, `built`, `helped`, `not_enough`, `no_help`, `cant_tell`, `stopped` or `dropped` |
@@ -209,14 +210,15 @@ A bet that comes back like this is open again and counts toward the three. If th
 
 | `in_hands_when` | Users have it when |
 |---|---|
-| `merged` | All of the bet's tasks are done |
-| `tagged` | A tag in the repository contains their commits |
-| `delivered` | Somebody says so, in the Lead view or over the API |
+| `merged` (also if the brief says nothing) | All of the bet's tasks are done |
+| `tagged` | A tag in the repository contains all of their commits. The board looks every ten minutes while an agent asks for turns |
+| `delivered` | Somebody says so: in the Lead view, or `POST /api/projects/APP/bets/all/delivered` at the end of a deploy script |
 
 - **Projects that never release** use `merged`. Then the result says "tried by an agent", not "used by people".
-- **A bet that waits** says for what. The lead doesn't release anything itself in this version (KB-109 is about that).
+- **A bet that waits** says for what, on the bet and in what the lead is doing. The lead doesn't release anything itself in this version (KB-109 is about that).
+- **A tag has to be in the repository that the board reads.** One that was only made on the git host counts once somebody has fetched it. A person or a script can also say `delivered` for such a project.
 
-**Who checks.** An agent that built no part of the bet. In a loop of two that both build, there may be none, so:
+**Who checks.** An agent that built no part of the bet, and better one that didn't propose it either. In a loop of two that both build, there may be none, so:
 
 1. **To keep one free,** an agent is offered a bet's tasks last if it has built nothing of that bet and another agent has. That is only an order. Nobody sits idle for it.
 2. **If all of them built part of it,** or the one that didn't hasn't asked for a turn in 24 hours, the check goes to the agent that built the fewest of its tasks. The result is marked "checked by an agent that built part of it", and is counted separately.
@@ -225,19 +227,29 @@ That is weaker, and acceptable: the measure and the starting point were fixed be
 
 **A check has two parts.** In the trial, one check passed and missed three side effects.
 
-1. **The measure** that was fixed before building, repeated on the version before and the version after. If it is `measured_in` the history, it compares the time before with the time after. Where one of the board's fixed rules counts it (KB-100), the board does the counting both times.
-2. **An open question:** what else changed, for better or worse?
+1. **The measure** that was fixed before building, repeated on the version before and the version after. Both are in the checker's folder, `before/` and `after/`. A result of "helped" with the same number twice is refused.
+2. **An open question:** what else changed, for better or worse? A result without an answer isn't saved. Each side effect that is named becomes a finding, which another agent checks like any other.
 
-Where nothing can be counted, it is a trial: the agent gets a user's task and two versions, and isn't told which is newer.
+**The version before** is the base branch just before the bet's first task landed, as the merge queue recorded it. Without a merge queue it is the commit that the starting point was measured on. **The version after** is what users have: the tag, or the base branch. Other work that landed in between is in both numbers, so the checker gets a list of it.
+
+**Measured in the history** (`measured_in: history`), a bet is compared over time instead: the 30 days before its first task landed with the days since users have it, 30 at most. Where one of the board's fixed rules counts it (KB-100), the board counts both, and says how much was submitted in each, because a short time can't be compared by numbers alone. Such a bet waits at least a day.
+
+**A trial** (`measured_in: trial`) is for what nobody can count, as with few or no users. The measure is then a task in a user's words. An agent gets the task and the two versions in a random order, as `version-1/` and `version-2/` without git history. It isn't told which one is newer, what changed, or which bet this is about. The board knows, and turns "version 2 was clearly better" into a result. From then on its words say "the new version" and "the old version". What was only wrong in the old version is noted and becomes no finding, since the bet has dealt with it. It is marked as a trial: it shows whether something is easier to do, not whether people want it. If a changelog or a version number inside gives it away, nothing can be done about that.
 
 | Result | What follows |
 |---|---|
-| `helped` | It stays |
-| `not_enough` | One follow-up, with the reason. The second time, it stays as it is |
-| `no_help` | A task to undo it, which goes through review and proof like any other |
+| `helped` | It stays. In a trial: the newer version was clearly better |
+| `not_enough` | One follow-up, with the reason. The second time, it stays as it is. In a trial: slightly better |
+| `no_help` | A task to undo it, which goes through review and proof like any other. In a trial: no difference, or the older one was better |
 | `cant_tell` | Counted and shown. Many of these mean that the bets are too vague |
 
-**Remembering.** The choosing turn sees earlier bets with their results, and counts by kind of evidence. Below five results it sees the counts and no conclusion.
+- **An experiment** also says which of its outcomes came true. What was to follow from that is something new to choose from, so the lead chooses again.
+- **Three failed attempts** at a check end the bet as `cant_tell`, and so do 90 days without reaching users.
+- **A result that is due is checked during a rest too.** Only a budget holds it up.
+
+**Remembering.** The choosing turn sees earlier bets with their results, both numbers and what an experiment said would follow, and counts by kind of evidence. A bet that rests on two kinds counts for both. Below five results of a kind it sees the counts and is told to conclude nothing.
+
+**Where bugs come from.** Who checks a finding about finished work says which task brought the fault in (`caused_by`), from `git log` and `git blame`, or that it isn't known. A fix can't be chosen without that. It's how the scoreboard and the history learn which reviews and bets held up.
 
 ## 8. Starting, resting and stopping
 
@@ -294,6 +306,7 @@ Loop agents run commands unattended. Text from strangers can try to give them or
 | Look: history, and checking it | No | No | As files in the folder |
 | Choose, or revise a bet | No | No | Findings, bets, open work, as text |
 | Challenge, check a result: `measured_in` the product | No | Yes | The bet and its findings, as text |
+| Trial of two versions | No | Yes | No: only the brief and a user's task |
 | Challenge, check a result: `measured_in` the history | No | No | The same, and the history as files in the folder |
 | Plan, build, review | As today | As today | As today |
 

@@ -211,7 +211,7 @@ export function createWorker(opts, spec, deps = {}) {
     const { task } = turn;
     if (turn.lead_turn) {
       if (reply.plan_error || !reply.plan) return reply.plan_error ?? 'it gave no JSON block';
-      await api('POST', `${leadUrl(turn)}/answer`, { answer: reply.plan });
+      await api('POST', `${leadUrl(turn)}/answer`, { answer: reply.plan, ...(turn.commits && { commits: turn.commits }) });
       return null;
     }
     if (turn.action === 'implement') {
@@ -344,7 +344,10 @@ export function createWorker(opts, spec, deps = {}) {
     // The lead's own turns see a copy, and only as much of the world as each needs.
     if (turn.lead_turn && !opts.dryRun) {
       const files = () => api('GET', `${leadUrl(turn)}/files`);
-      return withFolder(turn, { repo, base, spec, files, open }, (dir, { setup }) => turnIn(turn, dir, repo, { apart: { setup } }));
+      return withFolder(turn, { repo, base, spec, files, open }, (dir, { setup, commits }) => {
+        turn.commits = commits;
+        return turnIn(turn, dir, repo, { apart: { setup } });
+      });
     }
     // Planning and audits read the base branch as it is, in a checkout where a stray edit does no harm.
     if (spec.protocol === 'text' && !opts.dryRun) {
