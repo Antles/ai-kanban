@@ -166,19 +166,152 @@ test('a question that blocks nobody is no waiting', async () => {
   assert.deepEqual((await read(key)).added, []);
 });
 
-test('put away, it comes back when the minimum has happened again since', async () => {
+test('put away, it comes back only when the whole rule finds it in what has happened since', async () => {
+  const dismiss = async (key, ref, days) => {
+    await s.call('PATCH', `/api/projects/${key}/findings/${ref}`, { state: 'dismissed', reason: 'We raised the limit' }, 'ann');
+    s.app.kanban.q("UPDATE findings SET dismissed = json_set(dismissed, '$.at', ?) WHERE project_id = ?").run(ago(days), id(key));
+  };
   const key = await project();
-  for (let i = 0; i < 5; i++) await CASES.claim_expired(key, 1 + i);
+  for (let i = 0; i < 5; i++) await CASES.claim_expired(key, 5 + i);
   const { ref } = await only(key);
-  await s.call('PATCH', `/api/projects/${key}/findings/${ref}`, { state: 'dismissed', reason: 'We raised the limit' }, 'ann');
-  s.app.kanban.q("UPDATE findings SET dismissed = json_set(dismissed, '$.at', ?) WHERE project_id = ?").run(ago(0, 12), id(key));
-  for (let i = 0; i < 4; i++) await CASES.claim_expired(key, 0.1);
-  assert.deepEqual((await read(key)).back, []);
+  await dismiss(key, ref, 4);
+  for (let i = 0; i < 6; i++) await CASES.claim_expired(key, 2);
+  assert.deepEqual((await read(key)).back, [], 'one bad day');
   assert.equal((await found(key, 'dismissed')).length, 1);
-  await CASES.claim_expired(key, 0.1);
+  await CASES.claim_expired(key, 1);
   assert.deepEqual((await read(key)).back, [ref]);
   const [f] = await found(key);
   assert.deepEqual([f.state, f.dismissed.reason, Boolean(f.dismissed.back_at)], ['holds', 'We raised the limit', true]);
+
+  // A rule about tasks counts tasks, and each of them has to meet it since then.
+  const tasks = await project();
+  for (let i = 0; i < 3; i++) await CASES.sent_back(tasks, 8 + i);
+  const back = (t, day, hours) => log(tasks, 'reviewed', ago(day, hours), { task: t, actor: 'bob', verdict: 'changes_requested', round: 1, feedback: 'The test is missing' });
+  const old = [];
+  for (let i = 0; i < 3; i++) {
+    old.push(await task(tasks));
+    back(old[i], 8, 1);
+  }
+  const { ref: sent } = await only(tasks);
+  await dismiss(tasks, sent, 6);
+  const one = await task(tasks);
+  for (const day of [5, 4, 3]) back(one, day, 0);
+  assert.deepEqual((await read(tasks)).back, [], 'three returns of one task');
+  for (const [i, t] of old.entries()) back(t, 5 - i, 0);
+  assert.deepEqual((await read(tasks)).back, [], 'the first return of three others was before it');
+  back(old[0], 2, 0);
+  assert.deepEqual((await read(tasks)).back, [], 'two tasks');
+  back(old[1], 2, 0);
+  assert.deepEqual((await read(tasks)).back, [sent]);
+});
+
+test('waiting is a finding from a tenth of all on, not below', async () => {
+  const quick = {
+    review_wait: async (key) => {
+      const t = await task(key);
+      log(key, 'submitted', ago(2, 1), { task: t });
+      log(key, 'reviewed', ago(2, 0.9), { task: t, actor: 'bob', verdict: 'accepted', round: 1 });
+    },
+    runner_wait: (key) => s.app.kanban.q("INSERT INTO runner_jobs (project_id, kind, status, created_at, finished_at) VALUES (?, 'base', 'done', ?, ?)").run(id(key), ago(2, 1), ago(2, 0.9)),
+    answer_wait: async (key) => s.app.kanban.q("INSERT INTO questions (task_id, question, asked_by, asked_at, answer, answered_at) VALUES (?, 'Which?', 'ann', ?, 'Blue', ?)").run(s.app.kanban.taskRow(await task(key)).id, ago(2, 1), ago(2, 0.9)),
+  };
+  for (const [rule, add] of Object.entries(quick)) {
+    const { least } = HISTORY_RULES[rule];
+    const key = await project();
+    for (let i = 0; i < least; i++) await CASES[rule](key, 1 + i);
+    for (let i = 0; i < 9 * least + 1; i++) await add(key);
+    assert.deepEqual((await read(key)).added, [], `${rule}: ${least} of ${10 * least + 1}`);
+    const at = await project();
+    for (let i = 0; i < least; i++) await CASES[rule](at, 1 + i);
+    for (let i = 0; i < 9 * least; i++) await add(at);
+    assert.match((await only(at)).claim, new RegExp(`^${least} of ${10 * least} `), rule);
+  }
+});
+
+test('a submission waits for its own review, from when a reviewer could begin until it ends', async () => {
+  // Sent back by the runner after six minutes, handed in again five hours after the first time, accepted six minutes later.
+  const key = await project();
+  for (let day = 1; day <= 5; day++) {
+    const t = await task(key);
+    log(key, 'submitted', ago(day, 5.1), { task: t });
+    log(key, 'verify_failed', ago(day, 5), { task: t, actor: 'runner', failed: [], changes: { status: ['review', 'todo'] } });
+    log(key, 'submitted', ago(day, 0.1), { task: t });
+    log(key, 'reviewed', ago(day), { task: t, actor: 'bob', verdict: 'accepted', round: 2 });
+  }
+  assert.deepEqual((await read(key)).added, []);
+
+  // What ends it without a review isn't counted, whichever way it left. A person who moves it to done has accepted it.
+  const mixed = await project();
+  const ends = [
+    ['submitted', {}],
+    ['released', { changes: { status: ['review', 'todo'] } }],
+    ['updated', { changes: { status: ['review', 'in_progress'] } }],
+    ['shelved', { reason: 'No', changes: { status: ['review', 'backlog'] } }],
+    ['pull_request_closed', { changes: { status: ['review', 'todo'] } }],
+  ];
+  for (const [i, [action, detail]] of ends.entries()) {
+    const t = await task(mixed);
+    log(mixed, 'submitted', ago(1 + i, 6), { task: t });
+    log(mixed, action, ago(1 + i, 1), { task: t, ...detail });
+  }
+  assert.deepEqual((await read(mixed)).added, []);
+  for (let day = 1; day <= 5; day++) {
+    const t = await task(mixed);
+    log(mixed, 'submitted', ago(day, 5), { task: t });
+    // Neither of these ends it: it stays in review.
+    log(mixed, 'review_released', ago(day, 4), { task: t, actor: 'bob', review_assignee: ['bob', null] });
+    log(mixed, 'released', ago(day, 3), { task: t, changes: { status: ['review', 'review'] } });
+    if (day === 5) log(mixed, 'updated', ago(day), { task: t, actor: 'human', changes: { status: ['review', 'done'] } });
+    else log(mixed, 'reviewed', ago(day), { task: t, actor: 'bob', verdict: 'accepted', round: 1 });
+  }
+  const f = await only(mixed);
+  assert.match(f.claim, /^5 of 5 submissions waited more than an hour for a review, half of them more than 5 hours\. 0 of them had no review yet\. 6 more submissions ended without a review and aren't counted\./);
+  assert.equal(f.sightings.filter((x) => /it was done 5 hours later/.test(x.quote)).length, 1);
+
+  // The runner's checks come first, and are counted apart.
+  const proven = await project();
+  for (let day = 1; day <= 5; day++) {
+    const t = await task(proven);
+    log(proven, 'submitted', ago(day, 5), { task: t });
+    log(proven, 'verified', ago(day, 0.5), { task: t, actor: 'runner' });
+    log(proven, 'reviewed', ago(day), { task: t, actor: 'bob', verdict: 'accepted', round: 1 });
+  }
+  assert.deepEqual((await read(proven)).added, []);
+});
+
+test('work that still waits for a review is told as that', async () => {
+  const key = await project();
+  const all = [];
+  for (let day = 1; day <= 5; day++) {
+    const t = await task(key);
+    all.push(t);
+    log(key, 'submitted', ago(day), { task: t });
+    s.app.kanban.q("UPDATE tasks SET status = 'review' WHERE id = ?").run(s.app.kanban.taskRow(t).id);
+  }
+  // This one is on its way to the base branch, and this one was taken back when nobody wrote it down.
+  log(key, 'reviewed', ago(5, -0.5), { task: all[4], actor: 'bob', verdict: 'accepted', round: 1 });
+  assert.deepEqual((await read(key)).added, []);
+  const sixth = await task(key);
+  log(key, 'submitted', ago(3), { task: sixth });
+  assert.deepEqual((await read(key)).added, []);
+  s.app.kanban.q("UPDATE tasks SET status = 'review' WHERE id = ?").run(s.app.kanban.taskRow(sixth).id);
+  const f = await only(key);
+  assert.match(f.claim, /^5 of 6 submissions waited more than an hour .* 5 of them had no review yet\./);
+  assert.ok(f.sightings.every((x) => /^ann submitted it, and there was no review yet \d+ (hours|days) later\.$/.test(x.quote)), JSON.stringify(f.sightings));
+});
+
+test('checks of the base branch belong to a run, and reading them again adds nothing', async () => {
+  const key = await project();
+  const { lastInsertRowid } = s.app.kanban.q("INSERT INTO loop_runs (project_id, status, started_at, ended_at) VALUES (?, 'completed', ?, ?)").run(id(key), ago(3, 5), ago(2, -1));
+  const add = s.app.kanban.q("INSERT INTO runner_jobs (project_id, kind, status, created_at, finished_at) VALUES (?, 'base', ?, ?, ?)");
+  for (let day = 1; day <= 5; day++) add.run(id(key), 'done', ago(day, 2), ago(day));
+  // Taken back, and so neither counted nor part of how many there were.
+  add.run(id(key), 'cancelled', ago(1, 5), ago(1));
+  const f = await only(key);
+  assert.match(f.claim, /^5 of 5 checks and merges/);
+  assert.deepEqual(f.sightings.map((x) => x.run).sort(), [key, key, key, `${key} run ${lastInsertRowid}`, `${key} run ${lastInsertRowid}`]);
+  assert.ok(f.sightings.every((x) => /^The runner was done with it 2 hours after it was asked \(base, job \d+\)\.$/.test(x.quote)), JSON.stringify(f.sightings));
+  assert.deepEqual(await read(key).then(({ added, seen, back }) => ({ added, seen, back })), { added: [], seen: [], back: [] });
 });
 
 test('joined with another finding, new events go to the one that stands', async () => {

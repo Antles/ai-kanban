@@ -256,8 +256,8 @@ export class Findings {
   }
 
   // A finding that a fixed rule counted (history.js): made once, then given the events that are new. The rule's count is its check.
-  // Put away by somebody, it comes back once the rule's minimum has happened again since. In a tx. {ref, what: added, seen, back or null}
-  counted(project, { rule, title, claim, affects, found, events, least }, ts) {
+  // Put away by somebody, it comes back once again(moment) says that the rule finds it in what has happened since. In a tx. {ref, what: added, seen, back or null}
+  counted(project, { rule, title, claim, affects, found, events, again }, ts) {
     let row = this.q('SELECT * FROM findings WHERE project_id = ? AND rule = ?').get(project.id, rule);
     const added = !row;
     if (added) {
@@ -282,7 +282,7 @@ export class Findings {
     this.q('UPDATE findings SET title = ?, claim = ?, affects = ?, updated_at = ? WHERE id = ?').run(title, claim, affects, ts, row.id);
     if (OPEN.includes(into.state)) return { ref, what: 'seen' };
     const away = into.state === 'dismissed' ? JSON.parse(into.dismissed).at : JSON.parse(into.checked).at;
-    if (events.filter((e) => e.at > away).length < least) return { ref, what: null };
+    if (!again(away)) return { ref, what: null };
     this.bringBack(into, 'system', ts);
     if (into.rule) this.q("UPDATE findings SET state = 'holds', checked = ? WHERE id = ?").run(JSON.stringify({ verdict: 'holds', found, by: 'system', at: ts }), into.id);
     return { ref, what: 'back' };
