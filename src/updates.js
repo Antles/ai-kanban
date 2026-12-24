@@ -12,6 +12,7 @@ import { ApiError, now } from './validate.js';
 export const MAX_WORDS = 240;
 export const MAX_WORDS_LONG = 400;
 const MAX_DAYS = 400;
+const MAIL_WAIT_MS = 24 * 3_600_000;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const SAYS = { helped: 'It helped', not_enough: 'It helped, but not enough', no_help: "It didn't help", cant_tell: "Nobody can tell whether it helped" };
 const HOLDS = { holds: 'checked, and it holds', partly: 'checked, and it holds only in part', wrong: 'checked, and it is wrong', new: 'not checked yet' };
@@ -83,7 +84,20 @@ export class Updates {
   // Whether an update went out that named this big bet. Only then is more of it built than its smallest version, so that nobody is surprised.
   announced(bet) {
     const { key } = this.q('SELECT key FROM projects WHERE id = ?').get(bet.project_id);
-    return Boolean(this.q(`SELECT 1 FROM lead_days d, json_each(d.data, '$.announced') a WHERE d.project_id = ? AND a.value = ? LIMIT 1`).get(bet.project_id, `${key}/${betRef(bet.number)}`));
+    const days = this.q(`SELECT d.made_at, d.mailed_at FROM lead_days d, json_each(d.data, '$.announced') a WHERE d.project_id = ? AND a.value = ?`).all(bet.project_id, `${key}/${betRef(bet.number)}`);
+    // Where it goes out by email, once it did. If that fails, a day later all the same.
+    const mailed = this.kanban.mails.isOn(bet.project_id);
+    return days.some((d) => !mailed || d.mailed_at || Date.now() - Date.parse(d.made_at) > MAIL_WAIT_MS);
+  }
+
+  // When the update of today reaches somebody.
+  goesOut(projectId) {
+    const mail = this.kanban.mails.status(projectId);
+    return mail ? `with the email at ${mail.at}` : 'after midnight';
+  }
+
+  today() {
+    return dayOf(Date.now());
   }
 
   // The days that have an update, the newest first.
@@ -91,7 +105,7 @@ export class Updates {
     this.tick();
     const project = this.kanban.projectRow(projectKey);
     const rows = this.q('SELECT * FROM lead_days WHERE project_id = ? ORDER BY day DESC LIMIT ?').all(project.id, MAX_DAYS);
-    return { project: project.key, days: rows.map((r) => ({ day: r.day, headline: this.read(project, r).headline, ...(!r.data && { so_far: true }) })) };
+    return { project: project.key, mail: this.kanban.mails.status(project.id), days: rows.map((r) => ({ day: r.day, headline: this.read(project, r).headline, ...(!r.data && { so_far: true }) })) };
   }
 
   read(project, row) {
@@ -173,7 +187,8 @@ export class Updates {
   }
 
   // Finished work: once for each bet, with what came of it if that is known by now, and each other task by itself.
-  changed({ project, from, until, cut }, tasks, bets, results, told) {
+  changed(at, tasks, bets, results, told) {
+    const { project, from, until, cut } = at;
     const how = this.kanban.results.inHandsWhen(project.id);
     const items = [];
     for (const bet of bets) {
@@ -186,7 +201,7 @@ export class Updates {
       const result = results.findLast((r) => r.bet.id === bet.id);
       if (result) {
         told.add(result);
-        items.unshift(this.resultOf({ project, cut }, result, mine));
+        items.unshift(this.resultOf(at, result, mine));
         continue;
       }
       items.push({ text: `${stop(cut(bet.title, 110))}${where}`, refs: [{ label: betRef(bet.number), bet: betRef(bet.number) }, ...mine.slice(0, 3).map((t) => this.key(project, t.number))] });
@@ -199,8 +214,8 @@ export class Updates {
     return items;
   }
 
-  resultOf({ project, cut }, { bet, ...r }, tasks = []) {
-    const numbers = r.after && r.way !== 'trial' ? `Before: ${stop(cut(r.before.is, 80))} After: ${stop(cut(r.after.is, 80))}` : stop(cut(r.why, 160));
+  resultOf({ project, cut, first: opening }, { bet, ...r }, tasks = []) {
+    const numbers = r.after && r.way !== 'trial' ? `Before: ${stop(cut(r.before.is, 80))} After: ${stop(cut(r.after.is, 80))}` : stop(opening(r.why, 160));
     const undo = r.result === 'no_help' && bet.undo_id && this.q('SELECT number, status FROM tasks WHERE id = ?').get(bet.undo_id);
     return {
       text: `${stop(cut(bet.title, 110))} ${SAYS[r.result]}. ${numbers}${undo ? (undo.status === 'done' ? ' It was taken back.' : ' It is being taken back.') : ''}`,
@@ -210,8 +225,9 @@ export class Updates {
   }
 
   // What came of changes from an earlier day, and what was stopped.
-  results({ project, from, until, cut }, results, bets) {
-    const said = results.map((r) => this.resultOf({ project, cut }, r));
+  results(at, results, bets) {
+    const { from, until, cut } = at;
+    const said = results.map((r) => this.resultOf(at, r));
     // Stopped before there was a result. What was only an idea when it was dropped is no news.
     const stopped = bets.filter((b) => b.state === 'stopped').map((b) => ({ b, ended: JSON.parse(b.ended ?? '{}') })).filter(({ ended }) => ended.at >= from && ended.at < until);
     return [...said, ...stopped.map(({ b, ended }) => ({ text: `Stopped: ${stop(cut(b.title, 90))} ${stop(cut(ended.why, 120))}`, refs: [{ label: betRef(b.number), bet: betRef(b.number) }], bad: true }))];
@@ -279,6 +295,8 @@ export class Updates {
     const lead = { label: 'Lead view', view: 'lead' };
     const items = this.kanban.rests.outOfUsage(loop).filter((o) => o.fix).map((o) => ({ text: `${o.agent} can't work now${o.why === 'signed_out' ? ', because it is signed out' : ''}. To put that right: ${stop(cut(o.fix, 160))}`, refs: [lead] }));
     if (loop.status === 'paused' && loop.stop_reason) items.unshift({ text: `The lead is paused: ${stop(cut(loop.stop_reason, 220))}`, refs: [lead] });
+    const mail = this.kanban.mails.needs(project.id);
+    if (mail) items.push({ text: stop(cut(mail, 300)), refs: [lead] });
     const held = this.kanban.jobs.sayHeld(project.id).trim();
     if (held) items.push({ text: stop(cut(held, 260)), refs: this.kanban.jobs.heldMerges(project.id).slice(0, 3).map((m) => this.key(project, m.number)) });
     if (this.kanban.results.inHandsWhen(project.id) === 'delivered') {
@@ -311,11 +329,11 @@ export const usedText = ({ minutes, tokens, cost_usd: cost }) =>
 
 // The update as plain text, for an email or a terminal. link(ref): the address of a ref, or null.
 export function asText(update, { link = () => null } = {}) {
-  const refs = (item) => item.refs.map((r) => (r.url ? r.url : link(r) ? `${r.label}: ${link(r)}` : r.label)).join(', ');
+  const refs = (item) => item.refs.filter((r) => !r.view || link(r)).map((r) => (r.url ? r.url : link(r) ? `${r.label}: ${link(r)}` : r.label)).join(', ');
   const used = usedText(update.used);
   return [
     update.headline,
-    ...update.sections.map((s) => [s.title.toUpperCase(), ...s.items.map((i) => `- ${i.text} [${refs(i)}]`), ...(s.more ? [`- And ${s.more} more, on the board`] : [])].join('\n')),
+    ...update.sections.map((s) => [s.title.toUpperCase(), ...s.items.map((i) => `- ${i.text}${refs(i) && ` [${refs(i)}]`}`), ...(s.more ? [`- And ${s.more} more, on the board`] : [])].join('\n')),
     ...(used ? [`Used: ${used}.`] : []),
   ].join('\n\n');
 }

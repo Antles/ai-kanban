@@ -12,13 +12,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
+import { Writable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { mailOf as mailText } from '../src/update-page.js';
 import { askSignIn, loadAgents, parseAgentList, twoModels } from './agents.js';
 import { Login, labelOf, nodePath } from './at-login.js';
 import { boardFetch, rest } from './board-fetch.js';
 import { findChecks, ranNothing } from './find-checks.js';
 import { execChild, parseBridgeArgs, participantsOf, runAgents, uncapped } from './loop-bridge.js';
 import { killRunning } from './loop-worker.js';
+import { NotSetUp, addBoard, readMail, setUpMail } from './mailer.js';
 import { loadRepos } from './repos.js';
 import { git, parseRunnerArgs, readEnvFile, runCommand, runnerClient, withCheckout } from './runner.js';
 
@@ -51,6 +54,7 @@ export function parseLeadArgs(argv = process.argv.slice(2), env = process.env) {
       return given;
     };
     if (flags[arg]) opts[flags[arg]] = true;
+    else if (arg === '--email') opts.email = argv[i + 1] === 'off' ? argv[++i] : 'on';
     else if (own[arg]) opts[own[arg]] = value();
     else if (WITH_VALUE.includes(arg)) opts.bridge.push(arg, value());
     else if (arg.startsWith('-')) throw new Stop(`Unknown option: ${arg} (npm run lead -- --help)`);
@@ -532,17 +536,20 @@ AI Kanban lead for ${short(repo.dir)}
   Watch it    ${board.url}/#/${key}, under Lead
   How is it?  npm run lead -- --status
   Stop it     npm run lead -- --stop ${short(repo.dir)}
+  By email?   npm run lead -- --email
   Its log     ${short(log)}${guardedFolder(repo.dir) ? `\n\nYour project is in ${guardedFolder(repo.dir)}, which macOS guards. It may ask whether node may look there. Without that, the lead can't work: check with --status in a minute.` : ''}${secret.length ? `\n\n${and(secret)} ${secret.length > 1 ? 'are' : 'is'} set in this window, and not written down for the background. There the agents use the login that they have themselves.` : ''}`);
     return { key, kept: true };
   }
   if (opts.stayAwake) keepAwake();
+  const mail = mailOf(files);
+  if (mail.account) addBoard(mail.file, board.url);
   save({ pid: process.pid, since: new Date().toISOString(), ...(opts.background && { log: mine.log }) });
   if (opts.background) say(`The lead of ${key} goes on with ${specs.map((s) => s.agent).join(' and ')}`);
-  tell(`\nThe lead of ${key} ${led ? 'goes on' : 'has started'}. Watch it, or change its mind, at ${board.url}/#/${key}, under Lead.\nCtrl-C stops it after the turns that are running. The same command goes on from there. To have it go on without this window, and after a restart: add --keep-running\n`);
+  tell(`\nThe lead of ${key} ${led ? 'goes on' : 'has started'}. Watch it, or change its mind, at ${board.url}/#/${key}, under Lead.\nCtrl-C stops it after the turns that are running. The same command goes on from there. To have it go on without this window, and after a restart: add --keep-running${mail.account || mail.trouble ? '' : '\nOne update a day tells what came of it, in the Lead view. To have it by email too: npm run lead -- --email'}\n`);
   const watching = new AbortController();
   const brief = opts.background ? null : showBrief(api, key, say, watching.signal);
   try {
-    const ended = await run({ ...bridge, project: key, url: board.url, apiKey: board.apiKey ?? '', agents: agents.list, begun: true, repos: { [key]: repo.dir } }, { state, agents: known, exec });
+    const ended = await run({ ...bridge, project: key, url: board.url, apiKey: board.apiKey ?? '', agents: agents.list, begun: true, repos: { [key]: repo.dir }, runner: { mailFile: mail.file } }, { state, agents: known, exec });
     return { key, api, ended };
   } finally {
     watching.abort();
@@ -624,7 +631,47 @@ export async function leadStatus({ say = console.log, exec = execChild, files = 
     if (!alive) lines.push(`  To go on: npm run lead -- ${short(l.repo)}${atLogin ? ' --keep-running' : ''}`);
     say(lines.join('\n'));
   }
+  const mail = mailOf(files);
+  if (mail.trouble) say(`The daily update can't be sent by email: ${mail.trouble}. To set it up again: npm run lead -- --email`);
+  else if (mail.account) say(`The daily update goes to ${mail.account.to} at ${mail.account.at}. To change that: npm run lead -- --email`);
   return leads.length && all ? 0 : 1;
+}
+
+// ------------------------------------------------------------------ the daily update by email
+
+// {file, account} of the email account on this machine, or what is wrong with it.
+function mailOf(files) {
+  const file = path.join(files.data, 'mail.json');
+  try {
+    return { file, account: readMail(file) };
+  } catch (err) {
+    return { file, trouble: err.message };
+  }
+}
+
+export async function email(what, { say = console.log, ask = null, askHidden = null, files = FILES, env = process.env, send } = {}) {
+  const { file } = mailOf(files);
+  if (what === 'off') {
+    const was = fs.existsSync(file);
+    fs.rmSync(file, { force: true });
+    say(was ? 'No more emails. The login is deleted from this machine. To be thorough, delete the app password in your email account too.' : 'There were no emails to end.');
+    return 0;
+  }
+  if (!ask) throw new Stop('This asks a few questions, so run it in a terminal.');
+  const saved = parseRunnerArgs([], env, readEnvFile(files.env));
+  const leads = leadsOf(files);
+  // The first one shows how it looks, with today's update if a lead ran.
+  let first = { subject: 'The daily update of your project lead', text: 'This is how it will arrive. It tells about the day before.\n', html: '<p>This is how it will arrive. It tells about the day before.</p>' };
+  for (const l of leads) {
+    const update = await boardAs({ ...saved, url: l.url })('GET', `/api/projects/${l.key}/updates/latest`).catch(() => null);
+    if (update) first = mailText(update, { base: l.url });
+  }
+  try {
+    await setUpMail({ file, boards: [...new Set([saved.url, ...leads.map((l) => l.url)])], ask, askHidden, say, first, ca: env.KANBAN_CA_FILE || readEnvFile(files.env).KANBAN_CA_FILE, ...(send && { send }) });
+  } catch (err) {
+    throw err instanceof NotSetUp ? new Stop(err.message) : err;
+  }
+  return 0;
 }
 
 // Ends a lead for good: the program that runs now, and its start at login. On the board it is paused, and everything is kept.
@@ -687,7 +734,8 @@ Run it again on the same repo and it goes on where it was.
   --stop-board           Stop the board that this command started
 
 npm run lead -- --status            Whether it runs, what it is doing, and what needs you
-npm run lead -- --stop [folder]     Stop it for good: now, and at login`);
+npm run lead -- --stop [folder]     Stop it for good: now, and at login
+npm run lead -- --email             Send the daily update to you, through your own email account. --email off ends it`);
 }
 
 async function main() {
@@ -699,6 +747,22 @@ async function main() {
   if (opts.help) return usage(), 0;
   if (opts.status) return leadStatus();
   if (opts.stop) return stopLead(opts);
+  const terminal = process.stdin.isTTY && process.stdout.isTTY;
+  // hidden: what is typed isn't shown.
+  const askFor = (hidden) => async (question) => {
+    if (hidden) process.stdout.write(question);
+    const output = hidden ? new Writable({ write: (chunk, encoding, done) => done() }) : process.stdout;
+    const rl = readline.createInterface({ input: process.stdin, output, terminal: true });
+    // Ctrl-C there ends the command, as anywhere else.
+    rl.on('SIGINT', () => (console.log(), process.exit(130)));
+    try {
+      return await rl.question(hidden ? '' : question);
+    } finally {
+      rl.close();
+      if (hidden) console.log();
+    }
+  };
+  if (opts.email) return email(opts.email, terminal ? { ask: askFor(false), askHidden: askFor(true) } : {});
   if (!opts.folder) return usage(), 1;
   const state = { stopping: false };
   const stop = new AbortController();
@@ -719,16 +783,7 @@ async function main() {
     });
   }
   if (opts.background) return keepLead(opts, { state, signal: stop.signal, run: (...args) => ((working = true), runAgents(...args)) });
-  const terminal = process.stdin.isTTY && process.stdout.isTTY;
-  const ask = async (question) => {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-    try {
-      return await rl.question(question);
-    } finally {
-      rl.close();
-    }
-  };
-  const out = await startLead(opts, { ask: terminal ? ask : null, pause: terminal ? 5 : 0, state, signal: stop.signal, run: (...args) => ((working = true), runAgents(...args)) });
+  const out = await startLead(opts, { ask: terminal ? askFor(false) : null, pause: terminal ? 5 : 0, state, signal: stop.signal, run: (...args) => ((working = true), runAgents(...args)) });
   if (out.already || out.kept) return 0;
   return out.ended.every((e) => ['missing', 'refused', 'broken'].includes(e.ended)) ? 1 : 0;
 }

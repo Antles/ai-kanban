@@ -1111,6 +1111,21 @@ export function buildOpenApi(baseUrl) {
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
         post: { summary: 'Runner only: answer a question you took: {result}, or {error, refused?: true}. 404 once nobody waits for it, 400 if it is no answer to that question', responses: { 200: json({ type: 'object' }), ...errors } },
       },
+      '/api/runner/mails/claim': {
+        post: {
+          summary: "For a runner whose machine has a mail account: the lead's daily updates that are due, one for each project, about every day since the last one. The board isn't told the address or the login",
+          requestBody: body({ type: 'object', required: ['projects', 'at'], properties: { projects: { type: 'array', items: { type: 'string' } }, at: { type: 'string', description: 'When it is sent each day, where the runner is, like 08:00' }, due: { type: 'boolean', description: 'That time has come today' }, account: { type: 'string', description: 'Changes when the login does, so that it is tried again at once' } } }),
+          responses: { 200: json({ type: 'object', properties: { mails: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, project: { type: 'string' }, day: { type: 'string' }, subject: { type: 'string' }, text: { type: 'string' }, html: { type: 'string' } } } } } }), ...errors },
+        },
+      },
+      '/api/runner/mails/{id}/report': {
+        parameters: [pathParam('id', 'The id it was handed out with')],
+        post: {
+          summary: 'Whether it went out. After trouble it is handed out again later',
+          requestBody: body({ type: 'object', properties: { sent: { type: 'boolean' }, problem: { type: 'string' }, why: { type: 'string', enum: ['login', 'tls', 'refused', 'away'] } } }),
+          responses: { 200: json({ type: 'object' }), ...errors },
+        },
+      },
       '/api/runner/pulls/claim': {
         post: {
           summary:

@@ -47,6 +47,8 @@ Each version says what changed and whether you need to do anything when you upgr
   says what to do. Its work goes back without counting as a failed try, and it is back soon after somebody put it right.
 - **One update a day from the lead,** at the top of the Lead view and as one file: what changed, whether it helped, what went wrong, what needs you, what
   comes next and what nobody tested. It takes about a minute, and each line leads to what it rests on. The board makes it from its records, without a model.
+- **The daily update by email,** through your own account: `npm run lead -- --email` sets it up, `--email off` ends it. Off by default. Your runner sends it, over TLS
+  only, and the login stays on your machine.
 - **The rest of a big bet waits until an update has named it,** so that you can stop it first. Nothing waits for an answer.
 - A handoff has a field for what wasn't tested (`untested`). The reviewer, the run report and the daily update show it.
 

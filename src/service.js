@@ -16,6 +16,7 @@ import { Bets, isBet } from './bets.js';
 import { Findings } from './findings.js';
 import { History } from './history.js';
 import { BUDGET_FIELDS, PERIODS, Rests } from './rests.js';
+import { Mails } from './mails.js';
 import { Updates } from './updates.js';
 import { Results } from './results.js';
 import { FirstCheck } from './first-check.js';
@@ -1149,6 +1150,7 @@ export class Kanban {
     this.rests = new Rests(this);
     this.results = new Results(this);
     this.updates = new Updates(this);
+    this.mails = new Mails(this);
     this.firstCheck = new FirstCheck(this);
     this.runs = new LoopRuns(this);
     this.teams = new Teams(this);

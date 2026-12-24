@@ -193,7 +193,7 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
     const [fresh, findings, listed] = await Promise.all([api(url('lead')).catch(() => null), api(url(`findings?state=${filter}`)).catch(() => null), api(url('updates')).catch(() => null)]);
     const shown = listed?.days.length ? await api(url(`updates/${addressOf(picked ?? 'latest')}`)).catch(() => null) : null;
     if (!fresh || key !== projectKey() || filter !== found.filter || picked !== updates.picked) return;
-    updates = { shown, days: listed?.days ?? [], picked };
+    updates = { shown, days: listed?.days ?? [], mail: listed?.mail ?? null, picked };
     lead = fresh;
     found.data = findings ?? found.data;
     const typing = root.contains(document.activeElement) && document.activeElement.matches('input, textarea');

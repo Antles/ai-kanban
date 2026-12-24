@@ -27,6 +27,7 @@ import { signedHeaders } from '../src/runner-auth.js';
 import { afterAwake } from './awake.js';
 import { boardFetch, boardIsAway, rest } from './board-fetch.js';
 import { CERT_FIX, HOSTS, HostTrouble } from './git-hosts.js';
+import { sendUpdates } from './mailer.js';
 import { loadRepos, parseRepo } from './repos.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -80,6 +81,8 @@ export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env,
     reposFile: get('KANBAN_REPOS_FILE'),
     // Logins for pull requests, when not the git host's own program's. They stay here. ca: a company's own certificate authority.
     hosts: Object.fromEntries(['github', 'gitlab'].map((h) => [h, { token: get(`KANBAN_${h.toUpperCase()}_TOKEN`), url: get(`KANBAN_${h.toUpperCase()}_URL`), ca: get('KANBAN_CA_FILE') }])),
+    // The account that the lead's daily update is sent with, if there is one (mailer.js).
+    mailFile: get('KANBAN_MAIL_FILE') || path.join(REPO_ROOT, 'data', 'mail.json'),
     enable: false,
     once: false,
     untilLoopEnds: false,
@@ -739,6 +742,8 @@ export function runnerClient(opts, fetchFn = fetch) {
     answerRead: (id, answer) => call('POST', `/api/runner/reads/${encodeURIComponent(id)}/answer`, answer),
     claimPulls: async (fresh) => call('POST', '/api/runner/pulls/claim', { projects: opts.projects, repos: (await look()).keys, fresh }, {}, opts.signal),
     reportPulls: (id, seen) => call('POST', `/api/runner/pulls/${encodeURIComponent(id)}/report`, seen),
+    claimMails: (body) => call('POST', '/api/runner/mails/claim', body, {}, opts.signal),
+    reportMail: (id, result) => call('POST', `/api/runner/mails/${encodeURIComponent(id)}/report`, result),
     heartbeat: (id, lease) => call('POST', `/api/runner/jobs/${id}/heartbeat`, { lease }),
     finish: (id, result) => call('POST', `/api/runner/jobs/${id}/finish`, result),
     me: () => call('GET', '/api/auth'),
@@ -903,12 +908,13 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
   // Next to the jobs, which can take long.
   const reading = reads ? serveReads({ ...opts, once: false, signal }, beside, log) : null;
   const following = opts.once ? null : followPulls({ ...opts, signal }, beside, log);
+  const mailing = opts.once || !opts.mailFile ? null : sendUpdates({ ...opts, signal }, beside, log);
   try {
     await Promise.all(Array.from({ length: opts.concurrency ?? 1 }, worker));
     if (opts.once) await followPulls(opts, client, log);
   } finally {
     done.abort();
-    await Promise.all([reading, following]);
+    await Promise.all([reading, following, mailing]);
     if (reads) await beside.leaveReads();
   }
 }

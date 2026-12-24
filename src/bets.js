@@ -205,7 +205,7 @@ export class Bets {
   nowOf(row, authors, tasks) {
     if (row.state === 'proposed') return row.awaits === 'revise' ? `Sent back. It waits for ${authors.at(-1)} to rework it.` : `It waits for another agent than ${authors.join(' and ')} to challenge it.`;
     const stage = { follow_up: 'It helped, but not enough. Its follow-up is', rest: 'Its smallest version helped. The rest is' }[row.stage];
-    if (this.unannounced(row)) return 'Its smallest version helped. The rest is planned once a daily update has named it, after midnight, so that you can object first.';
+    if (this.unannounced(row)) return `Its smallest version helped. The rest is planned once a daily update has named it, ${this.kanban.updates.goesOut(row.project_id)}, so that you can object first.`;
     if (row.state === 'accepted') return tasks.moving ? `${stage ?? 'Being'}${stage ? ' being' : ''} built: ${tasks.done} of ${plural(tasks.total, 'task')} done.` : stage ? `${stage} planned next.` : 'Accepted. Its tasks are planned next.';
     if (row.state === 'built') return this.kanban.results.nowOf(row);
     return JSON.parse(row.ended ?? '{}').why ?? '';
@@ -837,7 +837,7 @@ export class Bets {
       const more = bet.state === 'built' ? `is built and waits for its result${bet.big ? '. Its rest is planned once its smallest version has helped' : ''}` : bet.state === 'stopped' ? `was stopped${JSON.parse(bet.ended)?.by_person ? ` by ${JSON.parse(bet.ended).by}` : ''}` : `is over (${bet.state})`;
       throw new ApiError(409, `${ref} ${more}, so it takes no more tasks${apart}`);
     }
-    if (this.unannounced(bet)) throw new ApiError(409, `${ref} is a big bet, and its smallest version helped. The rest is planned once a daily update has named it, after midnight, so that a person can object first${apart}`);
+    if (this.unannounced(bet)) throw new ApiError(409, `${ref} is a big bet, and its smallest version helped. The rest is planned once a daily update has named it, ${this.kanban.updates.goesOut(bet.project_id)}, so that a person can object first${apart}`);
     if (!['smallest', 'follow_up'].includes(bet.stage)) return;
     const { total, shelved } = this.tasksOf(bet);
     if (total - shelved < MAX_FIRST_TASKS) return;

@@ -8,6 +8,7 @@ import path from 'node:path';
 import { loadAgents, parseAgentList, twoModels } from '../scripts/agents.js';
 import { findChecks, ranNothing } from '../scripts/find-checks.js';
 import { chooseAgents, ensureBoard, lookAtRepo, lookForAgents, parseLeadArgs, projectKey, startLead, stopBoard } from '../scripts/lead.js';
+import { saveMail } from '../scripts/mailer.js';
 import { installFakes } from './fake-agent-cli.js';
 import { tempRepo } from './helpers.js';
 
@@ -128,16 +129,22 @@ test('on a repo that the board has never seen, one command gets to the first loo
   fakes.set('claude', { signed_in: false });
   const third = await start(repo.dir, { files, fakes, until: (calls, lines) => lines.some((l) => /goes on where it was/.test(l)) });
   assert.match(third.said, /Agents {3}.*claude.*codex/i);
+  assert.match(third.said, /To have it by email too: npm run lead -- --email/);
+
 });
 
 test('a repo without tests gets a first check, made by one agent and accepted by another, before the lead looks for anything to build', { timeout: 120_000 }, async () => {
   const files = await home();
   const fakes = withClis({ codex: {} });
   const repo = repoWith({ 'app.txt': 'hello\n', 'package.json': JSON.stringify({ scripts: { test: 'grep -q "good bye" app.txt' } }) });
+  // An email account is set up on this machine, for another board so far.
+  saveMail(path.join(files.data, 'mail.json'), { boards: [], to: 'ann@example.org', from: 'ann@example.com', password: 'x', host: '127.0.0.1', port: 465, at: '23:59' });
   const out = await start(repo.dir, { files, fakes });
   assert.match(out.said, /Codex, with two models: what m-2-astra builds, m-2-sol checks, and the other way round/);
   assert.match(out.said, /npm test fails in a clean copy of main/);
   assert.match(out.said, /So the first thing that gets built is a check, and nothing else is accepted before it is in/);
+  assert.doesNotMatch(out.said, /--email/);
+  assert.equal((await boardOf(files)(`/api/projects/${out.key}/updates`)).mail.at, '23:59', 'its runner offers to send the daily update');
   const kinds = [...new Set(fakes.calls().map((c) => c.kind))];
   assert.deepEqual([...kinds].sort(), ['check_brief', 'draft_brief', 'implement', 'look', 'review']);
   assert.equal(kinds.at(-1), 'look');

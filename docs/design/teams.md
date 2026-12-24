@@ -354,6 +354,8 @@ compares it with this section.
 | `POST /api/runner/reads/:id/answer` | no | no | own | Its answer |
 | `POST /api/runner/pulls/claim` | no | no | yes | Which pull requests to look at on the git host (KB-80) |
 | `POST /api/runner/pulls/:id/report` | no | no | own | What became of them |
+| `POST /api/runner/mails/claim` | no | no | yes | The lead's daily updates to send by email |
+| `POST /api/runner/mails/:id/report` | no | no | own | Whether that worked |
 | `POST /api/runner/jobs/:id/heartbeat` | no | no | own | |
 | `POST /api/runner/jobs/:id/finish` | no | no | own | |
 | `GET /api/projects/:key/milestones` | viewer | yes | no | |

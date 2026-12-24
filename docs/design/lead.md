@@ -353,6 +353,21 @@ One page for each day on which the lead ran, for somebody who didn't watch (D-01
 
 There is no tool for it, because agents have no use for it: they see the records themselves.
 
+**By email** (KB-113, D-032). Off until somebody runs `npm run lead -- --email`.
+
+- **Who does what.** The board says what is due and remembers what went out (`src/mails.js`). A runner sends it (`scripts/mailer.js`, `scripts/smtp.js`), because the board never connects to anything. The address and the login stay in a file on the runner's machine. The board isn't told either of them, and nothing it answers can change where a mail goes.
+- **Once a day.** At the chosen time or after, a runner gets the days that are over and haven't been sent, as one update. So a night asleep, or a week off, makes one email. Days from before it was set up aren't sent. If a runner dies between sending and saying so, the same email can go out twice. Both have the same `Message-ID`, so most mail programs show one.
+- **Over TLS or not at all.** On port 465 from the first byte, elsewhere after STARTTLS. The certificate is always checked (a company's own authority: `KANBAN_CA_FILE`). Until then nothing is said but the greeting.
+- **Trouble holds up nothing.** It is tried again after 5 minutes, and then up to an hour apart; a refused login after 4 hours and then daily, so that the account isn't locked, and at once when the login is changed. The Lead view says why. The update itself asks a person for help only where one can help.
+- **A big bet** counts as named once the email is out, or a day after the update was made if it can't be sent.
+- **What an app password doesn't protect against.** An agent that builds runs commands as the person. It isn't told about the file, but it could find it, like the logins of git and the agent CLIs. Turns that read the web can't run commands or read outside their folder.
+- **Turned down:** a mail service of our own (then the updates would pass through us), and OAuth, which needs a registered app for each provider. So personal Outlook.com accounts can't send.
+
+| Road, for runners | For |
+|---|---|
+| `POST /api/runner/mails/claim` | What is due: `projects`, `at`, `due`, `account` (changes with the login) |
+| `POST /api/runner/mails/:id/report` | `sent: true`, or `problem` and `why` (`login`, `tls`, `refused`, `away`) |
+
 ## 9. Text from outside, and what each turn can do
 
 Loop agents run commands unattended. Text from strangers can try to give them orders, and no filter catches all of that. So the protection is what the turn *can do*, not what it is told.

@@ -128,7 +128,7 @@ test('a result of work from an earlier day has its own place, and a trial says w
   const t = await done(key, 'Add undo', { epic: b.epic });
   await next(key, 'ann');
   sql("UPDATE tasks SET completed_at = ? WHERE project_id = ? AND number = ?", new Date(Date.now() - 48 * HOUR).toISOString(), idOf(key), Number(t.split('-')[1]));
-  await check(key, 'cant_tell', { after: undefined, why: 'The script is gone' });
+  await check(key, 'cant_tell', { after: undefined, why: 'The script is gone. It was deleted in the spring' });
   const u = await update(key);
   assert.equal(u.headline, 'Nothing changed in Water log on this day. Of what was built, for 1 bet nobody can tell.');
   assert.deepEqual(section(u, 'results'), [{ text: 'Take back a glass. Nobody can tell whether it helped. The script is gone.', refs: [{ label: 'B-001', bet: 'B-001' }], bad: true }]);

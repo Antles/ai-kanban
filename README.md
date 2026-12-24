@@ -490,6 +490,7 @@ address where you can watch: `http://localhost:8080`, or the next free port. Fro
 | choose who works | `--agents claude,codex`, or two models of one: `--agents a=claude:opus,b=claude:sonnet` |
 | say how to test | `--test "make check"`, and `--setup "npm ci"` for what a clean copy needs first |
 | have it go on without the window (macOS) | add `--keep-running`. It runs in the background, and starts again when you log in and after a crash |
+| get the daily update by email | `npm run lead -- --email` |
 | see how it's doing | `npm run lead -- --status`: whether it runs, what it is doing, and what needs you |
 | stop it for good | `npm run lead -- --stop ~/code/my-app`: now, and at login. What it was working on is kept |
 | stop the board too | `npm run lead -- --stop-board`. Everything on it is kept |
@@ -553,6 +554,14 @@ that nothing did, and shows what didn't help as plainly as what did. Each line l
 what needs you, what comes next and what nobody tested. Earlier days stay as they were, and a week or a month fits on one page too. **Save**
 gives you the same as one file. No AI writes it: the board puts it together from its records, so it costs nothing and is there even when
 every agent is out of usage.
+
+**By email too,** if you like: `npm run lead -- --email` asks where it should go, for an app password of your email account and at what time, and sends a
+first one to try it. Then one arrives each day, about the day before. The whole update is in the mail, since a link to your own Mac doesn't open on a
+phone. After a night asleep it goes out on waking, and after several days off you get one about all of them. The login is in `data/mail.json` on your
+machine, only for you to read. The board and the agents don't get it, but agents that build run commands as you, so use an app password, which
+opens your mail and nothing else and can be taken back at any time. It is sent over TLS or not at all. Gmail, iCloud, Yahoo and Fastmail are known, others need the name of
+their server. Personal Outlook.com accounts can't send this way, because Microsoft wants another kind of login, but they can receive it.
+`npm run lead -- --email off` ends it.
 
 **Something big is named in an update before it grows.** The lead builds its smallest version first. If that helps, the rest is planned only after
 an update has named the bet, and until then the lead does other things. Stop it right there if you don't want it. If you say nothing, it goes on.

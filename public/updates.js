@@ -36,8 +36,15 @@ function itemHtml(item, view) {
     ${stopping ? stopFormHtml(bet, view.bets.reason) : ''}</li>`;
 }
 
-// updates: {shown, days, picked}, or nothing when the lead never ran.
-export function updateHtml({ shown, days, picked }, view) {
+// Whether it goes out by email, and if that fails, why.
+function mailHtml(mail, view) {
+  if (!mail) return '';
+  if (!mail.problem) return `<p class="muted small">Sent by email each day at ${esc(mail.at)}${mail.sent ? `. The last one, about ${esc(dayText(mail.sent.day))}, went out <span title="${esc(view.fullDate(mail.sent.at))}">${esc(view.ago(mail.sent.at))}</span>` : ''}.</p>`;
+  return `<p class="small"><strong>The email couldn’t be sent.</strong> ${esc(mail.problem.said)}. It is tried again.${mail.problem.fix ? ` To put it right: ${esc(mail.problem.fix)}.` : ''}</p>`;
+}
+
+// updates: {shown, days, picked, mail}, or nothing when the lead never ran.
+export function updateHtml({ shown, days, picked, mail }, view) {
   if (!shown) return '';
   const options = periods(days);
   const value = picked ?? shown.day;
@@ -50,5 +57,6 @@ export function updateHtml({ shown, days, picked }, view) {
       <a class="small" href="/api/projects/${esc(shown.project)}/updates/${esc(path)}/page.html?download=1${query ? `&amp;${esc(query)}` : ''}" download>Save</a></div>
     <h2>${esc(shown.headline)}</h2>
     ${shown.sections.map((s) => `<h3>${esc(s.title)}</h3><ul class="update-list">${s.items.map((i) => itemHtml(i, view)).join('')}${s.more ? `<li class="muted small">And ${s.more} more, on the board</li>` : ''}</ul>`).join('')}
-    ${used.length ? `<p class="muted small">Used: ${used.join(', ')}.</p>` : ''}</div>`;
+    ${used.length ? `<p class="muted small">Used: ${used.join(', ')}.</p>` : ''}
+    ${mailHtml(mail, view)}</div>`;
 }
