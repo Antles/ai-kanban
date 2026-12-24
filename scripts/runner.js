@@ -743,6 +743,7 @@ export function runnerClient(opts, fetchFn = fetch) {
     claimPulls: async (fresh) => call('POST', '/api/runner/pulls/claim', { projects: opts.projects, repos: (await look()).keys, fresh }, {}, opts.signal),
     reportPulls: (id, seen) => call('POST', `/api/runner/pulls/${encodeURIComponent(id)}/report`, seen),
     claimMails: (body) => call('POST', '/api/runner/mails/claim', body, {}, opts.signal),
+    endMails: (receiver) => call('POST', '/api/runner/mails/off', { receiver }),
     reportMail: (id, result) => call('POST', `/api/runner/mails/${encodeURIComponent(id)}/report`, result),
     heartbeat: (id, lease) => call('POST', `/api/runner/jobs/${id}/heartbeat`, { lease }),
     finish: (id, result) => call('POST', `/api/runner/jobs/${id}/finish`, result),

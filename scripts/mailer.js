@@ -28,9 +28,14 @@ export const timeOf = (words) => {
   const [, h, m] = TIME.exec(String(words).trim()) ?? [];
   return h && `${h.padStart(2, '0')}:${m}`;
 };
-const clock = (at) => `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+// When a time of day last came, here.
+export function lastTime(at, now = new Date()) {
+  const [h, m] = at.split(':').map(Number);
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate(), h, m);
+  return today <= now ? today : new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, h, m);
+}
 
-// {boards, to, from, user, password, host, port, at, ca?}, or null if there is none. Throws if it can't be used.
+// {boards, id, to, from, user, password, host, port, at, ca?}, or null if there is none. Throws if it can't be used.
 export function readMail(file) {
   let raw;
   try {
@@ -44,8 +49,13 @@ export function readMail(file) {
   } catch {
     throw new Error(`${file} isn't valid JSON`);
   }
-  const wrong = !isAddress(mail.to) ? 'to' : !isAddress(mail.from) ? 'from' : !mail.host ? 'host' : !Number.isInteger(mail.port) ? 'port' : !mail.password ? 'password' : !timeOf(mail.at) ? 'at' : !Array.isArray(mail.boards) ? 'boards' : null;
+  const wrong = !isAddress(mail.to) ? 'to' : !isAddress(mail.from) ? 'from' : typeof mail.host !== 'string' || !mail.host ? 'host' : !Number.isInteger(mail.port) ? 'port' : typeof mail.password !== 'string' || !mail.password ? 'password' : !timeOf(mail.at) ? 'at' : !Array.isArray(mail.boards) ? 'boards' : null;
   if (wrong) throw new Error(`${file}: "${wrong}" is missing or wrong`);
+  // Who gets it, in words that say nothing about them: all that the board learns.
+  if (!/^[A-Za-z0-9-]{16,64}$/.test(mail.id ?? '')) {
+    mail.id = crypto.randomUUID();
+    saveMail(file, mail);
+  }
   const { mode, mtimeMs } = fs.statSync(file);
   if (mode & 0o077) fs.chmodSync(file, 0o600);
   return { ...mail, user: mail.user || mail.from, at: timeOf(mail.at), changed: String(mtimeMs) };
@@ -71,7 +81,14 @@ const letterFrom = (account, mail, board) => ({
   // The same for the same update, so that one that is sent twice by accident is shown once.
   id: `ai-kanban.${mail.project}.${mail.day}.${crypto.createHash('sha256').update(`${board} ${account.to}`).digest('hex').slice(0, 12)}`,
 });
-const caOf = (file) => (file ? fs.readFileSync(file, 'utf8') : undefined);
+function caOf(file) {
+  if (!file) return undefined;
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    throw new MailError(`The certificate file for the mail server can't be read (${err.code})`, 'tls');
+  }
+}
 
 // Sends what is due, until told to stop (opts.signal). opts.mailFile says where the account is, and is read again each time.
 export async function sendUpdates(opts, client, log, { send = sendMail, pause = LOOK_MS, today = () => new Date() } = {}) {
@@ -86,26 +103,28 @@ export async function sendUpdates(opts, client, log, { send = sendMail, pause = 
       const account = readMail(opts.mailFile);
       if (account?.boards.includes(opts.url)) {
         const projects = opts.projects?.length ? opts.projects : (await client.look()).keys;
-        const { mails } = await client.claimMails({ projects, at: account.at, due: clock(today()) >= account.at, account: account.changed });
+        const { mails } = await client.claimMails({ projects, receiver: account.id, at: account.at, due_at: lastTime(account.at, today()).toISOString(), account: account.changed });
         for (const mail of mails) {
-          const key = `${mail.project} ${mail.day}`;
+          const key = `${account.id} ${mail.project} ${mail.day}`;
           let result = { sent: true };
           try {
             // It went out already, and the board didn't hear of it.
             if (!sent.has(key)) await send(account, letterFrom(account, mail, opts.url), { ca: caOf(account.ca) });
             sent.add(key);
           } catch (err) {
-            result = { problem: err.message, why: err instanceof MailError ? err.why : 'away' };
+            // Only what the mail side put in words itself. Another error could quote anything, also the login.
+            result = err instanceof MailError ? { problem: err.message, why: err.why } : { problem: `Something is wrong in the program that sends it (${err.code ?? err.name})`, why: 'away' };
+            if (result.why === 'unsure') sent.add(key);
           }
           await client.reportMail(mail.id, result);
-          say(result.sent ? `${mail.project}: sent the update of ${mail.day} by email` : `${mail.project}: couldn't send the update by email: ${result.problem}`);
+          say(result.sent ? `${mail.project}: sent the update of ${mail.day} by email` : `${mail.project}: ${result.why === 'unsure' ? 'sent the update by email, but nobody confirmed it' : "couldn't send the update by email"}: ${result.problem}`);
         }
       }
     } catch (err) {
       if (opts.signal?.aborted) return;
-      if (err.status === 404 && !/No email of yours/.test(err.message)) return; // A board from before there were emails.
-      // The jobs' side says that the board can't be reached.
-      if (err.status || !/fetch failed|HTTP 5/.test(err.message)) say(`Email: ${err.message}`);
+      if (err.status === 404 && /^No route/.test(err.message)) say("This board can't hand out emails yet. It has to be updated for that");
+      // That it can't be reached is said by the side that does the jobs.
+      else if (err.status || !/fetch failed|HTTP 5/.test(err.message)) say(`Email: ${err.message}`);
     }
     await sleep(pause, undefined, { signal: opts.signal }).catch(() => {});
   }
@@ -116,7 +135,7 @@ export async function sendUpdates(opts, client, log, { send = sendMail, pause = 
 export class NotSetUp extends Error {}
 
 // Asks for the account, tries it with a first email, and only then saves it. ask(question), askHidden(question). first: {subject, text, html}.
-export async function setUpMail({ file, boards, ask, askHidden, say, first, send = sendMail, ca = '' }) {
+export async function setUpMail({ file, boards, was = null, ask, askHidden, say, first, send = sendMail, ca = '' }) {
   const wanted = async (question, read, otherwise) => {
     for (let i = 0; i < 3; i++) {
       const got = read((await ask(question)).trim());
@@ -143,7 +162,9 @@ export async function setUpMail({ file, boards, ask, askHidden, say, first, send
   const password = (await askHidden('App password (it isn’t shown): ')).trim();
   if (!password) throw new NotSetUp('Nothing was saved.');
   const at = await wanted('When should it arrive? It tells about the day before. [08:00] ', (t) => timeOf(t || '08:00'), 'A time like 07:30, please.');
-  const account = { boards, to, from, user, password: host === 'smtp.gmail.com' ? password.replace(/\s/g, '') : password, host, port, at, ...(ca && { ca }) };
+  // The same person goes on where they were. Somebody else starts anew.
+  const id = was?.to === to ? was.id : crypto.randomUUID();
+  const account = { id, boards, to, from, user, password: host === 'smtp.gmail.com' ? password.replace(/\s/g, '') : password, host, port, at, ...(ca && { ca }) };
   say(`Sending a first one to ${to}…`);
   try {
     await send(account, { to, name: 'AI Kanban lead', ...first, id: `ai-kanban.first.${Date.now()}` }, { ca: caOf(ca) });

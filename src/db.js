@@ -648,9 +648,8 @@ export const MIGRATIONS = [
     PRIMARY KEY (project_id, day)
   );`,
 
-  // The daily update by email (KB-113). mail: {at, since, seen_at, sent, problem, lease}, never an address or a login.
-  `ALTER TABLE lead_days ADD COLUMN mailed_at TEXT;
-  ALTER TABLE project_loops ADD COLUMN mail TEXT;`,
+  // The daily update by email (KB-113). mail: what is known of each receiver (src/mails.js), never an address or a login.
+  "ALTER TABLE project_loops ADD COLUMN mail TEXT NOT NULL DEFAULT '{}';",
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

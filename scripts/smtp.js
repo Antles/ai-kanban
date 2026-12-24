@@ -4,11 +4,14 @@ import net from 'node:net';
 import tls from 'node:tls';
 
 const STEP_MS = 30_000;
+// Once it has the whole mail, a server may take its time to look through it (RFC 5321, 4.5.3.2.6). Asking again sooner makes a second copy.
+const LAST_MS = 10 * 60_000;
 const MAX_REPLY = 64 * 1024;
 // Plain addresses only. No spaces, brackets or line breaks, so that nothing can be added to a command or a header.
 export const isAddress = (s) => /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252}[A-Za-z0-9])?$/.test(String(s ?? '')) && !String(s).includes('..');
 
-// why: "login" (the password is refused), "tls", "refused" (the server won't take it) or "away" (try again later).
+// why: "login" (the password is refused), "tls", "refused" (the server won't take it), "away" (try again later) or "unsure" (it has the mail, and
+// didn't say what became of it).
 export class MailError extends Error {
   constructor(message, why) {
     super(message);
@@ -47,6 +50,17 @@ export function messageOf({ from, to, name, subject, text, html, id, date = new 
   ].join('\r\n');
 }
 
+const escaped = (s) => s.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+// Takes the login and the addresses out of what a server says, since that is shown on the board: servers like to repeat them.
+function hiderOf({ user = '', password, from }, to = '') {
+  const secrets = [`\0${user}\0${password}`, password].flatMap((s) => [b64(s), s]);
+  const addresses = [...new Set([to, from, user].filter(Boolean))];
+  const names = addresses.map((a) => a.split('@')[0]).filter((n) => n.length > 2);
+  const whole = (list, instead) => (words) => list.reduce((all, s) => all.replace(new RegExp(`(?<![A-Za-z0-9])${escaped(s)}(?![A-Za-z0-9])`, 'gi'), instead), words);
+  const [hideAddresses, hideNames] = [whole(addresses.flatMap((a) => [a, b64(a)]), '(address)'), whole(names, '(name)')];
+  return (words) => hideNames(hideAddresses(secrets.reduce((all, s) => (s ? all.replaceAll(s, '***') : all), words)));
+}
+
 // One connection: send(line) and the answers to it.
 class Talk {
   constructor(socket, hide, stepMs) {
@@ -60,14 +74,12 @@ class Talk {
     this.buffer = '';
     this.failed = null;
     this.waiting = null;
-    socket.setTimeout(this.stepMs);
     this.onData = (chunk) => {
       this.buffer += chunk.toString('latin1');
       if (this.buffer.length > MAX_REPLY) this.fail(new MailError('The mail server sent more than makes sense', 'away'));
       this.check();
     };
     socket.on('data', this.onData);
-    socket.on('timeout', () => this.fail(new MailError("The mail server didn't answer in time", 'away')));
     socket.on('error', (err) => this.fail(asMailError(err)));
     socket.on('close', () => this.fail(new MailError('The mail server closed the connection', 'away')));
   }
@@ -92,17 +104,19 @@ class Talk {
     }
   }
 
-  answer() {
+  // The whole answer has to be there in this time: a server can also keep somebody waiting by saying a little now and then.
+  answer(ms = this.stepMs) {
     return new Promise((ok, no) => {
-      this.waiting = { ok, no };
+      const late = setTimeout(() => this.fail(new MailError("The mail server didn't answer in time", 'away')), ms);
+      this.waiting = { ok: (out) => (clearTimeout(late), ok(out)), no: (err) => (clearTimeout(late), no(err)) };
       this.check();
     });
   }
 
   // Sends a line, and expects one of these codes back.
-  async say(line, codes, why = 'refused') {
+  async say(line, codes, why = 'refused', ms = this.stepMs) {
     if (line !== null) this.socket.write(`${line}\r\n`);
-    const out = await this.answer();
+    const out = await this.answer(ms);
     if (codes.includes(out.code)) return out;
     const said = this.hide(out.text.replace(/\s+/g, ' ')).slice(0, 300);
     throw new MailError(`${why === 'login' ? "The mail server didn't accept the login" : "The mail server wouldn't take it"}: ${said}`, out.code >= 400 && out.code < 500 ? 'away' : why);
@@ -112,7 +126,6 @@ class Talk {
   async encrypt(options) {
     this.socket.removeAllListeners('data');
     this.socket.removeAllListeners('close');
-    this.socket.removeAllListeners('timeout');
     const secure = tls.connect({ ...options, socket: this.socket });
     await secured(secure, this.stepMs);
     this.use(secure);
@@ -137,11 +150,10 @@ const secured = (socket, stepMs) =>
 // account: {host, port, user, password, from, tls?}. On port 465 it is encrypted from the start, elsewhere after STARTTLS; tls: "implicit" or
 // "starttls" says it when a server has another port. mail: what messageOf takes, or null to try the login only. ca: a company's own certificate
 // authority (PEM). The certificate is always checked.
-export async function sendMail(account, mail, { ca, stepMs = STEP_MS } = {}) {
+export async function sendMail(account, mail, { ca, stepMs = STEP_MS, lastMs = LAST_MS } = {}) {
   const { host, port, user, password, from } = account;
   if (!isAddress(from) || (mail && !isAddress(mail.to))) throw new MailError("That isn't an email address", 'refused');
-  const secrets = [password, b64(password), b64(`\0${user}\0${password}`)];
-  const hide = (s) => secrets.reduce((all, secret) => (secret ? all.replaceAll(secret, '***') : all), s);
+  const hide = hiderOf(account, mail?.to);
   const options = { host, ...(!net.isIP(host) && { servername: host }), minVersion: 'TLSv1.2', rejectUnauthorized: true, ...(ca && { ca: [...tls.rootCertificates, ca] }) };
   const me = 'EHLO localhost'; // The name of this machine is nobody's business.
   let socket;
@@ -175,7 +187,10 @@ export async function sendMail(account, mail, { ca, stepMs = STEP_MS } = {}) {
       await talk.say(`RCPT TO:<${mail.to}>`, [250, 251]);
       await talk.say('DATA', [354]);
       // Everything but the headers is base64, so no line of it can begin with a dot.
-      await talk.say(`${messageOf({ ...mail, from }).replace(/^\./gm, '..')}\r\n.`, [250]);
+      const said = talk.say(`${messageOf({ ...mail, from }).replace(/^\./gm, '..')}\r\n.`, [250], 'refused', lastMs);
+      await said.catch((err) => {
+        throw talk.failed ? new MailError("The mail server has the email, but didn't confirm it", 'unsure') : err;
+      });
     }
     talk.socket.write('QUIT\r\n');
   } catch (err) {

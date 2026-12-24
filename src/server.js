@@ -251,8 +251,17 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
     waitForChange: (project, timeoutMs, signal) => hub.waitForChange(project, timeoutMs, signal),
   });
   kanban.begin();
-  kanban.updates.tick();
-  const updates = setInterval(() => kanban.updates.tick(), 60_000).unref();
+  kanban.updates.log = log;
+  // Another program can hold the database for a while. That is no reason for the board to stop.
+  const closeDays = () => {
+    try {
+      kanban.updates.tick();
+    } catch (err) {
+      log(`The daily updates can't be made now, and are tried again in a minute: ${err.message}`);
+    }
+  };
+  closeDays();
+  const updates = setInterval(closeDays, 60_000).unref();
   const onFile = dbPath !== ':memory:';
   const backups =
     onFile && backupOptions ? new Backups({ ...backupOptions, dbPath, log, onChange: () => hub.publish({ type: 'board.backup', project: null }) }) : null;

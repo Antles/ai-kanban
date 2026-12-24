@@ -3,6 +3,7 @@
 // one also when every agent is out of usage. When a day is over its update is kept as it is, since what comes next and what needs a person
 // can't be worked out later.
 import { betRef } from './bets.js';
+import { dayOf, startOf } from './calendar.js';
 import { findingRef } from './findings.js';
 import { duration } from './loop-runs.js';
 import { ApiError, now } from './validate.js';
@@ -14,115 +15,150 @@ export const MAX_WORDS_LONG = 400;
 const MAX_DAYS = 400;
 const MAIL_WAIT_MS = 24 * 3_600_000;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
+// After this many updates that should have named a big bet and didn't, it goes on all the same.
+const MAX_UNNAMED = 3;
 const SAYS = { helped: 'It helped', not_enough: 'It helped, but not enough', no_help: "It didn't help", cant_tell: "Nobody can tell whether it helped" };
 const HOLDS = { holds: 'checked, and it holds', partly: 'checked, and it holds only in part', wrong: 'checked, and it is wrong', new: 'not checked yet' };
+// What a decided big bet does next, before "unless you stop it".
+const BIG = {
+  'smallest accepted': 'Its smallest version comes first. If that helps, the rest follows,',
+  'smallest built': 'Its smallest version is built. If that helped, the rest follows,',
+  'follow_up accepted': 'Its smallest version helped, but not enough, and gets a follow-up. If that helps, the rest follows,',
+  'follow_up built': 'The follow-up of its smallest version is built. If that helped, the rest follows,',
+  rest: 'Its smallest version helped. The rest is built next,',
+};
 const MOST_LEARNED = 3;
 const KEEP = { needs: 3, changed: 3, results: 2, wrong: 1, learned: 1, next: 2, untested: 1 };
 
+const handoffOf = (task) => JSON.parse(task.handoff ?? 'null') ?? {};
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
-const flat = (words) => String(words ?? '').replace(/^> ?/gm, '').replace(/[*_`#]+/g, '').replace(/\s+/g, ' ').trim();
+// Without the signs of Markdown, but with those that belong to the words: a_name, C# and 2 * 3 stay.
+const flat = (words) =>
+  String(words ?? '')
+    .replace(/^(> ?|#{1,6} )+/gm, '')
+    .replace(/`+/g, '')
+    .replace(/(\*\*|__)(?=\S)(.+?)(?<=\S)\1/g, '$2')
+    .replace(/(?<![\w*])([*_])(?=\S)(.+?)(?<=\S)\1(?![\w*])/g, '$2')
+    .replace(/\s+/g, ' ')
+    .trim();
+// Languages that put no spaces between words, and say as much in a third of the letters.
+const DENSE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 const clip = (words, max) => {
   const all = flat(words);
-  return all.length <= max ? all : `${all.slice(0, max).replace(/\s+\S*$/, '')}…`;
+  let size = 0;
+  let end = 0;
+  for (const letter of all) {
+    size += DENSE.test(letter) ? 3 : 1;
+    // Not in the middle of a word, unless that is a very long one.
+    if (size > max) return `${all.slice(0, end).replace(/\s+\S{0,30}$/, '')}…`;
+    end += letter.length;
+  }
+  return all;
 };
 // The first sentence, if it isn't too long.
-const first = (words, max) => clip(/^.+?[.!?](?=\s|$)/.exec(flat(words))?.[0] ?? words, max);
-const stop = (words) => (/[.!?…]$/.test(words) ? words : `${words}.`);
-const wordsIn = (words) => words.split(/\s+/).filter(Boolean).length;
+const first = (words, max) => clip(/^.+?(?:[.!?](?=\s|$)|[。！？])/u.exec(flat(words))?.[0] ?? words, max);
+const stop = (words) => (/[.!?…。！？]$/.test(words) ? words : `${words}.`);
+const segments = new Intl.Segmenter('en', { granularity: 'word' });
+// What there is to read: a very long word takes longer than a short one, and not every language has spaces.
+const wordsIn = (words) =>
+  words
+    .split(/\s+/)
+    .filter(Boolean)
+    .reduce((n, w) => n + Math.max(1, Math.ceil(w.length / 25), DENSE.test(w) ? [...segments.segment(w)].filter((s) => s.isWordLike).length : 0), 0);
 export const wordsToRead = (u) => wordsIn([u.headline, ...u.sections.flatMap((s) => [s.title, ...s.items.map((i) => i.text), s.more ? `And ${s.more} more` : '']), usedText(u.used)].join(' '));
 
 // ------------------------------------------------------------------ days
 
-const two = (n) => String(n).padStart(2, '0');
-// The calendar day of a time, where the board runs.
-export const dayOf = (at) => {
-  const d = new Date(at);
-  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
-};
-const startOf = (day, plus = 0) => {
-  const [y, m, d] = day.split('-').map(Number);
-  return new Date(y, m - 1, d + plus).toISOString();
-};
 const readDay = (value, what) => {
   const day = String(value ?? '');
-  if (!DAY.test(day) || dayOf(new Date(startOf(day))) !== day) throw new ApiError(400, `${what} must be a day, such as 2026-12-24`);
+  if (!DAY.test(day) || Number.isNaN(Date.parse(day)) || new Date(day).toISOString().slice(0, 10) !== day) throw new ApiError(400, `${what} must be a day, such as 2026-12-24`);
   return day;
 };
 
 export class Updates {
   constructor(kanban) {
     this.kanban = kanban;
+    this.log = () => {}; // Set by the server.
   }
 
   q(sql) {
     return this.kanban.q(sql);
   }
 
-  // The lead ran on this day: an agent asked it for work.
-  ran(projectId, at = Date.now()) {
-    this.q('INSERT OR IGNORE INTO lead_days (project_id, day) VALUES (?, ?)').run(projectId, dayOf(at));
+  // Whose days a project's are (time_zone in the loop's settings).
+  zoneOf(projectId) {
+    return this.q("SELECT json_extract(config, '$.time_zone') AS zone FROM project_loops WHERE project_id = ?").get(projectId)?.zone ?? '';
   }
 
-  // Closes the days that are over. Called every minute, and at the start of the board. A day on which no agent could work counts too, since
-  // then somebody has to hear of it. One on which nobody started an agent doesn't.
-  tick(at = Date.now()) {
-    const today = dayOf(at);
-    const running = this.q("SELECT * FROM project_loops WHERE status = 'running' AND json_extract(config, '$.mode') = 'lead'").all().filter((loop) => this.kanban.rests.outOfUsage(loop).length);
-    const open = this.q('SELECT d.project_id, d.day, p.key FROM lead_days d JOIN projects p ON p.id = d.project_id WHERE d.data IS NULL AND d.day < ? ORDER BY d.day').all(today);
-    const isNew = running.filter((r) => !this.q('SELECT 1 FROM lead_days WHERE project_id = ? AND day = ?').get(r.project_id, today));
-    if (!open.length && !isNew.length) return;
-    this.kanban.tx(() => {
-      for (const { project_id: id } of isNew) this.ran(id, at);
-      for (const { project_id: id, day, key } of open) {
-        const data = this.build(this.kanban.projectRow(key), { from: startOf(day), until: startOf(day, 1) });
-        this.q('UPDATE lead_days SET data = ?, made_at = ? WHERE project_id = ? AND day = ?').run(JSON.stringify(data), now(), id, day);
-      }
-    });
-    for (const { key } of open) this.kanban.emit('lead.updated', key, null, { actor: 'system' });
+  today(projectId, at = Date.now()) {
+    return dayOf(at, this.zoneOf(projectId));
+  }
+
+  span(projectId, day, last = day) {
+    const zone = this.zoneOf(projectId);
+    return { from: startOf(day, 0, zone), until: startOf(last, 1, zone) };
+  }
+
+  // The lead ran on this day: an agent asked it for work.
+  ran(projectId, at = Date.now()) {
+    this.q('INSERT OR IGNORE INTO lead_days (project_id, day) VALUES (?, ?)').run(projectId, this.today(projectId, at));
+  }
+
+  // Closes the days that are over: of every project each minute and at the start of the board, and of one (`only`) before it is asked about.
+  // A day on which no agent could work counts too, since then somebody has to hear of it. One on which nobody started an agent doesn't.
+  tick(at = Date.now(), only = null) {
+    const stuck = this.q("SELECT r.project_id FROM lead_rests r JOIN project_loops l ON l.project_id = r.project_id WHERE r.why = 'usage' AND r.ended_at IS NULL AND r.until > ?1 AND l.status = 'running' AND json_extract(l.config, '$.mode') = 'lead' AND (?2 IS NULL OR r.project_id = ?2)").all(new Date(at).toISOString(), only);
+    for (const { project_id: id } of stuck) this.ran(id, at);
+    const open = this.q('SELECT project_id, day FROM lead_days WHERE data IS NULL AND (?1 IS NULL OR project_id = ?1) ORDER BY day').all(only);
+    for (const { project_id: id, day } of open) {
+      if (day >= this.today(id, at)) continue;
+      const project = this.q('SELECT * FROM projects WHERE id = ?').get(id);
+      const data = this.build(project, this.span(id, day));
+      this.q('UPDATE lead_days SET data = ?, made_at = ? WHERE project_id = ? AND day = ?').run(JSON.stringify(data), now(), id, day);
+      this.kanban.emit('lead.updated', project.key, null, { actor: 'system' });
+    }
   }
 
   // Whether an update went out that named this big bet. Only then is more of it built than its smallest version, so that nobody is surprised.
   announced(bet) {
     const { key } = this.q('SELECT key FROM projects WHERE id = ?').get(bet.project_id);
-    const days = this.q(`SELECT d.made_at, d.mailed_at FROM lead_days d, json_each(d.data, '$.announced') a WHERE d.project_id = ? AND a.value = ?`).all(bet.project_id, `${key}/${betRef(bet.number)}`);
-    // Where it goes out by email, once it did. If that fails, a day later all the same.
-    const mailed = this.kanban.mails.isOn(bet.project_id);
-    return days.some((d) => !mailed || d.mailed_at || Date.now() - Date.parse(d.made_at) > MAIL_WAIT_MS);
+    const named = this.q("SELECT d.day, d.made_at FROM lead_days d, json_each(d.data, '$.announced') a WHERE d.project_id = ? AND a.value = ?").all(bet.project_id, `${key}/${betRef(bet.number)}`);
+    // Where it goes out by email, once everybody has it who had the emails turned on by then. If that fails, a day later all the same.
+    const to = this.kanban.mails.receivers(bet.project_id);
+    if (named.some((d) => to.every((m) => d.day < m.since || m.sent?.day >= d.day) || Date.now() - Date.parse(d.made_at) > MAIL_WAIT_MS)) return true;
+    // Updates that couldn't be made name nothing, and nothing waits for good.
+    return this.q('SELECT COUNT(*) AS n FROM lead_days WHERE project_id = ? AND made_at > ?').get(bet.project_id, bet.stage_since ?? bet.accepted_at ?? now()).n >= MAX_UNNAMED;
   }
 
   // When the update of today reaches somebody.
   goesOut(projectId) {
-    const mail = this.kanban.mails.status(projectId);
-    return mail ? `with the email at ${mail.at}` : 'after midnight';
-  }
-
-  today() {
-    return dayOf(Date.now());
+    const at = [...new Set(this.kanban.mails.receivers(projectId).map((m) => m.at))].sort();
+    return at.length ? `with the email at ${at.join(' and ')}` : 'after midnight';
   }
 
   // The days that have an update, the newest first.
   list(projectKey) {
-    this.tick();
     const project = this.kanban.projectRow(projectKey);
+    this.tick(Date.now(), project.id);
     const rows = this.q('SELECT * FROM lead_days WHERE project_id = ? ORDER BY day DESC LIMIT ?').all(project.id, MAX_DAYS);
-    return { project: project.key, mail: this.kanban.mails.status(project.id), days: rows.map((r) => ({ day: r.day, headline: this.read(project, r).headline, ...(!r.data && { so_far: true }) })) };
+    return { project: project.key, emails: this.kanban.mails.status(project.id), days: rows.map((r) => ({ day: r.day, headline: this.read(project, r).headline, ...(!r.data && { so_far: true }) })) };
   }
 
   read(project, row) {
-    return row.data ? JSON.parse(row.data) : this.build(project, { from: startOf(row.day), until: startOf(row.day, 1) });
+    return row.data ? JSON.parse(row.data) : this.build(project, this.span(project.id, row.day));
   }
 
   // One day's update, or with `from` one for all the days up to it. day: such as 2026-12-24, or "latest".
   get(projectKey, wanted, { from } = {}) {
-    this.tick();
     const project = this.kanban.projectRow(projectKey);
+    this.tick(Date.now(), project.id);
     const last = this.q('SELECT * FROM lead_days WHERE project_id = ? ORDER BY day DESC LIMIT 1').get(project.id);
     if (!last) throw new ApiError(404, `${project.key} has no update yet: there is one for each day on which its lead runs`);
     const day = wanted === 'latest' ? last.day : readDay(wanted, 'day');
     const start = from && readDay(from, 'from');
     if (start && start > day) throw new ApiError(400, 'from is after the day it goes up to');
     if (start && start < day) {
-      return { project: project.key, name: project.name, day, from: start, ...this.build(project, { from: startOf(start), until: startOf(day, 1), max: MAX_WORDS_LONG }) };
+      return { project: project.key, name: project.name, day, from: start, ...this.build(project, { ...this.span(project.id, start, day), max: MAX_WORDS_LONG }) };
     }
     const row = this.q('SELECT * FROM lead_days WHERE project_id = ? AND day = ?').get(project.id, day);
     if (!row) throw new ApiError(404, `The lead of ${project.key} didn't run on ${day}`);
@@ -131,20 +167,35 @@ export class Updates {
 
   // ------------------------------------------------------------------ what is in it
 
-  // {headline, sections: [{id, title, items: [{text, refs, bad?, stop?}], more?}], used, announced}. Kept to a length: first by leaving out
-  // what matters least, and then by saying the rest shorter.
-  build(project, { from, until, max = MAX_WORDS }) {
-    for (const scale of [1, 0.8, 0.65, 0.5, 0.35]) {
+  // {headline, short, sections: [{id, title, items: [{text, refs, bad?, stop?, big?}], more?}], used, announced}. short: the first sentence
+  // without the project's name. announced: the big bets that this update really names, as decided.
+  build(project, span) {
+    try {
+      const update = this.fitted(project, span);
+      const named = update.sections.find((s) => s.id === 'next')?.items.filter((i) => i.named) ?? [];
+      return { ...update, announced: named.map((i) => `${project.key}/${i.stop}`) };
+    } catch (err) {
+      // One record that can't be read keeps neither the other projects nor the days after it from their update.
+      this.log(`The daily update of ${project.key} from ${span.from.slice(0, 10)} can't be made: ${err.stack ?? err.message}`);
+      const short = "The update of this day couldn't be made";
+      return { headline: `${short}, because one of the board's records can't be read. The board's log says which.`, short, sections: [], used: { minutes: 0, tokens: 0, cost_usd: 0 }, announced: [] };
+    }
+  }
+
+  // Kept to a length: first by leaving out what matters least, and then by saying the rest shorter. A big bet is never left out.
+  fitted(project, { from, until, max = MAX_WORDS }) {
+    const scales = [1, 0.8, 0.65, 0.5, 0.35, 0.2, 0.12];
+    for (const scale of scales) {
       const update = this.collect(project, { from, until, scale });
       const long = () => wordsToRead(update) > max;
       const { sections } = update;
       while (long()) {
-        const over = sections.map((s) => ({ s, spare: s.items.length - KEEP[s.id] })).filter((x) => x.spare > 0).sort((a, b) => b.spare - a.spare)[0];
+        const over = sections.map((s) => ({ s, spare: s.items.length - Math.max(KEEP[s.id], s.items.filter((i) => i.big).length) })).filter((x) => x.spare > 0).sort((a, b) => b.spare - a.spare)[0];
         if (!over) break;
         over.s.items.pop();
         over.s.more = (over.s.more ?? 0) + 1;
       }
-      if (!long() || scale === 0.35) return update;
+      if (!long() || scale === scales.at(-1)) return update;
     }
   }
 
@@ -152,7 +203,8 @@ export class Updates {
     const at = { project, from, until, cut: (words, n) => clip(words, Math.round(n * scale)), first: (words, n) => first(words, Math.round(n * scale)) };
     const tasks = this.q("SELECT * FROM tasks WHERE project_id = ? AND type <> 'epic' AND status = 'done' AND completed_at >= ? AND completed_at < ? ORDER BY completed_at, id").all(project.id, from, until);
     const bets = this.q('SELECT * FROM bets WHERE project_id = ? ORDER BY number').all(project.id);
-    const results = bets.flatMap((b) => JSON.parse(b.results).filter((r) => r.at >= from && r.at < until).map((r) => ({ bet: b, ...r }))).sort((a, b) => (a.at < b.at ? -1 : 1));
+    // Of each bet the last one: a bet that helped twice is one that helped.
+    const results = bets.flatMap((b) => JSON.parse(b.results).filter((r) => r.at >= from && r.at < until).slice(-1).map((r) => ({ bet: b, ...r }))).sort((a, b) => (a.at < b.at ? -1 : 1));
     const told = new Set(); // results that are said where the change itself is
     const changed = this.changed(at, tasks, bets, results, told);
     const next = this.next(at, bets);
@@ -167,37 +219,47 @@ export class Updates {
     ].filter((s) => s.items.length);
     const learned = sections.find((s) => s.id === 'learned');
     if (learned?.items.length > MOST_LEARNED) learned.more = learned.items.splice(MOST_LEARNED).length;
-    return { headline: this.headline(at, { changes: tasks.filter((t) => !JSON.parse(t.handoff ?? '{}').no_code), results }), sections, used: this.used(at), announced: next.filter((i) => i.big).map((i) => `${project.key}/${i.stop}`) };
+    return { ...this.headline(at, { changes: tasks.filter((t) => !handoffOf(t).no_code), results, reached: bets.filter((b) => this.reachedIn(at, b)) }), sections, used: this.used(at) };
   }
 
   key(project, number) {
     return { label: `${project.key}-${number}`, task: `${project.key}-${number}` };
   }
 
-  headline({ project, from, until }, { changes, results }) {
+  // Whether users got a bet in this time that was built before, by a tag or because somebody said so.
+  reachedIn({ project, from, until }, bet) {
+    const hands = JSON.parse(bet.in_hands ?? 'null');
+    const seen = hands && (hands.seen ?? hands.at);
+    return this.kanban.results.inHandsWhen(project.id) !== 'merged' && seen >= from && seen < until ? hands : null;
+  }
+
+  headline({ project, from, until }, { changes, results, reached }) {
     const day = Date.parse(until) - Date.parse(from) < 26 * 3_600_000;
     const n = (kind) => results.filter((r) => r.result === kind).length;
     const said = [n('helped') && `${plural(n('helped'), 'bet')} helped`, n('not_enough') && `${plural(n('not_enough'), 'bet')} helped too little`, n('no_help') && `${plural(n('no_help'), 'bet')} didn't help`, n('cant_tell') && `for ${plural(n('cant_tell'), 'bet')} nobody can tell`].filter(Boolean);
     const outcome = said.length ? ` Of what was built, ${said.join(', ')}.` : '';
-    const when = !day ? 'in this time' : 'on this day';
-    if (!changes.length) return `Nothing changed in ${project.name} ${when}.${outcome}`;
-    const how = this.kanban.results.inHandsWhen(project.id);
-    const has = how === 'merged' ? ', and your users have them' : '';
-    return `${plural(changes.length, 'change')} in ${project.name} ${changes.length === 1 ? 'is' : 'are'} finished${changes.length === 1 ? has.replace('them', 'it') : has}.${outcome}`;
+    const merged = this.kanban.results.inHandsWhen(project.id) === 'merged';
+    const has = merged ? `, and your users have ${changes.length === 1 ? 'it' : 'them'}` : '';
+    const got = reached.length ? ` Your users got ${plural(reached.length, 'bet')} that ${reached.length === 1 ? 'was' : 'were'} built.` : '';
+    // where: " in Water log", or nothing where the name stands beside it.
+    const say = (where) =>
+      changes.length ? `${plural(changes.length, 'change')}${where} ${changes.length === 1 ? 'is' : 'are'} finished${has}.${got}`
+      : reached.length ? `Your users got ${plural(reached.length, 'change')}${where} that ${reached.length === 1 ? 'was' : 'were'} built before.`
+      : `Nothing changed${where} ${day ? 'on this day' : 'in this time'}.`;
+    return { headline: `${say(` in ${project.name.length > 80 ? `${project.name.slice(0, 80).trim()}…` : project.name}`)}${outcome}`, short: say('').replace(/\..*$/, '') };
   }
 
   // Finished work: once for each bet, with what came of it if that is known by now, and each other task by itself.
   changed(at, tasks, bets, results, told) {
-    const { project, from, until, cut } = at;
+    const { project, cut } = at;
     const how = this.kanban.results.inHandsWhen(project.id);
     const items = [];
     for (const bet of bets) {
       const mine = tasks.filter((t) => t.epic_id && t.epic_id === bet.epic_id);
-      const hands = JSON.parse(bet.in_hands ?? 'null');
-      const reached = how !== 'merged' && hands && hands.at >= from && hands.at < until;
+      const reached = this.reachedIn(at, bet);
       if (!mine.length && !reached) continue;
       const { done, total } = this.kanban.bets.tasksOf(bet);
-      const where = reached ? ` Users have it now${hands.tag ? ` (${hands.tag})` : ''}.` : bet.state === 'accepted' && total > done ? ` ${done} of ${plural(total, 'task')} done.` : how !== 'merged' && !hands ? " Users don't have it yet." : '';
+      const where = reached ? ` Users have it now${reached.tag ? ` (${reached.tag})` : ''}.` : bet.state === 'accepted' && total > done ? ` ${done} of ${plural(total, 'task')} done.` : how !== 'merged' && !bet.in_hands ? " Users don't have it yet." : '';
       const result = results.findLast((r) => r.bet.id === bet.id);
       if (result) {
         told.add(result);
@@ -208,7 +270,7 @@ export class Updates {
     }
     const undone = new Set(bets.map((b) => b.undo_id).filter(Boolean));
     for (const t of tasks.filter((t) => !bets.some((b) => t.epic_id && t.epic_id === b.epic_id))) {
-      const handoff = JSON.parse(t.handoff ?? '{}');
+      const handoff = handoffOf(t);
       items.push({ text: `${undone.has(t.id) ? 'Taken back: ' : ''}${stop(cut(t.title, 110))}${handoff.no_code ? ' It changed no code.' : ''}`, refs: [this.key(project, t.number)] });
     }
     return items;
@@ -216,9 +278,9 @@ export class Updates {
 
   resultOf({ project, cut, first: opening }, { bet, ...r }, tasks = []) {
     const numbers = r.after && r.way !== 'trial' ? `Before: ${stop(cut(r.before.is, 80))} After: ${stop(cut(r.after.is, 80))}` : stop(opening(r.why, 160));
-    const undo = r.result === 'no_help' && bet.undo_id && this.q('SELECT number, status FROM tasks WHERE id = ?').get(bet.undo_id);
+    const undo = r.result === 'no_help' && bet.undo_id && this.q('SELECT number, status, shelved FROM tasks WHERE id = ?').get(bet.undo_id);
     return {
-      text: `${stop(cut(bet.title, 110))} ${SAYS[r.result]}. ${numbers}${undo ? (undo.status === 'done' ? ' It was taken back.' : ' It is being taken back.') : ''}`,
+      text: `${stop(cut(bet.title, 110))} ${SAYS[r.result]}. ${numbers}${undo ? (undo.status === 'done' ? ' It was taken back.' : undo.shelved ? " Taking it back didn't work, so it is still in." : ' It is being taken back.') : ''}`,
       refs: [{ label: betRef(bet.number), bet: betRef(bet.number) }, ...tasks.slice(0, 3).map((t) => this.key(project, t.number)), ...(undo ? [this.key(project, undo.number)] : [])],
       ...(r.result !== 'helped' && { bad: true }),
     };
@@ -259,7 +321,7 @@ export class Updates {
     for (const [why, says] of [['budget', 'its budget was used up'], ['usage', 'no agent could work']]) {
       const rests = this.q('SELECT started_at, ended_at, until, note FROM lead_rests WHERE project_id = ? AND why = ? AND started_at < ? AND COALESCE(ended_at, until) >= ? ORDER BY id').all(project.id, why, until, from);
       const end = Math.min(Date.parse(until), Date.now());
-      const ms = rests.reduce((sum, r) => sum + Math.max(0, Math.min(end, r.ended_at ? Date.parse(r.ended_at) : end) - Math.max(Date.parse(from), Date.parse(r.started_at))), 0);
+      const ms = rests.reduce((sum, r) => sum + Math.max(0, Math.min(end, Date.parse(r.ended_at ?? r.until)) - Math.max(Date.parse(from), Date.parse(r.started_at))), 0);
       if (ms >= 60_000) items.push({ text: `It stood still for ${duration(ms)}, because ${says}. ${stop(cut(rests.at(-1).note, 140))}`, refs: [board] });
     }
     return items;
@@ -269,14 +331,15 @@ export class Updates {
   next({ project, cut, first: opening }, bets) {
     const items = [];
     const about = (b) => this.kanban.bets.nowOf(b, JSON.parse(b.authors), this.kanban.bets.tasksOf(b));
-    const open = bets.filter((b) => ['proposed', 'accepted'].includes(b.state) || (b.state === 'built' && b.big && b.stage === 'smallest'));
+    const open = bets.filter((b) => ['proposed', 'accepted'].includes(b.state) || (b.state === 'built' && b.big && ['smallest', 'follow_up'].includes(b.stage)));
     for (const b of open.sort((a, z) => z.big - a.big)) {
       const terms = JSON.parse(b.terms);
       const ref = betRef(b.number);
-      const state = !b.big || (b.stage === 'rest' && !this.kanban.bets.unannounced(b))
-        ? stop(cut(about(b), 120))
-        : b.stage === 'rest' ? 'Its smallest version helped. The rest is built next, unless you stop it.' : 'Its smallest version comes first. If that helps, the rest follows, unless you stop it.';
-      items.push({ text: `${b.big ? 'Something big: ' : ''}${stop(cut(b.title, 110))} For: ${stop(opening(terms.helps, 120))} ${state}`, refs: [{ label: ref, bet: ref }], stop: ref, ...(b.big && { big: true }) });
+      // Only what is decided counts as named: until then the challenge can still make something else of it.
+      const named = b.big && b.state !== 'proposed';
+      const waits = b.stage === 'rest' && this.kanban.bets.unannounced(b);
+      const state = !named || (b.stage === 'rest' && !waits) ? stop(cut(about(b), 120)) : `${(waits ? BIG.rest : BIG[`${b.stage} ${b.state}`]) ?? ''} unless you stop it.`;
+      items.push({ text: `${b.big ? 'Something big: ' : ''}${stop(cut(b.title, 110))} For: ${stop(opening(terms.helps, 120))} ${state}`, refs: [{ label: ref, bet: ref }], stop: ref, ...(b.big && { big: true }), ...(named && { named: true }) });
     }
     const epics = new Set(bets.map((b) => b.epic_id).filter(Boolean));
     const waiting = this.q("SELECT number, title, epic_id, status FROM tasks WHERE project_id = ? AND type <> 'epic' AND status IN ('todo', 'in_progress', 'review') ORDER BY status = 'todo', number").all(project.id).filter((t) => !epics.has(t.epic_id));
@@ -295,8 +358,6 @@ export class Updates {
     const lead = { label: 'Lead view', view: 'lead' };
     const items = this.kanban.rests.outOfUsage(loop).filter((o) => o.fix).map((o) => ({ text: `${o.agent} can't work now${o.why === 'signed_out' ? ', because it is signed out' : ''}. To put that right: ${stop(cut(o.fix, 160))}`, refs: [lead] }));
     if (loop.status === 'paused' && loop.stop_reason) items.unshift({ text: `The lead is paused: ${stop(cut(loop.stop_reason, 220))}`, refs: [lead] });
-    const mail = this.kanban.mails.needs(project.id);
-    if (mail) items.push({ text: stop(cut(mail, 300)), refs: [lead] });
     const held = this.kanban.jobs.sayHeld(project.id).trim();
     if (held) items.push({ text: stop(cut(held, 260)), refs: this.kanban.jobs.heldMerges(project.id).slice(0, 3).map((m) => this.key(project, m.number)) });
     if (this.kanban.results.inHandsWhen(project.id) === 'delivered') {
@@ -310,7 +371,7 @@ export class Updates {
 
   untested({ project, cut }, tasks) {
     return tasks
-      .map((t) => ({ t, untested: JSON.parse(t.handoff ?? '{}').untested }))
+      .map((t) => ({ t, untested: handoffOf(t).untested }))
       .filter((x) => x.untested)
       .map(({ t, untested }) => ({ text: stop(cut(untested, 150)), refs: [this.key(project, t.number)] }));
   }

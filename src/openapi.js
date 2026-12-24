@@ -885,7 +885,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/loop/start': {
         parameters: [projectKey],
-        post: { summary: 'Configure and start a continuous autonomous project loop. mode "goal" (the default) ends when the goal is met. mode "lead" works from the project\'s brief and never ends by itself; it needs two agents, and on a team board an admin. A lead rests when it has used budget_minutes, budget_tokens or budget_cost_usd of its budget_period (day or week); all of them are off by default', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Configure and start a continuous autonomous project loop. mode "goal" (the default) ends when the goal is met. mode "lead" works from the project\'s brief and never ends by itself; it needs two agents, and on a team board an admin. A lead rests when it has used budget_minutes, budget_tokens or budget_cost_usd of its budget_period (day or week); all of them are off by default. time_zone, such as Europe/Berlin, says when its days begin and end, also in the daily update', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/loop/next': {
         parameters: [projectKey],
@@ -1114,15 +1114,22 @@ export function buildOpenApi(baseUrl) {
       '/api/runner/mails/claim': {
         post: {
           summary: "For a runner whose machine has a mail account: the lead's daily updates that are due, one for each project, about every day since the last one. The board isn't told the address or the login",
-          requestBody: body({ type: 'object', required: ['projects', 'at'], properties: { projects: { type: 'array', items: { type: 'string' } }, at: { type: 'string', description: 'When it is sent each day, where the runner is, like 08:00' }, due: { type: 'boolean', description: 'That time has come today' }, account: { type: 'string', description: 'Changes when the login does, so that it is tried again at once' } } }),
+          requestBody: body({ type: 'object', required: ['projects', 'receiver', 'at', 'due_at'], properties: { projects: { type: 'array', items: { type: 'string' } }, receiver: { type: 'string', description: 'An id that the machine made up at random for whoever gets the emails. Never an address' }, at: { type: 'string', description: 'When it is sent each day, where the runner is, like 08:00' }, due_at: { type: 'string', description: 'When that time last came. One email goes out for each time' }, account: { type: 'string', description: 'Changes when the login does, so that it is tried again at once' } } }),
           responses: { 200: json({ type: 'object', properties: { mails: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, project: { type: 'string' }, day: { type: 'string' }, subject: { type: 'string' }, text: { type: 'string' }, html: { type: 'string' } } } } } }), ...errors },
+        },
+      },
+      '/api/runner/mails/off': {
+        post: {
+          summary: 'The machine that sent the emails to this receiver stops doing so',
+          requestBody: body({ type: 'object', required: ['receiver'], properties: { receiver: { type: 'string' } } }),
+          responses: { 200: json({ type: 'object', properties: { projects: { type: 'array', items: { type: 'string' } } } }), ...errors },
         },
       },
       '/api/runner/mails/{id}/report': {
         parameters: [pathParam('id', 'The id it was handed out with')],
         post: {
           summary: 'Whether it went out. After trouble it is handed out again later',
-          requestBody: body({ type: 'object', properties: { sent: { type: 'boolean' }, problem: { type: 'string' }, why: { type: 'string', enum: ['login', 'tls', 'refused', 'away'] } } }),
+          requestBody: body({ type: 'object', properties: { sent: { type: 'boolean' }, problem: { type: 'string' }, why: { type: 'string', enum: ['login', 'tls', 'refused', 'away', 'unsure'], description: 'unsure: the mail server took it and never confirmed. That counts as sent' } } }),
           responses: { 200: json({ type: 'object' }), ...errors },
         },
       },

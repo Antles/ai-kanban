@@ -660,7 +660,7 @@ const TOOLS = [
         max_review_rounds: { type: 'integer' },
         claim_ttl_minutes: { type: 'number' },
         reset_iterations: { type: 'boolean' },
-        config: { type: 'object', description: 'Optional: max_tokens, max_cost_usd, max_minutes, task_max_tokens, task_max_cost_usd, stuck_minutes, routing. Lead: look_turns, budget_minutes, budget_tokens, budget_cost_usd, budget_period (day, week)' },
+        config: { type: 'object', description: 'Optional: max_tokens, max_cost_usd, max_minutes, task_max_tokens, task_max_cost_usd, stuck_minutes, routing. Lead: look_turns, budget_minutes, budget_tokens, budget_cost_usd, budget_period (day, week), time_zone' },
       },
       ['project'],
     ),

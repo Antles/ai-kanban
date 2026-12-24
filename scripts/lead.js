@@ -19,7 +19,7 @@ import { askSignIn, loadAgents, parseAgentList, twoModels } from './agents.js';
 import { Login, labelOf, nodePath } from './at-login.js';
 import { boardFetch, rest } from './board-fetch.js';
 import { findChecks, ranNothing } from './find-checks.js';
-import { execChild, parseBridgeArgs, participantsOf, runAgents, uncapped } from './loop-bridge.js';
+import { execChild, hereZone, parseBridgeArgs, participantsOf, runAgents, uncapped } from './loop-bridge.js';
 import { killRunning } from './loop-worker.js';
 import { NotSetUp, addBoard, readMail, setUpMail } from './mailer.js';
 import { loadRepos } from './repos.js';
@@ -509,7 +509,7 @@ AI Kanban lead for ${short(repo.dir)}
 
   // Started here and not by the bridge, so that whoever makes the first check finds what was tried.
   if (!led || loop.status !== 'running') {
-    await api('POST', `${path_}/loop/start`, { mode: 'lead', participants: participantsOf(specs), config: bridge.budgets });
+    await api('POST', `${path_}/loop/start`, { mode: 'lead', participants: participantsOf(specs), config: { ...(!loop.config?.time_zone && { time_zone: hereZone() }), ...bridge.budgets } });
     const task = list(await api('GET', `/api/tasks?project=${key}`), 'tasks').find((t) => t.external_id?.startsWith('lead:first-check') && t.status !== 'done');
     if (task && tried.failed.length) {
       const said = tried.failed.map((t) => `\`${t.command}\` ${t.why}:\n\`\`\`\n${t.output.replaceAll('```', "'''") || '(no output)'}\n\`\`\``).join('\n\n');
@@ -650,15 +650,20 @@ function mailOf(files) {
 }
 
 export async function email(what, { say = console.log, ask = null, askHidden = null, files = FILES, env = process.env, send } = {}) {
-  const { file } = mailOf(files);
+  const { file, account: was = null } = mailOf(files);
+  const saved = parseRunnerArgs([], env, readEnvFile(files.env));
+  // The boards forget them by themselves after two days. Until then they'd say that emails go out, and a big bet would wait for one.
+  const tellBoards = async () => {
+    for (const url of was?.boards ?? []) await runnerClient({ ...saved, url }).endMails(was.id).catch(() => {});
+  };
   if (what === 'off') {
-    const was = fs.existsSync(file);
+    const had = fs.existsSync(file);
     fs.rmSync(file, { force: true });
-    say(was ? 'No more emails. The login is deleted from this machine. To be thorough, delete the app password in your email account too.' : 'There were no emails to end.');
+    await tellBoards();
+    say(had ? 'No more emails. The login is deleted from this machine. To be thorough, delete the app password in your email account too.' : 'There were no emails to end.');
     return 0;
   }
   if (!ask) throw new Stop('This asks a few questions, so run it in a terminal.');
-  const saved = parseRunnerArgs([], env, readEnvFile(files.env));
   const leads = leadsOf(files);
   // The first one shows how it looks, with today's update if a lead ran.
   let first = { subject: 'The daily update of your project lead', text: 'This is how it will arrive. It tells about the day before.\n', html: '<p>This is how it will arrive. It tells about the day before.</p>' };
@@ -667,7 +672,8 @@ export async function email(what, { say = console.log, ask = null, askHidden = n
     if (update) first = mailText(update, { base: l.url });
   }
   try {
-    await setUpMail({ file, boards: [...new Set([saved.url, ...leads.map((l) => l.url)])], ask, askHidden, say, first, ca: env.KANBAN_CA_FILE || readEnvFile(files.env).KANBAN_CA_FILE, ...(send && { send }) });
+    const { id } = await setUpMail({ file, was, boards: [...new Set([saved.url, ...leads.map((l) => l.url)])], ask, askHidden, say, first, ca: env.KANBAN_CA_FILE || readEnvFile(files.env).KANBAN_CA_FILE, ...(send && { send }) });
+    if (was && was.id !== id) await tellBoards();
   } catch (err) {
     throw err instanceof NotSetUp ? new Stop(err.message) : err;
   }

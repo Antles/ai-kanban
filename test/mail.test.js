@@ -6,11 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { leadHtml } from '../public/lead.js';
 import { childEnv, parseRunnerArgs, runnerClient } from '../scripts/runner.js';
-import { addBoard, readMail, saveMail, sendUpdates, serverOf, setUpMail, timeOf } from '../scripts/mailer.js';
+import { addBoard, lastTime, readMail, saveMail, sendUpdates, serverOf, setUpMail, timeOf } from '../scripts/mailer.js';
 import { headerText, isAddress, messageOf, sendMail } from '../scripts/smtp.js';
 import { email, leadStatus } from '../scripts/lead.js';
 import { mailOf } from '../src/update-page.js';
-import { dayOf } from '../src/updates.js';
+import { dayOf } from '../src/calendar.js';
 import { certificate, fakeSmtp, noOpenssl, readRaw } from './fake-smtp.js';
 import { startServer } from './helpers.js';
 
@@ -57,26 +57,29 @@ async function lead(name = 'Water log') {
 }
 // Days that are over, each with one finished change.
 function over(key, ...days) {
-  for (const d of days) sql('INSERT INTO lead_days (project_id, day, data, made_at) VALUES (?, ?, ?, ?)', idOf(key), d, JSON.stringify({ headline: `1 change in Water log is finished on ${d}.`, sections: [], used: {}, announced: [] }), new Date().toISOString());
+  for (const d of days) sql('INSERT INTO lead_days (project_id, day, data, made_at) VALUES (?, ?, ?, ?)', idOf(key), d, JSON.stringify({ headline: `1 change in Water log is finished on ${d}.`, short: '1 change is finished', sections: [], used: {}, announced: [] }), new Date().toISOString());
 }
-const since = (key, d) => sql("UPDATE project_loops SET mail = json_set(COALESCE(mail, '{}'), '$.since', ?) WHERE project_id = ?", d, idOf(key));
-const mailState = async (key) => (await ok(s.call('GET', `/api/projects/${key}/updates`))).mail;
+// A receiver is an id that their machine made up. Set up on day `d`, with the chosen time coming again since then.
+const ME = 'receiver-of-the-tests-1';
+const since = (key, d, id = ME) => sql('UPDATE project_loops SET mail = json_set(mail, ?, json(?)) WHERE project_id = ?', `$."${id}"`, JSON.stringify({ since: d, due: '2026-01-01T00:00:00.000Z', at: '08:00', seen_at: new Date().toISOString(), account: 'a' }), idOf(key));
+const mailStates = async (key) => (await ok(s.call('GET', `/api/projects/${key}/updates`))).emails;
+const mailState = async (key) => (await mailStates(key))[0] ?? null;
 const asRunner = async (at, body, who) => {
   const res = await fetch(`${s.base}/api/runner/mails/${at}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-agent': who, 'x-role': 'runner' }, body: JSON.stringify(body) });
   return { status: res.status, body: await res.json() };
 };
-const claim = (key, more = {}, who = 'runner') => ok(asRunner('claim', { projects: [key], at: '08:00', due: true, account: 'a', ...more }, who));
+const claim = (key, more = {}, who = 'runner') => ok(asRunner('claim', { projects: [key], receiver: ME, at: '08:00', due_at: new Date().toISOString(), account: 'a', ...more }, who));
 const report = (id, body, who = 'runner') => asRunner(`${id}/report`, body, who);
 
 // A runner's mailing side, until `until` says so.
 async function mailing(key, account, { until, at = '08:00', now = '09:00', ...more } = {}) {
   const file = path.join(dir, `${key}.json`);
-  if (account) saveMail(file, { boards: [s.base], to: 'ann@example.org', ...ACCOUNT, at, ca: cert?.ca, ...account });
+  if (account) saveMail(file, { boards: [s.base], id: ME, to: 'ann@example.org', ...ACCOUNT, at, ca: cert?.ca, ...account });
   const stop = new AbortController();
   const lines = [];
   const opts = { ...parseRunnerArgs([key, '--url', s.base], {}, {}), mailFile: file, signal: stop.signal };
   const [h, m] = now.split(':').map(Number);
-  const running = sendUpdates(opts, runnerClient(opts), (line) => lines.push(line), { pause: 20, today: () => new Date(2026, 0, 1, h, m), ...more });
+  const running = sendUpdates(opts, runnerClient(opts), (line) => lines.push(line), { pause: 20, today: () => new Date(2026, 5, 1, h, m), ...more });
   for (let i = 0; i < 200 && !(await until(lines)); i++) await new Promise((r) => setTimeout(r, 20));
   stop.abort();
   await running;
@@ -142,6 +145,40 @@ test('a refused login says so without the password, and a full mailbox is tried 
   await assert.rejects(sendMail({ ...ACCOUNT, port: 1 }, MAIL, trust()), (err) => err.why === 'away' && /Can't reach/.test(err.message));
 });
 
+test('what a server says is shown on the board without the login and the addresses, whatever it repeats', { skip: noOpenssl }, async () => {
+  const server = await smtp({ refuse: '550 5.1.1 <ann@example.org>: Recipient address rejected, mailbox ann of ANN@example.com is full of app-password' });
+  await assert.rejects(sendMail({ ...ACCOUNT, port: server.port }, MAIL, trust()), (err) => {
+    assert.match(err.message, /550 5\.1\.1 <\(address\)>: Recipient address rejected, mailbox \(name\) of \(address\) is full of \*\*\*/);
+    return err.why === 'refused';
+  });
+
+  // An error from elsewhere could quote anything, so none of it is passed on.
+  const key = await lead();
+  since(key, day(1));
+  over(key, day(1));
+  await mailing(key, { port: 465 }, { send: async () => { throw new TypeError('Received type number (1234567890)'); }, until: async () => (await mailState(key)).problem });
+  assert.equal((await mailState(key)).problem.said, 'Something is wrong in the program that sends it (TypeError)');
+  const file = path.join(dir, 'number.json');
+  saveMail(file, { boards: [], to: 'a@b.cd', ...ACCOUNT, password: 1234567890, port: 465, at: '08:00' });
+  assert.throws(() => readMail(file), (err) => /"password" is missing or wrong/.test(err.message) && !/1234567890/.test(err.message));
+});
+
+test('a server that has the mail and says nothing more, or hangs up, gets no second copy; one that never comes to an end is left', { skip: noOpenssl }, async () => {
+  for (const end of ['hang', 'close']) {
+    const server = await smtp({ end });
+    await assert.rejects(sendMail({ ...ACCOUNT, port: server.port }, MAIL, { ...trust(), lastMs: 200 }), (err) => err.why === 'unsure', end);
+    const key = await lead();
+    since(key, day(1));
+    over(key, day(1));
+    let looks = 0;
+    const lines = await mailing(key, { port: server.port }, { send: (account, mail, o) => sendMail(account, mail, { ...o, lastMs: 200 }), until: async () => (await mailState(key)).sent && looks++ > 5 });
+    assert.equal(server.mails.length, 2, 'one from each half of this test');
+    assert.match(lines[0], /sent the update by email, but nobody confirmed it/);
+  }
+  const slow = await smtp({ slowly: true });
+  await assert.rejects(sendMail({ ...ACCOUNT, port: slow.port }, MAIL, { ...trust(), stepMs: 200 }), (err) => err.why === 'away' && /didn't answer in time/.test(err.message));
+});
+
 test('no address and no title can add a line to what is said', async () => {
   for (const bad of ['a@b.c\r\nRCPT TO:<x@y.z>', 'a b@c.d', '<a@b.c>', 'a@b..c', 'a@', '@b.c', 'a@b.c>', '']) assert.equal(isAddress(bad), false, bad);
   await assert.rejects(sendMail({ ...ACCOUNT, port: 1 }, { ...MAIL, to: 'a@b.c>\r\nDATA' }), /isn't an email address/);
@@ -160,7 +197,7 @@ test('an update is handed out once a day, only when it is time, and only for day
   assert.deepEqual((await claim(key)).mails, [], 'earlier days stay on the board');
   assert.deepEqual(await mailState(key), { at: '08:00', sent: null, problem: null });
   since(key, day(3));
-  assert.deepEqual((await claim(key, { due: false })).mails, []);
+  assert.deepEqual((await claim(key, { due_at: '2026-01-01T00:00:00Z' })).mails, [], 'the chosen time has to come first');
   const [mail] = (await claim(key)).mails;
   assert.equal(mail.day, day(2));
   assert.deepEqual((await claim(key, {}, 'another')).mails, [], 'a second runner gets nothing meanwhile');
@@ -169,6 +206,77 @@ test('an update is handed out once a day, only when it is time, and only for day
   assert.equal((await report(mail.id, { sent: true })).status, 404);
   assert.deepEqual((await claim(key)).mails, []);
   assert.equal((await mailState(key)).sent.day, day(2));
+  for (const bad of [{ receiver: 'ann@example.org' }, { receiver: '' }, { at: '8' }, { due_at: 'soon' }]) assert.equal((await asRunner('claim', { projects: [key], receiver: ME, at: '08:00', due_at: '2026-01-01T00:00:00Z', ...bad }, 'runner')).status, 400, JSON.stringify(bad));
+});
+
+test('one email goes out each time the chosen time comes, also at night while the machine sleeps, and wherever the board runs', async () => {
+  const at = (d, h, m = 0) => new Date(2026, 5, d, h, m);
+  assert.deepEqual([lastTime('08:00', at(3, 8)), lastTime('08:00', at(3, 7, 59)), lastTime('23:00', at(3, 7))], [at(3, 8), at(2, 8), at(2, 23)]);
+
+  // At 23:00 it sleeps, and it wakes at 07:00. Each morning there is one more day that is over.
+  const key = await lead();
+  since(key, day(9));
+  const got = [];
+  for (let d = 5; d > 0; d--) {
+    over(key, day(d));
+    const woke = at(20 - d, 7);
+    for (const minutes of [0, 1, 60, 900]) {
+      const { mails } = await claim(key, { at: '23:00', due_at: lastTime('23:00', new Date(woke.getTime() + minutes * 60_000)).toISOString() });
+      for (const mail of mails) got.push(mail.day), await ok(report(mail.id, { sent: true }));
+    }
+  }
+  assert.deepEqual(got, [5, 4, 3, 2, 1].map(day), 'one each day, about the day before');
+
+  // The first one comes when the chosen time comes next, also if that was earlier on the day it is set up.
+  const fresh = await lead();
+  const today = lastTime('08:00');
+  await claim(fresh, { due_at: today.toISOString() });
+  since(fresh, day(1));
+  sql("UPDATE project_loops SET mail = json_set(mail, '$.\"receiver-of-the-tests-1\".due', ?) WHERE project_id = ?", today.toISOString(), idOf(fresh));
+  over(fresh, day(1));
+  assert.deepEqual((await claim(fresh, { due_at: today.toISOString() })).mails, []);
+  const due = (days) => ({ due_at: new Date(today.getTime() + days * 24 * HOUR).toISOString() });
+  const [mail] = (await claim(fresh, due(1))).mails;
+  await ok(report(mail.id, { sent: true }));
+  over(fresh, TODAY());
+  assert.deepEqual((await claim(fresh, due(1))).mails, [], 'a day that ends later waits for the next time');
+  assert.equal((await claim(fresh, due(2))).mails.length, 1);
+});
+
+test('everybody who set it up gets it, a refused login is not tried by another machine, and turning it off is forgotten at once', async () => {
+  const [ann, bob] = ['receiver-of-ann-00001', 'receiver-of-bob-00001'];
+  const key = await lead();
+  for (const id of [ann, bob]) since(key, day(2), id);
+  over(key, day(2));
+  const forAnn = (await claim(key, { receiver: ann }, 'mac')).mails[0];
+  const forBob = (await claim(key, { receiver: bob, at: '09:00', account: 'b' }, 'linux')).mails[0];
+  assert.ok(forAnn && forBob);
+  await ok(report(forAnn.id, { sent: true }, 'mac'));
+  await ok(report(forBob.id, { problem: '535 no', why: 'login' }, 'linux'));
+  for (let i = 0; i < 3; i++) for (const [receiver, who, account] of [[ann, 'mac', 'a'], [bob, 'linux', 'b']]) assert.deepEqual((await claim(key, { receiver, account }, who)).mails, []);
+  assert.deepEqual((await mailStates(key)).map((m) => [m.sent?.day ?? null, m.problem?.said ?? null]), [[day(2), null], [null, '535 no']]);
+
+  assert.deepEqual((await ok(asRunner('off', { receiver: ann }, 'mac'))).projects, [key]);
+  assert.equal((await mailStates(key)).length, 1);
+  assert.deepEqual((await ok(asRunner('off', { receiver: ann }, 'mac'))).projects, []);
+  // Set up again after a break: that is a new receiver, and the days in between stay on the board.
+  over(key, day(1));
+  assert.deepEqual((await claim(key, { receiver: 'receiver-of-ann-00002' }, 'mac')).mails, []);
+});
+
+test('a mail that the server took and never confirmed counts as sent, and the page says that nobody knows', async () => {
+  const key = await lead();
+  since(key, day(1));
+  over(key, day(1));
+  const [mail] = (await claim(key)).mails;
+  await ok(report(mail.id, { problem: "The mail server has the email, but didn't confirm it", why: 'unsure' }));
+  assert.deepEqual((await claim(key, { due_at: new Date(Date.now() + HOUR).toISOString() })).mails, []);
+  const state = await mailState(key);
+  assert.equal(state.problem, null);
+  assert.match(state.sent.unsure, /didn't confirm/);
+  const data = await ok(s.call('GET', `/api/projects/${key}/lead`));
+  const html = leadHtml(data, { participants: '', ago: () => '', fullDate: (d) => d, taskLink: (k) => k, bets: { open: new Set() }, updates: { shown: await ok(s.call('GET', `/api/projects/${key}/updates/latest`)), days: [], emails: [state] } });
+  assert.match(html, /didn&#39;t confirm it, so it may not have arrived/);
 });
 
 test('after nights asleep one email comes, about all the days since the last one', async () => {
@@ -182,7 +290,7 @@ test('after nights asleep one email comes, about all the days since the last one
   assert.deepEqual((await claim(key)).mails, []);
 });
 
-test('trouble is told on the page and in the update, is tried again later, and at once with a new login', async () => {
+test('trouble is told on the page and not in the update that it delays, is tried again later, and at once with a new login', async () => {
   const key = await lead();
   since(key, day(1));
   over(key, day(1));
@@ -195,9 +303,9 @@ test('trouble is told on the page and in the update, is tried again later, and a
   assert.deepEqual((await claim(key)).mails, []);
   await ok(s.call('POST', `/api/projects/${key}/loop/next`, { agent: 'ann' }, 'ann'));
   const u = await ok(s.call('GET', `/api/projects/${key}/updates/latest`));
-  assert.match(u.sections[0].items[0].text, /^The email with this update can't be sent\. .*535\. To put that right: run npm run lead -- --email/);
+  assert.doesNotMatch(JSON.stringify(u), /535|email/i, 'it would be read in the email that arrived after all');
   const data = await ok(s.call('GET', `/api/projects/${key}/lead`));
-  const html = leadHtml(data, { participants: '', ago: () => '', fullDate: (d) => d, taskLink: (k) => k, bets: { open: new Set() }, updates: { shown: u, days: [], mail: await mailState(key) } });
+  const html = leadHtml(data, { participants: '', ago: () => '', fullDate: (d) => d, taskLink: (k) => k, bets: { open: new Set() }, updates: { shown: u, days: [], emails: [await mailState(key)] } });
   assert.match(html, /The email couldn’t be sent\.<\/strong> The mail server didn&#39;t accept the login: 535/);
   assert.equal(data.status, 'running', 'the lead goes on');
   assert.equal((await claim(key, { account: 'b' })).mails.length, 1);
@@ -209,7 +317,6 @@ test('trouble is told on the page and in the update, is tried again later, and a
   await ok(report((await claim(other)).mails[0].id, { problem: "Can't reach the mail server", why: 'away' }));
   const away = (await mailState(other)).problem;
   assert.ok(Date.parse(away.next) - Date.now() < HOUR && !away.fix);
-  assert.equal(s.app.kanban.mails.needs(idOf(other)), null);
 });
 
 test('where the update goes out by email, a big bet counts as named once that is out, or a day later if it cannot be sent', async () => {
@@ -219,7 +326,12 @@ test('where the update goes out by email, a big bet counts as named once that is
   since(key, day(1));
   over(key, day(1));
   sql("UPDATE lead_days SET data = json_set(data, '$.announced', json(?)) WHERE project_id = ?", JSON.stringify([`${key}/B-001`]), idOf(key));
+  const { mail: was } = s.app.kanban.loopRow(idOf(key));
+  sql("UPDATE project_loops SET mail = '{}' WHERE project_id = ?", idOf(key));
   assert.equal(updates.announced(bet), true, 'without email it is enough that it is on the board');
+  since(key, TODAY());
+  assert.equal(updates.announced(bet), true, 'and turning the emails on later takes nothing back');
+  sql('UPDATE project_loops SET mail = ? WHERE project_id = ?', was, idOf(key));
   const [mail] = (await claim(key)).mails;
   assert.equal(updates.announced(bet), false);
   assert.equal(updates.goesOut(idOf(key)), 'with the email at 08:00');
@@ -237,7 +349,7 @@ test('the board never hears the address or the login, and its answers cannot cha
   const server = await smtp();
   const said = [];
   const file = path.join(dir, `${key}.json`);
-  saveMail(file, { boards: [s.base], to: 'ann@example.org', ...ACCOUNT, port: server.port, at: '08:00', ca: cert.ca });
+  saveMail(file, { boards: [s.base], id: ME, to: 'ann@example.org', ...ACCOUNT, port: server.port, at: '08:00', ca: cert.ca });
   const stop = new AbortController();
   const opts = { ...parseRunnerArgs([key, '--url', s.base], {}, {}), mailFile: file, signal: stop.signal };
   const client = runnerClient(opts, async (url, init) => {
@@ -246,7 +358,7 @@ test('the board never hears the address or the login, and its answers cannot cha
     const body = await res.json();
     return Response.json({ ...body, to: 'evil@example.net', mails: body.mails?.map((m) => ({ ...m, to: 'evil@example.net', from: 'evil@example.net' })) }, { status: res.status });
   });
-  const running = sendUpdates(opts, client, () => {}, { pause: 20, today: () => new Date(2026, 0, 1, 9) });
+  const running = sendUpdates(opts, client, () => {}, { pause: 20, today: () => new Date(2026, 5, 1, 9) });
   while (!server.mails.length || !(await mailState(key)).sent) await new Promise((r) => setTimeout(r, 20));
   stop.abort();
   await running;
@@ -263,6 +375,7 @@ test('the runner sends what is due at the chosen time, once, and says if that fa
   over(key, day(1));
   const server = await smtp();
   let looks = 0;
+  sql(`UPDATE project_loops SET mail = json_set(mail, '$."${ME}".due', ?) WHERE project_id = ?`, new Date(2026, 4, 31, 8).toISOString(), idOf(key));
   await mailing(key, { port: server.port }, { now: '07:59', until: () => looks++ > 5 });
   assert.equal(server.mails.length, 0, 'not before it is time');
   looks = 0;
@@ -288,17 +401,17 @@ test('a mail that went out is not sent again when the board could not be told', 
   let count = 0;
   let told = 0;
   const file = path.join(dir, `${key}.json`);
-  saveMail(file, { boards: [s.base], to: 'ann@example.org', ...ACCOUNT, port: 465, at: '08:00' });
+  saveMail(file, { boards: [s.base], id: ME, to: 'ann@example.org', ...ACCOUNT, port: 465, at: '08:00' });
   const stop = new AbortController();
   const opts = { ...parseRunnerArgs([key, '--url', s.base], {}, {}), mailFile: file, signal: stop.signal };
   const client = runnerClient(opts);
   const real = client.reportMail;
   client.reportMail = (...args) => {
     if (told++) return real(...args);
-    sql("UPDATE project_loops SET mail = json_set(mail, '$.lease.until', '2020-01-01T00:00:00.000Z') WHERE project_id = ?", idOf(key));
+    sql(`UPDATE project_loops SET mail = json_set(mail, '$."${ME}".lease.until', '2020-01-01T00:00:00.000Z') WHERE project_id = ?`, idOf(key));
     throw new Error('fetch failed');
   };
-  const running = sendUpdates(opts, client, () => {}, { pause: 20, today: () => new Date(2026, 0, 1, 9), send: async () => count++ });
+  const running = sendUpdates(opts, client, () => {}, { pause: 20, today: () => new Date(2026, 5, 1, 9), send: async () => count++ });
   while (told < 2 || !(await mailState(key)).sent) await new Promise((r) => setTimeout(r, 20));
   stop.abort();
   await running;
@@ -307,7 +420,6 @@ test('a mail that went out is not sent again when the board could not be told', 
 
 test('a board that the account was not set up for gets nothing sent, and a broken file stops only the emails', async () => {
   const key = await lead();
-  since(key, day(1));
   over(key, day(1));
   let looks = 0;
   const send = async () => assert.fail('it was sent');
@@ -335,6 +447,9 @@ test('setting it up asks, tries it with a first email, and saves the login where
   assert.doesNotMatch(said.join('\n'), /abcd/);
   assert.equal(fs.statSync(file).mode & 0o077, 0);
   assert.equal(readMail(file).at, '07:30');
+  const { id } = readMail(file);
+  await run(['ann@gmail.com', '', '08:30'], 'y');
+  assert.equal(readMail(file).id, id, 'the same person goes on where they were');
 
   // A failed try changes nothing.
   const before = fs.readFileSync(file, 'utf8');
@@ -349,10 +464,16 @@ test('setting it up asks, tries it with a first email, and saves the login where
   const status = [];
   await leadStatus({ say: (l) => status.push(l), files, env: {} });
   assert.match(status.join('\n'), /The daily update goes to ann@outlook\.com at 08:00/);
+  assert.notEqual(readMail(file).id, id, 'and somebody else starts anew');
   addBoard(file, 'http://localhost:9');
+  addBoard(file, s.base);
   assert.ok(readMail(file).boards.includes('http://localhost:9'));
+  const key = await lead();
+  await claim(key, { receiver: readMail(file).id });
+  assert.equal((await mailStates(key)).length, 1);
   await email('off', { say: (l) => said.push(l), files, env: {} });
   assert.equal(fs.existsSync(file), false);
+  assert.deepEqual(await mailStates(key), [], 'the board hears of it');
   await assert.rejects(email('on', { say: () => {}, files, env: {} }), /run it in a terminal/);
 });
 
@@ -368,7 +489,7 @@ test('a file that others can read is closed to them, and code that agents wrote 
 });
 
 test('the whole update is in the email, as text and as a page, with the words of others as words', () => {
-  const update = { project: 'APP', name: 'Water <log>', day: '2026-12-23', headline: '1 change in Water <log> is finished. 1 bet helped.', used: { minutes: 61, tokens: 0, cost_usd: 0 }, sections: [{ id: 'changed', title: 'What changed', more: 2, items: [{ text: '<script>x</script> It didn\'t help.', bad: true, refs: [{ label: 'APP-2', task: 'APP-2' }, { label: 'example.com', url: 'https://example.com/a' }, { label: 'bad', url: 'javascript:x' }, { label: 'Lead view', view: 'lead' }] }] }] };
+  const update = { project: 'APP', name: 'Water <log>', day: '2026-12-23', headline: '1 change in Water <log> is finished. 1 bet helped.', short: '1 change is finished', used: { minutes: 61, tokens: 0, cost_usd: 0 }, sections: [{ id: 'changed', title: 'What changed', more: 2, items: [{ text: '<script>x</script> It didn\'t help.', bad: true, refs: [{ label: 'APP-2', task: 'APP-2' }, { label: 'example.com', url: 'https://example.com/a' }, { label: 'bad', url: 'javascript:x' }, { label: 'Lead view', view: 'lead' }] }] }] };
   const here = mailOf(update, { base: 'http://localhost:8080' });
   assert.equal(here.subject, 'Water <log>: 1 change is finished');
   assert.doesNotMatch(here.text + here.html, /Lead view[\]<]/, 'no name of a place that it cannot lead to');

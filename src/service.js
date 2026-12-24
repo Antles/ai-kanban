@@ -16,6 +16,7 @@ import { Bets, isBet } from './bets.js';
 import { Findings } from './findings.js';
 import { History } from './history.js';
 import { BUDGET_FIELDS, PERIODS, Rests } from './rests.js';
+import { isZone } from './calendar.js';
 import { Mails } from './mails.js';
 import { Updates } from './updates.js';
 import { Results } from './results.js';
@@ -1013,6 +1014,8 @@ const DEFAULT_LOOP_CONFIG = {
   budget_tokens: 0,
   budget_cost_usd: 0,
   budget_period: 'day',
+  // Whose days those are, and the days of the daily update: a name like Europe/Berlin. '': where the board runs, which is UTC in Docker.
+  time_zone: '',
   max_iterations: 100,
   max_review_rounds: 3,
   auto_triage_backlog: true,
@@ -1082,6 +1085,10 @@ function normLoopConfig(input = {}, current = DEFAULT_LOOP_CONFIG) {
   for (const [field, limits] of Object.entries(LOOP_LIMITS)) next[field] = num(input[field], field, { ...limits, fallback: next[field] });
   if (input.mode !== undefined) next.mode = oneOf(input.mode, LOOP_MODES, 'mode');
   if (input.budget_period !== undefined) next.budget_period = oneOf(input.budget_period, PERIODS, 'budget_period');
+  if (input.time_zone !== undefined) {
+    next.time_zone = text(input.time_zone, 'time_zone', { max: 60 }) || '';
+    if (next.time_zone && !isZone(next.time_zone)) throw new ApiError(400, `time_zone: "${next.time_zone}" isn't a time zone. Give a name like Europe/Berlin`);
+  }
   for (const field of ['auto_triage_backlog', 'allow_task_generation', 'require_completion_signoff', 'routing']) {
     if (input[field] !== undefined) next[field] = input[field] === true || input[field] === 'true';
   }

@@ -21,8 +21,8 @@ export function pageHtml(update, { base = '' } = {}) {
 :root{color-scheme:light dark;--bg:#fbfbfa;--ink:#1d1f23;--soft:#5e636e;--line:#dfe1e6;--link:#2f4fb8;--bad:#9a5b00}
 @media (prefers-color-scheme:dark){:root{--bg:#141517;--ink:#e8e9ec;--soft:#a0a5b0;--line:#33363c;--link:#9db1ff;--bad:#e0a54a}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.55 system-ui,sans-serif}
-main{max-width:38rem;margin:0 auto;padding:2rem 1.1rem 3rem}h1{font-size:1.35rem;line-height:1.35;margin:.2rem 0 0;text-wrap:balance}
-h2{font-size:1rem;margin:1.7rem 0 .4rem}p{margin:.3rem 0}ul{margin:0;padding:0;list-style:none}li{padding:.45rem 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
+main{overflow-wrap:anywhere;max-width:38rem;margin:0 auto;padding:2rem 1.1rem 3rem}h1{font-size:1.35rem;line-height:1.35;margin:.2rem 0 0;text-wrap:balance}
+h2{font-size:1rem;margin:1.7rem 0 .4rem}p{margin:.3rem 0}ul{margin:0;padding:0;list-style:none}li{padding:.45rem 0;border-top:1px solid var(--line)}
 .soft,.refs{color:var(--soft);font-size:.9rem}.bad{box-shadow:inset 3px 0 var(--bad);padding-left:.7rem}a{color:var(--link);display:inline-block;padding:.1rem .15rem}
 </style></head><body><main>
 <p class="soft">${esc(update.name)} · ${esc(titleOf(update))}${update.so_far ? ', so far' : ''}</p>
@@ -46,9 +46,8 @@ export function mailOf(update, { base = '' } = {}) {
   const ref = (r) => (at(r) ? `<a href="${esc(at(r))}" style="color:#4a63d0">${esc(r.label)}</a>` : esc(r.label));
   const item = (i) => `<li style="margin:0;padding:9px 0 9px ${i.bad ? '10px' : '0'};${i.bad ? 'border-left:3px solid #c98a1b' : 'border-top:1px solid #8884'}">${esc(i.text)}<br><span style="font-size:13px;opacity:.7">${i.refs.filter((r) => !r.view || at(r)).map(ref).join(' &nbsp; ')}</span></li>`;
   const section = (s) => `<h2 style="font-size:16px;margin:26px 0 6px">${esc(s.title)}</h2><ul style="margin:0;padding:0;list-style:none">${s.items.map(item).join('')}${s.more ? `<li style="padding:9px 0;opacity:.7">And ${s.more} more, on the board</li>` : ''}</ul>`;
-  const words = update.headline.split(/(?<=\.) /)[0].replace(` in ${update.name}`, '');
   return {
-    subject: `${update.name}: ${words.length > 90 ? `${words.slice(0, 90).replace(/\s+\S*$/, '')}…` : words.replace(/\.$/, '')}`,
+    subject: `${update.name}: ${update.short}`,
     text: `${update.name}, ${titleOf(update)}\n\n${asText(update, { link: at })}\n\n${how}\n`,
     html: `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"></head><body style="margin:0;padding:0"><div style="max-width:600px;margin:0 auto;padding:20px 16px;font:16px/1.5 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;overflow-wrap:anywhere">
 <p style="margin:0;font-size:14px;opacity:.7">${esc(update.name)}, ${esc(titleOf(update))}</p>

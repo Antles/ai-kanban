@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { loadAgents, parseAgentList, twoModels } from '../scripts/agents.js';
 import { findChecks, ranNothing } from '../scripts/find-checks.js';
+import { hereZone } from '../scripts/loop-bridge.js';
 import { chooseAgents, ensureBoard, lookAtRepo, lookForAgents, parseLeadArgs, projectKey, startLead, stopBoard } from '../scripts/lead.js';
 import { saveMail } from '../scripts/mailer.js';
 import { installFakes } from './fake-agent-cli.js';
@@ -144,7 +145,8 @@ test('a repo without tests gets a first check, made by one agent and accepted by
   assert.match(out.said, /npm test fails in a clean copy of main/);
   assert.match(out.said, /So the first thing that gets built is a check, and nothing else is accepted before it is in/);
   assert.doesNotMatch(out.said, /--email/);
-  assert.equal((await boardOf(files)(`/api/projects/${out.key}/updates`)).mail.at, '23:59', 'its runner offers to send the daily update');
+  assert.equal((await boardOf(files)(`/api/projects/${out.key}/updates`)).emails[0].at, '23:59', 'its runner offers to send the daily update');
+  assert.equal((await boardOf(files)(`/api/projects/${out.key}/loop`)).config.time_zone, hereZone(), 'its days are those of whoever started it');
   const kinds = [...new Set(fakes.calls().map((c) => c.kind))];
   assert.deepEqual([...kinds].sort(), ['check_brief', 'draft_brief', 'implement', 'look', 'review']);
   assert.equal(kinds.at(-1), 'look');

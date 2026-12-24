@@ -4,7 +4,7 @@ import { betsHtml } from './bets.js';
 import { findingsHtml, placeOf } from './findings.js';
 import { esc, markdown } from './markdown.js';
 import { menuButton } from './menu.js';
-import { addressOf, updateHtml } from './updates.js';
+import { addressOf, hereZone, updateHtml } from './updates.js';
 
 const TURN_NAMES = { draft_brief: 'Drafted the brief', check_brief: 'Checked the brief', choose: 'Chose what to build', challenge: 'Challenged a bet', look: 'Looked for evidence', check_findings: 'Checked what was found', look_up: 'Looked up what users could use instead', check_result: 'Checked whether a bet helped', trial: 'Tried two versions as a user' };
 const NOW_NAMES = { draft_brief: 'Drafting the brief', check_brief: 'Checking the brief', choose: 'Choosing what to build', challenge: 'Challenging a bet', look: 'Looking for evidence', check_findings: 'Checking what was found', look_up: 'Looking up what users could use instead', check_result: 'Checking whether a bet helped', trial: 'Trying two versions as a user' };
@@ -193,7 +193,7 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
     const [fresh, findings, listed] = await Promise.all([api(url('lead')).catch(() => null), api(url(`findings?state=${filter}`)).catch(() => null), api(url('updates')).catch(() => null)]);
     const shown = listed?.days.length ? await api(url(`updates/${addressOf(picked ?? 'latest')}`)).catch(() => null) : null;
     if (!fresh || key !== projectKey() || filter !== found.filter || picked !== updates.picked) return;
-    updates = { shown, days: listed?.days ?? [], mail: listed?.mail ?? null, picked };
+    updates = { shown, days: listed?.days ?? [], emails: listed?.emails ?? [], picked };
     lead = fresh;
     found.data = findings ?? found.data;
     const typing = root.contains(document.activeElement) && document.activeElement.matches('input, textarea');
@@ -225,7 +225,7 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
     e.preventDefault();
     const form = e.target;
     if (form.dataset.form === 'lead') {
-      const body = { mode: 'lead', participants: parseParticipants(form.elements.participants.value) };
+      const body = { mode: 'lead', time_zone: hereZone(), participants: parseParticipants(form.elements.participants.value) };
       if (await change(api(url('loop/start'), { method: 'POST', body }), 'Started the lead')) onLoop();
       return;
     }

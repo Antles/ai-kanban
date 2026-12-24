@@ -196,6 +196,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   router.post('/api/runner/pulls/:id/report', (ctx) => kanban.pulls.report(ctx.params.id, ctx.actor, ctx.body, runner(ctx)), { maxBody: MAX_ANSWER_BYTES });
   // The lead's daily update, for a runner that has a mail account to send it with (src/mails.js).
   router.post('/api/runner/mails/claim', (ctx) => kanban.mails.claim(ctx.actor, ctx.body, { ...runner(ctx), base: ctx.baseUrl }));
+  router.post('/api/runner/mails/off', (ctx) => kanban.mails.off(ctx.actor, ctx.body));
   router.post('/api/runner/mails/:id/report', (ctx) => kanban.mails.report(ctx.params.id, ctx.actor, ctx.body, runner(ctx)));
   router.post('/api/runner/jobs/:id/heartbeat', (ctx) => kanban.jobs.heartbeat(ctx.params.id, ctx.actor, ctx.body, runner(ctx)));
   router.post('/api/runner/jobs/:id/finish', (ctx) => kanban.jobs.finish(ctx.params.id, ctx.actor, ctx.body, runner(ctx)));

@@ -2,9 +2,10 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { leadHtml } from '../public/lead.js';
-import { MAX_WORDS, MAX_WORDS_LONG, dayOf, wordsToRead } from '../src/updates.js';
+import { dayOf, periodOf, startOf } from '../src/calendar.js';
+import { MAX_WORDS, MAX_WORDS_LONG, wordsToRead } from '../src/updates.js';
 import { buildTextPrompt, parseReply } from '../scripts/text-protocol.js';
-import { pageHtml } from '../src/update-page.js';
+import { mailOf, pageHtml } from '../src/update-page.js';
 import { startServer } from './helpers.js';
 
 let s;
@@ -43,7 +44,15 @@ async function finding(key, title, { kind = 'research', state = 'holds', where =
   await ok(s.director('PATCH', `/api/projects/${key}/findings/${f.ref}`, { state, reason: 'Looked', ...(state === 'partly' && { narrower: `Only in part: ${title}` }) }));
   return f.ref;
 }
+const TERMS = { kind: 'change', helps: 'People who mistype. More words.', expected: 'It takes one command', measure: 'Count the commands', measured_in: 'product', check_after_days: 0, gives_up_when: 'Nobody uses it', turns: 5 };
 const GOOD = Object.fromEntries(['carried', 'smaller', 'exists', 'only_copies'].map((q) => [q, { answer: q === 'carried' ? 'yes' : 'no', why: 'I looked' }]));
+// The next choice of bets, not yet challenged. Returns their refs.
+async function proposed(key, ...bets) {
+  const ref = await finding(key, `Why ${bets[0].title}`);
+  const { bets: refs } = await answer(await next(key, 'ann'), 'ann', { ranking: 'Trust', not_picked: ['Speed: nobody asked'], no_research: 'None', bets: bets.map((b) => ({ ...TERMS, evidence: [{ finding: ref, here: 'Nothing' }], ...b })) });
+  return refs;
+}
+const judge = async (key, verdict = 'accept') => answer(await next(key, 'bob'), 'bob', { verdict, reason: 'I looked', questions: GOOD, starting_point: { is: '26 commands', how: 'counted' } });
 async function bet(key, title, extra = {}) {
   const ref = await finding(key, `Why ${title}`);
   const { bets } = await answer(await next(key, 'ann'), 'ann', { ranking: 'Trust', not_picked: ['Speed: nobody asked'], no_research: 'None', bets: [{ title, kind: 'change', helps: 'People who mistype. More words.', evidence: [{ finding: ref, here: 'Nothing' }], expected: 'It takes one command', measure: 'Count the commands', measured_in: 'product', check_after_days: 0, gives_up_when: 'Nobody uses it', turns: 5, ...extra }] });
@@ -263,4 +272,231 @@ test('a builder says what it did not test, and the reviewer, the report and the 
   await next(key, 'ann');
   await ok(post(`/api/tasks/${other.key}/submit`, { summary: 'Added redo', untested: 'Nothing.' }, 'ann'));
   assert.equal((await ok(s.call('GET', `/api/tasks/${other.key}`))).handoff.untested, undefined);
+});
+
+// ------------------------------------------------------------------ what a skeptical reader found
+
+test('days and weeks are those of the time zone that a project names, also where the clocks change', async () => {
+  assert.equal(dayOf('2026-12-24T07:30:00Z', 'America/Los_Angeles'), '2026-12-23');
+  assert.equal(dayOf('2026-12-24T15:30:00Z', 'Asia/Tokyo'), '2026-12-25');
+  assert.equal(startOf('2026-12-24', 0, 'America/Los_Angeles'), '2026-12-24T08:00:00.000Z');
+  assert.equal(startOf('2026-12-24', 0, 'Asia/Kolkata'), '2026-12-23T18:30:00.000Z');
+  // 23 and 25 hours, and a day that starts at one because midnight is left out.
+  const hours = (day, zone) => (Date.parse(startOf(day, 1, zone)) - Date.parse(startOf(day, 0, zone))) / HOUR;
+  assert.deepEqual([hours('2026-03-29', 'Europe/Berlin'), hours('2026-10-25', 'Europe/Berlin'), hours('2026-03-08', 'America/New_York')], [23, 25, 23]);
+  assert.equal(startOf('2026-09-06', 0, 'America/Santiago'), '2026-09-06T04:00:00.000Z');
+  assert.equal(dayOf(startOf('2026-09-06', 0, 'America/Santiago'), 'America/Santiago'), '2026-09-06');
+  assert.deepEqual(periodOf('week', '2026-12-27T23:30:00Z', 'Asia/Tokyo'), { from: '2026-12-27T15:00:00.000Z', until: '2027-01-03T15:00:00.000Z' });
+  // Every day of a year begins where the one before ended.
+  for (const zone of ['', 'UTC', 'America/Santiago', 'Africa/Cairo', 'Australia/Lord_Howe', 'Pacific/Apia']) {
+    for (let d = 0; d < 366; d++) {
+      const at = startOf('2026-01-01', d, zone);
+      const day = new Date(Date.UTC(2026, 0, 1 + d)).toISOString().slice(0, 10);
+      assert.equal(dayOf(at, zone), day, `${zone} ${day}`);
+      assert.notEqual(dayOf(Date.parse(at) - 1, zone), day, `${zone} ${day}`);
+    }
+  }
+
+  for (const [zone, at] of [['Pacific/Kiritimati', 14], ['Pacific/Pago_Pago', -11]]) {
+    const key = await lead();
+    const loop = (body) => s.director('PATCH', `/api/projects/${key}/loop`, body);
+    assert.match((await loop({ time_zone: 'Mars/Olympus' })).body.error, /isn't a time zone/);
+    await done(key, 'Late in the evening');
+    sql('DELETE FROM lead_days WHERE project_id = ?', idOf(key));
+    assert.equal((await ok(loop({ time_zone: zone }))).config.time_zone, zone);
+    await next(key, 'bob');
+    const { days } = await ok(s.call('GET', `/api/projects/${key}/updates`));
+    const today = new Date(Date.now() + at * HOUR).toISOString().slice(0, 10);
+    assert.ok(days.some((d) => d.day === today), zone);
+    // What is in it, and what a budget has used, begin with that day too.
+    const start = startOf(today, 0, zone);
+    for (const [ms, says] of [[-1, /^Nothing changed/], [0, /^1 change in/]]) {
+      sql('UPDATE tasks SET completed_at = ? WHERE project_id = ?', new Date(Date.parse(start) + ms).toISOString(), idOf(key));
+      assert.match((await update(key, today)).headline, says, zone);
+    }
+    const { rests } = s.app.kanban;
+    assert.equal(rests.spent(idOf(key), s.app.kanban.loopConfig(s.app.kanban.loopRow(idOf(key)))).from, start);
+  }
+});
+
+test('three big bets on a busy day are all named, and only a bet that is decided counts as named', async () => {
+  const key = await lead();
+  const long = 'which is a story that goes on for quite a while and explains what people get';
+  await proposed(key, ...['A calendar', 'A team mode', 'A phone app'].map((t) => ({ title: `${t} ${long}`, helps: `People who want it ${long}`, big: true, smallest: 'One part' })));
+  const [first] = section(await update(key), 'next');
+  assert.match(first.text, /It waits for another agent than ann to challenge it/);
+  assert.equal(first.named, undefined);
+  for (let i = 0; i < 3; i++) await judge(key);
+  for (let i = 0; i < 12; i++) await done(key, `Change ${i} ${long}`, { handoff: { untested: `Not ${i}: ${long}` } });
+  const u = await update(key);
+  assert.ok(wordsToRead(u) <= MAX_WORDS, `${wordsToRead(u)}`);
+  assert.deepEqual(section(u, 'next').filter((i) => i.big).map((i) => i.stop), ['B-001', 'B-002', 'B-003']);
+  assert.deepEqual(u.announced, ['B-001', 'B-002', 'B-003'].map((b) => `${key}/${b}`));
+
+  // Named before the challenge, and something else afterwards.
+  const other = await lead();
+  await proposed(other, { title: 'A calendar', big: true, smallest: 'One month' });
+  midnight();
+  assert.deepEqual((await update(other, TODAY())).announced, []);
+  await judge(other, 'change');
+  const turn = await next(other, 'ann');
+  await answer(turn, 'ann', { no_research: 'None', bet: { ...TERMS, title: 'Share everything you drink with friends', evidence: turn.bets?.[0]?.evidence?.map((e) => ({ finding: e.ref ?? e.finding, here: 'Nothing' })) ?? [{ finding: 'F-001', here: 'Nothing' }], big: true, smallest: 'One friend' } });
+  await judge(other);
+  await done(other, 'One friend', { epic: (await ok(s.call('GET', `/api/projects/${other}/bets/B-001`))).epic });
+  await next(other, 'ann');
+  await check(other, 'helped');
+  assert.match((await ok(s.call('GET', `/api/projects/${other}/bets/B-001`))).now, /The rest is planned once a daily update has named it/);
+  assert.match((await post('/api/tasks', { project: other, title: 'More friends', epic: 'B-001', status: 'todo' }, 'ann')).body.error, /once a daily update has named it/);
+});
+
+test('a big bet says where it is, also in a follow-up, and is not held up for good by updates that cannot be made', async () => {
+  const key = await lead();
+  const b = await bet(key, 'A calendar', { big: true, smallest: 'One month' });
+  const words = async () => section(await update(key), 'next')[0].text;
+  assert.match(await words(), /Its smallest version comes first/);
+  await done(key, 'One month', { epic: b.epic });
+  await next(key, 'ann');
+  assert.match(await words(), /Its smallest version is built\. If that helped, the rest follows, unless you stop it\.$/);
+  await check(key, 'not_enough', { after: { is: '14 commands', how: 'counted' }, follow_up: 'Show the weeks too' });
+  assert.match(await words(), /helped, but not enough, and gets a follow-up\. If that helps, the rest follows, unless you stop it\.$/);
+  await done(key, 'The weeks', { epic: b.epic });
+  await next(key, 'ann');
+  await check(key, 'helped');
+  const row = () => s.app.kanban.q('SELECT * FROM bets WHERE project_id = ?').get(idOf(key));
+  assert.equal(s.app.kanban.updates.announced(row()), false);
+  const later = new Date(Date.now() + 1000).toISOString();
+  for (const day of ['2030-01-01', '2030-01-02', '2030-01-03']) {
+    assert.equal(s.app.kanban.updates.announced(row()), false, day);
+    sql("INSERT INTO lead_days (project_id, day, data, made_at) VALUES (?, ?, '{\"sections\":[],\"announced\":[]}', ?)", idOf(key), day, later);
+  }
+  assert.equal(s.app.kanban.updates.announced(row()), true);
+});
+
+test('a record that cannot be read costs its own project one update, and a busy database does not end the board', async () => {
+  const [broken, healthy] = [await lead(), await lead()];
+  await done(broken, 'Odd');
+  await done(healthy, 'Fine');
+  sql("UPDATE tasks SET handoff = 'null' WHERE project_id = ?", idOf(broken));
+  assert.match((await update(broken)).headline, /^1 change in/, 'an empty record is no trouble');
+  sql("UPDATE bets SET results = 'x' WHERE project_id = ?", idOf(broken));
+  sql("UPDATE tasks SET handoff = '{' WHERE project_id = ?", idOf(broken));
+  const logged = [];
+  const { log } = s.app.kanban.updates;
+  s.app.kanban.updates.log = (line) => logged.push(line);
+  midnight();
+  s.app.kanban.updates.log = log;
+  assert.match((await update(broken, TODAY())).headline, /couldn't be made, because one of the board's records can't be read/);
+  assert.match(logged.join(), new RegExp(`daily update of ${broken}`));
+  assert.match((await update(healthy, TODAY())).headline, /^1 change in Water log is finished/);
+  assert.equal((await ok(s.call('GET', `/api/projects/${broken}/updates`))).days.length, 1);
+});
+
+test('asking about one project closes only its own days, whoever asks', async () => {
+  const [mine, theirs] = [await lead(), await lead()];
+  for (const key of [mine, theirs]) sql('UPDATE lead_days SET day = ? WHERE project_id = ?', dayOf(Date.now() - 24 * HOUR), idOf(key));
+  const real = s.app.kanban.projectRow;
+  s.app.kanban.projectRow = function (key, ...more) {
+    assert.notEqual(key, theirs, 'a project that the caller may not see');
+    return real.call(this, key, ...more);
+  };
+  try {
+    assert.ok((await ok(s.call('GET', `/api/projects/${mine}/updates`))).days[0].headline);
+  } finally {
+    s.app.kanban.projectRow = real;
+  }
+  const open = (key) => s.app.kanban.q('SELECT COUNT(*) AS n FROM lead_days WHERE project_id = ? AND data IS NULL').get(idOf(key)).n;
+  assert.deepEqual([open(mine), open(theirs)], [0, 1]);
+});
+
+test('what users got on a day without other work is what changed, also when a tag is noticed late', async () => {
+  const key = await lead({}, { in_hands_when: 'delivered' });
+  const b = await bet(key, 'Take back a glass');
+  await done(key, 'Add undo', { epic: b.epic });
+  await next(key, 'ann');
+  const old = new Date(Date.now() - 48 * HOUR).toISOString();
+  sql('UPDATE tasks SET completed_at = ? WHERE project_id = ?', old, idOf(key));
+  await ok(s.director('POST', `/api/projects/${key}/bets/${b.ref}/delivered`, {}));
+  const u = await update(key);
+  assert.equal(u.headline, 'Your users got 1 change in Water log that was built before.');
+  assert.equal(section(u, 'changed')[0].text, 'Take back a glass. Users have it now.');
+  assert.equal(mailOf(u).subject, 'Water log: Your users got 1 change that was built before');
+  // A tag from two days ago, seen now.
+  const { results } = s.app.kanban;
+  const row = s.app.kanban.q('SELECT * FROM bets WHERE project_id = ?').get(idOf(key));
+  results.reached(s.app.kanban.projectRow(key), row, { how: 'tagged', tag: 'v2', at: old }, 'system', new Date().toISOString());
+  assert.equal(section(await update(key), 'changed')[0].text, 'Take back a glass. Users have it now (v2).');
+  await done(key, 'Something else');
+  assert.match((await update(key)).headline, /^1 change in Water log is finished\. Your users got 1 bet that was built\.$/);
+});
+
+test('one bet with two results counts once, and a change that could not be taken back is said to be still in', async () => {
+  const key = await lead();
+  const b = await bet(key, 'A calendar', { big: true, smallest: 'One month' });
+  await done(key, 'One month', { epic: b.epic });
+  await next(key, 'ann');
+  await check(key, 'not_enough', { after: { is: '14 commands', how: 'counted' }, follow_up: 'Show the weeks too' });
+  await done(key, 'The weeks', { epic: b.epic });
+  await next(key, 'ann');
+  await check(key, 'helped');
+  assert.match((await update(key)).headline, /Of what was built, 1 bet helped\.$/);
+
+  const other = await lead();
+  const bad = await bet(other, 'Remind them at noon');
+  await done(other, 'Add a reminder', { epic: bad.epic });
+  await next(other, 'ann');
+  await check(other, 'no_help');
+  sql("UPDATE tasks SET shelved = 1, status = 'backlog' WHERE id = (SELECT undo_id FROM bets WHERE project_id = ?)", idOf(other));
+  assert.match(section(await update(other), 'changed')[0].text, /Taking it back didn't work, so it is still in\.$/);
+});
+
+test('standing still counts until agents could work again, and one agent that is out makes no day of its own', async () => {
+  const key = await lead();
+  const start = Date.parse(startOf(TODAY()));
+  if (Date.now() - start > 2 * HOUR) {
+    sql("INSERT INTO lead_rests (project_id, why, note, started_at, until) VALUES (?, 'usage', 'Every agent is out of usage', ?, ?)", idOf(key), new Date(start + 10 * 60_000).toISOString(), new Date(start + 70 * 60_000).toISOString());
+    assert.match(section(await update(key), 'wrong')[0].text, /^It stood still for 1 h( 0 min)?, because no agent could work/);
+    sql('DELETE FROM lead_rests WHERE project_id = ?', idOf(key));
+  }
+  await ok(post(`/api/projects/${key}/loop/resting`, { agent: 'ann', until: new Date(Date.now() + 100 * HOUR).toISOString(), reason: 'usage limit' }, 'ann'));
+  for (const d of [1, 2, 3]) s.app.kanban.updates.tick(Date.now() + d * 24 * HOUR);
+  assert.equal((await ok(s.call('GET', `/api/projects/${key}/updates`))).days.length, 1);
+  // Both are out for 30 hours, and then nobody starts them again.
+  await ok(post(`/api/projects/${key}/loop/resting`, { agent: 'bob', until: new Date(Date.now() + 30 * HOUR).toISOString(), reason: 'usage limit' }, 'bob'));
+  for (const d of [1, 2, 3]) s.app.kanban.updates.tick(Date.now() + d * 24 * HOUR);
+  assert.equal((await ok(s.call('GET', `/api/projects/${key}/updates`))).days.length, 2);
+});
+
+test('the length holds for any language, for long words and for very short ones', async () => {
+  for (const [name, w] of [['words', 'please sign in again and then do the following thing '], ['letters', 'a b c d e f g h i j k l m n o p q r s t '], ['Chinese', '请重新登录然后按照下面的步骤操作直到它可以工作为止。'], ['Thai', 'กรุณาลงชื่อเข้าใช้อีกครั้งแล้วทำตามขั้นตอนต่อไปนี้'], ['one word', 'x'.repeat(60)]]) {
+    const key = await lead({}, { in_hands_when: 'delivered' });
+    for (const a of ['ann', 'bob']) await ok(post(`/api/projects/${key}/loop/resting`, { agent: a, until: new Date(Date.now() + 5 * HOUR).toISOString(), why: 'signed_out', reason: w.repeat(8).slice(0, 290), fix: w.repeat(12).slice(0, 290) }, a));
+    for (let i = 0; i < 10; i++) await done(key, `${w.repeat(12).slice(0, 180)}${i}`, { handoff: { untested: w.repeat(12).slice(0, 400) } });
+    const u = await update(key);
+    const said = [u.headline, ...u.sections.flatMap((x) => x.items.map((i) => i.text))].join('');
+    assert.ok(wordsToRead(u) <= MAX_WORDS, `${name}: ${wordsToRead(u)}`);
+    assert.ok(section(u, 'changed').length >= 3 && section(u, 'needs').length, name);
+    if (name === 'Chinese' || name === 'Thai') assert.ok(said.length < 1500, `${name}: ${said.length} letters are more than a minute`);
+  }
+  const words = (headline) => wordsToRead({ headline, sections: [], used: {} });
+  assert.equal(words('one two three'), 3);
+  assert.equal(words('x'.repeat(250)), 10);
+  assert.ok(words('请重新登录然后按照下面的步骤操作') >= 7);
+  // As much as fits in English, in a third of the letters, and none of them cut in half.
+  const key = await lead();
+  await done(key, `a${'𠮷'.repeat(60)}`);
+  assert.equal(section(await update(key), 'changed')[0].text, `a${'𠮷'.repeat(36)}…`);
+});
+
+test('names keep their signs, and only the marks of Markdown go', async () => {
+  const key = await lead({ name: 'customer_billing_service' });
+  for (const title of ['**Read** `load_all_rows` in C# and _say so_', 'Fix #12: 2 * 3 * 4 is __24__', '*Both* sides of a_b_c']) await done(key, title);
+  const u = await update(key);
+  assert.match(u.headline, /^3 changes in customer_billing_service are finished/);
+  assert.deepEqual(section(u, 'changed').map((i) => i.text), ['Read load_all_rows in C# and say so.', 'Fix #12: 2 * 3 * 4 is 24.', 'Both sides of a_b_c.']);
+});
+
+test('a long name of a project breaks neither the page nor the title of the email', async () => {
+  const update = { project: 'APP', name: 'Acme Inc. Site', day: '2026-12-23', headline: '3 changes in Acme Inc. Site are finished. 1 bet helped.', short: '3 changes are finished', used: {}, sections: [] };
+  assert.equal(mailOf(update).subject, 'Acme Inc. Site: 3 changes are finished');
+  assert.match(pageHtml(update), /main\{overflow-wrap:anywhere/);
 });

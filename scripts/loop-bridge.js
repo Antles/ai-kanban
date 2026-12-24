@@ -24,6 +24,9 @@ import { boardApi, createWorker, killRunning } from './loop-worker.js';
 import { loadRepos } from './repos.js';
 import { enabledMessage, hasRunnerHere, parseRunnerArgs, runRunner, runnerClient } from './runner.js';
 
+// Where the person is who starts it: a lead's days are theirs, also when the board runs elsewhere.
+export const hereZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+
 export function parseBridgeArgs(argv = process.argv.slice(2), env = process.env) {
   const opts = {
     project: '',
@@ -443,7 +446,7 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
     if (Object.keys(patch).length) await board('PATCH', `${at}/loop`, patch);
     if (!opts.begun) log('bridge', `the lead of ${opts.project} is running, and goes on`);
   } else if (opts.lead) {
-    await board('POST', `${at}/loop/start`, { mode: 'lead', ...(opts.goal && { goal: opts.goal }), participants, config: opts.budgets });
+    await board('POST', `${at}/loop/start`, { mode: 'lead', ...(opts.goal && { goal: opts.goal }), participants, config: { ...(!now.config?.time_zone && { time_zone: hereZone() }), ...opts.budgets } });
     log('bridge', `the lead of ${opts.project} started: it works from the brief, and goes on until somebody stops it`);
   } else if (opts.start) {
     const loop = await board('POST', `${at}/loop/start`, {

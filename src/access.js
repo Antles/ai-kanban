@@ -77,6 +77,7 @@ export const ROUTES = {
   'POST /api/runner/pulls/claim': row('no', 'no', 'yes'),
   'POST /api/runner/pulls/:id/report': row('no', 'no', 'own'),
   'POST /api/runner/mails/claim': row('no', 'no', 'yes'),
+  'POST /api/runner/mails/off': row('no', 'no', 'own'),
   'POST /api/runner/mails/:id/report': row('no', 'no', 'own'),
   'POST /api/runner/jobs/:id/heartbeat': row('no', 'no', 'own'),
   'POST /api/runner/jobs/:id/finish': row('no', 'no', 'own'),

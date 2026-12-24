@@ -8,7 +8,7 @@ import path from 'node:path';
 import { capsFor, howItPays, loadAgents, resetAt } from '../scripts/agents.js';
 import { assertCapped, parseBridgeArgs, runAgents } from '../scripts/loop-bridge.js';
 import { createWorker } from '../scripts/loop-worker.js';
-import { periodOf } from '../src/rests.js';
+import { periodOf } from '../src/calendar.js';
 import { leadHtml } from '../public/lead.js';
 import { startServer } from './helpers.js';
 
@@ -519,6 +519,7 @@ test('npm run loop -- APP --lead starts a lead, joins one that runs without waki
   const { config, participants, started_at: since } = (await s.call('GET', `/api/projects/${key}/loop`)).body;
   assert.equal(config.mode, 'lead');
   assert.equal(config.budget_minutes, 90);
+  assert.equal(config.time_zone, Intl.DateTimeFormat().resolvedOptions().timeZone);
   assert.deepEqual(participants.map((p) => p.agent), ['zed', 'yan']);
 
   // It has a cap now, so it needs none on the command line.

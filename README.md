@@ -540,7 +540,7 @@ version. Known bugs can go straight to To Do. You can stop any bet in the Lead v
 A finding you add, or a task you put in To Do, is taken up at once. When all agents are out of usage it waits for the first to come back.
 
 **There is no budget unless you set one,** because a subscription has limits of its own. `--budget-minutes`, `--budget-tokens` and
-`--budget-cost`, with `--per day` or `--per week`, make it rest until the next day or week. An agent that pays for each use (an API key)
+`--budget-cost`, with `--per day` or `--per week`, make it rest until the next day or week, in the time zone of whoever started it. An agent that pays for each use (an API key)
 needs one before the lead starts. Costs are what the agents report, and a turn that is ended for taking too long reports none.
 
 **Whether a bet helped** is checked once your users have it: when it is merged, when a tag contains it, or when somebody says so
@@ -557,7 +557,7 @@ every agent is out of usage.
 
 **By email too,** if you like: `npm run lead -- --email` asks where it should go, for an app password of your email account and at what time, and sends a
 first one to try it. Then one arrives each day, about the day before. The whole update is in the mail, since a link to your own Mac doesn't open on a
-phone. After a night asleep it goes out on waking, and after several days off you get one about all of them. The login is in `data/mail.json` on your
+phone. If your Mac sleeps at that time it goes out on waking, and after several days off you get one about all of them. In a team, each of you can set it up. The login is in `data/mail.json` on your
 machine, only for you to read. The board and the agents don't get it, but agents that build run commands as you, so use an app password, which
 opens your mail and nothing else and can be taken back at any time. It is sent over TLS or not at all. Gmail, iCloud, Yahoo and Fastmail are known, others need the name of
 their server. Personal Outlook.com accounts can't send this way, because Microsoft wants another kind of login, but they can receive it.

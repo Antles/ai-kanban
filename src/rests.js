@@ -1,6 +1,7 @@
 // When a lead rests, what it may spend in a day or a week, and which agents are out of usage (KB-98). Sections 3 and 8 of
 // docs/design/lead.md. A lead has no finish line, so resting is its normal end of a cycle. Everything here is in the database, so a
 // restart of the board changes nothing.
+import { periodOf } from './calendar.js';
 import { ApiError, INTERRUPTED, agentName, now, oneOf, requireAgent, same, text } from './validate.js';
 
 const HOUR = 60 * 60_000;
@@ -15,19 +16,9 @@ const MAX_TURN_MS = 4 * HOUR;
 const MAX_OUT_MS = 14 * 24 * HOUR;
 
 export const PERIODS = ['day', 'week'];
-export const BUDGET_FIELDS = ['budget_minutes', 'budget_tokens', 'budget_cost_usd', 'budget_period'];
+export const BUDGET_FIELDS = ['budget_minutes', 'budget_tokens', 'budget_cost_usd', 'budget_period', 'time_zone'];
 export const clock = (value) => `${new Date(value).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 const plural = (n, one) => `${n} ${n === 1 ? one : `${one}s`}`;
-
-// The day or the week (from Monday) that `at` is in, where the board runs.
-export function periodOf(period, at = new Date()) {
-  const from = new Date(at);
-  from.setHours(0, 0, 0, 0);
-  if (period === 'week') from.setDate(from.getDate() - ((from.getDay() + 6) % 7));
-  const until = new Date(from);
-  until.setDate(until.getDate() + (period === 'week' ? 7 : 1));
-  return { from: from.toISOString(), until: until.toISOString() };
-}
 
 // Why an agent can't work for now, in words.
 function sayOne({ agent, why = 'usage', until, reason, fix }) {
@@ -171,7 +162,7 @@ export class Rests {
 
   // What the lead has used of its day or week: {period, from, until, minutes, tokens, cost_usd}. Minutes are those of the agents' turns.
   spent(projectId, config) {
-    const { from, until } = periodOf(config.budget_period);
+    const { from, until } = periodOf(config.budget_period, new Date(), config.time_zone);
     const { tokens, cost_usd: cost } = this.kanban.scores.spent('project_id = ? AND created_at >= ?', projectId, from);
     return { period: config.budget_period, from, until, minutes: Math.round(this.minutesOfTurns(projectId, from) * 10) / 10, tokens, cost_usd: cost };
   }

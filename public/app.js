@@ -10,6 +10,7 @@ import { fileChip, imageHtml } from './media.js';
 import { createTeamUi, joinSecret } from './team.js';
 import { createTeamSettings } from './team-settings.js';
 import { createLeadView } from './lead.js';
+import { hereZone } from './updates.js';
 import { sendKey, tradeSavedKey } from './key.js';
 
 const STATUS_NAMES = { backlog: 'Backlog', todo: 'To Do', in_progress: 'In Progress', review: 'Review', done: 'Done' };
@@ -4479,7 +4480,9 @@ function leadBudgetHtml(config) {
     </div>
     <div class="loop-checks" role="radiogroup" aria-label="Counted per">
       ${PERIODS.map(([v, label]) => `<label class="field check"><input type="radio" name="budget_period" value="${v}" ${config.budget_period === v ? 'checked' : ''} /><span>${label}</span></label>`).join('')}
-    </div>`;
+    </div>
+    <div class="loop-grid"><label class="field"><span>Time zone</span><input name="time_zone" maxlength="60" value="${esc(config.time_zone)}" placeholder="${esc(hereZone())}" />
+      <small>When its days begin and end, also in the daily update. Empty: that of the machine the board runs on</small></label></div>`;
 }
 
 const compact = (n) => Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(n);
@@ -4606,6 +4609,7 @@ function collectLoopForm(form) {
     ...(form.elements.look_turns && {
       look_turns: Number(form.elements.look_turns.value || 0),
       budget_period: form.elements.budget_period.value,
+      time_zone: form.elements.time_zone.value.trim(),
       ...Object.fromEntries(LEAD_BUDGETS.map(([k]) => [k, Number(form.elements[k].value || 0)])),
     }),
     goal: form.elements.goal.value,
@@ -4663,7 +4667,7 @@ function bindLoop() {
     let updated = null;
     if (['start', 'save-and-start', 'start-lead'].includes(action)) {
       const mode = { 'save-and-start': 'goal', 'start-lead': 'lead' }[action];
-      const body = { ...(form && collectLoopForm(form)), ...(mode && { mode }) };
+      const body = { ...(form && collectLoopForm(form)), ...(mode && { mode }), ...(mode === 'lead' && !state.loop?.config?.time_zone && { time_zone: hereZone() }) };
       updated = await attempt(api(`/api/projects/${state.projectKey}/loop/start`, { method: 'POST', body }));
       if (updated) {
         delete form?.dataset.edited;

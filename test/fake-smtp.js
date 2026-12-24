@@ -18,8 +18,9 @@ export function certificate(dir, name, san = 'IP:127.0.0.1') {
   return { ca: at('ca.pem'), key: fs.readFileSync(at('key')), cert: fs.readFileSync(at('cert')) };
 }
 
+// refuse: what it says to every receiver. end: "hang" or "close" once it has a mail. slowly: its greeting never comes to an end.
 // implicit: encrypted from the first byte, as on port 465. Otherwise with STARTTLS, unless `plain` says that it has none.
-export async function fakeSmtp({ key, cert, implicit = false, plain = false, password = 'app-password', ways = 'PLAIN LOGIN', inject = '' }) {
+export async function fakeSmtp({ key, cert, implicit = false, plain = false, password = 'app-password', ways = 'PLAIN LOGIN', inject = '', refuse = '', end = '', slowly = false }) {
   const seen = { mails: [], lines: [], clear: [], full: false };
   const talk = (socket, secure) => {
     const say = (line) => socket.write(`${line}\r\n`);
@@ -31,7 +32,7 @@ export async function fakeSmtp({ key, cert, implicit = false, plain = false, pas
         if (line !== '.') return void state.mail.lines.push(line.replace(/^\.\./, '.'));
         state.step = '';
         seen.mails.push({ ...state.mail, raw: state.mail.lines.join('\r\n') });
-        return say('250 Kept');
+        return end === 'hang' ? null : end === 'close' ? socket.destroy() : say('250 Kept');
       }
       (secure ? seen.lines : seen.clear).push(line);
       const login = (user, given) => (given === password ? say('235 Welcome') : say(`535-5.7.8 Not accepted\r\n535 5.7.8 ${Buffer.from(given).toString('base64')} is wrong for ${user}`));
@@ -49,6 +50,7 @@ export async function fakeSmtp({ key, cert, implicit = false, plain = false, pas
       const [, from] = /^MAIL FROM:<(.*)>$/.exec(line) ?? [];
       if (from) return (state.mail = { from, to: [], lines: [] }), say('250 OK');
       const [, to] = /^RCPT TO:<(.*)>$/.exec(line) ?? [];
+      if (to && refuse) return say(refuse);
       if (to) return seen.full ? say('452 Too many today') : (state.mail.to.push(to), say('250 OK'));
       if (line === 'DATA') return (state.step = 'data'), say('354 Go');
       if (line === 'QUIT') return say('221 Bye'), socket.end();
@@ -64,7 +66,12 @@ export async function fakeSmtp({ key, cert, implicit = false, plain = false, pas
     });
     return say;
   };
-  const server = implicit ? tls.createServer({ key, cert }, (socket) => talk(socket, true)('220 fake')) : net.createServer((socket) => talk(socket, false)('220 fake'));
+  const server = implicit ? tls.createServer({ key, cert }, (socket) => talk(socket, true)('220 fake')) : net.createServer((socket) => {
+    const say = talk(socket, false);
+    if (!slowly) return say('220 fake');
+    const more = setInterval(() => say('220-fake'), 20);
+    socket.on('close', () => clearInterval(more));
+  });
   server.on('tlsClientError', () => {});
   await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
   return { ...seen, seen, port: server.address().port, close: () => new Promise((ok) => (server.close(ok), server.closeAllConnections?.())) };

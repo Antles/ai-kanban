@@ -157,7 +157,8 @@ export class Results {
   }
 
   reached(project, bet, hands, by, ts) {
-    this.q('UPDATE bets SET in_hands = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(hands), ts, bet.id);
+    // seen: when the board learned of it. A tag can be days old by then, and the daily update of that day is out.
+    this.q('UPDATE bets SET in_hands = ?, updated_at = ? WHERE id = ?').run(JSON.stringify({ ...hands, ...(hands.at !== ts && hands.how !== 'merged' && { seen: ts }) }), ts, bet.id);
     // "merged" follows from the tasks, so it is no news.
     if (hands.how !== 'merged') this.kanban.log(project.id, null, null, by, 'bet_in_hands', { bet: betRef(bet.number), how: hands.how, ...(hands.tag && { tag: hands.tag }) });
   }

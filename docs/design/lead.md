@@ -326,7 +326,7 @@ From a used-up budget, only a higher budget wakes it.
 
 **Budgets** (D-011). None by default. `budget_minutes`, `budget_tokens` and `budget_cost_usd` count per `budget_period` (`day` or `week`). They are checked before each turn is handed out, so the running turn is finished.
 
-- **A day or a week** is one of the calendar, where the board runs. A week starts on Monday. In Docker that is UTC, unless `TZ` is set.
+- **A day or a week** is one of the calendar of whoever started the lead (`time_zone` in the loop's settings, `src/calendar.js`), since a board in Docker runs in UTC. `npm run lead`, `npm run loop -- --lead` and the button on the page fill it in. Empty means where the board runs. A week starts on Monday.
 - **Minutes** count the time from handing out a turn until that agent asks again. That works for agents that report no usage, too. A turn counts for 4 hours at most, so an agent that vanished doesn't use up the budget.
 - **With a pay-per-use key,** the bridge doesn't start without a cap. It asks the CLI how it is signed in (`claude auth status`, `codex login status`); `pays` in `scripts/agents.js` says how, and `"pays": "plan"` in `agents.json` answers it for a CLI that can't say. When nobody can tell, a cap is needed too. Some CLIs report no dollars. For those the cap has to be in tokens or minutes, or it would never be reached.
 - **What a cap can't see:** a turn that is ended because it took too long reports no tokens and no cost. Minutes count it.
@@ -339,11 +339,12 @@ From a used-up budget, only a higher budget wakes it.
 One page for each day on which the lead ran, for somebody who didn't watch (D-011, D-031). `src/updates.js` makes it, `src/update-page.js` and `public/updates.js` show it.
 
 - **The board writes it, no model does.** Each line is made from a record and has a reference to it, so it can't claim what isn't there. It costs nothing, and there is one on the day when every agent is out of usage, which is when somebody needs to hear of it. The price is plainer language.
-- **Kept when the day is over.** What comes next and what needs a person can't be worked out afterwards. A day is one of the calendar where the board runs (in Docker that is UTC unless `TZ` is set). If the machine slept past midnight, the day is closed right after it wakes.
-- **A day counts** when an agent asked for work, or when all that could be said is that none can work. A lead that nobody started has no update, rather than an empty one.
-- **About a minute.** At most 240 words, and 400 for a longer stretch. First it leaves out what matters least and says how many there are, then it says things shorter. Each part keeps its first lines, so a full day never hides what needs a person, a big bet, or what went wrong. The names of tasks and pages aren't counted, since nobody reads those one by one.
+- **Kept when the day is over.** What comes next and what needs a person can't be worked out afterwards. Days are those of the project's `time_zone`, like the budgets'. If the machine slept past midnight, the day is closed right after it wakes.
+- **A day counts** when an agent asked for work, or when none of them can work. A lead that nobody started has no update, rather than an empty one.
+- **About a minute.** At most 240 words, and 400 for a longer stretch. First it leaves out what matters least and says how many there are, then it says things shorter. Each part keeps its first lines, so a full day never hides what needs a person, a big bet, or what went wrong. The names of tasks and pages aren't counted, since nobody reads those one by one. In languages without spaces between words, the words are counted too, and texts are cut at a third of the letters.
 - **In this order:** what changed, in one sentence, or that nothing did. Then what needs somebody, what changed and whether it helped, results of earlier changes, what went wrong, what was learned, what comes next, and what wasn't tested. Builders say the last in `untested` of their handoff.
-- **A big bet waits for one update.** "Nobody is surprised" and "nothing waits for a person" (D-010) both hold: the rest of it waits until midnight at the latest, not for an answer. An update that named the bet while its smallest version was being built is enough, so mostly nothing waits. A bet that does wait doesn't hold up other work, and it still counts toward the three.
+- **Trouble stays where it is.** An update that can't be made, because a record can't be read, says so and holds up no other day and no other project.
+- **A big bet waits for one update.** "Nobody is surprised" and "nothing waits for a person" (D-010) both hold: the rest of it waits until midnight at the latest, not for an answer. An update that named the bet while its smallest version was being built is enough, so mostly nothing waits. It has to have named what was accepted: before the challenge, the same number can still become another bet. A big bet is never left out for want of room. After three updates that couldn't name it, it goes on all the same. A bet that does wait doesn't hold up other work, and it still counts toward the three.
 
 | Road | For |
 |---|---|
@@ -356,17 +357,20 @@ There is no tool for it, because agents have no use for it: they see the records
 **By email** (KB-113, D-032). Off until somebody runs `npm run lead -- --email`.
 
 - **Who does what.** The board says what is due and remembers what went out (`src/mails.js`). A runner sends it (`scripts/mailer.js`, `scripts/smtp.js`), because the board never connects to anything. The address and the login stay in a file on the runner's machine. The board isn't told either of them, and nothing it answers can change where a mail goes.
-- **Once a day.** At the chosen time or after, a runner gets the days that are over and haven't been sent, as one update. So a night asleep, or a week off, makes one email. Days from before it was set up aren't sent. If a runner dies between sending and saying so, the same email can go out twice. Both have the same `Message-ID`, so most mail programs show one.
+- **Once a day.** Each time the chosen time comes, a runner gets the days that are over and haven't been sent, as one update. The runner says when that time last came, so a machine that slept through it sends on waking, also when that is the next morning. A week off makes one email.
+- **Each receiver by themselves.** Two people of a team can both have it, each through their own account. The board knows a receiver by an id that their machine made up, and keeps for each what they got and what went wrong. Days from before somebody set it up aren't sent to them.
+- **Never many times.** If a runner dies between sending and saying so, the same email can go out twice. Both have the same `Message-ID`, so most mail programs show one. A server gets 10 minutes to confirm a mail that it has. If it doesn't, the mail counts as sent and the page says that nobody knows: one that may be missing is better than one that comes every hour.
 - **Over TLS or not at all.** On port 465 from the first byte, elsewhere after STARTTLS. The certificate is always checked (a company's own authority: `KANBAN_CA_FILE`). Until then nothing is said but the greeting.
-- **Trouble holds up nothing.** It is tried again after 5 minutes, and then up to an hour apart; a refused login after 4 hours and then daily, so that the account isn't locked, and at once when the login is changed. The Lead view says why. The update itself asks a person for help only where one can help.
-- **A big bet** counts as named once the email is out, or a day after the update was made if it can't be sent.
+- **Trouble holds up nothing.** It is tried again after 5 minutes, and then up to an hour apart; a refused login after 4 hours and then daily, so that the account isn't locked, and at once when the login is changed. The Lead view says why. The update doesn't, because it would be read in the email that arrived after all. What a server says is shown without the login and the addresses, which servers like to repeat.
+- **A big bet** counts as named once everybody has the email who had turned it on by then, or a day after the update was made if it can't be sent.
 - **What an app password doesn't protect against.** An agent that builds runs commands as the person. It isn't told about the file, but it could find it, like the logins of git and the agent CLIs. Turns that read the web can't run commands or read outside their folder.
 - **Turned down:** a mail service of our own (then the updates would pass through us), and OAuth, which needs a registered app for each provider. So personal Outlook.com accounts can't send.
 
 | Road, for runners | For |
 |---|---|
-| `POST /api/runner/mails/claim` | What is due: `projects`, `at`, `due`, `account` (changes with the login) |
-| `POST /api/runner/mails/:id/report` | `sent: true`, or `problem` and `why` (`login`, `tls`, `refused`, `away`) |
+| `POST /api/runner/mails/claim` | What is due: `projects`, `receiver`, `at`, `due_at` (when that time last came), `account` (changes with the login) |
+| `POST /api/runner/mails/:id/report` | `sent: true`, or `problem` and `why` (`login`, `tls`, `refused`, `away`, `unsure`) |
+| `POST /api/runner/mails/off` | This receiver doesn't want them any more |
 
 ## 9. Text from outside, and what each turn can do
 
