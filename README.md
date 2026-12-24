@@ -452,16 +452,23 @@ your project is for, and goes on until you stop it. Start it in the **Lead** vie
 
 It needs two agents, because another one checks what the first one writes. The first turn drafts a **brief** from your code and docs:
 who the users are, what better means for them, and what the lead must not touch. What it can't point to a source for is marked as a
-guess. You can change any part at any time, and agents can suggest other words for yours but never replace them. So far the lead then
-builds what is in To Do.
+guess. You can change any part at any time, and agents can suggest other words for yours but never replace them.
 
-**Findings** are what the lead will choose from: things seen that may matter to your users, each with where it was seen and a quote that
+**Findings** are what the lead chooses from: things seen that may matter to your users, each with where it was seen and a quote that
 shows it. Agents record them as they work, and you can add your own in the Lead view. Something seen again counts as one more
 sighting, not as a second finding.
 
 The board also counts trouble in its own records, without a model: work that is sent back again and again, bugs in accepted work, runs
 that get stuck, checks that keep failing, long waits, and claims that run out. If other projects on the board use what this one makes,
-name them in the project's settings, and their history counts too. The design, with what comes next, is in [docs/design/lead.md](docs/design/lead.md).
+name them in the project's settings, and their history counts too.
+
+When there is nothing left to build and there are findings that another agent has checked, the lead picks up to three **bets**, or none.
+A bet says who it helps, what should change, how anyone can see that, and what would make us stop. Another agent then tries to show that
+it is wrong, and measures how things are today. Only a bet that gets through that has tasks. Something big first becomes its smallest
+version. Known bugs can go straight to To Do. You can stop any bet in the Lead view, and you never have to approve one.
+
+So far the lead doesn't look for findings by itself, and nothing checks yet whether a bet helped. The design, with what comes next, is in
+[docs/design/lead.md](docs/design/lead.md).
 
 ### Which agents
 
@@ -642,6 +649,8 @@ POST   /api/projects/:key/glossary/import
 GET    /api/projects/:key/loop             PATCH /api/projects/:key/loop
 POST   /api/projects/:key/loop/start       POST /api/projects/:key/loop/next   (the next turn; can wait)
 POST   /api/projects/:key/loop/complete    POST /api/projects/:key/loop/verify
+GET    /api/projects/:key/bets             GET /api/projects/:key/bets/:id     (what the lead builds, and why)
+POST   /api/projects/:key/bets/:id/stop    (people only: work on it stops)
 GET    /api/projects/:key/findings         POST /api/projects/:key/findings   (things seen that may matter to users)
 POST   /api/projects/:key/findings/history (looks for trouble that keeps coming back in the board's records)
 GET    /api/projects/:key/findings/:id     PATCH /api/projects/:key/findings/:id
@@ -711,6 +720,7 @@ src/runner-jobs.js   proof, merges and PRs        src/scores.js     scoreboard, 
 src/lessons.js   lessons from reviews src/loop-runs.js  run reports
 src/lead.js      the project lead: its brief and its turns
 src/findings.js  what was seen that may matter to users
+src/bets.js      what the lead builds, the challenge before it, and when it is over
 src/history.js   findings counted in the board's own records
 src/upgrade.js   opens boards from other versions
 src/teams.js     teams, people, roles src/access.js    who may use each route and tool

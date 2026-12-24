@@ -106,6 +106,7 @@ before(async () => {
     c.turn = Number(
       s.app.kanban.q("INSERT INTO lead_turns (project_id, kind, question, about, agent, started_at, seen_at) SELECT id, 'check_brief', ?, '{\"parts\":[]}', 'max-bot', '2026', '2026' FROM projects WHERE key = ?").run(SECRET, key).lastInsertRowid,
     );
+    s.app.kanban.q("INSERT INTO bets (project_id, number, kind, title, terms, state, awaits, authors, created_at, updated_at) SELECT id, 1, 'change', ?, '{}', 'proposed', 'challenge', '[\"max-bot\"]', '2026', '2026' FROM projects WHERE key = ?").run(SECRET, key);
     ids[key] = c;
   }
   for (const key of ['OPEN', 'DONE', 'SIGN']) {
@@ -163,6 +164,8 @@ const REQUESTS = {
   'POST /api/projects/:key/loop/verify': (r) => ({ ...at('SIGN')(r), body: { verdict: 'accept' }, agent: 'max-peer' }),
   'PATCH /api/projects/:key/brief': () => ({ body: { signals: 'Fewer bugs' } }),
   'POST /api/projects/:key/findings': ({ c }) => ({ body: { title: 'T', claim: 'C', task: c.held, quote: 'Q' } }),
+  'GET /api/projects/:key/bets/:id': () => ({ id: 'B-001' }),
+  'POST /api/projects/:key/bets/:id/stop': () => ({ id: 'B-001', body: { reason: 'R' } }),
   'GET /api/projects/:key/findings/:id': () => ({ id: 'F-001' }),
   'PATCH /api/projects/:key/findings/:id': () => ({ id: 'F-001', body: { state: 'dismissed', reason: 'R' } }),
   'POST /api/lead/turns/:id/answer': ({ c }) => ({ id: c.turn, body: { answer: {} } }),

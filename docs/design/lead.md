@@ -94,7 +94,7 @@ All of these are new tables, added as migrations. Nothing is added to `tasks`.
 
 A sighting is one place where it was seen: a web address, a file at a commit, a task, or a command and what it printed. It has the date, a quote and who saw it. A finding has at least one. The same words in the same place count once, except for a command that is run again on another day.
 
-**`bets`** (KB-96): one row for an epic. See section 6.
+**`bets`** and **`bet_findings`** (KB-96): one row per bet, `B-001`, and the findings it rests on. See section 6.
 
 **`lead_cycles`** (KB-98): `number`, `started_at`, `ended_at`, `outcome`, `rest_until`, `rest_why`.
 
@@ -125,7 +125,12 @@ A sighting is one place where it was seen: a web address, a file at a commit, a 
 
 ## 6. Bets
 
-**Decision: a bet is an epic with a row beside it.** The epic holds the tasks, progress and comments, and every screen that shows epics works. The row holds what makes it a bet:
+**Decision: a bet is a record with a number of its own, `B-001`, and it gets an epic when it is accepted.** The epic holds the tasks, progress and comments, and every screen that shows epics works. The record holds what makes it a bet.
+
+- **Why the epic comes late:** until then there is nowhere to put a task, so none can be made or started too early. Ideas that are dropped don't fill the Plan view. (The first draft of this design made the epic together with the bet.)
+- **The epic closes with the bet:** done when it is built, and named "Stopped: …" when it was stopped.
+
+
 
 | Field | |
 |---|---|
@@ -133,10 +138,12 @@ A sighting is one place where it was seen: a web address, a file at a commit, a 
 | `kind` | `change` or `experiment` |
 | `expected`, `measure`, `starting_point` | What should change, how to see it, and what it is today |
 | `measured_in` | `product` (run it and look) or `history` (count in the board's records). It decides what the turns that measure can do (section 9) |
+| `counted_by` | For `history`: the finding whose rule counts it (KB-100). The board does the counting, before and after. Until KB-97 gives turns the history as files, nothing else in the history can be a measure |
 | `check_after_days`, `gives_up_when` | When to look, and what would make us stop |
 | `turns` | How many agent turns it needs, at most 20 for an experiment |
 | `big`, `smallest` | For something big, the smallest version that shows whether the idea works |
 | `stage` | What is being built: `smallest`, `rest` or `follow_up`. Empty for a bet that is built in one go |
+| `outcomes` | For an experiment: what we do for each outcome, at least two |
 | `not_picked` | What else was considered, in a line each |
 | `state` | `proposed`, `accepted`, `built`, `helped`, `not_enough`, `no_help`, `cant_tell`, `stopped` or `dropped` |
 
@@ -161,16 +168,18 @@ In the trial, everything that was built came from the board's history. That is o
 
 - **Known bugs aren't bets.** The choosing turn may move up to three to To Do as fixes. In the trial, a small known bug pushed out a better idea because it was easier to check.
 - **A competitor having something isn't evidence.** A bet that rests only on that is sent back.
+- **What the product does today** has to be said for each research finding that nobody compared with the code (`here`). Without it the bet is refused.
 - **At most three open bets,** counted from proposed to built. Bets that wait for their result don't count, or a project that rarely releases would block its lead.
 - **Nothing** is a good answer. It is recorded with its reason, and the lead rests.
 
-**The challenge** comes before anything is built. The other agent gets the bet, its findings and the code. It asks: does the evidence carry this? Is there a smaller version? Is it on the board already? Does it only copy? What did the lead turn down too quickly? It also measures the starting point, since it is there anyway and didn't propose the bet. The project's reviewer rule applies.
+**The challenge** comes before anything is built. The other agent gets the bet, its findings and the code. It asks: does the evidence carry this? Is there a smaller version? Is it on the board already? Does it only copy? What did the lead turn down too quickly? The first four have a yes or no, and the board refuses to accept a bet against them. So a bet that only copies can't be accepted by mistake. The challenge also measures the starting point, since it is there anyway and didn't propose the bet, and a bet isn't accepted without one. The project's reviewer rule applies, against everyone who wrote a version of the bet.
 
 **From one state to the next.** Every state has a way out, and none needs a person:
 
 | From | When | To |
 |---|---|---|
 | `proposed` | The challenge accepts it, drops it, or says "change" twice | `accepted` or `dropped` |
+| `proposed` | Its author withdraws it, or two turns in a row to challenge or rework it come to nothing | `dropped` |
 | `accepted` | All its tasks are done | `built` |
 | `accepted` | Its other tasks were shelved after repeated failures, and something was merged | `built`: the result judges what is there |
 | `accepted` | Nothing was merged and nothing is left to try, or two planning turns made no task | `stopped`, with the reason |
@@ -187,7 +196,7 @@ In the trial, everything that was built came from the board's history. That is o
 
 A bet that comes back like this is open again and counts toward the three. If three are already open it goes on anyway, because its idea has been shown to work, and no new bet is chosen until there is room.
 
-**Stopping a bet.** The Director can do it at any moment. Unstarted tasks go back to the backlog and leave the bet, running ones are released with a checkpoint, and submitted ones aren't merged.
+**Stopping a bet.** The Director can do it at any moment. Its unfinished tasks go back to the backlog and leave the bet: running ones are released with a checkpoint, and submitted ones aren't merged. Tasks made for the bet count as given up on, so the lead doesn't pick them up again. Tasks that were there before it can be used again.
 
 ## 7. When a result can be checked
 
@@ -299,7 +308,7 @@ The bridge can restrict a turn that it starts. The board can't restrict an agent
 |---|---|---|
 | See the brief, findings, bets and results | Viewers, and the team's agents | Like tasks |
 | Change the brief, add or dismiss a finding | Members and the team's agents. An agent never replaces a person's words: its change to those is kept as a proposal | It is the same kind of call as writing a task |
-| Stop a bet, say that something was delivered | Members | |
+| Stop a bet, say that something was delivered | Members. An agent never does | |
 | Turn lead mode on, set budgets, `research_sees_code` | Admins | It decides what runs on people's machines for weeks, and what may leave them |
 | Pause or stop the lead | Members | Stopping has to be easy |
 | Name other projects as this one's users (KB-100) | Admins, and only within the team | It opens one project's history to another |
@@ -315,7 +324,8 @@ Findings and bets belong to a project, so the team check on projects covers them
 | `GET`, `POST /api/projects/:key/findings` | `add_finding` | Adding one answers with the closest ones |
 | `PATCH /api/projects/:key/findings/:id` | | Dismiss, or add a sighting |
 | `POST /api/lead/turns/:id/answer` | `lead_answer` | |
-| `POST /api/bets/:ref/stop`, `/delivered` | | For people |
+| `GET /api/projects/:key/bets`, `/bets/:id` | `get_lead` with `finding: "B-003"` | |
+| `POST /api/projects/:key/bets/:id/stop`, `/delivered` | | For people |
 
 Four new MCP tools. `loop_next_turn` gets new actions (`look`, `check_findings`, `draft_brief`, `check_brief`, `choose`, `challenge`, `check_result`), each with its question, its material and the shape of the answer. Planning a bet's tasks is no new action: it is today's `plan` with `why: "bet"` and the bet. Lead mode has a view of its own, the **Lead view**, which each task adds its part to.
 

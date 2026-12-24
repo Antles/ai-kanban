@@ -2,6 +2,7 @@
 // Every tool maps 1:1 onto a Kanban service method, same as the REST API.
 import { STATUSES, PRIORITIES, TYPES, MILESTONE_STATUSES, SPRINT_STATUSES, LOOP_STATUSES, ApiError } from './service.js';
 import { VERSION } from './version.js';
+import { isBet } from './bets.js';
 import { FINDING_KINDS } from './findings.js';
 import { BRIEF_PARTS, LOOP_MODES } from './lead.js';
 import { TOOLS as ACCESS } from './access.js';
@@ -737,9 +738,9 @@ const TOOLS = [
   },
   {
     name: 'get_lead',
-    description: "A project's lead: its brief (who the product is for), what it is doing and its latest turns.",
-    inputSchema: schema({ project, finding: str('One finding in full instead, e.g. F-012') }, ['project']),
-    run: (k, a) => (a.finding ? k.findings.get(a.project, a.finding) : k.lead.get(a.project)),
+    description: "A project's lead: its brief (who the product is for), what it is doing, its bets and latest turns.",
+    inputSchema: schema({ project, finding: str('One finding or bet in full instead: F-012, B-003') }, ['project']),
+    run: (k, a) => (!a.finding ? k.lead.get(a.project) : (isBet(a.finding) ? k.bets : k.findings).get(a.project, a.finding)),
   },
   {
     name: 'update_brief',

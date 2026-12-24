@@ -1745,6 +1745,22 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `retired lesson ${esc(a.detail.id)}: “${esc(a.detail.text)}”${a.detail.reason ? ` (${esc(a.detail.reason)})` : ''}`;
     case 'loop_started':
       return a.detail.mode === 'lead' ? 'started the project lead' : 'started the loop';
+    case 'lead_chose':
+      return a.detail.nothing && !a.detail.fixes.length ? `chose to build nothing: ${esc(a.detail.nothing)}` : `chose what to build: ${esc([...a.detail.bets, ...a.detail.fixes].join(', '))}`;
+    case 'bet_proposed':
+      return `proposed ${a.detail.bet}: ${esc(a.detail.title)}`;
+    case 'bet_reworked':
+      return `reworked ${a.detail.bet}: ${esc(a.detail.title)}`;
+    case 'bet_sent_back':
+      return `sent ${a.detail.bet} back: ${esc(a.detail.title)}`;
+    case 'bet_accepted':
+      return `accepted ${a.detail.big ? 'the big bet ' : ''}${a.detail.bet}: ${esc(a.detail.title)}`;
+    case 'bet_dropped':
+      return `dropped ${a.detail.bet}: ${esc(a.detail.why)}`;
+    case 'bet_stopped':
+      return `stopped ${a.detail.bet}: ${esc(a.detail.why)}`;
+    case 'bet_built':
+      return `finished building ${a.detail.bet}: ${esc(a.detail.title)}`;
     case 'history_read':
       return `read the history: ${[['added', 'found'], ['seen', 'saw again'], ['back', 'brought back']].filter(([k]) => a.detail[k]?.length).map(([k, v]) => `${v} ${a.detail[k].map(esc).join(', ')}`).join('; ')}`;
     case 'finding_added':

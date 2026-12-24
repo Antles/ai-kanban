@@ -12,12 +12,12 @@ const MIN_SHOWN = 6;
 const FAIL_RATE = 0.5;
 
 const STOP = new Set('a an the to of in on for and or is are be it its this that with when your you must should always never not do don t before after'.split(' '));
-const words = (s) => new Set(s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').split(' ').filter((w) => w && !STOP.has(w)));
+export const wordsOf = (s) => new Set(s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').split(' ').filter((w) => w && !STOP.has(w)));
 
 // How much two rules say the same thing: shared words over all words.
 export function similarity(a, b) {
-  const x = words(a);
-  const y = words(b);
+  const x = wordsOf(a);
+  const y = wordsOf(b);
   if (!x.size || !y.size) return a.trim().toLowerCase() === b.trim().toLowerCase() ? 1 : 0;
   const shared = [...x].filter((w) => y.has(w)).length;
   return shared / (x.size + y.size - shared);

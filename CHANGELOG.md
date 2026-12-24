@@ -16,6 +16,9 @@ Each version says what changed and whether you need to do anything when you upgr
 - **Findings from the board's own history,** by fixed rules and without a model: tasks sent back again and again, bugs in accepted work,
   stuck runs, checks that keep failing, long waits and claims that run out. The setting `user_projects` names projects whose agents use
   what this one makes, so that their history counts too. It is empty by default.
+- **Bets:** from checked findings the lead picks up to three things to build, or nothing. Each says who it helps, what should change and
+  how anyone can see that. Another agent challenges it and measures how things are today before any task exists. Known bugs can go straight
+  to To Do. You can stop a bet at any time.
 
 ### Fixed
 

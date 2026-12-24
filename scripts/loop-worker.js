@@ -241,7 +241,8 @@ export function createWorker(opts, spec, deps = {}) {
       return null;
     }
     if (reply.plan_error || !reply.plan) return reply.plan_error ?? 'it gave no plan';
-    const out = await planned(reply.plan);
+    const out = await planned(reply.plan, turn.bet?.epic);
+    if (turn.bet) return out.created.length || out.updated.length ? null : 'it planned no task';
     if (reply.plan.complete && !out.created.length && !out.updated.length) {
       const summary = typeof reply.plan.complete === 'string' ? reply.plan.complete : (reply.plan.complete.summary ?? 'Everything in the goal is done.');
       await api('POST', `${projectUrl}/loop/complete`, { summary });
@@ -249,8 +250,8 @@ export function createWorker(opts, spec, deps = {}) {
     }
     return null;
   }
-  async function planned(plan) {
-    const out = await applyPlan(plan, { project: opts.project, board: api });
+  async function planned(plan, epic) {
+    const out = await applyPlan(plan, { project: opts.project, board: api, epic });
     log(`planned: ${out.created.length} new, ${out.updated.length} changed${out.problems.length ? `; refused: ${out.problems.join('; ').slice(0, 600)}` : ''}`);
     return out;
   }

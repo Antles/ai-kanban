@@ -11,6 +11,7 @@ import { PullFollower } from './pull-follow.js';
 import { GIT_HOSTS, gitHost, landsLater, taskBranch } from './pull-request.js';
 import { RunnerJobs } from './runner-jobs.js';
 import { Scores, normProvider } from './scores.js';
+import { Bets, isBet } from './bets.js';
 import { Findings } from './findings.js';
 import { History } from './history.js';
 import { Lead, LOOP_MODES } from './lead.js';
@@ -1112,6 +1113,7 @@ export class Kanban {
     this.lead = new Lead(this);
     this.findings = new Findings(this);
     this.history = new History(this);
+    this.bets = new Bets(this);
     this.runs = new LoopRuns(this);
     this.teams = new Teams(this);
     this.tokens = new Tokens(this);
@@ -2039,6 +2041,7 @@ export class Kanban {
       // Subtasks inherit their parent's epic unless told otherwise.
       const epicRef = input.epic !== undefined ? input.epic : parent?.epic_id ? String(parent.epic_id) : null;
       epic = epicRef ? this.epicRow(resolve(epicRef), project.id) : null;
+      if (epic) this.bets.assertTakesTask(epic.id);
       sprint = input.sprint ? this.sprintRow(input.sprint, project.id) : null;
     }
 
@@ -2269,10 +2272,12 @@ export class Kanban {
       if (row.type === 'epic') {
         const children = this.q('SELECT COUNT(*) AS n FROM tasks WHERE epic_id = ?').get(row.id).n;
         if (children) throw new ApiError(400, `${taskKey(row)} is an epic with ${children} tasks; move them to another epic first`);
+        if (this.bets.ofEpic(row.id)) throw new ApiError(409, `${taskKey(row)} is the epic of a bet, so it stays one`);
       }
       if (patch.epic !== undefined) {
         const epic = patch.epic === null || patch.epic === '' ? null : this.epicRow(patch.epic, row.project_id);
         if ((epic?.id ?? null) !== row.epic_id) {
+          if (epic) this.bets.assertTakesTask(epic.id);
           sets.epic_id = epic?.id ?? null;
           changes.epic = [row.epic_key, epic ? taskKey(epic) : null];
         }
@@ -4341,7 +4346,9 @@ export class Kanban {
   epicRow(ref, projectId = null) {
     const s = String(ref ?? '').trim();
     let row;
-    if (/^\d+$/.test(s) || /^[A-Za-z][A-Za-z0-9]*-\d+$/.test(s)) {
+    if (projectId !== null && isBet(s)) {
+      row = this.taskRow(String(this.bets.epicOf(projectId, s)));
+    } else if (/^\d+$/.test(s) || /^[A-Za-z][A-Za-z0-9]*-\d+$/.test(s)) {
       row = this.taskRow(s);
     } else if (projectId !== null) {
       row = this.q(`${TASK_SELECT} WHERE t.project_id = ? AND t.type = 'epic' AND t.title = ? COLLATE NOCASE`).get(projectId, s);
@@ -4352,6 +4359,37 @@ export class Kanban {
     if (row.type !== 'epic') throw new ApiError(400, `${taskKey(row)} is not an epic (it's a ${row.type})`);
     if (projectId !== null && row.project_id !== projectId) throw new ApiError(400, `Epic ${taskKey(row)} belongs to another project`);
     return row;
+  }
+
+  // What a bet does to its epic and tasks when it ends (src/bets.js). In a tx.
+  closeBetEpic(epicId, { stopped, note, by, ts }) {
+    const row = this.taskRow(String(epicId));
+    const title = stopped ? `Stopped: ${row.title}`.slice(0, 500) : row.title;
+    this.q("UPDATE tasks SET status = 'done', title = ?, completed_at = ?, updated_at = ? WHERE id = ?").run(title, ts, ts, row.id);
+    this.log(row.project_id, row.id, taskKey(row), by, 'updated', { changes: { status: [row.status, 'done'], ...(title !== row.title && { title: [row.title, title] }) } });
+    this.insertComment(row, note, by, ts);
+  }
+
+  // Takes the unfinished tasks of an epic back to the backlog and out of it: running ones are released, submitted ones aren't merged.
+  // Those made since `madeSince` have no use without it, so they count as given up on. In a tx. The keys.
+  letGoOfTasks(epicId, { note, madeSince, by, ts }) {
+    const rows = this.q(`${TASK_SELECT} WHERE t.epic_id = ? AND t.status <> 'done' ORDER BY t.id`).all(epicId);
+    for (const row of rows) {
+      if (row.status === 'review') this.jobs.cancel(row.id);
+      const stamps = statusTimestamps(row, 'backlog', ts);
+      const given = row.shelved || row.created_at >= madeSince;
+      const checkpoint = row.checkpoint ?? (row.status === 'in_progress' ? JSON.stringify({ body: note, by, at: ts }) : null);
+      this.q(
+        `UPDATE tasks SET status = 'backlog', epic_id = NULL, assignee = NULL, review_assignee = NULL, review_claimed_at = NULL, checkpoint = ?, shelved = ?, escalation = ?,
+           started_at = ?, completed_at = ?, updated_at = ? WHERE id = ?`,
+      ).run(checkpoint, given ? 1 : 0, given ? JSON.stringify({ state: 'cleared', reason: note.replace(/\*\*/g, '').slice(0, 300), plans: 0, failed_by: [], rounds_at: 0, at: ts }) : row.escalation, stamps.started_at, stamps.completed_at, ts, row.id);
+      this.placeInColumn(row.project_id, 'backlog', row.id);
+      this.log(row.project_id, row.id, taskKey(row), by, 'updated', {
+        changes: { ...(row.status !== 'backlog' && { status: [row.status, 'backlog'] }), ...(row.assignee && { assignee: [row.assignee, null] }), epic: [row.epic_key, null] },
+      });
+      this.insertComment(row, note, by, ts);
+    }
+    return rows.map(taskKey);
   }
 
   childProgress(epicId) {
@@ -4407,6 +4445,7 @@ export class Kanban {
     if (task.type === 'epic') throw new ApiError(400, `${taskKey(task)} is an epic; epics can't be nested`);
     if (task.project_id !== epic.project_id) throw new ApiError(400, `${taskKey(task)} is in another project`);
     if (task.epic_id === epic.id) return;
+    this.bets.assertTakesTask(epic.id);
     this.q('UPDATE tasks SET epic_id = ?, updated_at = ? WHERE id = ?').run(epic.id, now(), task.id);
     this.log(task.project_id, task.id, taskKey(task), actor, 'updated', { changes: { epic: [task.epic_key, taskKey(epic)] } });
   }
@@ -5317,9 +5356,11 @@ export class Kanban {
         };
 
         // A lead's own turns: what this agent still has to answer, then the brief, which every other step needs
+        const asked = { name, roles, participants, web: options.isolated === true, ttlMinutes: config.claim_ttl_minutes, planning: Boolean(fresh.active_plan_agent), ts };
+        const leadStep = (turn) => turn && { _kind: 'lead', projectKey: project.key, turnId: turn.id, iteration: turn.again ? fresh.iteration : bump() };
         if (leading) {
-          const turn = this.lead.next(project, { name, roles, participants, web: options.isolated === true, ttlMinutes: config.claim_ttl_minutes, ts });
-          if (turn) return { _kind: 'lead', projectKey: project.key, turnId: turn.id, iteration: turn.again ? fresh.iteration : bump() };
+          const step = leadStep(this.lead.next(project, asked));
+          if (step) return step;
         }
 
         // 1. Verify pending completion proposal from another agent (once the runner has passed the base branch)
@@ -5354,11 +5395,17 @@ export class Kanban {
           }
         }
 
-        const plan = (why, extra = {}) => {
+        // Then what a lead wants to build: another agent challenges it before anything is
+        if (leading) {
+          const step = leadStep(this.lead.judge(project, asked));
+          if (step) return step;
+        }
+
+        const plan = (why, extra = {}, about = why) => {
           // Planning turns that leave the board as it was are a loop going nowhere, at full price.
           const at = this.lastProgress(project.id)?.id ?? 0;
           const state = JSON.parse(fresh.plan_state ?? 'null');
-          const repeats = state?.at === at && state.why === why ? state.repeats + 1 : 1;
+          const repeats = state?.at === at && state.why === about ? state.repeats + 1 : 1;
           if (repeats > MAX_IDLE_PLANS) {
             const stuck = extra.stuck?.length ? ` Stuck: ${extra.stuck.map((r) => `${r.key ?? ''} ${r.why}`.trim()).slice(0, 5).join('; ')}.` : '';
             return pause(`Planned ${MAX_IDLE_PLANS} times in a row without changing the board, so more turns would only cost money.${stuck}`);
@@ -5366,7 +5413,7 @@ export class Kanban {
           this.q('UPDATE project_loops SET active_plan_agent = ?, active_plan_at = ?, plan_state = ?, updated_at = ? WHERE project_id = ?').run(
             name,
             ts,
-            JSON.stringify({ at, why, repeats }),
+            JSON.stringify({ at, why: about, repeats }),
             ts,
             project.id,
           );
@@ -5428,6 +5475,15 @@ export class Kanban {
         if (canPlan && !leading && (needTriage || allActiveDrained)) return plan(needTriage ? 'triage' : 'next');
         const stuck = fresh.active_plan_agent ? null : this.stallReasons(project, participants, proposal);
         if (canPlan && stuck?.some((r) => r.fixable)) return plan('unblock', { stuck });
+        if (leading) {
+          const bet = canPlan ? this.bets.toPlan(project.id) : null;
+          if (bet) {
+            this.bets.planned(bet);
+            return plan('bet', { bet: bet.id }, `bet ${bet.id}`);
+          }
+          const step = leadStep(this.lead.decide(project, { ...asked, idle: allActiveDrained && !fresh.active_plan_agent }));
+          if (step) return step;
+        }
 
         // 6. Wait: explain what we are waiting on. If nothing here can move, don't wait forever.
         let reason = 'Waiting for other agents to finish or produce new work.';
@@ -5566,6 +5622,11 @@ export class Kanban {
   // The planning turn: what's on the board, why planning is needed now, and what to do about it.
   planTurn(step) {
     const { config } = step;
+    if (step.why === 'bet') {
+      const { agent_brief, repo_path } = this.getProject(step.projectKey);
+      const { instructions, ...material } = this.bets.planTurn(step.bet);
+      return { action: 'plan', why: 'bet', iteration: step.iteration, agent_brief, repo_path, ...material, brief: this.lead.briefFor(step.projectId), instructions: `${instructions}Then call loop_next_turn again.` };
+    }
     const backlogTasks = this.listTasks({ project: step.projectKey, status: 'backlog' })
       .filter((t) => !t.shelved)
       .map((t) => ({
@@ -5583,10 +5644,10 @@ export class Kanban {
       const row = this.taskRow(key);
       const { reason, plans, failed_by: failedBy } = readEscalation(row);
       const feedback = this.commentsFor(row).filter((c) => /^\*\*(Changes requested|Sent back by the runner|Closed on )/.test(c.body)).slice(-3);
-      return { key, title: row.title, reason, plan: plans, last_plan: plans >= MAX_REPLANS, failed_by: failedBy, feedback: feedback.map((c) => ({ by: c.author, ...(c.outside && { outside: c.outside }), body: c.body.slice(0, 1500) })) };
+      return { key, title: row.title, ...(row.epic_key && { epic: row.epic_key }), reason, plan: plans, last_plan: plans >= MAX_REPLANS, failed_by: failedBy, feedback: feedback.map((c) => ({ by: c.author, ...(c.outside && { outside: c.outside }), body: c.body.slice(0, 1500) })) };
     });
     const focus = {
-      replan: `These tasks keep failing (failing_tasks). For each, work out why from its feedback and get_task, then change the plan: rewrite it with update_task (clearer description, criteria, context), or split it with create_tasks and depends_on. Repeating it unchanged will fail again. When you ask for your next turn they go back to the implementers, ones that haven't failed them first; a last_plan task that fails again is shelved. `,
+      replan: `These tasks keep failing (failing_tasks). For each, work out why from its feedback and get_task, then change the plan: rewrite it with update_task (clearer description, criteria, context), or split it with create_tasks and depends_on (in the same epic, if it has one). Repeating it unchanged will fail again. When you ask for your next turn they go back to the implementers, ones that haven't failed them first; a last_plan task that fails again is shelved. `,
       unblock: `To Do has tasks but none can start (stuck). Clear what's in the way: move the blocking backlog tasks to "todo" (refine them first), do setup steps and tick them with check_prerequisites, fix wrong depends_on, or unassign tasks nobody here can take. `,
     }[step.why];
     return {

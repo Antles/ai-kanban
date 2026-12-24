@@ -1,6 +1,7 @@
 // The project lead: a loop that works from a brief, who the product is for, and never says it's finished. The design is
 // docs/design/lead.md. Here are the brief, and the lead's own turns: one question for one agent, whose answer comes in through one
 // door. The board checks the answer and writes all of it or nothing.
+import { BET_TURNS } from './bets.js';
 import { OUTSIDE, line, webAddress } from './findings.js';
 import { quoted } from './pull-request.js';
 import { ApiError, flag, list, now, obj, oneOf, requireAgent, same, text } from './validate.js';
@@ -34,7 +35,7 @@ const NOT_LOOKED_UP = 'Not looked up: no agent here can read the web in a turn t
 const KINDS = {
   draft_brief: {
     role: 'plan',
-    doing: 'drafting the brief',
+    doing: () => 'drafting the brief',
     question: ({ revise }) => (revise ? 'Another agent doubts parts of the brief you see here. Rewrite them, or keep them and say why.' : 'Who is this product for, and what counts as better for them?'),
     guidance: ({ revise, parts }) =>
       `${revise ? `Another agent compared the brief with what it could find. Its doubts are in "doubts". ${OUTSIDE} Write a better text for each of these parts, or the same text if the doubt is wrong` : 'Read the README, the docs and enough of the code to know what this product does today, and for whom. Then write the parts of its brief'}: ${parts.join(', ')}. ` +
@@ -47,7 +48,7 @@ const KINDS = {
   },
   check_brief: {
     role: 'review',
-    doing: 'checking the brief',
+    doing: () => 'checking the brief',
     question: () => 'Does this brief describe real users with a real need, and what else could they use?',
     guidance: ({ web, parts }) =>
       `Another agent drafted this brief from the code. For each of these parts say whether it holds or you doubt it, and why: ${parts.join(', ')}. ` +
@@ -61,6 +62,7 @@ const KINDS = {
       ...(web && { alternatives: [{ name: '…', url: 'https://…', note: 'What it does for these users' }], none_found: null }),
     }),
   },
+  ...BET_TURNS,
 };
 
 export class Lead {
@@ -263,8 +265,9 @@ export class Lead {
     return doubted.length ? { kind: 'draft_brief', about: { parts: doubted, revise: true } } : null;
   }
 
-  // The lead turn that `name` takes now, or null. In a tx.
-  next(project, { name, roles, participants, web, ttlMinutes, ts }) {
+  // Before anything else: the turn that `name` still has to answer, or something about the brief, which every other step needs. The turn,
+  // or null. In a tx.
+  next(project, { name, roles, participants, web, ttlMinutes, planning, ts }) {
     this.kanban.history.readNowAndThen(project, ts);
     for (const row of this.q("SELECT * FROM lead_turns WHERE project_id = ? AND status = 'running'").all(project.id)) {
       if (this.kanban.oneAgent(row.agent, name)) {
@@ -280,17 +283,35 @@ export class Lead {
         this.end(row, 'failed', `Nothing was heard from ${row.agent} for ${ttlMinutes} minutes`);
       }
     }
-    const { reviewers } = this.kanban;
+    this.kanban.bets.settle(project, ts, { planning });
     const step = this.briefStep(project.id);
     if (!step?.kind || !roles.includes(KINDS[step.kind].role)) return null;
-    if (step.about.by && !reviewers.may(project.id, step.about.by, name)) return null;
+    if (step.about.by && !this.kanban.reviewers.may(project.id, step.about.by, name)) return null;
     // Whoever plans needs somebody who may check it.
-    if (step.kind === 'draft_brief' && !participants.some((p) => p.roles.includes('review') && !same(p.agent, name) && reviewers.may(project.id, name, p.agent))) return null;
-    const about = { ...step.about, ...(step.kind === 'check_brief' && { web }) };
+    if (step.kind === 'draft_brief' && !this.kanban.bets.canBeJudged(project, [name], participants)) return null;
+    return this.hand(project, step.kind, { ...step.about, ...(step.kind === 'check_brief' && { web }) }, name, ts);
+  }
+
+  // After the reviews: what another agent proposed is challenged before more is built. In a tx.
+  judge(project, { name, roles, ts }) {
+    if (!roles.includes('review') || this.briefStep(project.id)) return null;
+    const step = this.kanban.bets.challengeFor(project, name);
+    return step && this.hand(project, step.kind, step.about, name, ts);
+  }
+
+  // After building: rework what was sent back, and with nothing left to work on (idle), choose what comes next. In a tx.
+  decide(project, { name, roles, participants, idle, ts }) {
+    if (!roles.includes('plan') || this.briefStep(project.id)) return null;
+    const step = this.kanban.bets.reviseFor(project, name, participants) ?? (idle ? this.kanban.bets.chooseStep(project.id) : null);
+    if (!step?.kind || (!step.about.bet && !this.kanban.bets.canBeJudged(project, [name], participants))) return null;
+    return this.hand(project, step.kind, step.about, name, ts);
+  }
+
+  hand(project, kind, about, name, ts) {
     const { lastInsertRowid } = this.q('INSERT INTO lead_turns (project_id, kind, question, about, agent, started_at, seen_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
       project.id,
-      step.kind,
-      KINDS[step.kind].question(about),
+      kind,
+      KINDS[kind].question(about),
       JSON.stringify(about),
       name,
       ts,
@@ -307,22 +328,23 @@ export class Lead {
     const project = this.kanban.getProject(row.project_key);
     const before = this.q("SELECT kind, status, note FROM lead_turns WHERE project_id = ? AND id < ? AND status <> 'released' ORDER BY id DESC LIMIT 1").get(row.project_id, row.id);
     const guidance = kind.guidance(about);
-    return {
+    const turn = {
       action: row.kind,
       iteration,
       lead_turn: { id: row.id, kind: row.kind, cycle: row.cycle, web: about.web === true },
       question: row.question,
       guidance,
       brief: this.briefFor(row.project_id),
-      ...this.material(row, about, project),
       ...(before?.status === 'failed' && before.kind === row.kind && { last_attempt: `The last attempt came to nothing: ${before.note}` }),
       answer_format: kind.format(about),
       repo_path: project.repo_path,
       instructions: `${row.question} ${guidance} Answer with lead_answer (turn: ${row.id}, answer: an object like answer_format). If you can't, call it with failed: "why". Then call loop_next_turn again.`,
     };
+    return { ...turn, ...this.material(row, about, project, JSON.stringify(turn).length) };
   }
 
-  material(row, about, project) {
+  material(row, about, project, used) {
+    if (row.kind in BET_TURNS) return this.kanban.bets.material(row, about, project, used);
     if (row.kind !== 'draft_brief') return {};
     const rows = this.briefRows(row.project_id);
     const goal = this.kanban.loopRow(row.project_id)?.goal;
@@ -365,11 +387,22 @@ export class Lead {
       if (problems.length) {
         throw new ApiError(400, `The answer isn't complete, so nothing was saved: ${problems.join('; ')}. Send all of it again`, { missing: problems });
       }
-      this.end(row, 'done', null, answer);
-      return { project: row.project_key, turn: row.id, status: 'done', ...result };
+      const { events = [], keep, ...rest } = result;
+      this.end(row, 'done', null, keep ?? answer);
+      return { project: row.project_key, turn: row.id, status: 'done', ...rest, events };
     });
+    const { events = [], ...said } = out;
+    for (const [type, key] of events) this.kanban.emit(type, out.project, key, { actor: name });
     this.kanban.emit('lead.updated', out.project, null, { actor: name });
-    return out;
+    return said;
+  }
+
+  choose(...args) {
+    return this.kanban.bets.choose(...args);
+  }
+
+  challenge(...args) {
+    return this.kanban.bets.challenge(...args);
   }
 
   // An answer's text, or undefined with the reason in problems.
@@ -455,11 +488,17 @@ export class Lead {
   // What a lead with nothing to hand out is waiting for.
   waiting(projectId) {
     const step = this.briefStep(projectId);
-    if (step?.running) return `Waiting for ${step.running.agent}, who is ${KINDS[step.running.kind].doing}.`;
+    if (step?.running) return `Waiting for ${step.running.agent}, who is ${KINDS[step.running.kind].doing()}.`;
     if (step?.until) return `Drafting the brief came to nothing ${MAX_FAILURES} times (${step.why}). It is tried again at ${new Date(step.until).toISOString().slice(0, 16)} UTC. A person can also write it, in the Lead view.`;
     if (step?.kind === 'check_brief') return `The brief waits for another agent than ${step.about.by} to check it.`;
     if (step?.kind) return `The brief waits for an agent that may plan, to ${step.about.revise ? 'look again at what was doubted' : 'write it'}.`;
-    return 'The brief is ready. This version of the lead builds what is in To Do, and does not look for work by itself yet.';
+    const next = this.kanban.bets.chooseStep(projectId);
+    if (next?.wait) return next.wait;
+    if (next) return 'There is checked evidence that no choice has seen yet. It waits for an agent that may plan, to choose what to build.';
+    const seen = this.kanban.bets.lastChoice(projectId);
+    const more = 'This version of the lead does not look for evidence by itself yet: add findings, or put work in To Do.';
+    if (!seen) return `The brief is ready, and there is no checked finding to choose from yet. ${more}`;
+    return `${seen.nothing ? `Nothing was worth building at the last look: ${seen.nothing}` : 'It has chosen from all the evidence that is checked.'} ${more}`;
   }
 
   get(projectKey) {
@@ -477,6 +516,7 @@ export class Lead {
       ...(loop?.stop_reason && { stop_reason: loop.stop_reason }),
       brief: { ready: !this.lacksBrief(rows), parts: PARTS.map((p) => this.formatPart(p, rows[p])) },
       findings: { counts: this.kanban.findings.counts(project.id), latest: this.kanban.findings.list(project.key, { limit: 10 }).findings.map(({ sightings, ...f }) => ({ ...f, sightings: sightings.slice(0, 1) })) },
+      bets: this.kanban.bets.overview(project.id),
       turns: turns.map((t) => this.formatTurn(t)),
     };
   }

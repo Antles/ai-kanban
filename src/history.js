@@ -203,8 +203,15 @@ export class History {
     return names.map((key) => this.q('SELECT * FROM projects WHERE key = ? AND team_id = ? AND id <> ?').get(key, project.team_id, project.id)).filter(Boolean);
   }
 
-  // What the rules find now: this project's own trouble, and apart from it that of the projects that use it.
-  count(project, ts) {
+  // What one rule counts now, also when it is little: the starting point and the result of a bet that is measured by it.
+  tally(project, rule, ts = now()) {
+    const c = this.count(project, ts, { all: true }).find((x) => x.rule === rule);
+    return { rule, count: c?.events.length ?? 0, days: DAYS, ...(c && { claim: c.claim }) };
+  }
+
+  // What the rules find now: this project's own trouble, and apart from it that of the projects that use it. all: also what is too little
+  // to be a finding.
+  count(project, ts, { all = false } = {}) {
     const users = this.users(project);
     const scopes = [
       { scope: 'own', from: [project], affects: `The agents that build ${project.key}` },
@@ -217,7 +224,7 @@ export class History {
         const cases = new Map();
         for (const h of records) {
           for (const c of find(h)) {
-            if (!c.events.length || (share && c.events.length / c.base < share)) continue;
+            if (!c.events.length || (!all && share && c.events.length / c.base < share)) continue;
             const one = cases.get(c.key ?? '') ?? { ...c, claims: [], events: [] };
             one.claims.push(scope === 'users' ? `${h.project.key}: ${c.claim}` : c.claim);
             one.events.push(...c.events);
@@ -227,7 +234,7 @@ export class History {
         for (const [key, c] of cases) {
           const n = new Set(c.events.map((e) => (rule === 'sent_back' || rule === 'check' || rule === 'replanned' ? e.task : e.id))).size;
           const days = new Set(c.events.map((e) => e.at.slice(0, 10))).size;
-          if (n < least || days < 2) continue;
+          if (!all && (n < least || days < 2)) continue;
           out.push({ rule: [rule, scope, ...(key ? [key] : [])].join(':'), title: c.title, claim: `${c.claims.join('\n')}\nCounted over the last ${DAYS} days.`, affects, found: `Counted by a fixed rule: ${of}. It takes at least ${least}, on two days or more.`, events: c.events, least });
         }
       }

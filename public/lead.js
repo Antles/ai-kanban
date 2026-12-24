@@ -1,11 +1,12 @@
 // The Lead view: what the project lead is doing, and the brief it works from. app.js hands over its helpers, as it does to team.js.
 // The words of the brief can come from an agent or the web, so everything here is escaped or goes through markdown().
+import { betsHtml } from './bets.js';
 import { findingsHtml, placeOf } from './findings.js';
 import { esc, markdown } from './markdown.js';
 import { menuButton } from './menu.js';
 
-const TURN_NAMES = { draft_brief: 'Drafted the brief', check_brief: 'Checked the brief' };
-const NOW_NAMES = { draft_brief: 'Drafting the brief', check_brief: 'Checking the brief' };
+const TURN_NAMES = { draft_brief: 'Drafted the brief', check_brief: 'Checked the brief', choose: 'Chose what to build', challenge: 'Challenged a bet' };
+const NOW_NAMES = { draft_brief: 'Drafting the brief', check_brief: 'Checking the brief', choose: 'Choosing what to build', challenge: 'Challenging a bet' };
 const TURN_STATE = { running: ['chip-waiting', 'now'], done: ['chip-proven', 'done'], failed: ['chip-blocked', 'failed'], released: ['chip-pending', 'given back'] };
 const IN_HANDS = [
   { value: 'merged', label: 'Merged', hint: 'They use the base branch' },
@@ -29,7 +30,7 @@ function headHtml(lead, { participants }) {
     <h2>Project lead</h2>
     <p>A lead works without a goal. It works out who this project is for, and goes on until you stop it. One agent plans and builds, and another
       checks what it writes and does. You can change the brief below at any time.</p>
-    <p class="muted small">This version writes the brief and builds what is in To Do. It doesn't look for work by itself yet.</p>
+    <p class="muted small">This version writes the brief, chooses from what was found and checked, and builds it. It doesn't look for evidence by itself yet.</p>
     <div class="loop-grid" data-needs-admin>
       <label class="field"><span>Agents, at least two</span>
         <input name="participants" value="${esc(participants)}" placeholder="claude, codex" spellcheck="false" />
@@ -94,9 +95,11 @@ function turnsHtml(turns, { ago, fullDate }) {
       .join('')}</ul></div>`;
 }
 
-// The whole view as HTML. view: {participants, editing, draft, onPick, ago, fullDate}, and findings: {data, ...} as findings.js wants it
+// The whole view as HTML. view: {participants, editing, draft, onPick, ago, fullDate, taskLink}, findings: {data, ...} as findings.js
+// wants it, and bets: {open, stopping, reason} as bets.js does
 export function leadHtml(lead, view) {
   return `<div class="review-main">${headHtml(lead, view)}
+    ${lead.bets && view.bets ? betsHtml(lead.bets, { ...view, ...view.bets }) : ''}
     <div class="review-card"><h2>The brief</h2>
       <p class="muted small">Who the product is for and what counts as better for them. The lead judges every idea by this. What you write here stays: agents can suggest
         something else, but not replace it.</p>
@@ -112,6 +115,8 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
   let agents = null; // What is typed in the start form, so that a live update doesn't undo it.
   const noFindings = () => ({ data: null, filter: 'open', open: new Set(), dismissing: null, reason: '', adding: null });
   let found = noFindings();
+  const noBets = () => ({ open: new Set(), stopping: null, reason: '' });
+  let bets = noBets();
   const url = (path) => `/api/projects/${projectKey()}/${path}`;
 
   function render() {
@@ -120,7 +125,7 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
       root.innerHTML = placeholder();
       return;
     }
-    root.innerHTML = leadHtml(lead, { participants: agents ?? participants(), editing, draft, onPick: (value) => patchBrief({ in_hands_when: value }, 'Saved'), ago, fullDate, taskLink, findings: { ...found, onFilter } });
+    root.innerHTML = leadHtml(lead, { participants: agents ?? participants(), editing, draft, onPick: (value) => patchBrief({ in_hands_when: value }, 'Saved'), ago, fullDate, taskLink, bets, findings: { ...found, onFilter } });
   }
 
   async function onFilter(filter) {
@@ -132,7 +137,7 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
     const key = projectKey();
     if (!key) return;
     if (lead?.project !== key) {
-      [lead, editing, draft, agents, found] = [null, null, '', null, noFindings()];
+      [lead, editing, draft, agents, found, bets] = [null, null, '', null, noFindings(), noBets()];
       render();
     }
     const { filter } = found;
@@ -162,6 +167,7 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
     else if (e.target.name === 'participants') agents = e.target.value;
     else if (e.target.closest('[data-form="finding"]')) found.adding[e.target.name] = e.target.value;
     else if (e.target.closest('[data-form="dismiss"]')) found.reason = e.target.value;
+    else if (e.target.closest('[data-form="stop-bet"]')) bets.reason = e.target.value;
   });
 
   root.addEventListener('submit', async (e) => {
@@ -184,6 +190,14 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
       await patchFinding(form.dataset.finding, { state: 'dismissed', reason: found.reason }, 'Put away');
       return;
     }
+    if (form.dataset.form === 'stop-bet') {
+      const request = api(url(`bets/${form.dataset.bet}/stop`), { method: 'POST', body: { reason: bets.reason } }).then((r) => {
+        bets.stopping = null;
+        return r;
+      });
+      await change(request, 'Stopped the bet');
+      return;
+    }
     const { part } = form.dataset;
     const text = form.elements.text.value;
     const was = editing;
@@ -201,6 +215,13 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
       if (!found.open.delete(ref)) found.open.add(ref);
       render();
       root.querySelector(`[data-finding="${ref}"] [data-finding-toggle]`)?.focus();
+      return;
+    }
+    const bet = e.target.closest('[data-bet]')?.dataset.bet;
+    if (e.target.closest('[data-bet-toggle]')) {
+      if (!bets.open.delete(bet)) bets.open.add(bet);
+      render();
+      root.querySelector(`[data-bet="${bet}"] [data-bet-toggle]`)?.focus();
       return;
     }
     const action = e.target.closest('[data-lead-action]')?.dataset.leadAction;
@@ -222,6 +243,10 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
       Object.assign(found, { dismissing: action === 'dismiss' ? ref : null, reason: '' });
       render();
       root.querySelector('[data-form="dismiss"] [name="reason"]')?.focus();
+    } else if (action === 'bet-stop' || action === 'bet-keep') {
+      Object.assign(bets, { stopping: action === 'bet-stop' ? bet : null, reason: '' });
+      render();
+      root.querySelector('[data-form="stop-bet"] [name="reason"]')?.focus();
     } else if (action === 'history') {
       const res = await attempt(api(url('findings/history'), { method: 'POST' }));
       if (!res) return;

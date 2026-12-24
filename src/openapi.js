@@ -1,3 +1,4 @@
+import { BET_STATES } from './bets.js';
 import { FINDING_KINDS, FINDING_STATES } from './findings.js';
 import { BRIEF_PARTS } from './lead.js';
 import { VERSION } from './version.js';
@@ -908,6 +909,26 @@ export function buildOpenApi(baseUrl) {
               leave: { type: 'array', items: { type: 'string', enum: Object.keys(BRIEF_PARTS) }, description: 'Parts whose proposal is dropped (people only)' },
             },
           }),
+          responses: { 200: json({ type: 'object' }), ...errors },
+        },
+      },
+      '/api/projects/{key}/bets': {
+        parameters: [projectKey],
+        get: {
+          summary: 'Bets: what a lead builds because it expects it to help users, with the findings behind each, the challenge by another agent, and the starting point it measured. The newest comes first. Agents propose and challenge bets only as answers to lead turns',
+          parameters: [queryParam('state', `all (the default), open (proposed and accepted), or one of ${BET_STATES.join(', ')}`), queryParam('limit', 'At most 200, 50 by default')],
+          responses: { 200: json({ type: 'object' }), ...errors },
+        },
+      },
+      '/api/projects/{key}/bets/{id}': {
+        parameters: [projectKey, pathParam('id', 'B-003, or 3')],
+        get: { summary: 'One bet', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/projects/{key}/bets/{id}/stop': {
+        parameters: [projectKey, pathParam('id', 'B-003, or 3')],
+        post: {
+          summary: 'Stop a bet that is proposed, accepted or built (people only). Its unfinished tasks go back to the backlog: running ones are released, and submitted ones are not merged. What is merged stays',
+          requestBody: body({ type: 'object', properties: { reason: { type: 'string', description: 'The lead reads it when it chooses again' } } }),
           responses: { 200: json({ type: 'object' }), ...errors },
         },
       },

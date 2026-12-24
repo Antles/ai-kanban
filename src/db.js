@@ -541,6 +541,44 @@ export const MIGRATIONS = [
   CREATE INDEX sightings_finding ON sightings (finding_id, at);
   CREATE UNIQUE INDEX sightings_event ON sightings (finding_id, event) WHERE event IS NOT NULL;
   CREATE UNIQUE INDEX findings_rule ON findings (project_id, rule) WHERE rule IS NOT NULL;`,
+
+  // Bets: what the lead builds because it expects it to help users. number: B-001. terms: what it promises and how that is seen (JSON).
+  // awaits, while it is proposed: challenge or revise. authors: every agent that wrote a version of it, so that none of them judges it.
+  // stage, once accepted: what is being built of a big bet. planned: planning turns in a row that left nothing to work on.
+  // challenge, starting_point and ended are JSON, with who and when. epic_id: set when it is accepted, never before.
+  // bet_findings: what a bet rests on, and what the product does about it today, where nobody had compared the two (here).
+  `CREATE TABLE bets (
+    id             INTEGER PRIMARY KEY,
+    project_id     INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    number         INTEGER NOT NULL,
+    turn_id        INTEGER REFERENCES lead_turns(id) ON DELETE SET NULL,
+    epic_id        INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    kind           TEXT NOT NULL,
+    title          TEXT NOT NULL,
+    terms          TEXT NOT NULL,
+    big            INTEGER NOT NULL DEFAULT 0,
+    state          TEXT NOT NULL,
+    awaits         TEXT,
+    stage          TEXT,
+    authors        TEXT NOT NULL,
+    changes        INTEGER NOT NULL DEFAULT 0,
+    planned        INTEGER NOT NULL DEFAULT 0,
+    challenge      TEXT,
+    starting_point TEXT,
+    ended          TEXT,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    accepted_at    TEXT,
+    built_at       TEXT,
+    UNIQUE (project_id, number)
+  );
+  CREATE UNIQUE INDEX bets_epic ON bets (epic_id) WHERE epic_id IS NOT NULL;
+  CREATE TABLE bet_findings (
+    bet_id     INTEGER NOT NULL REFERENCES bets(id) ON DELETE CASCADE,
+    finding_id INTEGER NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    here       TEXT,
+    PRIMARY KEY (bet_id, finding_id)
+  );`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.
