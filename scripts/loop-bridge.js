@@ -45,13 +45,6 @@ function limitOf(option, value) {
   throw new Error(`${option} needs a plain number, such as 5${given ? `, not "${given}"` : ''}.`);
 }
 
-// Without "--" before them, npm keeps the options for itself and passes on the rest: "npm run lead --stop ~/my-app" would start a lead, and
-// a limit would be gone. What npm kept is in its environment.
-export function assertNotKept(options, env, example) {
-  const kept = options.filter((o) => env[`npm_config_${o.replace(/^--(no-)?/, '').replaceAll('-', '_')}`] !== undefined);
-  if (kept.length) throw new Error(`Nothing was done, because npm kept ${kept.join(', ')} for itself. Put "--" before the options: ${example}`);
-}
-
 export const unknownOption = (arg, command) => `Unknown option: ${arg}${/^--[\w-]+=/.test(arg) ? `. Write its value after a space: ${arg.replace('=', ' ')}` : ''} (${command} -- --help)`;
 
 const FLAGS = { '--help': 'help', '--dry-run': 'dryRun', '--once': 'once', '--start': 'start', '--lead': 'lead', '--enable': 'enable', '--no-runner': 'noRunner', '--exit-on-limit': 'exitOnLimit' };
@@ -67,8 +60,22 @@ const BUDGETS = {
 // [name, least, most, what 0 means]
 const TIMES = { '--turn-timeout': ['turnTimeoutMinutes', 0.05, Infinity, 90], '--retry-minutes': ['retryMinutes', 1, Infinity, 30], '--wait': ['waitSeconds', 0, 60, 25], '--poll': ['pollSeconds', 1, Infinity, 5] };
 
+// Those of "npm run lead", but for --key: npm has a setting of that name too, and doesn't pass it on.
+const OF_LEAD = ['--status', '--stop', '--stop-board', '--keep-running', '--stay-awake', '--background', '--email', '--base', '--test', '--setup'];
+
+// Without "--" before them, npm keeps the options for itself and passes on the rest: "npm run lead --stop ~/my-app" would start a lead, and
+// a limit would be gone. What npm kept is in its environment. So is what stands in an .npmrc, and "email" is an old setting there.
+export function assertNotKept(env, command, script, example) {
+  const kept = [...[FLAGS, TEXTS, BUDGETS, TIMES].flatMap(Object.keys), '--per', ...OF_LEAD].filter((o) => {
+    const value = env[`npm_config_${o.replace(/^--(no-)?/, '').replaceAll('-', '_')}`];
+    return value !== undefined && (o !== '--email' || ['true', 'off'].includes(value));
+  });
+  if (!kept.length) return;
+  throw new Error(`Nothing was done, because npm kept ${kept.join(', ')} for itself. Put "--" before the options: ${command} -- ${example}\nIf it is there, your .npmrc has a setting of that name. Then write "node ${script}" instead of "${command} --".`);
+}
+
 export function parseBridgeArgs(argv = process.argv.slice(2), env = process.env) {
-  assertNotKept([FLAGS, TEXTS, BUDGETS, TIMES, { '--per': 1 }].flatMap(Object.keys), env, 'npm run loop -- APP --agents claude,codex');
+  assertNotKept(env, 'npm run loop', 'scripts/loop-bridge.js', 'APP --agents claude,codex');
   const opts = {
     project: '',
     url: env.KANBAN_URL || 'http://localhost:8080',

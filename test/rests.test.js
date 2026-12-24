@@ -2,7 +2,7 @@
 // sections 2, 3 and 8.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -746,21 +746,48 @@ test('without "--", npm keeps the options for itself, and then nothing starts', 
   fs.mkdirSync(dir);
   const scripts = path.resolve(import.meta.dirname, '../scripts');
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'x', version: '1.0.0', scripts: { lead: `node ${JSON.stringify(path.join(scripts, 'lead.js'))}`, loop: `node ${JSON.stringify(path.join(scripts, 'loop-bridge.js'))}` } }));
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(npm_|KANBAN_|API_KEY)/i.test(k)));
-  // A folder that isn't there: also without the check, nothing would start.
-  const npm = (...args) => new Promise((resolve) => execFile('npm', ['run', ...args], { cwd: dir, env: { ...env, KANBAN_URL: 'http://127.0.0.1:9' } }, (err, stdout, stderr) => resolve(`${err ? 'failed' : 'worked'}: ${stdout}${stderr}`)));
-  const all = await Promise.all([
+  // Whoever is signed in to a registry of their own may have this. The login is made up.
+  fs.writeFileSync(path.join(dir, 'npmrc'), 'email=ann@example.com\n//registry.example.com/:_auth=bWFkZTp1cA==\n');
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(npm_|KANBAN_|API_KEY)/i.test(k))), NPM_CONFIG_USERCONFIG: path.join(dir, 'npmrc'), KANBAN_URL: 'http://127.0.0.1:9' };
+  // A folder that isn't there: also without the check, nothing would start. In a group of its own, so that all of it can be ended.
+  const npm = (...args) => new Promise((resolve) => {
+    const child = spawn('npm', ['run', ...args], { cwd: dir, env, detached: true });
+    let said = '';
+    for (const out of [child.stdout, child.stderr]) out.on('data', (d) => (said += d));
+    const timer = setTimeout(() => process.kill(-child.pid, 'SIGKILL'), 20_000);
+    child.on('close', (code) => (clearTimeout(timer), resolve(`${code === null ? 'hung' : code ? 'failed' : 'worked'}: ${said}`)));
+  });
+  const kept = await Promise.all([
     npm('lead', '--stop', '/nowhere/app'),
     npm('lead', '/nowhere/app', '--budget-cost=5', '--per=day'),
+    npm('lead', '--budget-cost=5', '--', '/nowhere/app', '--looks', '2'),
+    npm('lead', '/nowhere/app', '--max-cost=5'),
+    npm('lead', '--email'),
+    npm('lead', '--email=off'),
     npm('loop', 'app', '--lead', '--budget-cost', '5'),
     npm('loop', 'app', '--no-runner'),
-    npm('lead', '--', '/nowhere/app', '--budget-cost', '5'),
   ]);
-  assert.match(all[0], /^failed: [^]*Nothing was done, because npm kept --stop for itself\. Put "--" before the options: npm run lead -- /);
-  assert.match(all[1], /npm kept --budget-cost, --per for itself/);
-  assert.match(all[2], /npm kept --lead, --budget-cost for itself\. Put "--" before the options: npm run loop -- APP/);
-  assert.match(all[3], /npm kept --no-runner for itself/);
-  assert.match(all[4], /There is no \/nowhere\/app/);
+  for (const [i, names] of ['--stop', '--budget-cost, --per', '--budget-cost', '--max-cost', '--email', '--email', '--lead, --budget-cost', '--no-runner'].entries()) {
+    const command = i < 6 ? 'lead' : 'loop';
+    assert.ok(kept[i].startsWith('failed') && kept[i].includes(`Nothing was done, because npm kept ${names} for itself. Put "--" before the options: npm run ${command} -- `), kept[i]);
+    assert.match(kept[i], new RegExp(`Then write "node scripts/${command === 'lead' ? 'lead' : 'loop-bridge'}\\.js" instead of "npm run ${command} --"`));
+  }
+  // Written as it should be, the address in the .npmrc is in nobody's way.
+  const right = await Promise.all([npm('lead', '--', '/nowhere/app', '--budget-cost', '5'), npm('lead', '--', '--stop', '/nowhere/app'), npm('lead', '--', '--help'), npm('loop', '--', '--help')]);
+  for (const [i, words] of [/There is no \/nowhere\/app/, /\/nowhere\/app/, /npm run lead -- <folder/, /npm run loop -- <PROJECT>/].entries()) {
+    assert.match(right[i], words);
+    assert.doesNotMatch(right[i], /npm kept|^hung/);
+  }
+
+  // Every option that the two commands name in their help. npm has a "key" of its own.
+  const options = new Set(right.slice(2).join('\n').match(/(?<![\w-])--[a-z][a-z-]+/g));
+  assert.ok(options.size > 45, [...options].join());
+  for (const option of options) {
+    if (option === '--key' || option === '--help') continue;
+    const taken = { [`npm_config_${option.replace(/^--(no-)?/, '').replaceAll('-', '_')}`]: 'true' };
+    assert.throws(() => parseBridgeArgs(['app'], taken), new RegExp(`npm kept ${option} for itself`));
+    assert.throws(() => parseLeadArgs(['app'], taken), (err) => err instanceof Stop && err.message.includes(`npm kept ${option} for itself`));
+  }
 });
 
 test('when somebody takes the limit away while the lead runs, an agent that pays for each use takes no more turns until there is one', async () => {

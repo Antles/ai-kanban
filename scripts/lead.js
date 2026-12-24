@@ -50,7 +50,7 @@ export function parseLeadArgs(argv = process.argv.slice(2), env = process.env) {
   const flags = { '-h': 'help', '--help': 'help', '--stop-board': 'stopBoard', '--keep-running': 'keepRunning', '--stay-awake': 'stayAwake', '--background': 'background', '--status': 'status', '--stop': 'stop' };
   const own = { '--key': 'key', '--agents': 'agents', '--base': 'base', '--test': 'test', '--setup': 'setup', '--url': 'url' };
   try {
-    assertNotKept([...Object.keys(flags), '--email', ...Object.keys(own), ...WITH_VALUE], env, 'npm run lead -- ~/code/my-app --status');
+    assertNotKept(env, 'npm run lead', 'scripts/lead.js', '~/code/my-app --looks 2');
   } catch (err) {
     throw new Stop(err.message);
   }
