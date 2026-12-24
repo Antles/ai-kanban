@@ -19,7 +19,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { agentEnv, askSignIn, capsFor, ensureMcp, howItPays, keyFor, loadAgents, parseAgentList } from './agents.js';
-import { boardFetch, rest } from './board-fetch.js';
+import { boardFetch, rest, tooOldForLead } from './board-fetch.js';
 import { boardApi, createWorker, killRunning, newShared } from './loop-worker.js';
 import { onStop, outliveReader } from './processes.js';
 import { loadRepos } from './repos.js';
@@ -434,6 +434,8 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
   // On a team board the bridge has no name of its own: it speaks as the first of its agents.
   const board = boardApi({ ...opts, apiKey: keyFor(specs[0].agent, opts.apiKey) }, 'loop-bridge');
   const at = `/api/projects/${encodeURIComponent(opts.project)}`;
+  const old = opts.lead && (await tooOldForLead(board, opts.url));
+  if (old) throw new Error(old);
   const env = parseRunnerArgs([]);
   // Where the code is on this machine, when the board doesn't have it (repos.json).
   const repos = opts.repos ?? (await loadRepos({ file: env.reposFile, log: (line) => log('bridge', line) }));

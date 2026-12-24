@@ -18,6 +18,17 @@ export const rest = (ms, signal) =>
 // A failed request that is worth sending again: the board wasn't reached, or a proxy or the board itself says to come back later.
 export const boardIsAway = (err) => !err.status || [502, 503, 504].includes(err.status);
 
+// A board from before the lead would take it for an ordinary loop without a word: that builds whatever is in To Do. call(method, path) asks
+// it. Returns what to tell the person, or null when it knows the lead.
+export async function tooOldForLead(call, url) {
+  const { info, paths = {} } = await call('GET', '/api/openapi.json');
+  if (paths['/api/projects/{key}/lead']) return null;
+  return (
+    `The board at ${url} runs an older AI Kanban${info?.version ? ` (${info.version})` : ''}, which doesn't know the lead. Nothing was started. Update the board first: ` +
+    'with Docker, `docker compose up -d --build` in a folder with this version. Without Docker, stop it and start it from this version. It makes a backup before it upgrades itself.'
+  );
+}
+
 // As fetch(), for a request whose body can be sent again (a string).
 export async function boardFetch(url, init = {}, { fetchFn = fetch, sleep = rest } = {}) {
   for (let attempt = 1; ; attempt++) {

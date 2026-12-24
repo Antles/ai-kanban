@@ -78,7 +78,7 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### Upgrading
 
-Nothing to do.
+For the lead, update the board too (`docker compose up -d --build`). With an older one, `npm run lead` says so and starts nothing.
 
 ## 1.0.0
 

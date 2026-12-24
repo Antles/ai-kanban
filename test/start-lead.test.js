@@ -9,7 +9,7 @@ import path from 'node:path';
 import { loadAgents, parseAgentList, twoModels } from '../scripts/agents.js';
 import { findChecks, ranNothing } from '../scripts/find-checks.js';
 import { hereZone } from '../scripts/loop-bridge.js';
-import { chooseAgents, ensureBoard, leadStatus, lookAtRepo, lookForAgents, parseLeadArgs, projectKey, startLead, stopBoard, stopLead } from '../scripts/lead.js';
+import { chooseAgents, ensureBoard, leadStatus, lookAtRepo, lookForAgents, parseLeadArgs, projectKey, startLead, Stop, stopBoard, stopLead } from '../scripts/lead.js';
 import { saveMail } from '../scripts/mailer.js';
 import { newProcess } from '../scripts/processes.js';
 import { installFakes } from './fake-agent-cli.js';
@@ -360,6 +360,31 @@ test('stopped while its tests are tried, it leaves nothing behind and starts not
   const [project] = await boardOf(files)('/api/projects');
   assert.equal((await boardOf(files)(`/api/projects/${project.key}/loop`)).status, 'idle');
   assert.equal(fakes.calls().length, 0);
+});
+
+test('a board from before the lead is left as it is, with what to do', async () => {
+  // As version 1 answers: it takes a loop with a mode that it doesn't know.
+  const asked = [];
+  const board = createServer((req, res) => {
+    asked.push(`${req.method} ${req.url}`);
+    const said = { '/api/health': { ok: true, version: '1.0.0' }, '/api/auth': { mode: 'personal' }, '/api/openapi.json': { info: { version: '1.0.0' }, paths: { '/api/projects/{key}/loop': {} } } }[req.url];
+    res.writeHead(said ? 200 : 404, { 'content-type': 'application/json' }).end(JSON.stringify(said ?? { error: `No route for ${req.method} ${req.url}` }));
+  });
+  await new Promise((r) => board.listen(0, '127.0.0.1', r));
+  const { port } = board.address();
+  const files = await home({ port });
+  const fakes = withClis({ claude: {}, codex: {} });
+  const repo = repoWith({ 'app.txt': 'x\n' });
+  try {
+    await assert.rejects(start(repo.dir, { files, fakes }), (err) => err instanceof Stop && /runs an older AI Kanban \(1\.0\.0\), which doesn't know the lead\. Nothing was started\. Update the board first/.test(err.message));
+    const { runAgents, parseBridgeArgs } = await import('../scripts/loop-bridge.js');
+    await assert.rejects(runAgents({ ...parseBridgeArgs(['APP', '--agents', 'claude,codex', '--lead', '--no-runner'], {}), url: `http://localhost:${port}` }, { log: () => {} }), /doesn't know the lead/);
+    assert.deepEqual(asked.filter((a) => !a.startsWith('GET')), [], 'nothing was changed on it');
+    assert.equal(fakes.calls().length, 0);
+  } finally {
+    board.closeAllConnections();
+    board.close();
+  }
 });
 
 test('a board that hangs keeps neither --status nor --stop waiting', async () => {

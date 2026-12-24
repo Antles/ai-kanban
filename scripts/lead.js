@@ -18,7 +18,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { mailOf as mailText } from '../src/update-page.js';
 import { askSignIn, loadAgents, parseAgentList, twoModels } from './agents.js';
 import { Login, labelOf, nodePath } from './at-login.js';
-import { boardFetch, rest } from './board-fetch.js';
+import { boardFetch, rest, tooOldForLead } from './board-fetch.js';
 import { readJson, writeJson } from './files.js';
 import { findChecks, ranNothing } from './find-checks.js';
 import { assertNotKept, execChild, hereZone, parseBridgeArgs, participantsOf, runAgents, stopNow, uncapped, unknownOption } from './loop-bridge.js';
@@ -518,6 +518,8 @@ async function begin(opts, { say = console.log, ask = null, exec = execChild, fi
   const mode = await api('GET', '/api/auth').catch((err) => {
     throw err.status === 401 ? new Stop(`The board at ${board.url} wants its key. Put KANBAN_API_KEY=<key> in ${short(files.env)}, and run this again.`) : err;
   });
+  const old = await tooOldForLead(api, board.url);
+  if (old) throw new Stop(old);
   if (mode.mode === 'team') throw new Stop(`${board.url} is a team board. There an admin makes the project and gives the agents their tokens: see docs/setup/team-server.md, then npm run loop -- KEY --agents claude,codex --lead.`);
   if (mode.director_key_required && mode.role !== 'director') throw new Stop(`The board at ${board.url} wants its Director key. Put KANBAN_DIRECTOR_KEY=<key> in ${short(files.env)}, and run this again.`);
 
