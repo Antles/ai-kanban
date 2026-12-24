@@ -81,9 +81,11 @@ export class Lessons {
     if (taskId && !this.mark(known, taskId, 'seen', by)) return this.format(known);
     const recurred = taskId && this.q("SELECT 1 FROM lesson_tasks WHERE lesson_id = ? AND task_id = ? AND kind = 'shown' AND edition = ?").get(known.id, taskId, known.edition) ? 1 : 0;
     if (recurred) this.mark(known, taskId, 'recurred', by);
-    this.q('UPDATE lessons SET sightings = sightings + 1, recurred = recurred + ?, updated_at = ? WHERE id = ?').run(recurred, ts, known.id);
+    // Also when the lesson had other words the last time.
+    const another = !taskId || !this.q("SELECT 1 FROM lesson_tasks WHERE lesson_id = ? AND task_id = ? AND kind = 'seen' AND edition <> ? LIMIT 1").get(known.id, taskId, known.edition);
+    this.q('UPDATE lessons SET sightings = sightings + ?, recurred = recurred + ?, updated_at = ? WHERE id = ?').run(another ? 1 : 0, recurred, ts, known.id);
     const row = this.q('SELECT * FROM lessons WHERE id = ?').get(known.id);
-    if (row.status === 'candidate' && row.sightings >= promoteAt) this.setStatus(row, 'active');
+    if (another && row.status === 'candidate' && row.sightings >= promoteAt) this.setStatus(row, 'active');
     else if (row.status === 'active' && row.shown >= MIN_SHOWN && row.recurred / row.shown >= FAIL_RATE) {
       this.setStatus(row, 'retired', `Came up again on ${row.recurred} of the ${row.shown} tasks that had it in their briefing.`);
     }

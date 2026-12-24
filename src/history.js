@@ -28,6 +28,26 @@ const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const lasted = (ms) => (ms < 2 * HOUR ? plural(Math.round(ms / 60_000), 'minute') : ms < 48 * HOUR ? plural(Math.round(ms / HOUR), 'hour') : plural(Math.round(ms / (24 * HOUR)), 'day'));
 const tasksIn = (events) => new Set(events.map((e) => e.task)).size;
 const casesIn = (events, perTask) => (perTask ? tasksIn(events) : new Set(events.map((e) => e.id)).size);
+// How long a task waited for the answer to a question of its agent, and why it doesn't any more if it was never answered: {ms, over, again}.
+// changes: what happened to the status of the task, in order. Nobody waits while it is done, or put away in the backlog. An agent that hands
+// it back puts nothing away, although a task that lacks something then goes to the backlog too.
+function waited(question, changes, ts) {
+  const until = question.answered_at ?? '9';
+  const later = [...changes, ...(question.done_at ? [{ at: question.done_at, went: 'done' }] : [])].filter((c) => c.at > question.asked_at && c.at <= until);
+  let from = question.asked_at;
+  let [ms, over, again] = [0, null, false];
+  const add = (to) => (ms += Math.max(0, Date.parse(to) - Date.parse(from)));
+  for (const { at, went, action } of later) {
+    const ends = went === 'done' ? 'done' : went === 'backlog' && !HANDED_BACK.includes(action) ? 'put away' : null;
+    if (from && ends) {
+      add(at);
+      [from, over] = [null, ends];
+    } else if (!from && !ends) [from, over, again] = [at, null, true];
+  }
+  if (from) add(question.answered_at ?? ts);
+  return { ms, over, again };
+}
+const HANDED_BACK = ['released', 'claim_expired'];
 const median = (list) => [...list].sort((a, b) => a - b)[Math.floor((list.length - 1) / 2)];
 
 // Each rule: least (how many cases it takes), of (what one case is), and find(h), which gives [{key?, title, claim, events}] for one
@@ -167,19 +187,18 @@ const RULES = {
       // A question that isn't blocking is often a note, and holds nobody up.
       const asked = h
         .q(
-          `SELECT q.*, t.number, CASE WHEN t.status = 'done' AND t.completed_at > q.asked_at THEN t.completed_at END AS done_at,
-             (SELECT MIN(a.created_at) FROM activity a WHERE a.task_id = t.id AND a.created_at > q.asked_at AND json_extract(a.detail, '$.changes.status[1]') = 'backlog') AS away_at
+          `SELECT q.*, t.number, CASE WHEN t.status = 'done' THEN t.completed_at END AS done_at
            FROM questions q JOIN tasks t ON t.id = q.task_id WHERE t.project_id = ? AND q.blocking = 1 AND q.asked_at >= ? ORDER BY q.id`,
         )
         .all(h.project.id, h.since);
-      // Once the task is done or put away, nobody waits for the answer any more.
-      const long = asked
-        .map((q) => ({ q, over: [q.done_at, q.away_at].filter(Boolean).sort()[0] }))
-        .map((x) => ({ ...x, without: x.over && (!x.q.answered_at || x.q.answered_at > x.over) }))
-        .map((x) => ({ ...x, ms: Date.parse((x.without ? x.over : x.q.answered_at) ?? h.ts) - Date.parse(x.q.asked_at) }))
-        .filter((x) => x.ms > LONG_ANSWER);
-      const events = long.map(({ q, over, without, ms }) => ({ id: `question:${q.id}`, at: q.asked_at, task: `${h.project.key}-${q.number}`, quote: `${q.asked_by} asked: ${line(q.question, 200)}. ${without ? `The task was ${over === q.done_at ? 'done' : 'put away'} ${lasted(ms)} later without an answer` : q.answered_at ? `The answer came ${lasted(ms)} later` : 'There was no answer yet when this was counted'}.` }));
-      const open = long.filter((x) => !x.q.answered_at && !x.without).length;
+      const changes = h.q("SELECT action, created_at AS at, json_extract(detail, '$.changes.status[1]') AS went FROM activity WHERE task_id = ? AND went IS NOT NULL ORDER BY id");
+      const long = asked.map((q) => ({ q, ...waited(q, changes.all(q.task_id), h.ts) })).filter((x) => x.ms > LONG_ANSWER);
+      const said = ({ q, ms, over, again }) => {
+        const after = again ? `after it had waited ${lasted(ms)} in all` : `${lasted(ms)} later`;
+        return over ? `The task was ${over} ${after}${again ? ',' : ''} without an answer` : q.answered_at ? `The answer came ${again ? `after the task had waited ${lasted(ms)} for it in all` : after}` : 'There was no answer yet when this was counted';
+      };
+      const events = long.map((x) => ({ id: `question:${x.q.id}`, at: x.q.asked_at, task: `${h.project.key}-${x.q.number}`, quote: `${x.q.asked_by} asked: ${line(x.q.question, 200)}. ${said(x)}.` }));
+      const open = long.filter((x) => !x.q.answered_at && !x.over).length;
       return [{ title: 'Questions wait long for an answer', claim: `${events.length} of ${plural(asked.length, 'blocking question')} waited more than eight hours. ${open} of them had no answer yet.`, events, base: asked.length }];
     },
   },

@@ -130,7 +130,7 @@ A sighting is one place where it was seen: a web address, a file at a commit, a 
     | `lesson` | a task on which it was raised although it was in the briefing, **in one project** | it was raised again, which is written down since KB-100 | the reviewer or the runner, by name | nobody wrote down when; or it had other words then than now |
     | `review_wait` | one submission | it was handed in | the board | it left review without a verdict |
     | `runner_wait` | one job | the runner was asked | the board | it was cancelled. While it waits for a repair of the base branch, it doesn't wait for the runner |
-    | `answer_wait` | one blocking question | it was asked | the agent that asked | the task is done or put away, with or without an answer |
+    | `answer_wait` | one blocking question | it was asked | the agent that asked | the task is done or put away in the backlog, with or without an answer. One that is taken up again waits again. An agent that hands it back puts nothing away |
     | `claim_expired` | one claim | it ran out | the board | |
     | `swapped` | one swap, per reason | the agent was swapped | the supervisor, only its own words | |
 

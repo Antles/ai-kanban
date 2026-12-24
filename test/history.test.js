@@ -439,6 +439,115 @@ test('what is older than 30 days is left alone, and waiting that is rare is no f
   assert.deepEqual((await read(quick)).added, [], '5 of 65');
 });
 
+test('a question waits for as long as its task does: not while that is put away, and again once it is taken up', async () => {
+  // Without hands-off, so that a question can hold a task up. The board's own way: ann takes a task, asks, and what follows is done on the board. Then all of it is moved to where the test wants it:
+  // when it was asked, and hours after that for each change of the status.
+  const asks = async (key, asked, ...steps) => {
+    const t = await task(key);
+    const did = async (method, path, body, as = 'ann') => {
+      const res = as ? await s.call(method, path, body, as) : await s.director(method, path, body);
+      assert.ok(res.status < 300, JSON.stringify(res.body));
+      return res.body;
+    };
+    if (steps[0]?.before) for (const status of ['todo', 'backlog']) await did('PATCH', `/api/tasks/${t}`, { status }, null);
+    else {
+      await did('PATCH', `/api/tasks/${t}`, { status: 'todo', labels: ['ui'] }, null);
+      await did('POST', `/api/tasks/${t}/claim`, {});
+    }
+    const row = s.app.kanban.taskRow(t).id;
+    const last = () => s.app.kanban.q('SELECT MAX(id) AS n FROM activity WHERE task_id = ?').get(row).n;
+    const until = last();
+    const { id: question } = await did('POST', `/api/tasks/${t}/questions`, { question: 'Which?' });
+    s.app.kanban.q('UPDATE activity SET created_at = ? WHERE task_id = ? AND id <= ?').run(ago(asked, 1), row, until);
+    s.app.kanban.q('UPDATE questions SET asked_at = ? WHERE id = ?').run(ago(asked), question);
+    for (const { after, status, back, answer } of steps.filter((x) => x.after)) {
+      const from = last();
+      if (answer) await did('POST', `/api/questions/${question}/answer`, { answer }, null);
+      else if (back) {
+        await did('PATCH', `/api/tasks/${t}`, { labels: [] }, null);
+        await did('POST', `/api/tasks/${t}/release`, {});
+      } else await did('PATCH', `/api/tasks/${t}`, { status }, null);
+      s.app.kanban.q('UPDATE activity SET created_at = ? WHERE task_id = ? AND id > ?').run(ago(asked, -after), row, from);
+      if (answer) s.app.kanban.q('UPDATE questions SET answered_at = ? WHERE id = ?').run(ago(asked, -after), question);
+      if (status === 'done') s.app.kanban.q('UPDATE tasks SET completed_at = ? WHERE id = ?').run(ago(asked, -after), row);
+    }
+    return did('GET', `/api/tasks/${t}`);
+  };
+  const [away, back] = [(after) => ({ after, status: 'backlog' }), (after) => ({ after, status: 'todo' })];
+
+  // Put away after an hour and taken up an hour later: it still waits, as the board says.
+  const key = await project({ hands_off: false });
+  for (const day of [3, 4, 5]) {
+    assert.equal((await asks(key, day)).waiting_on_director, true);
+    const again = await asks(key, day, away(1), back(2));
+    assert.deepEqual([again.waiting_on_director, again.status], [true, 'todo']);
+  }
+  assert.match((await only(key)).claim, /^6 of 6 blocking questions waited more than eight hours\. 6 of them had no answer yet\./);
+
+  // Handed back by its agent, and in the backlog only because something is missing.
+  const lacking = await project({ hands_off: false, required_fields: ['labels'] });
+  for (const day of [1, 2, 3]) {
+    const t = await asks(lacking, day, { after: 1, back: true });
+    assert.deepEqual([t.waiting_on_director, t.status], [true, 'backlog']);
+  }
+  assert.match((await only(lacking)).claim, /^3 of 3 blocking .* 3 of them had no answer yet\./);
+
+  // In the backlog before it was asked: whoever asked waits.
+  const early = await project({ hands_off: false });
+  for (const day of [1, 2, 3]) await asks(early, day, { before: true });
+  assert.match((await only(early)).claim, /^3 of 3 blocking .* 3 of them had no answer yet\./);
+
+  // Days in the backlog are no waiting, whether it is answered in the end, done, or put away again.
+  const short = await project({ hands_off: false });
+  await asks(short, 6, away(1), back(100), { after: 102, answer: 'Blue' });
+  await asks(short, 5, away(1), back(100), { after: 103, status: 'done' });
+  await asks(short, 7, away(1), back(100), away(104));
+  await asks(short, 4, away(1), { after: 70, answer: 'Blue' });
+  assert.deepEqual((await read(short)).added, []);
+
+  // But the hours before and after add up.
+  await asks(short, 6, away(5), back(100), { after: 105, answer: 'Blue' });
+  await asks(short, 5, away(5), back(100), { after: 106, status: 'done' });
+  await asks(short, 7, away(5), back(100), away(107), { after: 120, answer: 'Blue' });
+  await asks(short, 1, away(5), back(6));
+  const f = await only(short);
+  assert.match(f.claim, /^4 of 8 blocking .* 1 of them had no answer yet\./);
+  assert.deepEqual(f.sightings.map((x) => x.quote.replace(/^ann asked: Which\?\. /, '')).sort(), [
+    'The answer came after the task had waited 10 hours for it in all.',
+    'The task was done after it had waited 11 hours in all, without an answer.',
+    'The task was put away after it had waited 12 hours in all, without an answer.',
+    'There was no answer yet when this was counted.',
+  ]);
+});
+
+test('one task doesn\'t make a lesson active, whatever words the lesson has by then', async () => {
+  const key = await project();
+  const { lessons } = s.app.kanban;
+  const row = s.app.kanban.taskRow(await task(key));
+  const lesson = async () => (await s.call('GET', `/api/projects/${key}/lessons`)).body.map((l) => [l.status, l.sightings]);
+  const seen = (words, r = row) => s.app.kanban.tx(() => lessons.saw(id(key), words, { taskId: r.id, by: 'bob' }));
+  const [old, words] = ['Test the empty list too', 'Test the empty list too, and the full list'];
+  seen(old);
+  seen(old);
+  assert.deepEqual(await lesson(), [['candidate', 1]]);
+  assert.equal((await s.call('PATCH', `/api/projects/${key}/lessons/L-1`, { text: words }, 'ann')).status, 200);
+  seen(words);
+  seen(words);
+  assert.deepEqual(await lesson(), [['candidate', 1]]);
+  seen(words, s.app.kanban.taskRow(await task(key)));
+  assert.deepEqual(await lesson(), [['active', 2]]);
+  // One that was only told the words before is another.
+  const third = s.app.kanban.taskRow(await task(key));
+  s.app.kanban.tx(() => lessons.forTask(third, { claim: true }));
+  assert.equal((await s.call('PATCH', `/api/projects/${key}/lessons/L-1`, { text: `${words} of it` }, 'ann')).status, 200);
+  seen(words, third);
+  assert.deepEqual(await lesson(), [['active', 3]]);
+  // Somebody made it a candidate again: that same task is no reason to undo it.
+  for (const change of [{ status: 'candidate' }, { text: old }]) assert.equal((await s.call('PATCH', `/api/projects/${key}/lessons/L-1`, change, 'ann')).status, 200);
+  seen(old);
+  assert.deepEqual(await lesson(), [['candidate', 3]]);
+});
+
 test('a question that blocks nobody is no waiting', async () => {
   const key = await project();
   for (let i = 0; i < 5; i++) await CASES.answer_wait(key, 1 + i);
