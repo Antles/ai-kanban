@@ -608,3 +608,25 @@ test('a loop starts the runner of its own machine, whether or not a teammate has
   const here = (name) => hasRunnerHere({ online: true, machines: [{ name, online: true }] }, { url: s.base, token: bobLaptop.token.secret });
   assert.deepEqual([await here('bob-laptop'), await here('ann-mac')], [true, false]);
 });
+
+test('commits that the git host refuses before the review are nobody’s failed merge', async (t) => {
+  const { s, host, run, take, task, get, ann, annMac, annBot, db } = await onHost(t);
+  const key = await task('One');
+  await take(annMac, annBot, 'ann-claude', WRITE('key.txt', 'secret'));
+  host.refuse('remote: error: GH013: Repository rule violations found.\n- GITHUB PUSH PROTECTION\n  - Push cannot contain secrets');
+  await run(annMac);
+  const now = await get(key);
+  assert.deepEqual([now.status, now.sharing, host.pushes().length], ['todo', undefined, 0]);
+  assert.match(now.comments.at(-1).body, /Submitted, but GitHub refuses these commits:[^]*Push cannot contain secrets/);
+
+  const detail = JSON.parse(db.prepare("SELECT detail FROM activity WHERE action = 'merge_failed'").get().detail);
+  assert.deepEqual([detail.not_pushed, detail.sharing], ['github', true]);
+  assert.match(detail.message, /^Submitted, but GitHub refuses these commits: error: GH013: Repository rule violations found\. - GITHUB PUSH PROTECTION - Push cannot contain secrets [^`]*…$/);
+  const report = (await ann('GET', '/api/projects/APP/loop/runs/latest')).body;
+  assert.deepEqual(report.disagreements.map((d) => [d.kind, /GitHub refuses these commits/.test(d.text)]), [['push', true]]);
+  assert.ok(report.timeline.moves.some((m) => m.what === 'couldn’t be pushed'), JSON.stringify(report.timeline.moves));
+  assert.match(s.app.kanban.runs.html('APP', 'latest'), /<h3>Couldn’t be pushed/);
+  const { agents } = (await ann('GET', '/api/projects/APP/scoreboard')).body;
+  const score = agents.find((a) => a.agent === 'ann-claude');
+  assert.deepEqual([score.returned_by_runner, score.failed_merges], [1, 0]);
+});

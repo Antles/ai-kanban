@@ -141,6 +141,8 @@ test('what only the agent can fix goes back to it: conflicts on the host, and co
   const leak = await accepted({ 'key.txt': 'secret\n' });
   assert.equal((await get(leak.key)).status, 'todo');
   assert.match(await comments(leak.key), /GitHub refuses these commits:.*Push cannot contain secrets.*rewrite them/s);
+  const [refused, conflict] = s.app.kanban.db.prepare("SELECT detail FROM activity WHERE action = 'merge_failed' AND task_key IN (?, ?) ORDER BY id DESC").all(leak.key, clash.key).map((r) => JSON.parse(r.detail));
+  assert.deepEqual([refused.not_pushed, refused.sharing, conflict.not_pushed, conflict.conflicts], ['github', undefined, undefined, ['a.txt']], 'only a conflict is a merge that failed');
   assert.equal(host.pulls.length, 0);
 });
 

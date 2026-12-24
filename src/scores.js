@@ -138,7 +138,7 @@ export class Scores {
       // A person who read it on the git host is a reviewer too.
       else if (e.action === 'pull_request_changes') set('returned', 'review');
       else {
-        set('returned', e.action === 'merge_failed' ? 'merge' : 'runner');
+        set('returned', e.action === 'merge_failed' && !detail.sharing ? 'merge' : 'runner');
         if (detail.claimed_passed?.length) s.false_claim = true;
         if (detail.conflicts?.length) s.conflict = true;
       }

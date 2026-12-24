@@ -157,6 +157,7 @@ export class LoopRuns {
       if (e.action === 'verify_failed') {
         return [{ ...base, kind: e.detail.claimed_passed?.length ? 'false_claim' : 'checks', text: `${(e.detail.failed ?? []).join(', ') || 'Checks'} failed${e.detail.claimed_passed?.length ? ', though the agent had reported them as passed' : ''}.` }];
       }
+      if (e.action === 'merge_failed' && e.detail.not_pushed) return [{ ...base, kind: 'push', text: clip(e.detail.message, 600) }];
       if (e.action === 'merge_failed') {
         return [{ ...base, kind: 'merge', text: e.detail.conflicts?.length ? `Conflicts in ${e.detail.conflicts.join(', ')}.` : `${(e.detail.failed ?? []).join(', ') || 'The merge'} failed on top of the base branch.` }];
       }
@@ -210,7 +211,7 @@ export class LoopRuns {
         if (!(k in at) && !(k in start)) start[k] = at[k] = from;
         to = next;
       }
-      const note = { submitted: 'submitted', reviewed: e.detail.verdict === 'accepted' ? 'accepted' : 'sent back', verify_failed: 'failed the runner', verified: 'verified by the runner', merged: 'merged', merge_failed: 'failed to merge', pull_request_changes: 'sent back', pull_request_closed: 'closed on the git host' }[e.action];
+      const note = { submitted: 'submitted', reviewed: e.detail.verdict === 'accepted' ? 'accepted' : 'sent back', verify_failed: 'failed the runner', verified: 'verified by the runner', merged: 'merged', merge_failed: e.detail.not_pushed ? 'couldn’t be pushed' : 'failed to merge', pull_request_changes: 'sent back', pull_request_closed: 'closed on the git host' }[e.action];
       if (to === null && !note) continue;
       if (to !== null) at[k] = to;
       moves.push({ at: e.created_at, task: k, by: e.actor, ...(to !== null && { to }), what: note ?? (e.action === 'created' ? 'created' : e.action) });
@@ -238,7 +239,7 @@ export class LoopRuns {
       ${t.pull_request ? `<p class="meta">${pullLine(t.pull_request)}${t.merged ? ` as <code>${esc(String(t.commit).slice(0, 10))}</code>` : ''}</p>` : ''}
       <p class="meta">Built by ${esc(t.built_by ?? 'nobody yet')}${t.reviewed_by ? `, accepted by ${esc(t.reviewed_by)}` : ''} · ${plural(t.rounds, 'submission')}${t.tokens ? ` · ${count(t.tokens)} tokens` : ''}${t.cost_usd ? ` · ${money(t.cost_usd)}` : ''}</p>
       ${t.criteria.length ? `<details><summary>${t.criteria.filter((c) => c.done).length} of ${plural(t.criteria.length, 'criterion').replace('criterions', 'criteria')} met</summary><ul>${t.criteria.map((c) => `<li>${c.done ? '✓' : '○'} ${esc(c.text)}${c.evidence ? ` <span class="meta">${esc(clip(c.evidence, 200))}</span>` : ''}</li>`).join('')}</ul></details>` : ''}</article>`;
-    const kinds = { review: 'Sent back in review', false_claim: 'Claimed a pass that failed', checks: 'Failed the runner', merge: 'Failed to merge', host: 'Sent back on the git host', completion: 'Completion rejected' };
+    const kinds = { review: 'Sent back in review', false_claim: 'Claimed a pass that failed', checks: 'Failed the runner', merge: 'Failed to merge', push: 'Couldn’t be pushed', host: 'Sent back on the git host', completion: 'Completion rejected' };
     const stat = (value, label) => `<div><b>${esc(value)}</b><span>${esc(label)}</span></div>`;
     // "<" is escaped so no title or name in the data can close the script element.
     const data = JSON.stringify(r.timeline).replace(/</g, '\\u003c').replace(/\u2028|\u2029/g, ' ');

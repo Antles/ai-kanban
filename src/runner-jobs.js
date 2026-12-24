@@ -50,6 +50,11 @@ const keyOfRunner = (r) => (r.token_id ? `token:${r.token_id}` : r.name);
 // Which machine a result is from, and whose it is (on a team board).
 const from = (result) => ({ ...(result.machine && { machine: result.machine }), ...(result.owner && { owner: result.owner }) });
 const short = (sha) => String(sha ?? '').slice(0, 10);
+// What a git host answered, in one line for lists. The agent gets all of it.
+const inBrief = (said) => {
+  const line = said.replace(/`{3}|\bremote:/g, ' ').replace(/\s+/g, ' ').trim();
+  return line.length > 200 ? `${line.slice(0, 200).replace(/\s\S*$/, '')}…` : line;
+};
 const readJson = (value, fallback) => (value ? JSON.parse(value) : fallback);
 const named = (names) => names.map((n) => `"${n}"`).join(', ');
 
@@ -706,12 +711,16 @@ export class RunnerJobs {
       heading: 'Sent back by the runner',
       feedback: lines.join('\n\n') || 'The runner could not verify this commit.',
     });
+    // It never got to a merge: the git host refused the commits, or somebody else's are on the branch.
+    const notPushed = ON_HOST.includes(job.kind) && !result.conflicts?.length;
     this.kanban.log(row.project_id, row.id, key, 'runner', job.kind === 'verify' ? 'verify_failed' : 'merge_failed', {
       commit: job.commit_sha,
       failed: failed.map((c) => c.name),
       ...(claimed.length && { claimed_passed: claimed }),
       ...(result.conflicts?.length && { conflicts: result.conflicts }),
-      ...(result.message && { message: result.message.slice(0, 300) }),
+      ...(result.message && { message: notPushed ? inBrief(result.message) : result.message.slice(0, 300) }),
+      ...(notPushed && { not_pushed: this.kanban.settingsFor(row.project_id).pull_requests ?? 'github' }),
+      ...(job.kind === 'share' && { sharing: true }),
       ...from(result),
       changes,
     });

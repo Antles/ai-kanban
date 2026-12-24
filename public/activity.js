@@ -41,3 +41,7 @@ export function groupActivity(items, now = new Date()) {
   }
   return days;
 }
+
+// What a runner is doing with a job of this kind, in front of the task it is about. host: {label, pull} of the project's git host.
+export const runnerDoes = (kind, { label, pull }) =>
+  ({ verify: 'checking', merge: 'merging', base: 'checking the base branch', pull_request: `opening a ${pull} for`, share: `pushing to ${label} for review` })[kind] ?? 'working on';

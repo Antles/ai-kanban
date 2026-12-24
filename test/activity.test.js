@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { groupActivity, dayLabel } from '../public/activity.js';
+import { groupActivity, dayLabel, runnerDoes } from '../public/activity.js';
+import { JOB_KINDS } from '../src/runner-jobs.js';
 
 const now = new Date('2026-09-30T18:00:00');
 const at = (iso) => new Date(iso).toISOString();
@@ -35,4 +36,11 @@ test('consecutive rows by one actor on one task within 5 minutes merge; anything
 test('rows without a task never merge', () => {
   const days = groupActivity([row(2, 'human', null, '2026-09-30T17:00:00', 'sprint_created'), row(1, 'human', null, '2026-09-30T16:59:00', 'sprint_created')], now);
   assert.equal(days[0].entries.length, 2);
+});
+
+test('the Loop view has words of its own for every kind of runner job', () => {
+  const words = JOB_KINDS.map((kind) => runnerDoes(kind, { label: 'GitLab', pull: 'merge request' }));
+  assert.equal(new Set(words).size, JOB_KINDS.length);
+  assert.ok(!words.includes(runnerDoes('from a newer version', {})), words.join(', '));
+  assert.ok(words.includes('pushing to GitLab for review'));
 });

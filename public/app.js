@@ -2,7 +2,7 @@
 import { icon, statusIcon, priorityIcon, statusName } from './icons.js';
 import { esc, markdown, inline } from './markdown.js';
 import { hue, initials } from './people.js';
-import { groupActivity } from './activity.js';
+import { groupActivity, runnerDoes } from './activity.js';
 import { cardEdge, quietCard } from './card-state.js';
 import { menuButton, bindMenus, menuIsOpen, openMenu, openMenuAt, openPalette, paletteIsOpen, closeMenu } from './menu.js';
 import { fuzzyRank } from './fuzzy.js';
@@ -1688,6 +1688,7 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
     case 'repo_checked':
       return `did the checks${task ? ` on${task}` : ''} that were skipped${a.detail.violations ? `: ${a.detail.violations} rule${a.detail.violations === 1 ? '' : 's'} broken` : ''}`;
     case 'merge_failed':
+      if (a.detail.not_pushed) return `couldn't push${task} to ${gitHost({ host: a.detail.not_pushed }).label}${a.detail.sharing ? ' for its review' : ''}${on(a.detail)}: ${esc(a.detail.message ?? 'it was refused')}`;
       return `could not merge${task}: ${
         a.detail.conflicts?.length ? `conflicts in ${a.detail.conflicts.map((f) => `<code>${esc(f)}</code>`).join(', ')}` : a.detail.failed.length ? `${a.detail.failed.map(esc).join(', ')} failed` : esc(a.detail.message ?? 'it failed')
       }`;
@@ -4380,17 +4381,17 @@ function runnerHtml(l, runner) {
     return `<div class="loop-banner"><span class="small"><strong>No runner is connected.</strong> Work waits until one checks it. Loops started with <code>npm run loop</code> bring their own; to start one by itself: ${team ? 'make it a token in Team settings, under Machines' : copyCode(cmd)}.</span></div>`;
   }
   const now = runner.queue.find((j) => j.status === 'running');
-  const what = { verify: 'checking', merge: 'merging', base: 'checking the base branch', pull_request: `opening a ${gitHost({ host: runner.pull_requests }).pull} for` };
+  const doing = (j) => runnerDoes(j.kind, gitHost({ host: runner.pull_requests }));
   if (runner.machines.some((m) => m.owner)) {
     const busy = (m) => runner.queue.find((j) => j.status === 'running' && j.machine === m.name);
     const line = (m) => `<li><strong>${esc(m.name)}</strong> <span class="muted">(${esc(m.owner)})</span> ${
-      !m.online ? `<span class="muted">last seen ${ago(m.last_seen_at)}</span>` : busy(m) ? `${what[busy(m).kind]}${busy(m).task ? ` ${taskLink(busy(m).task)}` : ''}` : 'connected'
+      !m.online ? `<span class="muted">last seen ${ago(m.last_seen_at)}</span>` : busy(m) ? `${doing(busy(m))}${busy(m).task ? ` ${taskLink(busy(m).task)}` : ''}` : 'connected'
     }</li>`;
     const waiting = runner.queue.filter((j) => j.status === 'queued').length;
     return `<div class="small"><p class="muted">Machines that check and merge the work${waiting ? ` · ${waiting} waiting` : ''}</p><ul class="machine-list">${runner.machines.map(line).join('')}</ul></div>`;
   }
   return `<p class="muted small">Runner <strong>${esc(runner.runner.name)}</strong> is connected${runner.runner.signed ? ', results signed' : ''}: ${
-    now ? `${what[now.kind]}${now.task ? ` ${taskLink(now.task)}` : ''}` : 'idle'
+    now ? `${doing(now)}${now.task ? ` ${taskLink(now.task)}` : ''}` : 'idle'
   }${runner.queue.length > (now ? 1 : 0) ? ` · ${runner.queue.length - (now ? 1 : 0)} waiting` : ''}</p>`;
 }
 
