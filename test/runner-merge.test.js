@@ -5,6 +5,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { startServer } from './helpers.js';
 import { runnerKit, workDir } from './runner-helpers.js';
+import { loadAgents } from '../scripts/agents.js';
+import { parseBridgeArgs, runAgents } from '../scripts/loop-bridge.js';
+import { runRunner } from '../scripts/runner.js';
 
 let s;
 const { project, run, get, comments, work, commitOn, review } = runnerKit(() => s);
@@ -94,10 +97,102 @@ test("someone's uncommitted work on the base branch is never overwritten", async
   await run('DIRTY');
   await review(key, 'accept');
   fs.writeFileSync(path.join(repo.dir, 'a.txt'), 'mine, not committed\n');
-  const log = await run('DIRTY');
-  assert.match(log.join('\n'), /retry/);
+  // Nobody is to blame for that, so it isn't sent back however long it takes, and the board says what to do.
+  for (let i = 0; i < 7; i++) {
+    const log = await run('DIRTY');
+    assert.match(log.join('\n'), /waits: .*a\.txt that isn't committed\. Commit it/);
+    assert.doesNotMatch(log.join('\n'), /test: passed/, 'the checks do not run for nothing');
+    const again = Date.parse((await get(key)).merge.retry_at) - Date.now();
+    assert.ok(again > 50_000 && again <= 60_000, 'a minute later, each time');
+    s.app.kanban.q("UPDATE runner_jobs SET not_before = NULL WHERE status = 'queued'").run();
+  }
+  const job = () => s.app.kanban.q("SELECT * FROM runner_jobs WHERE kind = 'merge' AND task_id = (SELECT MAX(task_id) FROM runner_jobs) ORDER BY id DESC LIMIT 1").get();
+  assert.equal(job().attempts, 0, 'waiting for a person uses up no tries');
+  s.app.kanban.q('UPDATE runner_jobs SET attempts = 5 WHERE id = ?').run(job().id);
+  await run('DIRTY');
+  s.app.kanban.q("UPDATE runner_jobs SET not_before = NULL WHERE status = 'queued'").run();
   assert.equal(fs.readFileSync(path.join(repo.dir, 'a.txt'), 'utf8'), 'mine, not committed\n');
-  assert.equal((await get(key)).status, 'review');
+  const held = await get(key);
+  assert.equal(held.status, 'review');
+  assert.match(held.merge.problem, /work in a\.txt that isn't committed$/);
+  assert.match(held.merge.fix, /^Commit it/);
+  assert.equal(held.activity.filter((a) => a.action === 'merge_held').length, 1, 'said once');
+
+  repo.git('checkout', '-q', '--', 'a.txt');
+  await run('DIRTY');
+  assert.equal((await get(key)).status, 'done');
+  assert.equal(fs.readFileSync(path.join(repo.dir, 'a.txt'), 'utf8'), 'theirs\n');
+});
+
+test('a runner that stays says once that a merge waits, however often it tries', async () => {
+  const repo = await project('ONCE', { merge_queue: true });
+  const { key } = await work(repo, 'ONCE', { 'a.txt': 'theirs\n' });
+  await run('ONCE');
+  await review(key, 'accept');
+  fs.writeFileSync(path.join(repo.dir, 'a.txt'), 'mine\n');
+  const stop = new AbortController();
+  const log = [];
+  const running = runRunner({ url: s.base, projects: ['ONCE'], name: 'runner', workDir, checkTimeoutMinutes: 1, waitSeconds: 0, signal: stop.signal }, { log: (l) => log.push(l) });
+  const merge = () => s.app.kanban.q("SELECT * FROM runner_jobs WHERE kind = 'merge' ORDER BY id DESC LIMIT 1").get();
+  for (let tries = 0; tries < 3; ) {
+    if (merge().status === 'queued' && merge().not_before) {
+      tries += 1;
+      s.app.kanban.q("UPDATE runner_jobs SET not_before = NULL WHERE id = ?").run(merge().id);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  repo.git('checkout', '-q', '--', 'a.txt');
+  while ((await get(key)).status !== 'done') await new Promise((r) => setTimeout(r, 20));
+  stop.abort();
+  await running;
+  assert.equal(log.filter((l) => /waits: /.test(l)).length, 1, log.join('\n'));
+  assert.equal(log.filter((l) => /merging/.test(l)).length, 1, log.join('\n'));
+  assert.match(log.join('\n'), /passed/);
+});
+
+test('agents that start right after a runner stopped still get one, so accepted work lands', async () => {
+  const repo = await project('AGAIN', { merge_queue: true });
+  const { key } = await work(repo, 'AGAIN', { 'a.txt': 'new\n' });
+  await run('AGAIN');
+  await review(key, 'accept');
+  await s.call('POST', '/api/projects/AGAIN/loop/start', { goal: 'g', participants: ['zed', 'yan'] });
+  const log = [];
+  const file = path.join(workDir, 'agents.json');
+  fs.writeFileSync(file, JSON.stringify({ agents: { zed: { bin: process.execPath, headless: ['-v', '{prompt}'], provider: 'zed' } } }));
+  const agents = loadAgents({ file });
+  const loop = runAgents(
+    { ...parseBridgeArgs(['AGAIN', '--agents', 'zed'], {}), url: s.base, waitSeconds: 0, repo: repo.dir, runnerLookMs: 30, runner: { workDir, checkTimeoutMinutes: 1, waitSeconds: 0 } },
+    { agents, log: (tag, m) => log.push(`${tag}: ${m}`), sleep: () => new Promise((r) => setTimeout(r, 20)) },
+  );
+  await new Promise((r) => setTimeout(r, 300));
+  assert.doesNotMatch(log.join('\n'), /bridge runs one/, 'the one that just stopped still seems to be there');
+  s.app.kanban.q("UPDATE runners SET last_seen_at = '2020-01-01T00:00:00.000Z'").run();
+  for (let i = 0; i < 400 && (await get(key)).status !== 'done'; i++) await new Promise((r) => setTimeout(r, 25));
+  const { status } = await get(key);
+  await s.call('POST', '/api/projects/AGAIN/loop/stop', {});
+  await loop;
+  assert.equal(status, 'done', log.join('\n'));
+  assert.equal(log.filter((l) => /bridge runs one/.test(l)).length, 1);
+});
+
+test('a file that git does not know about, ignored or not, is not written over either', async () => {
+  const repo = await project('SECRET', { merge_queue: true });
+  repo.commit({ '.gitignore': 'local.env\n' }, 'ignore');
+  const dir = path.join(repo.dir, '..', `${path.basename(repo.dir)}-forced`);
+  const { key } = await work(repo, 'SECRET', { 'b.txt': 'b\n' });
+  repo.git('worktree', 'add', '-q', dir, `kanban/${key.toLowerCase()}`);
+  fs.writeFileSync(path.join(dir, 'local.env'), 'theirs\n');
+  repo.git('-C', dir, 'add', '-f', 'local.env');
+  repo.git('-C', dir, 'commit', '-q', '-m', 'adds an ignored file');
+  const commit = repo.git('-C', dir, 'rev-parse', 'HEAD');
+  repo.git('worktree', 'remove', '--force', dir);
+  assert.equal((await s.call('POST', `/api/tasks/${key}/submit`, { summary: 'again', commit }, 'ann')).status, 200);
+  await run('SECRET');
+  await review(key, 'accept');
+  fs.writeFileSync(path.join(repo.dir, 'local.env'), 'my key\n');
+  await run('SECRET');
+  assert.equal(fs.readFileSync(path.join(repo.dir, 'local.env'), 'utf8'), 'my key\n');
+  assert.match((await get(key)).merge.problem, /work in local\.env/);
 });
 
 test('a base branch that broke gets one fix task, and other work waits for it instead of being blamed', async () => {

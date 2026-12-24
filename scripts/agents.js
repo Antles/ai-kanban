@@ -61,6 +61,9 @@ export const BUILTIN_AGENTS = {
     interactive: ['{model_args}', '--permission-mode', 'auto', '--mcp-config', '{mcp_config}', '--allowedTools', 'mcp__kanban', '--', '{prompt}'],
     model_args: ['--model', '{model}'],
     output: 'claude-json',
+    signed_out: { ask: ['auth', 'status'], says: '"loggedIn":\\s*false', fix: 'run claude and sign in' },
+    // Claude Code takes another model by itself when a plan doesn't have one of these.
+    models: ['opus', 'sonnet'],
     // A key or a cloud account pays per use. claude.ai and the token of `claude setup-token` are a subscription.
     pays: { ask: ['auth', 'status'], plan: '"authMethod":\\s*"(claude\\.ai|oauth_token)"', use: '"authMethod":\\s*"(api_key|third_party)"' },
     limits: {
@@ -82,6 +85,8 @@ export const BUILTIN_AGENTS = {
     mcp_list: ['mcp', 'list'],
     mcp_add: ['mcp', 'add', '--header', 'X-Agent: {agent}', '{auth_header}', 'kanban', '{board}/mcp'],
     output: 'agy-json',
+    signed_out: { ask: ['models'], says: 'sign in', fix: 'run agy and sign in' },
+    models: { ask: ['models'], read: 'lines' },
     pays: 'plan', // It signs in with a Google account, and takes no key.
     // No web: without a window it can search, but has no tool that opens a page.
     limits: {
@@ -100,6 +105,8 @@ export const BUILTIN_AGENTS = {
     interactive: ['--approve-for-me', '{codex_mcp}', '{model_args}', '{prompt}'],
     model_args: ['--model', '{model}'],
     output: 'codex-jsonl',
+    signed_out: { ask: ['login', 'status'], says: 'not logged in', fix: 'run codex login' },
+    models: { ask: ['debug', 'models'], read: 'json' },
     pays: { ask: ['login', 'status'], plan: 'using ChatGPT', use: 'API key' },
     limits: {
       web: codexLimits(CODEX_READS, 'web_search="live"'),
@@ -206,7 +213,7 @@ const strings = (value, field, name) => {
 // Checks one entry of agents.json, on top of the built-in it extends (or shares its name with).
 function normAgent(name, raw, base = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`agents.${name} must be an object`);
-  const known = ['label', 'agent', 'provider', 'bin', 'protocol', 'headless', 'interactive', 'model', 'model_args', 'mcp_list', 'mcp_add', 'output', 'usage_limit', 'roles', 'env', 'limits', 'pays', 'extends'];
+  const known = ['label', 'agent', 'provider', 'bin', 'protocol', 'headless', 'interactive', 'model', 'model_args', 'mcp_list', 'mcp_add', 'output', 'usage_limit', 'roles', 'env', 'limits', 'pays', 'signed_out', 'models', 'extends'];
   const unknown = Object.keys(raw).filter((k) => !known.includes(k) && !k.startsWith('_'));
   if (unknown.length) throw new Error(`agents.${name} has unknown fields: ${unknown.join(', ')} (known: ${known.join(', ')})`);
   const spec = { protocol: 'text', output: 'text', model_args: [], ...base, label: raw.label ?? (base.label && raw.extends ? `${base.label} (${name})` : (base.label ?? name)), ...(raw.extends && { agent: name }) };
@@ -240,6 +247,7 @@ function normAgent(name, raw, base = {}) {
     const { ask, plan, use } = spec.pays ?? {};
     if (!Array.isArray(ask) || typeof plan !== 'string' || typeof use !== 'string') throw new Error(`agents.${name}.pays must be "plan" (a subscription, or a model of your own), "use" (a key that costs money per use), or {ask, plan, use}`);
   }
+  if (spec.signed_out && (!Array.isArray(spec.signed_out.ask) || typeof spec.signed_out.says !== 'string')) throw new Error(`agents.${name}.signed_out must be {ask: [args], says: "pattern", fix: "what to do"}`);
   // Your own patterns come on top of the shared ones.
   if (spec.usage_limit) strings(spec.usage_limit, 'usage_limit', name).forEach((p) => new RegExp(p, 'i'));
   return { kind: name, ...spec };
@@ -286,9 +294,9 @@ export function parseAgentList(value, agents) {
     .map((v) => v.trim())
     .filter(Boolean)
     .map((item) => {
-      const at = item.indexOf('=');
-      const spec = agentSpec(at < 0 ? item : item.slice(at + 1), agents);
-      return at < 0 ? spec : { ...spec, agent: item.slice(0, at).trim() };
+      const [, name, cli, model] = /^(?:([^=]*)=)?([^:]*)(?::(.+))?$/.exec(item);
+      const spec = agentSpec(cli, agents);
+      return { ...spec, ...(name && { agent: name.trim() }), ...(model && { model: model.trim() }) };
     });
   const names = out.map((a) => a.agent.toLowerCase());
   const twice = names.find((n, i) => names.indexOf(n) !== i);
@@ -545,6 +553,23 @@ export async function howItPays(spec, ask) {
   const said = await ask(spec.bin, spec.pays.ask).then((r) => `${r.stdout}\n${r.stderr}`, (err) => String(err.message));
   if (new RegExp(spec.pays.use, 'i').test(said)) return 'use';
   return new RegExp(spec.pays.plan, 'i').test(said) ? 'plan' : 'unknown';
+}
+
+// Two different models of one CLI, so that one can check the other: [names], or [] when it can't be told. Of a list, the first is what the
+// CLI prefers, and the second the first one of another kind: not the same model with less effort, nor an older version of it.
+export async function twoModels(spec, ask) {
+  if (Array.isArray(spec.models)) return spec.models.slice(0, 2);
+  if (!spec.models) return [];
+  const said = await ask(spec.bin, spec.models.ask).then((r) => r.stdout, () => '');
+  let names = [];
+  if (spec.models.read === 'json') {
+    try {
+      names = JSON.parse(said).models.filter((m) => m.visibility !== 'hide' && !m.upgrade).map((m) => m.slug);
+    } catch {}
+  } else names = [...said.matchAll(/^([\w.-]+)\t/gm)].map((m) => m[1]).filter((m, i, all) => m.endsWith('-high') || !all.some((o) => o.endsWith('-high')));
+  const kind = (name) => name.replace(/-(low|medium|high|xhigh)$/, '').split('-').at(-1);
+  const other = names.find((m) => kind(m) !== kind(names[0]));
+  return names.length > 1 ? [names[0], other ?? names[1]] : [];
 }
 
 export const limitPatterns = (spec) => [...USAGE_LIMIT_PATTERNS, ...(spec.usage_limit ?? []).map((p) => new RegExp(p, 'i'))];

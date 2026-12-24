@@ -34,10 +34,19 @@ Each version says what changed and whether you need to do anything when you upgr
   worth doing it rests, 6 to 48 hours, and says until when and why. A new finding or task is taken up at once. `--budget-minutes`,
   `--budget-tokens` and `--budget-cost` with `--per day` or `week` limit what it uses. An agent that pays for each use needs such a cap.
 - The board knows when an agent that the bridge runs is out of usage, and until about when. The bridge reads the time from the CLI's own message.
+- **One command starts the lead on any repo:** `npm run lead -- ~/code/my-app`. It starts a board if none is running, makes the project, finds the
+  agents that are signed in and the repo's tests, says what is going to happen, and goes. The same command goes on where it was.
+- **A first check comes first.** In a project without a check that has to pass, a lead has one made before anything else is accepted. The agent
+  hands in the command with the work (`first_check`), the runner tries it on that commit, and once it is merged all work has to pass it.
+- `--agents` takes a model: `ann=claude:opus,bob=claude:sonnet`.
 
 ### Fixed
 
 - Text that a git host doesn't show, on the line that opens a block of code, no longer reaches agents with a pull request's comments.
+- A merge that would touch a file somebody has uncommitted work in now waits for that person, and the board says so. Before, the work was sent back
+  after five tries as if something were wrong with it. A file that git ignores isn't written over any more either.
+- `npm run loop` runs a runner whenever none does, also later on. Started right after another one had stopped, it took that one to be still
+  there, and nothing was checked or merged from then on.
 
 ### Upgrading
 

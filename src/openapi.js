@@ -210,6 +210,17 @@ const handoffProps = {
     },
     description: 'Results of the project checks. Missing or failed required ones come back as warnings',
   },
+  first_check: {
+    type: 'object',
+    required: ['command'],
+    properties: {
+      command: { type: 'string', description: 'Run with sh from the top of a clean checkout, e.g. npm test' },
+      setup: { type: 'string', description: 'What a clean checkout needs first, e.g. npm ci' },
+      name: { type: 'string', description: 'Default: tests' },
+    },
+    description:
+      'Only for the task that gives a project its first check, which a lead makes in a project without one (external_id lead:first-check). Required there (400). The runner tries the command on the commit; once the work is merged, it is a required check of the project, with verification on.',
+  },
 };
 
 export function buildOpenApi(baseUrl) {
@@ -904,7 +915,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/lead': {
         parameters: [projectKey],
-        get: { summary: 'The project lead: its mode and status, what it is doing (now), the brief with who wrote each part, and its latest turns', responses: { 200: json({ type: 'object' }), ...errors } },
+        get: { summary: 'The project lead: its mode and status, what it is doing (now), the brief with who wrote each part (ready: it has all it needs; settled: nothing in it is left to draft or check), and its latest turns', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/brief': {
         parameters: [projectKey],
@@ -1107,7 +1118,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/runner/jobs/{id}/finish': {
         parameters: [runId],
-        post: { summary: 'Runner only: report a job\'s result: {status: passed|failed|retry|not_here, lease, message?, checks?}. not_here with lacks: commit|base means that this machine lacks it, and the job goes to another. 409 when the job was handed to someone else since. For a pull request also {pull_request: {number, url, head_sha, created}}, and with retry a fix that a person can follow, and wait_seconds when the git host wants to be left alone', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Runner only: report a job\'s result: {status: passed|failed|retry|not_here, lease, message?, checks?}. not_here with lacks: commit|base means that this machine lacks it, and the job goes to another. 409 when the job was handed to someone else since. For a pull request also {pull_request: {number, url, head_sha, created}}, and with retry a fix that a person can follow, and wait_seconds when the git host wants to be left alone. For a merge that somebody\'s uncommitted work is in the way of: retry with held: true, message and fix. It is tried again every minute, uses up no tries and never sends the work back', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/tasks/{ref}/heartbeat': {
         parameters: [taskRef],

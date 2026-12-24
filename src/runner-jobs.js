@@ -27,6 +27,8 @@ export const JOB_OUTCOMES = ['passed', 'failed', 'retry', 'not_here'];
 const LACKS = ['commit', 'base'];
 // How long a machine that lacks something isn't asked for the same job again.
 const PASS_MS = 5 * 60_000;
+// How long until a merge is tried again that somebody's uncommitted work is in the way of.
+const HELD_MS = 60_000;
 // How long a job waits for the machines of its agent's owner when they are busy, before others are asked.
 const HEAD_START_MS = 60_000;
 // A running job whose runner hasn't been heard from for this long goes back in the queue.
@@ -101,6 +103,12 @@ export class RunnerJobs {
       .map(({ name, command }) => ({ name, command }));
   }
 
+  // For one submission: a project's first check comes with the work that makes it.
+  checksOf(row, handoff) {
+    const first = handoff.first_check;
+    return first ? [{ name: first.name, command: first.command }] : this.checksFor(this.kanban.settingsFor(row.project_id), handoff.files);
+  }
+
   insert(projectId, taskId, kind, { commit = null, checks = [], by = null, waitsFor = null } = {}) {
     const { lastInsertRowid } = this.q(
       `INSERT INTO runner_jobs (project_id, task_id, kind, commit_sha, checks, requested_by, waits_for_id, created_at)
@@ -116,7 +124,7 @@ export class RunnerJobs {
   // Queues the checks of a submission, unless this very commit already passed the same ones. In a tx.
   requestVerify(row, handoff, by) {
     this.cancel(row.id);
-    const checks = this.checksFor(this.kanban.settingsFor(row.project_id), handoff.files);
+    const checks = this.checksOf(row, handoff);
     const passed = this.q(
       "SELECT id FROM runner_jobs WHERE task_id = ? AND kind = 'verify' AND status = 'passed' AND commit_sha = ? AND checks = ? ORDER BY id DESC LIMIT 1",
     ).get(row.id, handoff.commit_sha, JSON.stringify(checks));
@@ -149,7 +157,7 @@ export class RunnerJobs {
     this.cancel(row.id);
     const settings = this.kanban.settingsFor(row.project_id);
     if (settings.pull_requests) return this.insert(row.project_id, row.id, 'pull_request', { commit: handoff.commit_sha, by });
-    const checks = this.checksFor(settings, handoff.files);
+    const checks = this.checksOf(row, handoff);
     return this.insert(row.project_id, row.id, 'merge', { commit: handoff.commit_sha, checks, by });
   }
 
@@ -182,8 +190,9 @@ export class RunnerJobs {
   // Where a submission's proof stands: null when the project doesn't ask for it, else
   // {state: "queued"|"running"|"passed"|"failed"|"not_needed"|"missing", ...}.
   proofOf(row, settings = this.kanban.settingsFor(row.project_id)) {
-    if (!settings.verification || !row.handoff) return null;
+    if (!row.handoff) return null;
     const handoff = JSON.parse(row.handoff);
+    if (!settings.verification && !handoff.first_check) return null;
     if (handoff.no_code) return { state: 'not_needed' };
     if (handoff.proof && handoff.proof.commit === handoff.commit_sha) return { state: 'passed', ...handoff.proof };
     // Handed in while no runner could look: its checks are queued once one has found the commit.
@@ -211,6 +220,14 @@ export class RunnerJobs {
   trouble(job) {
     const last = readJson(job.result, null);
     return last?.message && (ON_HOST.includes(job.kind) || last.held) ? { problem: last.message, ...(last.fix && { fix: last.fix }), ...(job.not_before && { retry_at: job.not_before }) } : {};
+  }
+
+  // What keeps accepted work from landing until a person does something, in words, or ''.
+  sayHeld(projectId) {
+    const held = this.q("SELECT * FROM tasks WHERE project_id = ? AND status = 'review' ORDER BY number").all(projectId).map((r) => this.mergeOf(r)).filter((m) => m?.problem);
+    if (!held.length) return '';
+    const [{ problem, fix }] = held;
+    return ` ${held.length === 1 ? 'One accepted task waits' : `${held.length} accepted tasks wait`} for you: ${problem.replace(/\.$/, '')}.${fix ? ` ${fix}` : ''}`;
   }
 
   // What accepted work waits for, for whoever wants to do something else with it.
@@ -419,7 +436,7 @@ export class RunnerJobs {
       base_branch: ON_HOST.includes(job.kind) ? (settings.base_branch?.replace(/^origin\//, '') ?? null) : settings.repo_source === 'disk' && settings.repo_path ? await this.kanban.repoFor(job.project_id).baseRef(settings.base_branch) : settings.base_branch,
       commit: job.commit_sha,
       checks: JSON.parse(job.checks),
-      setup_command: settings.setup_command,
+      setup_command: readJson(task?.handoff, null)?.first_check?.setup ?? settings.setup_command,
       attempt: job.attempts,
       // Comes back with the result, so that one from an earlier try is told apart.
       lease: job.lease,
@@ -557,6 +574,8 @@ export class RunnerJobs {
       checks: normResults(input.checks),
       message: text(input.message, 'message', { max: 5000 }) || null,
       ...(input.fix && { fix: text(input.fix, 'fix', { max: 2000 }) }),
+      // It waits for a person, not for the work: tried until it goes.
+      ...(input.held === true && { held: true }),
       merged_sha: text(input.merged_sha, 'merged_sha', { max: 64 }) || null,
       base_sha: text(input.base_sha, 'base_sha', { max: 64 }) || null,
       // The git host's request limit is used up: until when.
@@ -596,14 +615,17 @@ export class RunnerJobs {
     const ts = now();
     const pulls = ON_HOST.includes(job.kind);
     if (pulls && result.pull_request) this.rememberPull(this.kanban.taskRow(job.task_id), this.kanban.settingsFor(job.project_id).pull_requests ?? 'github', result.pull_request, ts);
-    if (outcome === 'retry' && (pulls || job.attempts < MAX_ATTEMPTS)) {
-      const notBefore = new Date(Date.now() + Math.max((result.wait_seconds ?? 0) * 1000, Math.min(RETRY_BASE_MS * 2 ** Math.min(job.attempts - 1, 10), RETRY_MAX_MS))).toISOString();
+    if (outcome === 'retry' && (pulls || result.held || job.attempts < MAX_ATTEMPTS)) {
+      const notBefore = new Date(Date.now() + (result.held ? HELD_MS : Math.max((result.wait_seconds ?? 0) * 1000, Math.min(RETRY_BASE_MS * 2 ** Math.min(job.attempts - 1, 10), RETRY_MAX_MS)))).toISOString();
       if (pulls && result.message && result.message !== readJson(job.result, null)?.message) {
         const row = this.kanban.taskRow(job.task_id);
         this.kanban.log(row.project_id, row.id, `${row.project_key}-${row.number}`, 'runner', 'pull_request_failed', { ...(job.kind === 'share' && { sharing: true }), host: this.kanban.settingsFor(row.project_id).pull_requests, message: result.message.slice(0, 500), ...(result.fix && { fix: result.fix }), ...from(result) });
       }
-      this.requeue(job, { notBefore, result: JSON.stringify(result) });
-      return { status: 'queued', next: `retry after ${notBefore}`, ...(pulls && { task: this.keyOf(job) }) };
+      if (result.held && job.task_id && result.message !== readJson(job.result, null)?.message) {
+        this.kanban.log(job.project_id, job.task_id, this.keyOf(job), 'runner', 'merge_held', { message: result.message, ...(result.fix && { fix: result.fix }) });
+      }
+      this.requeue(job, { notBefore, result: JSON.stringify(result), ...(result.held && { attempts: job.attempts - 1 }) });
+      return { status: 'queued', next: `retry after ${notBefore}`, ...((pulls || result.held) && { task: this.keyOf(job) }) };
     }
     const status = outcome === 'passed' ? 'passed' : 'failed';
     const close = (as) =>

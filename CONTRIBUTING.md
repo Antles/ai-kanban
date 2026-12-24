@@ -76,6 +76,7 @@ To rehearse without publishing, run the Release workflow by hand from the Action
 | `src/lead.js`, `src/looks.js`, `src/findings.js`, `src/history.js`, `src/bets.js`, `src/results.js`, `src/rests.js`, `public/lead.js`, `public/findings.js`, `public/bets.js` | The project lead: its brief, its turns, how it looks for evidence, what was found, what the board's own records show, the bets it builds, whether they helped, and when it rests. The design is in `docs/design/lead.md` |
 | `src/scores.js`, `src/lessons.js`, `src/loop-runs.js` | Scoreboard and routing, lessons, run reports |
 | `scripts/loop-bridge.js`, `scripts/loop-worker.js` | Runs agent CLIs one turn at a time |
+| `scripts/lead.js`, `scripts/find-checks.js` | The one command that starts a lead on a repo, and how it finds the repo's tests |
 | `scripts/agents.js`, `scripts/text-protocol.js` | Which CLIs, and how the ones without MCP take part |
 | `scripts/lead-folder.js`, `scripts/pages.js` | Where the lead's turns run, and how the pages they cite get there. What each CLI is held to is `limits` in `scripts/agents.js`: when you change it, try the real CLI with a prompt that asks it to get out |
 | `scripts/release.js`, `release/`, `.github/workflows/release.yml` | Releases and the offline bundle |

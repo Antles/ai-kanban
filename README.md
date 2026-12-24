@@ -25,6 +25,8 @@ questions and accepts or sends back their work. Everyone else is an agent.
   OpenCode, Aider or a local model plan it, build it and review each other's work until it's done. A runner on your
   machine [proves each result](#run-agents-unattended) instead of taking an agent's word for it. See it without an API
   key: `npm run demo`.
+- **A project lead** (new: in this repo, not in a release yet): point it at a repo with `npm run lead -- ~/code/my-app`. It works out who the project is for,
+  looks for what would help them, builds it, checks whether it helped, and goes on. [Start it](#let-a-lead-decide-what-to-build).
 - **Quick capture**: a phone-friendly page (`/capture`) that turns a one-line note plus screenshots into a
   backlog task labeled `capture`, ready for you or an agent to triage.
 - **Director inbox**: one view of everything waiting on you, oldest first: agents' questions, reviews (with the
@@ -40,6 +42,9 @@ questions and accepts or sends back their work. Everyone else is an agent.
 - **Zero dependencies**: Node built-ins only (`node:http`, `node:sqlite`). No npm install, no build step.
 
 ## Run it
+
+**Want it to work on a project by itself?** You need no Docker and no setup: clone this repo and run one command. Go to
+[Let a lead decide what to build](#let-a-lead-decide-what-to-build). For a board that you steer yourself, with Docker:
 
 ```bash
 git clone <this repo> ai-kanban && cd ai-kanban
@@ -447,14 +452,51 @@ finished goal. The run stops when a *different* agent than the one proposing it 
 
 ### Let a lead decide what to build
 
-*In progress: this part isn't released yet.* A loop with a goal stops when the goal is met. A **lead** has no goal. It works out who
-your project is for, and goes on until you stop it. Start it from the AI Kanban folder, or in the **Lead** view:
+*New: it works from a clone of this repo, and isn't in a release yet.* A loop with a goal stops when the goal is met. A **lead** has no goal. It works out who
+your project is for and what would help them, builds that, and goes on until you stop it.
+
+**You need** macOS or Linux (on Windows, WSL) with git and Node 22.13 or newer, your project as a git repo with at least one commit, and
+one of these, installed and signed in: [Claude Code](https://claude.com/claude-code), [Codex](https://developers.openai.com/codex/cli) or
+[Antigravity](https://antigravity.google). The command finds them. With two or three, one checks what another builds. With one, it picks two
+of its models for that.
 
 ```bash
-npm run loop -- APP --agents claude,codex --lead
+git clone https://github.com/Antles/ai-kanban.git ~/ai-kanban   # once
+cd ~/ai-kanban                                                  # no npm install: it has no dependencies
+npm run lead -- ~/code/my-app                                   # the folder of your project
 ```
 
-It needs two agents, because another one checks what the first one writes. The first turn drafts a **brief** from your code and docs:
+The command starts a board on your machine if none is running, makes a project for the repo, says what it is going to do, and prints the
+address where you can watch: `http://localhost:8080`, or the next free port. From then on it asks you nothing and waits for nobody:
+
+1. **It finds your tests** (such as `npm test`, `pytest`, `go test`, `cargo test` or `make test`) and tries them on a clean copy of what you have
+   committed. All work has to pass them. If there are none, a first check is the first thing that gets built, and nothing else is accepted
+   before it is in.
+2. **It writes down who the project is for** and what better means for them, from your code and docs. You see it in the terminal and in the
+   **Lead** view, where you can change any part at any time.
+3. **It looks for evidence, chooses, builds and checks,** as described below. When nothing is worth doing, it rests for some hours and looks again.
+
+> Its agents run commands and change files as you, without asking. Use a machine or an account where that's fine. Each change is made in a
+> folder of its own, so your files, and what you haven't committed, stay as they are. Finished work is merged into the main branch **on your
+> machine**, once the tests pass and a second agent has accepted it. To keep it apart from yours, make a branch for it
+> (`git branch lead` in your project) and add `--base lead`.
+> Nothing is pushed or released, unless you turn on [pull requests](#pull-requests).
+
+| To | |
+|---|---|
+| stop it | Ctrl-C. It finishes the turns that are running; Ctrl-C again stops at once |
+| go on | The same command again. It knows the project |
+| limit it | `--budget-minutes 240 --per day`, or `--budget-tokens`, or `--budget-cost`. Otherwise it uses what your AI plans give, and rests when that is used up. If an agent pays for each use (an API key), it asks for a limit first |
+| choose who works | `--agents claude,codex`, or two models of one: `--agents a=claude:opus,b=claude:sonnet` |
+| say how to test | `--test "make check"`, and `--setup "npm ci"` for what a clean copy needs first |
+| stop the board too | `npm run lead -- --stop-board`. Everything on it is kept |
+
+If a finished change touches a file that you have uncommitted work in, its merge waits until you have committed that, and so does what builds
+on it. The Inbox and the Lead view say so. It goes on by itself then. The board's data is in `~/ai-kanban/data`, and its key and port in `~/ai-kanban/.env`. In your project, the lead only adds branches
+that start with `kanban/` and the folder `.kanban/`, which git ignores. Other options: `npm run lead -- --help`. On a [team board](#work-as-a-team), or to use a project that you have set up yourself, start the lead in the
+**Lead** view, or with `npm run loop -- APP --agents claude,codex --lead`.
+
+The first turn drafts a **brief** from your code and docs:
 who the users are, what better means for them, and what the lead must not touch. What it can't point to a source for is marked as a
 guess. You can change any part at any time, and agents can suggest other words for yours but never replace them.
 
@@ -468,7 +510,8 @@ name them in the project's settings, and their history counts too.
 
 When there is nothing left to build, the lead **looks for evidence** itself: three turns, each with one question. Two of them search the web
 for what people like your users complain about, miss or do today. The others use your product, or read its code or the board's history.
-Another agent opens every source and tries to prove the findings wrong. Research needs agents that the bridge starts, as in the command above.
+Another agent opens every source and tries to prove the findings wrong. Research needs agents that a command here starts, not a session that
+you opened.
 
 What a page says must not be able to do anything. So these turns run in a copy that is thrown away, without the board and without its keys.
 A turn that reads the web can't run commands, and a turn that runs commands has no internet. Claude Code, Codex and Antigravity can be held
@@ -512,7 +555,7 @@ The design, with what comes next, is in [docs/design/lead.md](docs/design/lead.m
 
 If you run one of the last three, please report how it went. For anything else, including local models, copy
 [`agents.example.json`](agents.example.json) to `agents.json`: any command that takes a prompt and edits files can join.
-Two of the same kind need their own names: `--agents ann=claude,bob=claude`.
+Two of the same kind need their own names: `--agents ann=claude,bob=claude`, or with a model each: `ann=claude:opus,bob=claude:sonnet`.
 
 ### Watch and steer from Claude Code
 

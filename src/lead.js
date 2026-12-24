@@ -634,7 +634,8 @@ export class Lead {
       ...(mode === 'lead' && status === 'running' && { now: this.now(project.id), rest: this.kanban.rests.format(this.kanban.rests.current(project.id)), out_of_usage: this.kanban.rests.outOfUsage(loop).map(({ agent, until }) => ({ agent, until })) }),
       ...(mode === 'lead' && { spent: this.kanban.rests.spent(project.id, this.kanban.loopConfig(loop)) }),
       ...(loop?.stop_reason && { stop_reason: loop.stop_reason }),
-      brief: { ready: !this.lacksBrief(rows), parts: PARTS.map((p) => this.formatPart(p, rows[p])) },
+      // settled: nothing is left to draft or check in it.
+      brief: { ready: !this.lacksBrief(rows), settled: !this.lacksBrief(rows) && !this.briefStep(project.id), parts: PARTS.map((p) => this.formatPart(p, rows[p])) },
       ...(mode === 'lead' && { research: { ...this.kanban.looks.research(project, JSON.parse(loop.participants)), sees_code: this.kanban.looks.seesCode(project.id) }, looks: this.kanban.loopConfig(loop).look_turns }),
       findings: { counts: this.kanban.findings.counts(project.id), latest: this.kanban.findings.list(project.key, { limit: 10 }).findings.map(({ sightings, ...f }) => ({ ...f, sightings: sightings.slice(0, 1) })) },
       bets: this.kanban.bets.overview(project.id),
@@ -647,7 +648,7 @@ export class Lead {
     const loop = this.kanban.loopRow(projectId);
     const rest = this.kanban.rests.current(projectId);
     const out = rest?.why === 'usage' ? '' : this.kanban.rests.sayOut(loop);
-    if (!['budget', 'usage'].includes(rest?.why) && !this.briefStep(projectId) && todo + doing + review) return `Building: ${todo} to do, ${doing} in progress, ${review} in review.${out}`;
+    if (!['budget', 'usage'].includes(rest?.why) && !this.briefStep(projectId) && todo + doing + review) return `Building: ${todo} to do, ${doing} in progress, ${review} in review.${this.kanban.jobs.sayHeld(projectId)}${out}`;
     return `${this.waiting(projectId)}${out}`;
   }
 }

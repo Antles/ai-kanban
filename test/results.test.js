@@ -70,7 +70,7 @@ const START = { is: '2 of 10', how: 'npm run report', printed: '2 of 10 name it'
 // A lead whose first bet is accepted: {key, epic}. by: who proposes, and who challenges.
 async function accepted({ participants = TWO, settings = {}, brief = {}, bet = {}, kind = 'use', by = ['ann', 'bob'], commit } = {}) {
   const key = `RE${String.fromCharCode(65 + (n % 26))}${n++}`;
-  assert.equal((await s.director('POST', '/api/projects', { key, name: key, hands_off: true, ...settings })).status, 201);
+  assert.equal((await s.director('POST', '/api/projects', { key, name: key, hands_off: true, checks: [{ name: 'test', command: 'true', required: true }], ...settings })).status, 201);
   await s.director('PATCH', `/api/projects/${key}/brief`, { ...BRIEF, ...brief });
   const ref = await finding(key, kind);
   assert.equal((await s.director('POST', `/api/projects/${key}/loop/start`, { mode: 'lead', participants, config: { look_turns: 0 } })).status, 200);

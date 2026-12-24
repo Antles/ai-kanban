@@ -149,7 +149,7 @@ End your answer with these lines:
 SUMMARY: <what you changed and why, in a few sentences>
 CRITERION <number>: <how you know it's met>      (one line for each criterion that is)
 CHECK <name>: <passed or failed>                 (one line for each check you ran on your final version)
-If the task needs no file change at all, add a line saying only NO_CODE.
+${t.external_id?.startsWith('lead:first-check') ? 'CHECK_COMMAND: <the command that runs the check, on one line. Required for this task>\nSETUP_COMMAND: <what a clean checkout needs first, on one line. Leave it out if that is nothing>\n' : ''}If the task needs no file change at all, add a line saying only NO_CODE.
 If you can't finish, write this instead:
 BLOCKED: <why, and what the next agent should know>`,
     );
@@ -159,6 +159,7 @@ BLOCKED: <why, and what the next agent should know>`,
       `# Review another agent's work`,
       ...taskSections(t),
       section(`What ${h.submitted_by ?? 'the author'} says`, clip(h.summary, 4000)),
+      section('The check it gives the project', h.first_check ? `\`${h.first_check.command}\`${h.first_check.setup ? `, after \`${h.first_check.setup}\`` : ''}. Once this is merged, all work has to pass it. The runner has tried that it passes. Break something that people use, and see whether it fails.` : ''),
       section('How to try it', clip(h.verify, 3000)),
       section('Things to look at', has(h.warnings) ? bullets(h.warnings) : ''),
       section('Files changed', t.diff_stat ?? (has(h.files) ? bullets(h.files) : '')),
@@ -237,7 +238,7 @@ ${PLAN_FORMAT}`,
   return lines.filter(Boolean).join('\n\n');
 }
 
-const MARKERS = 'SUMMARY|CRITERION\\s+\\d+|CHECK\\s+[^:\\n]{1,100}|NO_CODE|BLOCKED|VERDICT|FEEDBACK|LESSON';
+const MARKERS = 'SUMMARY|CHECK_COMMAND|SETUP_COMMAND|CRITERION\\s+\\d+|CHECK\\s+[^:\\n]{1,100}|NO_CODE|BLOCKED|VERDICT|FEEDBACK|LESSON';
 
 // Reads an agent's closing lines. Takes the last of each, since it may have thought out loud before; markdown
 // around a marker (bold, bullets, headings) doesn't matter.
@@ -270,6 +271,7 @@ export function parseReply(raw, prompt = '') {
     if (result) checks.set(p.label.toLowerCase(), { name: p.label, passed: result === 'pass' });
   }
   const real = (s) => (/^<[^>]*>$/.test(s) ? '' : s);
+  const command = (name) => real(last(name)).split('\n')[0].trim().replace(/^(`+)(.*)\1$/, '$2').trim();
   const blocks = [...text.matchAll(new RegExp(`${FENCE}json\\s*([\\s\\S]*?)${FENCE}`, 'g'))].map((m) => m[1]);
   let plan = null;
   let planError = null;
@@ -289,6 +291,7 @@ export function parseReply(raw, prompt = '') {
     lesson: real(last('LESSON')).split('\n')[0].slice(0, 400),
     criteria,
     checks: [...checks.values()],
+    ...(command('CHECK_COMMAND') && { first_check: { command: command('CHECK_COMMAND'), ...(command('SETUP_COMMAND') && { setup: command('SETUP_COMMAND') }) } }),
     plan,
     plan_error: planError,
   };

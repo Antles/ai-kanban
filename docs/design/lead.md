@@ -272,6 +272,23 @@ That is weaker, and acceptable: the measure and the starting point were fixed be
 
 **It starts** when somebody turns lead mode on: in the Loop view, over HTTP or MCP, with `npm run loop -- APP --lead`, or with the one command (KB-108).
 
+**The one command** (KB-108), `npm run lead -- ~/code/my-app`, joins up what is there: board, project, agents, tests, runner and bridge (`scripts/lead.js`). What it decides by itself:
+
+- **It asks nothing,** except for a cap when an agent costs money each time (D-011). It says what it may do on the machine and where work goes before it runs anything.
+- **The project is found by its folder,** so the same command goes on where it was. When the board can't see the folder, as in Docker, the runner reads the code for it.
+- **All CLIs that are signed in take part,** since each has usage of its own. With one CLI, two of its models do. A CLI that can't be held to section 9 only joins when it is named, because it could do none of the lead's turns.
+- **A new board gets a key.** Only then may the turns that try the product start servers (D-022). A board that is there already isn't changed: a key would lock out what is connected to it.
+- **The board outlives the command,** so what was done can be read, and two leads can share it. It never starts an empty board in place of one in Docker that is down.
+- **Agents stay out of the folder where a person works,** also when they plan: they get a clean copy. A merge that would touch a file with uncommitted work waits.
+
+**A first check comes first** (`src/first-check.js`). Without a check that has to pass, "accepted" means only that another agent thought so. So in a project without one:
+
+- The board makes a task for it, and offers no other task and no other review until it is done. Another agent can't accept other code either. A person can.
+- The agent hands in the command with the work. The runner tries it in a clean checkout of that commit, and another agent judges whether it would notice a fault. Once merged, the board requires it of everything, also of what is in review already.
+- Agents can't change a project's settings otherwise. This is the one door, it opens only while there is no check, and what goes through it was run and reviewed.
+- If it fails after two new plans, the lead pauses and says what a person can do. Going on without a check would be worse than stopping.
+- **Turned down:** letting the command guess and require whatever it finds. A test that fails from the start blocks all work, and one that runs nothing proves nothing. So it tries what it finds, and requires only what passes and runs at least one test.
+
 **It needs two agents.** Steps 2, 4 and 6 are for another agent than the one whose work is judged, so lead mode doesn't start unless somebody else may review under the project's reviewer rule. Two models of one CLI will do.
 
 **It rests** in three cases. The loop stays `running`, the board says until when and why, and agents that wait make no model calls.
@@ -294,7 +311,7 @@ From a used-up budget, only a higher budget wakes it.
 
 **Waiting costs nothing** for agents that the bridge starts, because the bridge asks and not the model. An open session does make a model call for each question, so the answer says how long nothing will change (`retry_after_seconds`, up to an hour).
 
-**It stops** only when somebody stops or pauses it, or when it is stuck in a way only a person can clear, as today.
+**It stops** only when somebody stops or pauses it, or when it is stuck in a way only a person can clear, as today. Accepted work that can't land yet isn't that: the runner notices when the way is clear, so the lead waits, says for what, and goes on by itself. The first real run showed why. One uncommitted line in the only source file held up every task, and after half an hour the lead would have paused and stayed paused after the commit.
 
 **Budgets** (D-011). None by default. `budget_minutes`, `budget_tokens` and `budget_cost_usd` count per `budget_period` (`day` or `week`). They are checked before each turn is handed out, so the running turn is finished.
 

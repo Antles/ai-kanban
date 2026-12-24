@@ -3,7 +3,7 @@
 const MAX_WAIT_S = 60;
 const TRIES = 10;
 
-const rest = (ms, signal) =>
+export const rest = (ms, signal) =>
   new Promise((resolve) => {
     if (signal?.aborted) return resolve();
     const timer = setTimeout(done, ms);

@@ -24,7 +24,7 @@ import { GitReader } from '../src/git.js';
 import { ReadRefused, answerRead } from '../src/repo-reads.js';
 import { gitHost } from '../src/pull-request.js';
 import { signedHeaders } from '../src/runner-auth.js';
-import { boardFetch, boardIsAway } from './board-fetch.js';
+import { boardFetch, boardIsAway, rest } from './board-fetch.js';
 import { CERT_FIX, HOSTS, HostTrouble } from './git-hosts.js';
 import { loadRepos, parseRepo } from './repos.js';
 
@@ -332,6 +332,25 @@ async function withRepoLock(repo, fn) {
   }
 }
 
+// Files that the merge would change where the base branch is checked out, and that somebody has work in: changed and not committed, or
+// there without git knowing about it. Git itself would write over one that is ignored.
+async function inTheWay(job, baseSha, mergedSha) {
+  const home = (await worktrees(job.repo_path)).find((w) => w.branch === `refs/heads/${job.base_branch}`);
+  if (!home) return null;
+  const list = async (...args) => (await git(home.path, args)).stdout.split('\0').filter(Boolean);
+  const [changed, added, theirs] = await Promise.all([
+    list('diff', '-z', '--name-only', '--no-renames', baseSha, mergedSha),
+    list('diff', '-z', '--name-only', '--no-renames', '--diff-filter=A', baseSha, mergedSha),
+    list('diff', '-z', '--name-only', '--no-renames', 'HEAD'),
+  ]);
+  const files = changed.filter((f) => theirs.includes(f) || (added.includes(f) && fs.existsSync(path.join(home.path, f))));
+  if (!files.length) return null;
+  return {
+    message: `${job.base_branch} is checked out in ${home.path}, and there is work in ${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''} that isn't committed`,
+    fix: 'Commit it, or move it away. The merge is tried again by itself.',
+  };
+}
+
 // Moves the base branch to the tested merge. Where it's checked out the files have to follow, so that goes
 // through a fast-forward, which refuses rather than overwrite anyone's uncommitted work.
 async function land(job, baseSha, mergedSha) {
@@ -389,6 +408,9 @@ async function merge(job, opts, log) {
           return { status: 'failed', checks: [], base_sha: baseSha, message: `git merge failed: ${out.stderr || out.stdout}` };
         }
         mergedSha = await revParse(dir, 'HEAD');
+        // That says nothing about the work, so it waits, for as long as it takes, and the checks don't run for nothing.
+        const theirs = await inTheWay(job, baseSha, mergedSha);
+        if (theirs) return { status: 'retry', held: true, checks: [], ...theirs };
       }
       const checks = await runChecks(job, dir, opts, log);
       const failed = checks.filter((c) => !c.passed);
@@ -639,7 +661,7 @@ async function followPulls(opts, client, log) {
       seconds = Math.min(60, 5 * 2 ** trouble++); // The jobs' side says that the board can't be reached.
     }
     if (opts.once) return;
-    await sleep(seconds * 1000, opts.signal);
+    await rest(seconds * 1000, opts.signal);
   }
 }
 
@@ -735,13 +757,6 @@ export const enabledMessage = (project) =>
   `${project.key}: ${project.pull_requests ? `accepted work becomes a ${gitHost(project.pull_requests).pull}` : 'merge queue on'}${project.verification ? ' and submissions verified' : '. It has no required checks, so nothing is run on its work: add some in its settings to have it verified'} (${project.repo_source === 'runner' ? 'its code is read through the runner that has it' : `repo ${project.repo_path}`})`;
 
 const LOOP_OVER = new Set(['completed', 'stopped', 'idle']);
-const sleep = (ms, signal) =>
-  new Promise((resolve) => {
-    if (signal?.aborted) return resolve();
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true });
-  });
-
 // Answers what the board asks about the repos listed here, until told to stop. With once, until it has nothing more to ask.
 async function serveReads(opts, client, log) {
   let trouble = 0;
@@ -774,7 +789,7 @@ async function serveReads(opts, client, log) {
       }
       if (opts.once) throw err;
       trouble++; // The jobs' side says that the board can't be reached.
-      await sleep(Math.min(30_000, 1000 * 2 ** Math.min(trouble, 5)), opts.signal);
+      await rest(Math.min(30_000, 1000 * 2 ** Math.min(trouble, 5)), opts.signal);
       continue;
     }
     for (const key of out.unknown ?? []) {
@@ -803,6 +818,7 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
   let trouble = 0;
   let sawLoop = false;
   const told = new Set();
+  const held = new Map(); // merges that wait for a person: said once, not every minute
   const startedAt = Date.now();
   const worker = async () => {
     while (!opts.signal?.aborted) {
@@ -820,7 +836,7 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
         if (err.status >= 400 && err.status < 500) throw err;
         if (opts.once) throw err;
         if (trouble++ === 0) log(`Can't reach the board at ${opts.url} (${err.message}); trying again.`);
-        await sleep(Math.min(30_000, 1000 * 2 ** Math.min(trouble, 5)), opts.signal);
+        await rest(Math.min(30_000, 1000 * 2 ** Math.min(trouble, 5)), opts.signal);
         continue;
       }
       if (!job) {
@@ -836,7 +852,7 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
       sawLoop = true;
       const label = job.kind === 'base' ? job.project : job.task.key;
       const say = (line) => log(`${label}: ${line}`);
-      say(`${DOING[job.kind]} ${job.commit?.slice(0, 10) ?? `the base branch${job.base_branch ? `, ${job.base_branch}` : ''}`}`);
+      if (!held.has(label)) say(`${DOING[job.kind]} ${job.commit?.slice(0, 10) ?? `the base branch${job.base_branch ? `, ${job.base_branch}` : ''}`}`);
       const stop = new AbortController();
       const onAbort = () => stop.abort();
       opts.signal?.addEventListener('abort', onAbort, { once: true });
@@ -862,14 +878,17 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
       for (let attempt = 1; ; attempt++) {
         try {
           const out = await client.finish(job.id, { ...result, lease: job.lease });
-          say(`${result.status}${out.next ? ` (${out.next})` : ''}${['retry', 'not_here'].includes(result.status) ? `: ${result.message}` : ''}`);
+          if (!result.held) say(`${result.status}${out.next ? ` (${out.next})` : ''}${['retry', 'not_here'].includes(result.status) ? `: ${result.message}` : ''}`);
+          else if (held.get(label) !== result.message) say(`waits: ${result.message}. ${result.fix}`);
+          if (result.held) held.set(label, result.message);
+          else held.delete(label);
           break;
         } catch (err) {
           if (!boardIsAway(err) || attempt >= 5) {
             say(`couldn't report the result: ${err.message}`);
             break;
           }
-          await sleep(1000 * 2 ** attempt);
+          await rest(1000 * 2 ** attempt);
         }
       }
     }

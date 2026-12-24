@@ -1700,6 +1700,8 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `swapped <b>${esc(a.detail.from)}</b> for <b>${esc(a.detail.to)}</b> in the loop${a.detail.reason ? ` (${esc(a.detail.reason)})` : ''}${
         a.detail.released?.length ? ` · ${a.detail.released.length} claim${a.detail.released.length === 1 ? '' : 's'} handed back` : ''
       }`;
+    case 'check_added':
+      return `made <code>${esc(a.detail.command)}</code> a check that all work has to pass${task ? `, from${task}` : ''}`;
     case 'verified':
       return `ran the checks on ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}${task ? ` for${task}` : ''}${on(a.detail)}: all passed`;
     case 'verify_failed':
@@ -2143,12 +2145,13 @@ function handoffHtml(t, { skipLead = false } = {}) {
     <div class="handoff">
       <div class="markdown">${markdown(skipLead ? h.summary.split(/\n\s*\n/).slice(1).join('\n\n') : h.summary)}</div>
       ${
-        h.branch || h.commit || h.files.length
+        h.branch || h.commit || h.files.length || h.first_check
           ? `<dl class="handoff-meta">
               ${h.branch ? `<dt>Branch</dt><dd>${copyCode(h.branch)}</dd>` : ''}
               ${h.commit ? `<dt>Commit</dt><dd>${copyCode(h.commit, h.commit.slice(0, 10))}</dd>` : ''}
               ${t.pull_request ? `<dt>${capital(gitHost(t.pull_request).pull)}</dt><dd>${pullLink(t.pull_request)} <span class="muted">on ${gitHost(t.pull_request).label}</span></dd>` : ''}
               ${h.merged ? `<dt>Merged</dt><dd>${copyCode(h.merged.sha, h.merged.sha.slice(0, 10))} <span class="muted">${mergedBy(h.merged)}</span></dd>` : ''}
+              ${h.first_check ? `<dt>New check</dt><dd>${copyCode(h.first_check.command)}${h.first_check.setup ? ` <span class="muted">after</span> ${copyCode(h.first_check.setup)}` : ''}</dd>` : ''}
               ${h.test_changes?.length ? `<dt>Tests changed</dt><dd>${h.test_changes.map((c) => copyCode(c.file)).join(' ')}${h.test_changes.some((c) => c.deleted || c.removed > c.added) ? ' <span class="warn">fewer tests than before</span>' : ''}</dd>` : ''}
               ${files}
             </dl>`
@@ -4095,7 +4098,7 @@ const INBOX_KINDS = {
   pull_request: { label: 'Pull request', on: { gitlab: 'Merge request' }, hint: 'Work that the runner can’t push' },
   pull_request_checks: { label: 'Pull request', on: { gitlab: 'Merge request' }, hint: 'Accepted work whose checks fail on the git host' },
   pull_request_unseen: { label: 'Pull requests', on: { gitlab: 'Merge requests' }, hint: 'The runner can’t see what becomes of them' },
-  merge: { label: 'Merge', hint: 'Accepted work that no machine can merge' },
+  merge: { label: 'Merge', hint: 'Accepted work that can’t be merged yet' },
   stale: { label: 'Stale claim', hint: 'Claimed, but nothing has happened on it for a while' },
 };
 

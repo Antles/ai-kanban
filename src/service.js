@@ -16,6 +16,7 @@ import { Findings } from './findings.js';
 import { History } from './history.js';
 import { BUDGET_FIELDS, PERIODS, Rests } from './rests.js';
 import { Results } from './results.js';
+import { FirstCheck } from './first-check.js';
 import { Lead, LOOP_MODES } from './lead.js';
 import { Looks } from './looks.js';
 import { Lessons } from './lessons.js';
@@ -1142,6 +1143,7 @@ export class Kanban {
     this.looks = new Looks(this);
     this.rests = new Rests(this);
     this.results = new Results(this);
+    this.firstCheck = new FirstCheck(this);
     this.runs = new LoopRuns(this);
     this.teams = new Teams(this);
     this.tokens = new Tokens(this);
@@ -3088,6 +3090,8 @@ export class Kanban {
     }
     const results = normCheckResults(input.checks);
     if (results.length) handoff.checks = results;
+    const firstCheck = this.firstCheck.read(before, input);
+    if (firstCheck) handoff.first_check = firstCheck;
     const { files: repoMedia, warnings: mediaWarnings } = await this.readRepoMedia(before, handoff.media);
     // Git runs before the transaction (it's asynchronous); the task is re-checked inside it.
     const repoWarnings = [...mediaWarnings, ...(await this.checkHandoff(before, handoff))];
@@ -3141,6 +3145,17 @@ export class Kanban {
     const settings = this.settingsFor(row.project_id);
     const git = this.repoFor(row.project_id);
     const proven = settings.verification || landsLater(settings);
+    // A first check that no file had to change for is tried on the base branch as it is.
+    if (git && handoff.first_check && handoff.no_code) {
+      const base = await git.head(await this.baseOf(git, settings)).catch((err) => {
+        if (!(err instanceof RepoUnavailable)) throw err;
+        return null;
+      });
+      if (base) {
+        handoff.commit = base.sha;
+        delete handoff.no_code;
+      }
+    }
     if (!git || !proven) delete handoff.no_code;
     const stays = `${taskKey(row)} stays ${row.status === 'in_progress' ? 'in progress' : `in ${row.status}`}.`;
     if (git && proven && !handoff.commit && !handoff.branch && !handoff.no_code) {
@@ -3329,7 +3344,7 @@ export class Kanban {
 
   // Asks the runner to run the checks on submitted work, where the project wants that. In a tx.
   requestProof(row, handoff, actor) {
-    if (!this.settingsFor(row.project_id).verification || !handoff.commit_sha) {
+    if (!(this.settingsFor(row.project_id).verification || handoff.first_check) || !handoff.commit_sha) {
       this.jobs.cancel(row.id);
       return this.jobs.requestShare(row, handoff, actor);
     }
@@ -3385,6 +3400,7 @@ export class Kanban {
           'UPDATE tasks SET status = ?, rework = 0, escalation = NULL, review_assignee = NULL, review_claimed_at = NULL, started_at = ?, completed_at = ?, updated_at = ? WHERE id = ?',
         ).run('done', stamps.started_at, stamps.completed_at, ts, fresh.id);
         this.placeInColumn(fresh.project_id, 'done', fresh.id);
+        this.firstCheck.adopt(fresh, handoff);
       }
       if (verdict === 'accept' && feedback) this.insertComment(fresh, `**Accepted** (review round ${round})\n\n${feedback}`, actor, ts);
       if (verdict === 'changes') ({ changes, limitReached, maxRounds } = this.sendBack(fresh, { actor, heading: 'Changes requested', feedback, ts }));
@@ -3479,6 +3495,7 @@ export class Kanban {
     ).run(JSON.stringify(handoff), stamps.started_at, stamps.completed_at, ts, row.id);
     this.placeInColumn(row.project_id, 'done', row.id);
     this.unshelve(row, 'done', 'agent');
+    this.firstCheck.adopt(row, handoff);
     this.log(row.project_id, row.id, taskKey(row), 'runner', 'merged', { sha: handoff.merged.sha, accepted_by: handoff.merged.accepted_by, machine: handoff.merged.machine, owner: handoff.merged.owner, ...(handoff.merged.via && (({ via, host, number, url, merged_by: by }) => ({ via, host, number, url, by }))(handoff.merged)), changes: { status: [row.status, 'done'] } });
   }
 
@@ -3498,6 +3515,8 @@ export class Kanban {
   assertProven(row) {
     const key = taskKey(row);
     const settings = this.settingsFor(row.project_id);
+    const first = !(row.handoff && JSON.parse(row.handoff).no_code) && this.firstCheck.holds(row, settings);
+    if (first) throw new ApiError(409, `${key} can't be accepted yet: ${first}`);
     const proof = this.jobs.proofOf(row, settings);
     if (proof && !['passed', 'not_needed'].includes(proof.state)) {
       const pending = ['queued', 'running'].includes(proof.state);
@@ -4856,6 +4875,7 @@ export class Kanban {
         ).run(project.id, goal, JSON.stringify(participants), JSON.stringify(config), iteration, startedAt, ts);
       }
       this.assertLeadMode(project, existing, 'running', config, participants);
+      if (config.mode === 'lead') this.firstCheck.settle(project);
       this.runs.sync(project.id, { restart: resetIterations });
       this.q("UPDATE project_loops SET plan_state = NULL, seen = '{}' WHERE project_id = ?").run(project.id);
       this.log(project.id, null, null, actor, 'loop_started', {
@@ -5242,6 +5262,7 @@ export class Kanban {
     const noRunner = `needs the runner, and none is running (npm run runner -- ${project.key})`;
     const reasons = [];
     const add = (key, why, fixable = false) => reasons.push({ key, why, fixable });
+    const landing = (key, why) => reasons.push({ key, why, fixable: false, landing: true }); // The board notices by itself when that is over.
     if (proposal) {
       if (proposal.proof && proposal.proof.state !== 'passed') {
         const held = this.jobs.heldUp(proposal.proof.job_id);
@@ -5264,13 +5285,13 @@ export class Kanban {
         const settings = readSettings(project);
         const sharing = this.jobs.sharingOf(row);
         const job = this.jobs.mergeOf(row) ?? sharing ?? this.jobs.proofOf(row, settings);
-        if (job?.state === 'open') add(key, `is waiting for its ${gitHost(job.host).pull} to be merged (${job.url})`);
+        if (job?.state === 'open') landing(key, `is waiting for its ${gitHost(job.host).pull} to be merged (${job.url})`);
         else if (['queued', 'running'].includes(job?.state) || this.jobs.unseen(row, settings)) {
           if (job?.waits_for) continue; // The task it waits for speaks for itself.
           if (!offline && !job?.problem && !job?.waits_for_machines) return null;
-          if (offline) add(key, noRunner);
-          else if (job.problem) add(key, sharing ? `can't be reviewed yet, because it isn't on ${gitHost(job.host).label}: ${job.problem}` : `is accepted, but ${job.via ? `has no ${gitHost(job.host).pull}` : "isn't merged"} yet: ${job.problem}`);
-          else add(key, `waits for ${job.waits_for_machines.join(' or ')}: no machine that is connected has its commit`);
+          if (offline) landing(key, noRunner);
+          else if (job.problem) landing(key, sharing ? `can't be reviewed yet, because it isn't on ${gitHost(job.host).label}: ${job.problem}` : `is accepted, but ${job.via ? `has no ${gitHost(job.host).pull}` : "isn't merged"} yet: ${job.problem}`);
+          else landing(key, `waits for ${job.waits_for_machines.join(' or ')}: no machine that is connected has its commit`);
         } else if (row.needs_review) add(key, 'is waiting for the Director to review it');
         else {
           const why = this.reviewers.lacking(project.id, this.latestSubmitter(row), settings.reviewer_rule);
@@ -5394,6 +5415,12 @@ export class Kanban {
           const spent = this.rests.forBudget(project, config, ts);
           if (spent) return { _kind: 'wait', projectKey: project.key, reason: this.rests.say(spent), rest: spent };
         }
+        // Without a check that has to pass, making one comes before all other work.
+        const first = leading ? this.firstCheck.settle(project) : null;
+        if (first?.status === 'backlog') {
+          return pause(`Nothing can be built: ${project.key} has no check that has to pass, and ${taskKey(first)}, which makes the first one, ${first.shelved ? 'failed too often' : 'is in the backlog'}. Add a required check in the project's settings (the command that runs its tests), or move ${taskKey(first)} to To Do. Then resume.`);
+        }
+        const mayDo = (r) => !first || r.id === first.id;
 
         const milestoneId = options.milestone ? this.milestoneRow(options.milestone, project.id).id : null;
         const epicId = options.epic ? this.epicRow(options.epic, project.id).id : null;
@@ -5442,7 +5469,7 @@ export class Kanban {
             `${TASK_SELECT} WHERE t.project_id = ? AND t.status = 'review' AND ${NOT_EPIC_SQL} ORDER BY ${BOARD_ORDER_SQL}`,
           ).all(project.id);
           const pick = reviewRows.find((r) => {
-            if (r.needs_review || !matchesFilter(r)) return false;
+            if (r.needs_review || !matchesFilter(r) || !mayDo(r)) return false;
             if (!this.reviewers.may(project.id, this.latestSubmitter(r), name)) return false;
             if (r.review_assignee && !same(r.review_assignee, name)) return false;
             return this.jobs.reviewable(r, settings) && !this.leaveReview(r, name, project.id, participants, seen);
@@ -5511,7 +5538,7 @@ export class Kanban {
           )
             .all(project.id, name, name)
             .filter((r) => {
-              if (['open', 'planning'].includes(readEscalation(r)?.state)) return false;
+              if (['open', 'planning'].includes(readEscalation(r)?.state) || !mayDo(r)) return false;
               const back = this.handedBack(r, fresh.started_at);
               const spent = this.taskOverBudget(r, config) ?? (back >= MAX_HANDED_BACK ? `handed back ${back} times without being submitted` : null);
               if (spent) this.escalate(r, spent, this.latestSubmitter(r) ?? r.assignee);
@@ -5552,7 +5579,10 @@ export class Kanban {
         if (stuck) {
           reason = `Nothing can move: ${stuck.slice(0, 5).map((r) => `${r.key ?? ''} ${r.why}`.trim()).join('; ')}.`;
           const since = Math.max(Date.parse(this.lastProgress(project.id)?.created_at ?? 0), Date.parse(fresh.resumed_at ?? 0));
-          if (config.stuck_minutes > 0 && Date.now() - since >= config.stuck_minutes * 60_000) {
+          // A lead has nobody who would notice a pause and end it. Where the way gets clear by itself, as when a person commits what a
+          // merge is waiting for, it goes on from there.
+          const waits = leading && stuck.some((r) => r.landing);
+          if (!waits && config.stuck_minutes > 0 && Date.now() - since >= config.stuck_minutes * 60_000) {
             return pause(`Stuck for ${config.stuck_minutes} minutes. ${reason}`);
           }
         } else if (proposal) {

@@ -228,6 +228,7 @@ export function createWorker(opts, spec, deps = {}) {
       await api('POST', `${taskUrl(task.key)}/submit`, {
         summary: reply.summary || `(${me} gave no summary)`,
         checks: reply.checks,
+        ...(reply.first_check && { first_check: reply.first_check }),
         ...(changed ? { commit: head, branch: task.workspace.branch } : { no_code: true }),
       });
       return null;
@@ -356,12 +357,12 @@ export function createWorker(opts, spec, deps = {}) {
       });
     }
     // Planning and audits read the base branch as it is, in a checkout where a stray edit does no harm.
-    if (spec.protocol === 'text' && !opts.dryRun) {
+    if ((spec.protocol === 'text' || opts.aside) && !opts.dryRun) {
       if (turn.action === 'implement') {
         await api('POST', `${taskUrl(task.key)}/release`, { checkpoint: '', out_of_usage: true });
         return { missing: `${spec.label} needs the project's merge queue, so each task has a folder of its own (npm run loop -- ${opts.project} --enable)` };
       }
-      return withCheckout(repo, base, path.join(os.homedir(), '.cache', 'ai-kanban', 'loop'), 'read', (dir) => turnIn(turn, dir, repo));
+      return withCheckout(repo, base, path.join(os.homedir(), '.cache', 'ai-kanban', 'loop'), 'read', (dir) => turnIn(turn, dir, opts.aside ? dir : repo));
     }
     return turnIn(turn, opts.cwd && !task ? opts.cwd : repo, repo);
   }
@@ -381,6 +382,7 @@ export function createWorker(opts, spec, deps = {}) {
   async function work(state = {}) {
     sweep();
     let resting = null;
+    let waitsFor = null;
     let fruitless = 0;
     while (!state.stopping) {
       let turn;
@@ -398,11 +400,13 @@ export function createWorker(opts, spec, deps = {}) {
         return { ended: turn.loop_status, reason: turn.reason };
       }
       if (turn.action === 'wait') {
-        log(`Waiting: ${turn.reason}`);
+        if (turn.reason !== waitsFor) log(`Waiting: ${turn.reason}`); // said once, or days of it would fill the terminal
+        waitsFor = turn.reason;
         if (opts.once) return { ended: 'wait', reason: turn.reason };
         await sleep(Math.min(turn.retry_after_seconds ?? 2, opts.pollSeconds) * 1000);
         continue;
       }
+      waitsFor = null;
       log(`${turn.action.replaceAll('_', ' ')}${turn.task ? ` ${turn.task.key}: ${turn.task.title}` : ''}`);
       const startedAt = now();
       let outcome;
