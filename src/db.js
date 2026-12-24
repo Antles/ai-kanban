@@ -695,6 +695,18 @@ export const MIGRATIONS = [
   END;
   ALTER TABLE pull_requests ADD COLUMN base_sha TEXT;
   ALTER TABLE pull_requests ADD COLUMN based_at TEXT;`,
+
+  // KB-112: what a board that is started again has to know, or it takes an agent that works quietly for one that is gone. When the agent on a
+  // task was last heard, and when the machine slept or the board was off. All in milliseconds.
+  `CREATE TABLE heard (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    at      INTEGER NOT NULL
+  );
+  CREATE TABLE naps (
+    id       INTEGER PRIMARY KEY,
+    began_at INTEGER NOT NULL,
+    ended_at INTEGER NOT NULL
+  );`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

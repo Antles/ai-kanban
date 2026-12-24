@@ -499,7 +499,12 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
       clearInterval(outside);
       closing.abort();
       kanban.reads.stop();
-      kanban.end();
+      try {
+        kanban.end();
+      } catch (err) {
+        // A full disk, or a database that is busy: the next start then goes by the last thing that was written.
+        log(`Could not note when the board stopped: ${err.message}`);
+      }
       clearInterval(updates);
       hub.closeAll();
       await Promise.all([

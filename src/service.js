@@ -1,6 +1,6 @@
 // All board logic lives here. The REST API and the MCP endpoint are thin
 // adapters over this class, so both behave identically.
-import { Awake } from './awake.js';
+import { Awake, Heard, savedNaps, saveNap } from './awake.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { matchesAny, matchesGlob, globsOverlap } from './glob.js';
@@ -1143,8 +1143,7 @@ export class Kanban {
     this.onChange = onChange;
     this.waitForChange = waitForChange;
     this.stmts = new Map();
-    // Last sign of life for claims whose agent works for a long time without touching the board, by task id.
-    this.beats = new Map();
+    this.beats = new Heard(this);
     this.jobs = new RunnerJobs(this);
     this.pulls = new PullFollower(this);
     this.scores = new Scores(this);
@@ -1167,23 +1166,26 @@ export class Kanban {
     this.reads = new RunnerReads(this);
     this.finishing = new Set(); // projects whose skipped checks are being made up for
     this.reads.onRunner = (projects) => this.catchUp(projects);
-    this.awake = new Awake({ from: this.lastSign(), onNap: (nap) => this.slept(nap) });
+    this.awake = new Awake({ from: this.lastSign(), naps: savedNaps((sql) => this.q(sql)), onNap: (nap) => this.slept(nap) });
   }
 
   // When the board was last seen running, before it was started now: the latest thing written down that happens again and again.
   lastSign() {
     const { at } = this.q("SELECT MAX(at) AS at FROM (SELECT MAX(created_at) AS at FROM activity UNION ALL SELECT MAX(last_seen_at) FROM runners UNION ALL SELECT MAX(seen_at) FROM lead_turns UNION ALL SELECT value FROM board_settings WHERE key = 'awake_at')").get();
-    return at ? Date.parse(at) : null;
+    const { heard } = this.q('SELECT MAX(at) AS heard FROM heard').get();
+    return Math.max(at ? Date.parse(at) : 0, heard ?? 0) || null;
   }
 
   // The board starts serving. What was handed out before it stopped wasn't worked on by anybody that it could hear.
   begin() {
-    if (this.awake.naps[0]) this.slept(this.awake.naps[0]);
+    if (this.awake.off) this.slept(this.awake.off);
   }
 
   // The board stops serving, and says when, so that the next start knows from when on it was away.
   end() {
     this.awake.stop();
+    // It may have been woken only to be stopped.
+    this.awake.look();
     this.wasAwake(Date.now());
   }
 
@@ -1196,6 +1198,7 @@ export class Kanban {
     // from is when the board last looked, so something can have begun after it and before the sleep.
     this.q("UPDATE project_loops SET active_ms = active_ms - MAX(0, ? - MAX(?, unixepoch(resumed_at, 'subsec') * 1000)) WHERE status = 'running' AND resumed_at IS NOT NULL").run(to, from);
     this.rests.slept({ from, to });
+    saveNap((sql) => this.q(sql), { from, to });
     // Otherwise a start soon after this would take the same time off once more.
     this.wasAwake(to);
   }

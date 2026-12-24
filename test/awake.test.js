@@ -12,7 +12,8 @@ import { execChild, parseBridgeArgs, runAgents } from '../scripts/loop-bridge.js
 import { createWorker, killRunning, newShared, runCli } from '../scripts/loop-worker.js';
 import { runCommand } from '../scripts/runner.js';
 import { TurnNote } from '../scripts/turn-note.js';
-import { Awake } from '../src/awake.js';
+import { Awake, savedNaps, saveNap } from '../src/awake.js';
+import { createApp } from '../src/server.js';
 import { startServer, tempRepo } from './helpers.js';
 
 const HOUR = 3_600_000;
@@ -75,7 +76,7 @@ function later(ms, { nap = false } = {}) {
   back('lead_turns', 'seen_at', 'started_at');
   back('runner_jobs', 'heartbeat_at');
   back('lead_clock', 'started_at');
-  for (const [id, at] of kanban.beats) kanban.beats.set(id, at - ms);
+  kanban.db.exec(`UPDATE heard SET at = at - ${ms}; UPDATE naps SET began_at = began_at - ${ms}, ended_at = ended_at - ${ms}`);
   for (const sleep of kanban.awake.naps) for (const end of ['from', 'to']) sleep[end] -= ms;
   for (const row of kanban.q('SELECT id, naps FROM lead_clock').all()) kanban.q('UPDATE lead_clock SET naps = ? WHERE id = ?').run(JSON.stringify(JSON.parse(row.naps).map((n) => n.map((at) => at - ms))), row.id);
   if (nap) {
@@ -211,6 +212,97 @@ test('a board that is stopped says when, however quiet it was before', async () 
   board = await startServer({ dbPath });
   assert.deepEqual(board.app.kanban.awake.naps, []);
   await board.close();
+});
+
+test('a board that is started again knows who was still at work, and who was not', async () => {
+  const dbPath = path.join(tmp, 'restart.db');
+  let board = await startServer({ dbPath });
+  const again = async ({ crash = false } = {}) => {
+    if (crash) {
+      board.app.kanban.end = () => board.app.kanban.awake.stop();
+      board.app.kanban.q("DELETE FROM board_settings WHERE key = 'awake_at'").run();
+    }
+    await board.close();
+    board = await startServer({ dbPath });
+  };
+  const at = (ms) => new Date(Date.now() - ms).toISOString();
+  const MINUTE = 60_000;
+  // So long ago the agent wrote something, so long ago it was heard, and so long ago the machine woke from a night's sleep.
+  const past = ({ wrote, heard, woke }) => {
+    const { db } = board.app.kanban;
+    db.prepare('UPDATE activity SET created_at = ?').run(at(wrote));
+    db.prepare('UPDATE tasks SET updated_at = ?, review_claimed_at = CASE WHEN review_claimed_at IS NOT NULL THEN ? END').run(at(wrote), at(wrote));
+    db.prepare('UPDATE lead_turns SET seen_at = ?, started_at = ?').run(at(heard ?? wrote), at(wrote));
+    db.exec('DELETE FROM heard; DELETE FROM naps');
+    if (heard !== undefined) db.prepare('INSERT INTO heard (task_id, at) SELECT id, ? FROM tasks').run(Date.now() - heard);
+    if (woke !== undefined) db.prepare('INSERT INTO naps (began_at, ended_at) VALUES (?, ?)').run(Date.now() - woke - 8 * HOUR, Date.now() - woke);
+    board.app.kanban.awake.naps = woke === undefined ? [] : [{ from: Date.now() - woke - 8 * HOUR, to: Date.now() - woke }];
+  };
+  const cases = [
+    ['quiet for 40 minutes, and heard a moment ago', { wrote: 40 * MINUTE, heard: MINUTE / 2 }, true],
+    ['the same, and the board crashed', { wrote: 40 * MINUTE, heard: MINUTE / 2 }, true, { crash: true }],
+    ['not a word since a night asleep, two minutes ago', { wrote: 8 * HOUR + 5 * MINUTE, woke: 2 * MINUTE }, true],
+    ['not a word for 40 minutes', { wrote: 40 * MINUTE }, false],
+    ['heard 40 minutes ago', { wrote: 2 * HOUR, heard: 40 * MINUTE }, false],
+    ['not a word since a night asleep, 40 minutes ago', { wrote: 9 * HOUR, woke: 40 * MINUTE }, false],
+  ];
+  try {
+    for (const [i, [name, times, keeps, how]] of cases.entries()) {
+      const key = `RE${i}`;
+      const call = async (method, url, body, agent) => (await board.call(method, url, body, agent)).body;
+      await board.director('POST', '/api/projects', { key, name: key, hands_off: true });
+      const res = await board.director('POST', `/api/projects/${key}/loop/start`, { participants: PAIR, config: { claim_ttl_minutes: 30 } });
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      const work = (await call('POST', '/api/tasks', { project: key, title: 'Work', status: 'todo' }, 'ann')).key;
+      const read = (await call('POST', '/api/tasks', { project: key, title: 'Read', status: 'todo' }, 'ann')).key;
+      await call('POST', `/api/tasks/${read}/claim`, {}, 'bob');
+      await call('POST', `/api/tasks/${read}/submit`, { summary: 'Done' }, 'bob');
+      await call('POST', `/api/tasks/${read}/claim-review`, {}, 'ann');
+      await call('POST', `/api/tasks/${work}/claim`, {}, 'ann');
+      for (const ref of [work, read]) assert.equal((await call('POST', `/api/tasks/${ref}/heartbeat`, {}, 'ann')).claimed_by, 'ann');
+      past(times);
+      await again(how);
+      board.app.kanban.reclaimExpiredClaims(board.app.kanban.projectRow(key).id);
+      const held = [(await call('GET', `/api/tasks/${work}`)).assignee, (await call('GET', `/api/tasks/${read}`)).review_assignee];
+      assert.deepEqual(held, keeps ? ['ann', 'ann'] : [null, null], name);
+      if (how?.crash) assert.deepEqual(board.app.kanban.awake.naps, [], 'and it was not off for those 40 minutes');
+    }
+  } finally {
+    await board.close();
+  }
+});
+
+test('a board remembers the last thousand sleeps, in their order', async () => {
+  const { kanban } = s.app;
+  const q = (sql) => kanban.q(sql);
+  q('DELETE FROM naps').run();
+  for (let i = 0; i < 1003; i++) saveNap(q, { from: i * 10, to: i * 10 + 5 });
+  const naps = savedNaps(q);
+  assert.deepEqual([naps.length, naps[0], naps.at(-1)], [1000, { from: 30, to: 35 }, { from: 10_020, to: 10_025 }]);
+  assert.equal(q('SELECT COUNT(*) AS n FROM naps').get().n, 1000);
+  q('DELETE FROM naps').run();
+});
+
+test('a machine that wakes only to be told to stop doesn\'t count its night', async () => {
+  const dbPath = path.join(tmp, 'woken.db');
+  let board = await startServer({ dbPath });
+  await board.director('POST', '/api/projects', { key: 'WOK', name: 'Woken', hands_off: true });
+  await board.director('POST', '/api/projects/WOK/loop/start', { participants: PAIR });
+  const night = 8 * HOUR;
+  const { kanban } = board.app;
+  kanban.q('UPDATE project_loops SET resumed_at = ?').run(new Date(Date.now() - night - 60_000).toISOString());
+  kanban.awake.last -= night;
+  await board.close();
+  board = await startServer({ dbPath });
+  const loop = board.app.kanban.loopRow(board.app.kanban.projectRow('WOK').id);
+  assert.equal(Math.round(board.app.kanban.runs.activeMs(loop) / 60_000), 1);
+  assert.equal(board.app.kanban.awake.naps.length, 1);
+  // Something that can't be written doesn't keep it from closing.
+  board.app.kanban.end = () => {
+    throw new Error('disk full');
+  };
+  await board.close();
+  assert.throws(() => board.app.kanban.projectRow('WOK'), 'its database is closed');
 });
 
 // ------------------------------------------------------------------ time limits
@@ -679,6 +771,72 @@ test('an agent whose worker fails for an unforeseen reason tries again, and the 
   stop.abort();
   const ended = await running;
   assert.deepEqual(ended.map((e) => e.agent), ['ann', 'bob']);
+});
+
+test('an agent that works quietly keeps its task when the board is restarted, and hands it in once', async () => {
+  const dbPath = path.join(tmp, 'under.db');
+  let port = 0;
+  const open = async () => {
+    const app = createApp({ dbPath });
+    await new Promise((r) => app.server.listen(port, '127.0.0.1', r));
+    port = app.server.address().port;
+    return app;
+  };
+  let app = await open();
+  const url = `http://127.0.0.1:${port}`;
+  const call = async (method, where, body, agent = 'human') => {
+    const res = await fetch(url + where, { method, headers: { 'content-type': 'application/json', 'x-agent': agent, ...(agent === 'human' && { 'x-role': 'director' }) }, body: body && JSON.stringify(body) });
+    const out = await res.json();
+    assert.ok(res.ok, `${where}: ${JSON.stringify(out).slice(0, 300)}`);
+    return out;
+  };
+  await call('POST', '/api/projects', { key: 'UND', name: 'Under', hands_off: true });
+  await call('POST', '/api/projects/UND/loop/start', { participants: PAIR, config: { claim_ttl_minutes: 30 } });
+  const { key } = await call('POST', '/api/tasks', { project: 'UND', title: 'Long', status: 'todo' });
+  const state = { stopping: false };
+  const stop = new AbortController();
+  const lines = [];
+  let release;
+  const quiet = new Promise((resolve) => (release = resolve));
+  const running = runAgents({ ...parseBridgeArgs(['UND', '--agents', 'ann=claude,bob=claude', '--no-runner', '--wait', '1', '--poll', '1'], {}), url, repos: { UND: tmp }, beatMs: 50 }, {
+    state, signal: stop.signal, agents: loadAgents({ env: {} }), exec: async () => ({ stdout: '{"loggedIn": true, "authMethod": "claude.ai"}', stderr: '' }), log: (tag, msg) => lines.push(`${tag}: ${msg}`),
+    deps: { signIn: async () => 'ready', run: async () => {
+      if (app.kanban.taskRow(key).status !== 'in_progress') return nothing;
+      await quiet;
+      await call('POST', `/api/tasks/${key}/submit`, { summary: 'Done' }, app.kanban.taskRow(key).assignee);
+      return nothing;
+    } },
+  });
+  const until = async (is) => {
+    for (let i = 0; i < 200 && !is(); i++) await new Promise((r) => setTimeout(r, 25));
+    assert.ok(is(), lines.join('\n'));
+  };
+  await until(() => app.kanban.q('SELECT COUNT(*) AS n FROM heard').get().n);
+  const holder = app.kanban.taskRow(key).assignee;
+  // Its last written word was 40 minutes ago.
+  const ago = new Date(Date.now() - 40 * 60_000).toISOString();
+  app.kanban.q('UPDATE activity SET created_at = ?').run(ago);
+  app.kanban.q('UPDATE tasks SET updated_at = ?').run(ago);
+  await app.close();
+  app = await open();
+  // Its next word is due in a minute.
+  app.kanban.heartbeat = () => ({});
+  const { nextLoopTurn } = app.kanban;
+  let asked = 0;
+  app.kanban.nextLoopTurn = (...args) => {
+    asked += 1;
+    return nextLoopTurn.apply(app.kanban, args);
+  };
+  await until(() => asked > 1);
+  assert.equal(app.kanban.taskRow(key).assignee, holder, 'the other one asked for work in the meantime');
+  release();
+  await until(() => app.kanban.taskRow(key).status === 'review');
+  state.stopping = true;
+  stop.abort();
+  await running;
+  const did = (await call('GET', `/api/tasks/${key}`)).activity.map((a) => a.action);
+  assert.deepEqual(['claim_expired', 'submitted'].map((x) => did.filter((a) => a === x).length), [0, 1], did.join());
+  await app.close();
 });
 
 test('stopping the lead doesn\'t count against the task it was working on', async () => {

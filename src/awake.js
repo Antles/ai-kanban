@@ -8,13 +8,14 @@ const NAP_MS = 60_000;
 const MAX_NAPS = 1000;
 
 export class Awake {
-  // from: when the board was last known to be running, before this time. onNap({from, to}) is told of each sleep.
-  constructor({ from = null, onNap = () => {}, clock = Date.now } = {}) {
+  // from: when the board was last known to be running, before this time. naps: those that it knew of then. onNap({from, to}) is told of each sleep.
+  constructor({ from = null, naps = [], onNap = () => {}, clock = Date.now } = {}) {
     this.clock = clock;
     this.onNap = onNap;
-    this.naps = [];
     this.last = clock();
-    if (from && this.last - from >= NAP_MS) this.naps.push({ from, to: this.last });
+    // The time in which the board was off, if that was long enough to count.
+    this.off = from && this.last - from >= NAP_MS ? { from, to: this.last } : null;
+    this.naps = [...naps, this.off].filter(Boolean);
     this.timer = setInterval(() => this.look(), TICK_MS);
     this.timer.unref?.();
   }
@@ -41,4 +42,27 @@ export class Awake {
   stop() {
     clearInterval(this.timer);
   }
+}
+
+// When the agent on each task was last heard, for one that works for a long time without writing anything on the board. Like a Map of task id
+// to milliseconds, but it outlives the board: after a restart an agent has as long as before.
+export class Heard {
+  constructor(kanban) {
+    this.q = (sql) => kanban.q(sql);
+  }
+  get(taskId) {
+    return this.q('SELECT at FROM heard WHERE task_id = ?').get(taskId)?.at;
+  }
+  set(taskId, at) {
+    this.q('INSERT INTO heard (task_id, at) VALUES (?, ?) ON CONFLICT (task_id) DO UPDATE SET at = excluded.at').run(taskId, at);
+  }
+  clear() {
+    this.q('DELETE FROM heard').run();
+  }
+}
+
+export const savedNaps = (q) => q('SELECT began_at, ended_at FROM naps ORDER BY id DESC LIMIT ?').all(MAX_NAPS).reverse().map((n) => ({ from: n.began_at, to: n.ended_at }));
+export function saveNap(q, { from, to }) {
+  q('INSERT INTO naps (began_at, ended_at) VALUES (?, ?)').run(from, to);
+  q('DELETE FROM naps WHERE id <= (SELECT MAX(id) FROM naps) - ?').run(MAX_NAPS);
 }
