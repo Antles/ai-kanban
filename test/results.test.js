@@ -819,17 +819,31 @@ test('what takes a bet back names only its own work, also when a part was accept
   assert.equal((await kit.review(byHand, 'accept')).status, 200);
   await kit.run(it.key);
   assert.equal((await get(`/api/tasks/${byHand}`)).merge.sha, top);
+  // The branch of a task goes once it has landed. Opened again without anything to change, its commit is whatever is on main, also for a new part.
+  await it.reopen(one.key);
+  const { key: idle } = (await post('/api/tasks', { project: it.key, title: 'Nothing to do', epic: it.epic, status: 'todo' }, 'ann')).body;
+  for (const task of [one.key, idle]) {
+    await post(`/api/tasks/${task}/claim`, {}, 'ann');
+    assert.equal((await post(`/api/tasks/${task}/submit`, { summary: 'Nothing to change', commit: top }, 'ann')).status, 200);
+    await kit.run(it.key);
+    assert.equal((await kit.review(task, 'accept')).status, 200);
+    await kit.run(it.key);
+  }
   const { turn, before, after } = await it.versions();
-  assert.deepEqual([before.commit, after.has], [it.base, [one.sha, mine]]);
+  assert.deepEqual([before.commit, after.has], [it.base, [top, mine, top]]);
   assert.equal((await post(`/api/lead/turns/${turn.lead_turn.id}/answer`, { answer: NO_HELP }, 'bob')).status, 200);
   const { description } = await get(`/api/tasks/${(await betOf(it.key)).undo.key}`);
-  assert.ok(description.includes(`- ${one.key} (${one.sha.slice(0, 10)})\n- ${byHand} (${mine.slice(0, 10)})\n`), description);
+  const look = 'was on the base branch already when it was accepted: look whose work it is';
+  assert.equal(
+    description.match(/(?<=in:\*\*\n)(- .*\n)+/)[0],
+    `- ${one.key} (${one.sha.slice(0, 10)}; ${top.slice(0, 10)} ${look})\n- ${byHand} (${mine.slice(0, 10)} ${look})\n- ${idle} (${top.slice(0, 10)} ${look})\n`,
+  );
   it.repo.remove();
 });
 
 test('a version from before that has some of the bet in it is never used, whatever the board was told', async () => {
   const see = "say({ before: { is: fs.readFileSync('before/app.js', 'utf8').trim(), how: 'cat' }, after: { is: fs.readFileSync('after/app.js', 'utf8').trim(), how: 'cat' }, result: 'helped', why: 'x', what_else: 'Nothing', side_effects: [] });";
-  for (const [how, bet, squash] of [['as itself', {}, false], ['squashed', {}, true], ['in a trial', TRIAL, false]]) {
+  for (const [how, bet, squash] of [['as itself', {}, false], ['squashed', {}, true], ['in a trial', TRIAL, false], ['over MCP', {}, false]]) {
     const it = await queued(bet);
     // Its first round reached the base branch, and nobody told the board. Then the task was deleted.
     const { key: lost } = (await post('/api/tasks', { project: it.key, title: 'Lost', epic: it.epic, status: 'todo' }, 'ann')).body;
@@ -842,7 +856,12 @@ test('a version from before that has some of the bet in it is never used, whatev
     await it.lands({ 'b.txt': 'b\n' });
 
     const bob = fake('bob', how === 'in a trial' ? "const [a, b] = [1, 2].map((v) => fs.readFileSync(`version-${v}/app.js`, 'utf8').trim()); say({ versions: [{ version: 1, went: a }, { version: 2, went: b }], better: a === 'new' ? 1 : 2, how_much: 'clearly', why: `${a} and ${b}`, what_else: 'Nothing', side_effects: [] });" : see);
-    await work(it.key, bob, it.repo);
+    if (how === 'over MCP') {
+      // An open session makes the folders itself, and reads in the turn what to look for and what to say.
+      const { lead_turn: turn, instructions } = await s.rpc('loop_next_turn', { project: it.key, wait_seconds: 0 }, 'bob');
+      assert.match(instructions, new RegExp(`before/ from ${wrong}, which must contain none of [^:]*${commit}[^:]*, or it isn't the version before: then call lead_answer with failed: "not_before: <that commit>"`));
+      assert.equal((await s.rpc('lead_answer', { turn: turn.id, failed: `not_before: ${wrong.slice(0, 10)} was to be the version before, and ${commit.slice(0, 10)}, which was built for this, is in it` }, 'bob')).status, 'released');
+    } else await work(it.key, bob, it.repo);
     const [first] = (await leadOf(it.key)).turns;
     assert.deepEqual([first.status, first.note], ['released', `${wrong.slice(0, 10)} was to be the version before, and ${commit.slice(0, 10)}, which was built for this, is in it`], how);
     // The one that was measured then comes without a list, or a turn could be given back for ever.

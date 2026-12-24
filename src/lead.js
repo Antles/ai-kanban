@@ -9,6 +9,8 @@ import { RESULT_TURNS, readCommits } from './results.js';
 import { ApiError, flag, interruption, list, now, obj, oneOf, requireAgent, same, text } from './validate.js';
 
 export const LOOP_MODES = ['goal', 'lead'];
+// How the reason begins when whoever makes the folders finds work of the bet in the version from before it.
+const NOT_BEFORE = /^not_before:\s*/i;
 export const IN_HANDS = ['merged', 'tagged', 'delivered'];
 export const BRIEF_PARTS = {
   users: { title: 'Users', ask: 'Who they are, and what they are trying to do' },
@@ -381,7 +383,7 @@ export class Lead {
       ...(before?.status === 'failed' && before.kind === row.kind && row.kind !== 'trial' && mayHear(row.kind, about, { kind: before.kind, about: JSON.parse(before.about) }) && { last_attempt: `The last attempt came to nothing: ${before.note}` }),
       answer_format: kind.format(about),
       repo_path: project.repo_path,
-      instructions: `${row.question} ${guidance} ${folder.includes('history') ? `Without a folder board-history/, get its files from GET /api/lead/turns/${row.id}/files. ` : ''}${versions ? `Without the folders, make them outside the repo with git archive: ${versions.map((v) => `${v.folder}/ from ${v.commit ?? 'the base branch'}${v.has?.length && !v.blind ? `, which must contain ${v.has.join(', ')} (git merge-base --is-ancestor), or it isn't what users have` : ''}${v.without && !v.blind ? `, which must contain none of ${v.without.join(', ')}, or it isn't the version before` : ''}`).join('; ')}. ` : ''}Answer with lead_answer (turn: ${row.id}, answer: an object like answer_format). If you can't, call it with failed: "why". Then call loop_next_turn again.`,
+      instructions: `${row.question} ${guidance} ${folder.includes('history') ? `Without a folder board-history/, get its files from GET /api/lead/turns/${row.id}/files. ` : ''}${versions ? `Without the folders, make them outside the repo with git archive: ${versions.map((v) => `${v.folder}/ from ${v.commit ?? 'the base branch'}${v.has?.length && !v.blind ? `, which must contain ${v.has.join(', ')} (git merge-base --is-ancestor), or it isn't what users have` : ''}${v.without && !v.blind ? `, which must contain none of ${v.without.join(', ')}, or it isn't the version before: then call lead_answer with failed: "not_before: <that commit>", and the next turn has another one` : ''}`).join('; ')}. ` : ''}Answer with lead_answer (turn: ${row.id}, answer: an object like answer_format). If you can't, call it with failed: "why". Then call loop_next_turn again.`,
     };
     return { ...turn, ...this.material(row, about, project, JSON.stringify(turn).length) };
   }
@@ -438,9 +440,9 @@ export class Lead {
       this.assertTheirs(row, name);
       if (failed) {
         // The board was wrong about a version, not the agent: the next turn gets another one, and this was no try.
-        const before = input.not_before && row.kind in RESULT_TURNS ? JSON.parse(row.about).versions?.find((v) => v.without) : null;
+        const before = NOT_BEFORE.test(failed) && row.kind in RESULT_TURNS ? JSON.parse(row.about).versions?.find((v) => v.without) : null;
         const status = interruption(input) || before ? 'released' : 'failed';
-        this.end(row, status, failed, before ? { not_before: before.commit } : null);
+        this.end(row, status, failed.replace(NOT_BEFORE, ''), before ? { not_before: before.commit } : null);
         return { project: row.project_key, turn: row.id, status };
       }
       const about = JSON.parse(row.about);

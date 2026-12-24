@@ -61,8 +61,8 @@ const setUp = (dir, command) =>
   });
 
 // Makes the folder for a turn, runs fn(dir, {setup, commits}) in it, and removes it. files() asks the board for what else belongs in it.
-// commits: which one is in which folder, for the board. The agent isn't told. It throws when a version isn't what the board takes it for: with
-// not_before when the one from before the bet has some of the bet in it. Then the board has to name another one.
+// commits: which one is in which folder, for the board. The agent isn't told. It throws when a version isn't what the board takes it for.
+// "not_before: …" tells the board that the one from before the bet has some of the bet in it, so that it names another one.
 export async function withFolder(turn, { repo, base, spec, files, open }, fn) {
   const { folder = [], versions = [], setup, limits } = turn.lead_turn;
   const commits = {};
@@ -75,7 +75,7 @@ export async function withFolder(turn, { repo, base, spec, files, open }, fn) {
       commits[name] = await copyCode(repo, commit ?? base, path.join(dir, name), { bare: blind });
       for (const part of without) {
         if (!(await isIn(repo, part, commits[name]))) continue;
-        throw Object.assign(new Error(`${commits[name].slice(0, 10)} was to be the version before, and ${part.slice(0, 10)}, which was built for this, is in it`), { not_before: true });
+        throw new Error(`not_before: ${commits[name].slice(0, 10)} was to be the version before, and ${part.slice(0, 10)}, which was built for this, is in it`);
       }
       for (const part of has) {
         if (await isIn(repo, part, commits[name])) continue;

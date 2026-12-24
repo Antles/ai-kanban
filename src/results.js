@@ -138,9 +138,10 @@ export class Results {
     return last ? { stage: last.stage ?? null, since: last.since } : { stage: bet.stage ?? null, since: bet.stage_since ?? bet.accepted_at };
   }
 
-  // What was finished for a bet since a moment, in the order it was first finished: [{key, by, commit, commits, at, first}]. by: everybody who
+  // What was finished for a bet since a moment, in the order it was first finished: [{key, by, commit, commits, there, at, first}]. by: everybody who
   // handed in a round of it. commit: where it is on the base branch, as far as the board knows. A task that was opened again has several
-  // (commits). first: the first landing that names one. A task that was given up on or deleted after it had landed still counts: what it
+  // (commits). there: those that were on the base branch already when they were accepted. A task that starts from there and needs no change hands in
+  // the last commit of somebody else, so nobody knows whose they are. first: the first landing that names one. A task that was given up on or deleted after it had landed still counts: what it
   // brought is there.
   landed(bet, since = bet.accepted_at) {
     if (!bet.epic_id) return [];
@@ -164,7 +165,8 @@ export class Results {
           key: `${project}-${all[0].number}`,
           by: this.submitters(all.at(-1).task_id, all.map((l) => l.by)),
           commit: named.at(-1)?.commit ?? null,
-          commits: [...new Set(named.map((l) => l.commit))],
+          commits: [...new Set(named.filter((l) => !l.there).map((l) => l.commit))],
+          there: [...new Set(named.filter((l) => l.there).map((l) => l.commit))],
           at: all[0].at,
           first: named[0] ?? null,
         };
@@ -663,11 +665,16 @@ export class Results {
     const ref = betRef(bet.number);
     const parts = this.landed(bet, since);
     if (!parts.length) return null;
+    const names = (commits) => commits.map((c) => c.slice(0, 10)).join(', ');
+    const where = ({ commits, there }) => {
+      const said = [names(commits), there.length && `${names(there)} was on the base branch already when it was accepted: look whose work it is`].filter(Boolean);
+      return said.length ? ` (${said.join('; ')})` : '';
+    };
     const what = stage === 'rest' ? `the rest of ${ref}` : ref;
     const description = [
       `Users are not better off with ${what}${result.worse ? ', they are worse off' : ''}, so it goes again: what doesn't help only makes the product harder to use and to change.`,
       `**What the check said:** ${result.why}`,
-      `**What it brought in:**\n${parts.map((p) => `- ${p.key}${p.commits.length ? ` (${p.commits.map((c) => c.slice(0, 10)).join(', ')})` : ''}`).join('\n')}`,
+      `**What it brought in:**\n${parts.map((p) => `- ${p.key}${where(p)}`).join('\n')}`,
       ...(stage === 'rest' ? ['Its smallest version, which was built before that, helped. It stays.'] : []),
       'That is what the board saw land. Look in `git log` for more of these tasks. Use `git revert` where it fits. Keep what was built on top of it since, and fixes in it that stand by themselves.',
       ...(result.side_effects?.length ? [`Side effects that the check saw: ${result.side_effects.join(', ')}. They may go away with this.`] : []),

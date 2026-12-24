@@ -228,8 +228,7 @@ describe('what becomes of a pull request', { concurrency: 4 }, () => {
         const sent = [...new Set(kanban.q('SELECT commit_sha FROM runner_jobs WHERE project_id = ? AND commit_sha IS NOT NULL').all(project_).map((j) => j.commit_sha))];
         const bet = { ...kanban.q('SELECT * FROM bets WHERE project_id = ?').get(kanban.projectRow(project).id), state: 'built', in_hands: JSON.stringify({ at: ts }) };
         const [part] = kanban.results.landed(bet);
-        // Whatever is named was merged for this task, or is its own commit.
-        assert.deepEqual([part.commits.filter((c) => !sent.includes(c)), part.by], [commits, ['ann']]);
+        assert.deepEqual([part.commits, part.there.filter((c) => !sent.includes(c)), part.by], [commits, [], ['ann']]);
         const [older, newer] = kanban.results.turnFor(bet).about.versions;
         assert.deepEqual([older.folder, older.commit, [...older.without].sort()], ['before', before, [...sent].sort()]);
         for (const commit of older.without) assert.equal(await isIn(repo.dir, commit, before), false);
