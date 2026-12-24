@@ -14,6 +14,7 @@ import { Scores, normProvider } from './scores.js';
 import { Bets, isBet } from './bets.js';
 import { Findings } from './findings.js';
 import { History } from './history.js';
+import { BUDGET_FIELDS, PERIODS, Rests } from './rests.js';
 import { Lead, LOOP_MODES } from './lead.js';
 import { Looks } from './looks.js';
 import { Lessons } from './lessons.js';
@@ -999,6 +1000,11 @@ const DEFAULT_LOOP_CONFIG = {
   mode: 'goal',
   // Turns a lead spends on looking for evidence before it chooses. Two of three are research. 0: only what others find.
   look_turns: 3,
+  // What a lead may use per budget_period (day or week). It rests until the next one starts. 0: no limit.
+  budget_minutes: 0,
+  budget_tokens: 0,
+  budget_cost_usd: 0,
+  budget_period: 'day',
   max_iterations: 100,
   max_review_rounds: 3,
   auto_triage_backlog: true,
@@ -1019,6 +1025,9 @@ const DEFAULT_LOOP_CONFIG = {
 };
 const LOOP_LIMITS = {
   look_turns: { max: 12, integer: true },
+  budget_minutes: { max: 60 * 24 * 7 * 20 },
+  budget_tokens: { max: 1e12, integer: true },
+  budget_cost_usd: { max: 1e6 },
   max_iterations: { min: 1, max: 10000, integer: true },
   max_review_rounds: { max: 50, integer: true },
   claim_ttl_minutes: { max: 60 * 24 * 30 },
@@ -1064,6 +1073,7 @@ function normLoopConfig(input = {}, current = DEFAULT_LOOP_CONFIG) {
   const next = { ...DEFAULT_LOOP_CONFIG, ...current };
   for (const [field, limits] of Object.entries(LOOP_LIMITS)) next[field] = num(input[field], field, { ...limits, fallback: next[field] });
   if (input.mode !== undefined) next.mode = oneOf(input.mode, LOOP_MODES, 'mode');
+  if (input.budget_period !== undefined) next.budget_period = oneOf(input.budget_period, PERIODS, 'budget_period');
   for (const field of ['auto_triage_backlog', 'allow_task_generation', 'require_completion_signoff', 'routing']) {
     if (input[field] !== undefined) next[field] = input[field] === true || input[field] === 'true';
   }
@@ -1129,6 +1139,7 @@ export class Kanban {
     this.history = new History(this);
     this.bets = new Bets(this);
     this.looks = new Looks(this);
+    this.rests = new Rests(this);
     this.runs = new LoopRuns(this);
     this.teams = new Teams(this);
     this.tokens = new Tokens(this);
@@ -4774,7 +4785,10 @@ export class Kanban {
     if (config.mode !== 'lead') return;
     const wasOn = before && JSON.parse(before.config || '{}').mode === 'lead';
     const goesOn = wasOn && (status !== 'running' || ['running', 'paused'].includes(before.status));
-    if (!goesOn && !this.access.isAdmin(project.team_id)) throw new ApiError(403, `Only an admin can turn on lead mode in ${project.key}: it decides what is built there for as long as it runs`);
+    const admin = this.access.isAdmin(project.team_id);
+    if (!goesOn && !admin) throw new ApiError(403, `Only an admin can turn on lead mode in ${project.key}: it decides what is built there for as long as it runs`);
+    const had = normLoopConfig({}, JSON.parse(before?.config || '{}'));
+    if (!admin && BUDGET_FIELDS.some((f) => had[f] !== config[f])) throw new ApiError(403, `Only an admin can change what the lead of ${project.key} may use (${BUDGET_FIELDS.join(', ')}). Any member can pause it`);
     if (status === 'running') this.lead.assertCanLead(project, participants);
   }
 
@@ -4866,6 +4880,7 @@ export class Kanban {
             ? null
             : (existing?.stop_reason ?? null);
       const clearPlan = patch.clear_plan_lock === true || ['idle', 'stopped', 'completed'].includes(nextStatus);
+      if (patch.wake === true) this.rests.wake(project, ts);
       const activePlanAgent = clearPlan ? null : (existing?.active_plan_agent ?? null);
       const activePlanAt = clearPlan ? null : (existing?.active_plan_at ?? null);
       const leading = config.mode === 'lead';
@@ -5298,7 +5313,7 @@ export class Kanban {
     while (true) {
       if (signal?.aborted) return { action: 'wait', reason: 'The request was cancelled.', retry_after_seconds: 2 };
       let autoPaused = false;
-      const step = this.tx(() => {
+      const nextStep = () => {
         const project = this.projectRow(projectKey);
         const settings = readSettings(project);
         const row = this.loopRow(project.id);
@@ -5349,11 +5364,17 @@ export class Kanban {
         } else if (!fresh.active_plan_agent) this.setEscalations(project.id, 'planning', 'open');
 
         const leading = config.mode === 'lead';
+        this.rests.asks(project, fresh, name, ts);
         if (!leading && fresh.iteration >= config.max_iterations) {
           return pause(`Reached max_iterations (${config.max_iterations}). Review progress and resume or increase max_iterations.`);
         }
         const over = this.overBudget(project, fresh, config);
         if (over) return pause(over);
+        if (leading) {
+          this.rests.settle(project, fresh, ts);
+          const spent = this.rests.forBudget(project, config, ts);
+          if (spent) return { _kind: 'wait', projectKey: project.key, reason: this.rests.say(spent), rest: spent };
+        }
 
         const milestoneId = options.milestone ? this.milestoneRow(options.milestone, project.id).id : null;
         const epicId = options.epic ? this.epicRow(options.epic, project.id).id : null;
@@ -5530,7 +5551,15 @@ export class Kanban {
         } else if (leading && allActiveDrained) {
           reason = this.lead.waiting(project.id);
         }
-        return { _kind: 'wait', projectKey: project.key, reason };
+        const rest = leading && allActiveDrained ? this.rests.current(project.id) : null;
+        return { _kind: 'wait', projectKey: project.key, reason: `${reason}${this.rests.sayOut(this.loopRow(project.id))}`, rest };
+      };
+      const step = this.tx(() => {
+        const turn = nextStep();
+        // A lead's budget in minutes counts from here until the same agent asks again.
+        const project = this.projectRow(projectKey);
+        if (!['stop', 'wait'].includes(turn._kind) && this.loopConfig(this.loopRow(project.id)).mode === 'lead') this.rests.startClock(project, name, turn._kind, now());
+        return turn;
       });
 
       if (step._kind === 'stop') {
@@ -5614,7 +5643,9 @@ export class Kanban {
       return {
         action: 'wait',
         reason: step.reason,
-        retry_after_seconds: 2,
+        // Nothing changes before a rest is over, unless somebody wakes it: a worker goes on listening, and an open session needn't ask.
+        retry_after_seconds: step.rest ? Math.max(2, Math.min(3600, Math.ceil((Date.parse(step.rest.until) - Date.now()) / 1000))) : 2,
+        ...(step.rest && { rest: this.rests.format(step.rest) }),
         loop: this.getLoop(step.projectKey),
       };
     }

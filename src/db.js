@@ -579,6 +579,35 @@ export const MIGRATIONS = [
     here       TEXT,
     PRIMARY KEY (bet_id, finding_id)
   );`,
+
+  // A lead that runs for weeks (KB-98). lead_rests: why it waits (nothing worth doing, a budget, or usage limits) and until when; turn_id:
+  // the last lead turn before it ended, after which a new round of looks starts. lead_clock: how long each turn took, for a budget in
+  // minutes. able: what each agent's turns can be held to, as its worker said. out_of_usage: which agents are, and until about when.
+  `ALTER TABLE project_loops ADD COLUMN able TEXT NOT NULL DEFAULT '{}';
+  ALTER TABLE project_loops ADD COLUMN out_of_usage TEXT NOT NULL DEFAULT '{}';
+  CREATE TABLE lead_rests (
+    id         INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    why        TEXT NOT NULL,
+    note       TEXT NOT NULL,
+    cycle      INTEGER NOT NULL DEFAULT 0,
+    in_a_row   INTEGER NOT NULL DEFAULT 1,
+    started_at TEXT NOT NULL,
+    until      TEXT NOT NULL,
+    ended_at   TEXT,
+    end_note   TEXT,
+    turn_id    INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX lead_rests_project ON lead_rests (project_id, id);
+  CREATE TABLE lead_clock (
+    id         INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    agent      TEXT NOT NULL,
+    action     TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at   TEXT
+  );
+  CREATE INDEX lead_clock_project ON lead_clock (project_id, started_at);`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

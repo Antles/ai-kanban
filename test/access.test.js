@@ -159,6 +159,7 @@ const REQUESTS = {
   'POST /api/projects/:key/loop/start': () => ({ body: { goal: 'Go' } }),
   'PATCH /api/projects/:key/loop': () => ({ body: { goal: 'Go on' } }),
   'POST /api/projects/:key/loop/next': () => ({ body: { wait_seconds: 0 } }),
+  'POST /api/projects/:key/loop/resting': () => ({ body: { until: new Date(Date.now() + 3_600_000).toISOString(), reason: 'usage limit reached' } }),
   'POST /api/projects/:key/loop/swap': () => ({ body: { from: 'max-peer', to: 'other' } }),
   'POST /api/projects/:key/loop/complete': (r) => ({ ...at('DONE')(r), body: { summary: 'All done' } }),
   'POST /api/projects/:key/loop/verify': (r) => ({ ...at('SIGN')(r), body: { verdict: 'accept' }, agent: 'max-peer' }),
@@ -643,6 +644,19 @@ test('only an admin turns on lead mode; a member may pause, resume and stop it',
     await refused(await loop('max', 'PATCH', { status: 'running' }));
     await refused(await loop('max', 'POST', {}));
     assert.equal((await loop('max', 'POST', { mode: 'goal', goal: 'Go' })).status, 200);
+
+    // What it may use is an admin's to say, before it runs and while it does.
+    assert.equal((await loop('ann', 'POST', { ...lead, config: { budget_minutes: 60 } })).body.config.budget_minutes, 60);
+    for (const me of ['max', 'max-bot']) {
+      for (const body of [{ budget_minutes: 0 }, { config: { budget_minutes: 600 } }, { budget_period: 'week' }, { status: 'paused', budget_cost_usd: 5 }]) {
+        const res = await loop(me, 'PATCH', body);
+        assert.equal(res.status, 403, JSON.stringify(body));
+        assert.match(res.body.error, /Only an admin can change what the lead of OPEN may use/);
+      }
+      assert.equal((await loop(me, 'PATCH', { status: 'paused' })).body.config.budget_minutes, 60);
+      assert.equal((await loop(me, 'PATCH', { status: 'running' })).status, 200);
+    }
+    assert.equal((await loop('ann', 'PATCH', { budget_minutes: 120 })).body.config.budget_minutes, 120);
   } finally {
     await s.close();
   }

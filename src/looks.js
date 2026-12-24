@@ -133,9 +133,6 @@ export const LOOK_TURNS = {
 export class Looks {
   constructor(kanban) {
     this.kanban = kanban;
-    // What each agent's turns can be held to, as it said when it last asked for a turn: project id -> name -> list, or null for an open
-    // session. Only known while the board runs. Everyone asks again within a minute.
-    this.able = new Map();
   }
 
   q(sql) {
@@ -148,13 +145,19 @@ export class Looks {
     return Array.isArray(isolated) ? LIMITS.filter((l) => isolated.includes(l)) : null;
   }
 
+  // What each agent's turns can be held to, as it said when it last asked for a turn: a list, or null for an open session.
+  able(projectId) {
+    return JSON.parse(this.kanban.loopRow(projectId)?.able ?? '{}');
+  }
+
   heard(projectId, name, limits) {
-    if (!this.able.has(projectId)) this.able.set(projectId, new Map());
-    this.able.get(projectId).set(name.toLowerCase(), limits);
+    const able = this.able(projectId);
+    if (JSON.stringify(able[name.toLowerCase()]) === JSON.stringify(limits)) return;
+    this.q('UPDATE project_loops SET able = ? WHERE project_id = ?').run(JSON.stringify({ ...able, [name.toLowerCase()]: limits }), projectId);
   }
 
   known(projectId, name) {
-    return this.able.get(projectId)?.get(name.toLowerCase()) ?? null;
+    return this.able(projectId)[name.toLowerCase()] ?? null;
   }
 
   // An open session can't be restricted, so it gets nothing from the web. A worker gets what it can hold its agent to.
@@ -178,13 +181,14 @@ export class Looks {
     return this.q('SELECT * FROM lead_turns WHERE project_id = ? AND kind = ? AND id > ? ORDER BY id').all(projectId, kind, since).map((t) => ({ ...t, about: JSON.parse(t.about) }));
   }
 
-  // The looks since the last choice, which is where a round starts.
+  // The looks since the last choice, or since the last rest for want of ideas ended (rested). That is where a round starts.
   round(projectId) {
     const choice = this.kanban.bets.lastTurn(projectId, 'done');
-    const looks = this.turns(projectId, 'look', choice?.id ?? 0);
+    const rested = this.q("SELECT MAX(turn_id) AS id FROM lead_rests WHERE project_id = ? AND why = 'nothing' AND ended_at IS NOT NULL").get(projectId).id ?? 0;
+    const looks = this.turns(projectId, 'look', Math.max(choice?.id ?? 0, rested));
     const offline = looks.findLast((t) => t.status === 'done' && JSON.parse(t.answer).offline);
     const failed = (research) => looks.filter((t) => t.status === 'failed' && (t.about.look === 'research') === research);
-    return { choice, done: looks.filter((t) => ['done', 'running'].includes(t.status) && !(t.answer && JSON.parse(t.answer).offline)), running: looks.find((t) => t.status === 'running'), offline, failed };
+    return { choice, rested: rested >= (choice?.id ?? 1), done: looks.filter((t) => ['done', 'running'].includes(t.status) && !(t.answer && JSON.parse(t.answer).offline)), running: looks.find((t) => t.status === 'running'), offline, failed };
   }
 
   checkers(project, participants, author, group) {
@@ -195,7 +199,7 @@ export class Looks {
   research(project, participants, round = this.round(project.id)) {
     const looking = participants.filter((p) => p.roles.includes('plan') && Looks.may(this.known(project.id, p.agent), 'web'));
     if (!looking.length) {
-      const asked = participants.some((p) => p.roles.includes('plan') && this.able.get(project.id)?.has(p.agent.toLowerCase()));
+      const asked = participants.some((p) => p.roles.includes('plan') && Object.hasOwn(this.able(project.id), p.agent.toLowerCase()));
       return {
         ok: false,
         why: asked
@@ -228,8 +232,8 @@ export class Looks {
   // The look that `name` takes now, or null: two of three are research (D-018), as long as there is somebody for it.
   lookFor(project, { name, limits, participants, looks }) {
     const round = this.round(project.id);
-    // Nothing was worth building at the last look. New evidence starts the next one.
-    if (!looks || round.done.length >= looks || (round.choice && JSON.parse(round.choice.answer).nothing)) return null;
+    // Nothing was worth building at the last look, so a rest comes before the next one.
+    if (!looks || round.done.length >= looks || this.kanban.rests.active(project.id, 'nothing') || (!round.rested && round.choice && JSON.parse(round.choice.answer).nothing)) return null;
     const researched = round.done.filter((t) => t.about.look === 'research').length;
     const research = this.research(project, participants, round).ok ? Math.ceil((looks * 2) / 3) : researched;
     if (researched < research && Looks.may(limits, 'web') && this.checkers(project, participants, name, 'research').length) return { kind: 'look', about: this.about(project, 'research') };

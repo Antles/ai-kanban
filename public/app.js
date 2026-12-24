@@ -1799,6 +1799,14 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `set the loop to ${esc(a.detail.status)}${a.detail.stop_reason ? `: ${esc(a.detail.stop_reason)}` : ''}`;
     case 'loop_paused':
       return `paused the loop: ${esc(a.detail.reason)}`;
+    case 'loop_resting':
+      return `lets the lead rest until ${esc(fullDate(a.detail.until))}: ${esc(a.detail.note)}`;
+    case 'loop_out_of_usage':
+      return `is out of usage until about ${esc(fullDate(a.detail.until))}`;
+    case 'alternatives_looked_up':
+      return `looked up what users could use instead, and found ${a.detail.alternatives}`;
+    case 'research_skipped':
+      return 'skipped research, because no page opened';
     case 'loop_completed':
       return 'finished the loop';
     case 'loop_completion_proposed':
@@ -4292,7 +4300,9 @@ function renderLoop() {
   const [firstName, secondName = 'antigravity'] = names;
   const claudeSlashCmd = `/kanban-loop ${l.project} ${l.goal ? l.goal.replace(/\s+/g, ' ').trim() : '<describe the complete goal>'}`;
   const windowCmd = `npm run loop:agent -- ${l.project} --url ${location.origin} --claude-agent ${firstName} --ag-agent ${secondName}`;
-  const bridgeCmd = `npm run loop -- ${l.project} --url ${location.origin} --agents ${names.join(',')}`;
+  // A lead has no finish line, so what is about finishing isn't shown for it.
+  const leads = l.config.mode === 'lead' && ['running', 'paused'].includes(l.status);
+  const bridgeCmd = `npm run loop -- ${l.project} --url ${location.origin} --agents ${names.join(',')}${l.config.mode === 'lead' ? ' --lead' : ''}`;
   // Unsaved edits outlive the live updates that redraw the view.
   const oldForm = $('#loop-form', els.loop);
   const edited = oldForm?.dataset.edited === l.project ? oldForm : null;
@@ -4346,8 +4356,8 @@ function renderLoop() {
       <form class="review-card" id="loop-form">
         <h3>Loop Configuration</h3>
         <label class="field">
-          <span>Project goal (what "everything is done" means)</span>
-          <textarea name="goal" rows="4" placeholder="Describe the complete end state. Agents will triage backlog, create remaining tasks, implement, cross-review, and peer-verify completion against this goal.">${esc(l.goal)}</textarea>
+          <span>${leads ? 'What you want most (a lead works from its brief, and this can stay empty)' : 'Project goal (what "everything is done" means)'}</span>
+          <textarea name="goal" rows="${leads ? 2 : 4}" placeholder="${leads ? '' : 'Describe the complete end state. Agents will triage backlog, create remaining tasks, implement, cross-review, and peer-verify completion against this goal.'}">${esc(l.goal)}</textarea>
         </label>
         <div class="loop-grid">
           <label class="field">
@@ -4355,7 +4365,7 @@ function renderLoop() {
             <input name="participants" value="${esc(formatParticipantsInput(l.participants))}" placeholder="claude, antigravity" spellcheck="false" />
             <small>Comma-separated agent names, any mix of providers (optional :roles, e.g. claude:plan+implement+review)</small>
           </label>
-          <label class="field">
+          <label class="field" ${leads ? 'hidden' : ''}>
             <span>Max iterations</span>
             <input name="max_iterations" type="number" min="1" max="10000" value="${l.config.max_iterations}" />
           </label>
@@ -4377,10 +4387,11 @@ function renderLoop() {
               : ''
           }
         </div>
+        ${l.config.mode === 'lead' ? leadBudgetHtml(l.config) : ''}
         <div class="loop-checks">
-          <label class="field check"><input type="checkbox" name="auto_triage_backlog" ${l.config.auto_triage_backlog ? 'checked' : ''} /><span>Auto-triage backlog</span></label>
-          <label class="field check"><input type="checkbox" name="allow_task_generation" ${l.config.allow_task_generation ? 'checked' : ''} /><span>Generate new tasks toward goal</span></label>
-          <label class="field check"><input type="checkbox" name="require_completion_signoff" ${l.config.require_completion_signoff ? 'checked' : ''} /><span>Require peer sign-off to complete</span></label>
+          <label class="field check" ${leads ? 'hidden' : ''}><input type="checkbox" name="auto_triage_backlog" ${l.config.auto_triage_backlog ? 'checked' : ''} /><span>Auto-triage backlog</span></label>
+          <label class="field check" ${leads ? 'hidden' : ''}><input type="checkbox" name="allow_task_generation" ${l.config.allow_task_generation ? 'checked' : ''} /><span>Generate new tasks toward goal</span></label>
+          <label class="field check" ${leads ? 'hidden' : ''}><input type="checkbox" name="require_completion_signoff" ${l.config.require_completion_signoff ? 'checked' : ''} /><span>Require peer sign-off to complete</span></label>
           <label class="field check" title="Once agents have a record here, offer each kind of task to whoever does it best"><input type="checkbox" name="routing" ${l.config.routing ? 'checked' : ''} /><span>Give work to the agent with the best record</span></label>
         </div>
         <details class="settings-group" data-open-id="loop-limits"${state.changesOpen.has('loop-limits') || BUDGETS.some(([k]) => l.config[k] && k !== 'stuck_minutes') ? ' open' : ''}>
@@ -4393,7 +4404,7 @@ function renderLoop() {
         </details>
         <div class="actions">
           <button type="submit" class="btn">Save config</button>
-          ${!running ? '<button type="button" class="btn btn-primary" data-loop-action="save-and-start">Save &amp; Start loop</button>' : ''}
+          ${!running ? '<button type="button" class="btn" data-loop-action="start-lead" title="It decides itself what to build, and goes on until you stop it. Needs two agents">Save &amp; start a lead</button><button type="button" class="btn btn-primary" data-loop-action="save-and-start">Save &amp; start toward the goal</button>' : ''}
         </div>
       </form>
 
@@ -4423,6 +4434,29 @@ const BUDGETS = [
   ['task_max_cost_usd', 'Cost per task (USD)', 'any'],
   ['stuck_minutes', 'Pause after minutes with no progress', 1],
 ];
+
+// What a lead may use per day or week. The limits above are for the whole run, however long that is.
+const LEAD_BUDGETS = [
+  ['budget_minutes', "Minutes of the agents' turns", 1],
+  ['budget_tokens', 'Tokens', 1],
+  ['budget_cost_usd', 'Cost (USD)', 'any'],
+];
+const PERIODS = [
+  ['day', 'Per day'],
+  ['week', 'Per week, from Monday'],
+];
+
+function leadBudgetHtml(config) {
+  return `<h4>What the lead may use</h4>
+    <p class="muted small">It rests when it has used this much, and goes on when the next day or week starts. 0 means no limit: then it works until the
+      agents' own usage limits are reached, and waits for those.</p>
+    <div class="loop-grid">
+      ${LEAD_BUDGETS.map(([k, label, step]) => `<label class="field"><span>${label}</span><input name="${k}" type="number" min="0" step="${step}" value="${config[k]}" /></label>`).join('')}
+    </div>
+    <div class="loop-checks" role="radiogroup" aria-label="Counted per">
+      ${PERIODS.map(([v, label]) => `<label class="field check"><input type="radio" name="budget_period" value="${v}" ${config.budget_period === v ? 'checked' : ''} /><span>${label}</span></label>`).join('')}
+    </div>`;
+}
 
 const compact = (n) => Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(n);
 const usd = (n) => `$${n.toFixed(2)}`;
@@ -4545,7 +4579,11 @@ function collectLoopForm(form) {
   return {
     ...Object.fromEntries(BUDGETS.map(([k]) => [k, Number(form.elements[k].value || 0)])),
     routing: form.elements.routing.checked,
-    ...(form.elements.look_turns && { look_turns: Number(form.elements.look_turns.value || 0) }),
+    ...(form.elements.look_turns && {
+      look_turns: Number(form.elements.look_turns.value || 0),
+      budget_period: form.elements.budget_period.value,
+      ...Object.fromEntries(LEAD_BUDGETS.map(([k]) => [k, Number(form.elements[k].value || 0)])),
+    }),
     goal: form.elements.goal.value,
     participants: parseParticipantsInput(form.elements.participants.value),
     max_iterations: Number(form.elements.max_iterations.value || 100),
@@ -4599,8 +4637,9 @@ function bindLoop() {
     const action = btn.dataset.loopAction;
     const form = $('#loop-form', els.loop);
     let updated = null;
-    if (action === 'start' || action === 'save-and-start') {
-      const body = form ? collectLoopForm(form) : {};
+    if (['start', 'save-and-start', 'start-lead'].includes(action)) {
+      const mode = { 'save-and-start': 'goal', 'start-lead': 'lead' }[action];
+      const body = { ...(form && collectLoopForm(form)), ...(mode && { mode }) };
       updated = await attempt(api(`/api/projects/${state.projectKey}/loop/start`, { method: 'POST', body }));
       if (updated) {
         delete form?.dataset.edited;

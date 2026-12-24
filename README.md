@@ -448,7 +448,11 @@ finished goal. The run stops when a *different* agent than the one proposing it 
 ### Let a lead decide what to build
 
 *In progress: this part isn't released yet.* A loop with a goal stops when the goal is met. A **lead** has no goal. It works out who
-your project is for, and goes on until you stop it. Start it in the **Lead** view, or with `mode: "lead"` on `loop/start`.
+your project is for, and goes on until you stop it. Start it from the AI Kanban folder, or in the **Lead** view:
+
+```bash
+npm run loop -- APP --agents claude,codex --lead
+```
 
 It needs two agents, because another one checks what the first one writes. The first turn drafts a **brief** from your code and docs:
 who the users are, what better means for them, and what the lead must not touch. What it can't point to a source for is marked as a
@@ -464,11 +468,7 @@ name them in the project's settings, and their history counts too.
 
 When there is nothing left to build, the lead **looks for evidence** itself: three turns, each with one question. Two of them search the web
 for what people like your users complain about, miss or do today. The others use your product, or read its code or the board's history.
-Another agent opens every source and tries to prove the findings wrong. For this, let the bridge start the agents:
-
-```bash
-npm run loop -- APP --agents claude,codex
-```
+Another agent opens every source and tries to prove the findings wrong. Research needs agents that the bridge starts, as in the command above.
 
 What a page says must not be able to do anything. So these turns run in a copy that is thrown away, without the board and without its keys.
 A turn that reads the web can't run commands, and a turn that runs commands has no internet. Claude Code, Codex and Antigravity can be held
@@ -481,9 +481,14 @@ A bet says who it helps, what should change, how anyone can see that, and what w
 it is wrong, and measures how things are today. Only a bet that gets through that has tasks. Something big first becomes its smallest
 version. Known bugs can go straight to To Do. You can stop any bet in the Lead view, and you never have to approve one.
 
-So far nothing checks yet whether a bet helped. And when the lead finds nothing worth building, it waits for new evidence instead of
-looking again. The design, with what comes next, is in
-[docs/design/lead.md](docs/design/lead.md).
+**It rests when nothing is worth doing:** for 6 hours at first, and up to 48 if that happens again and again. The board says until when and why.
+A finding you add, or a task you put in To Do, is taken up at once. When all agents are out of usage it waits for the first to come back.
+
+**There is no budget unless you set one,** because a subscription has limits of its own. `--budget-minutes`, `--budget-tokens` and
+`--budget-cost`, with `--per day` or `--per week`, make it rest until the next day or week. An agent that pays for each use (an API key)
+needs one before the lead starts. Costs are what the agents report, and a turn that is ended for taking too long reports none.
+
+So far nothing checks yet whether a bet helped. The design, with what comes next, is in [docs/design/lead.md](docs/design/lead.md).
 
 ### Which agents
 
@@ -671,6 +676,7 @@ POST   /api/projects/:key/findings/history (looks for trouble that keeps coming 
 GET    /api/projects/:key/findings/:id     PATCH /api/projects/:key/findings/:id
 GET    /api/projects/:key/lead             PATCH /api/projects/:key/brief      (the project lead, and who the product is for)
 POST   /api/lead/turns/:id/answer          POST /api/lead/turns/:id/heartbeat      GET /api/lead/turns/:id/files
+POST   /api/projects/:key/loop/resting     (an agent is out of usage until about then)
 GET    /api/projects/:key/loop/runs        GET  /api/projects/:key/loop/runs/:id[/report.html]
 GET    /api/projects/:key/scoreboard       POST /api/projects/:key/usage
 GET    /api/projects/:key/lessons          GET  /api/projects/:key/runner
@@ -737,6 +743,7 @@ src/lead.js      the project lead: its brief and its turns
 src/findings.js  what was seen that may matter to users
 src/looks.js     looking for evidence, and having it checked
 src/bets.js      what the lead builds, the challenge before it, and when it is over
+src/rests.js     when the lead rests, and what it may use per day or week
 src/history.js   findings counted in the board's own records
 src/upgrade.js   opens boards from other versions
 src/teams.js     teams, people, roles src/access.js    who may use each route and tool

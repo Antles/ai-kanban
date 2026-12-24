@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agentCommand, agentEnv, apartEnv, findUsageLimit, keyFor, limitPatterns, limitedCommand, limitsOf, parseOutput } from './agents.js';
+import { agentCommand, agentEnv, apartEnv, findUsageLimit, keyFor, limitPatterns, limitedCommand, limitsOf, parseOutput, resetAt } from './agents.js';
 import { boardFetch, boardIsAway } from './board-fetch.js';
 import { sweep, withFolder } from './lead-folder.js';
 import { restAfter } from './loop-agent-runner.js';
@@ -15,6 +15,7 @@ import { applyPlan, buildTextPrompt, parseReply, repairPrompt } from './text-pro
 const OUTPUT_KEEP = 4 * 1024 * 1024;
 const BEAT_MS = 60_000;
 const MAX_FRUITLESS = 5;
+const MAX_REST_MS = 4 * 60 * 60_000;
 // How long a finished turn waits for a board that isn't there. A claim lasts longer than this without a heartbeat.
 const OUTAGE_MS = 60 * 60_000;
 const LOOP_OVER = new Set(['completed', 'stopped', 'idle', 'paused']);
@@ -324,7 +325,7 @@ export function createWorker(opts, spec, deps = {}) {
       await git(dir, ['clean', '-fdq']);
     }
     const left = await settle(turn, { reason: limit ? 'it ran out of usage' : (why ?? 'its session ended'), dir, outOfUsage: Boolean(limit), tail: limit ? '' : tail });
-    return { limit, why: why ?? (left ? 'its session ended without finishing' : null) };
+    return { limit, reset: limit && resetAt(tail.slice(-4000), limitPatterns(spec), now()), why: why ?? (left ? 'its session ended without finishing' : null) };
   }
 
   async function runTurn(turn) {
@@ -412,6 +413,10 @@ export function createWorker(opts, spec, deps = {}) {
       if (outcome.limit) {
         if (opts.exitOnLimit) return { ended: 'limit', reason: outcome.limit };
         resting = restAfter(resting, { why: 'limit' }, now() - startedAt, now(), { retryMinutes: opts.retryMinutes });
+        // When it said when, that is when. A far-off time is checked now and then, since usage can also be bought.
+        if (outcome.reset) resting.delayMs = Math.min(outcome.reset - now() + 60_000, MAX_REST_MS);
+        const until = new Date(outcome.reset ?? now() + resting.delayMs).toISOString();
+        await quietly(api('POST', `${projectUrl}/loop/resting`, { agent: me, until, reason: outcome.limit }));
         log(`out of usage ("${outcome.limit}"); trying again in ${Math.round(resting.delayMs / 60_000)} min. Its work went back to the board.`);
         if ((await rest(resting.delayMs, state)) !== null) continue;
       } else resting = null;

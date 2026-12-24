@@ -868,15 +868,23 @@ export function buildOpenApi(baseUrl) {
       '/api/projects/{key}/loop': {
         parameters: [projectKey],
         get: { summary: 'Get project autonomous loop state and board summary', responses: { 200: json({ type: 'object' }), ...errors } },
-        patch: { summary: 'Update, pause, resume, or stop a project loop', responses: { 200: json({ type: 'object' }), ...errors } },
+        patch: { summary: 'Update, pause, resume, or stop a project loop. wake: true ends the rest of a lead that found nothing worth doing', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/loop/start': {
         parameters: [projectKey],
-        post: { summary: 'Configure and start a continuous autonomous project loop. mode "goal" (the default) ends when the goal is met. mode "lead" works from the project\'s brief and never ends by itself; it needs two agents, and on a team board an admin', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Configure and start a continuous autonomous project loop. mode "goal" (the default) ends when the goal is met. mode "lead" works from the project\'s brief and never ends by itself; it needs two agents, and on a team board an admin. A lead rests when it has used budget_minutes, budget_tokens or budget_cost_usd of its budget_period (day or week); all of them are off by default', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/loop/next': {
         parameters: [projectKey],
-        post: { summary: 'Claim next loop turn (implement, review, plan, verify_completion, wait, or stop; in lead mode also a lead turn, with lead_turn: {id, kind, limits, folder}); supports wait_seconds long-poll. A worker that holds its agent to the limits of a turn says to which: isolated: ["web", "read", "run"] (or true for all). Turns that read the web only go to those', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Claim next loop turn (implement, review, plan, verify_completion, wait, or stop; in lead mode also a lead turn, with lead_turn: {id, kind, limits, folder}); supports wait_seconds long-poll. A worker that holds its agent to the limits of a turn says to which: isolated: ["web", "read", "run"] (or true for all). Turns that read the web only go to those. While a lead rests, the answer is wait, with rest: {why, note, since, until}', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/projects/{key}/loop/resting': {
+        parameters: [projectKey],
+        post: {
+          summary: "Say that an agent is out of usage until about then, so that the board can say so. Its next loop/next says that it is back. When every agent of a lead is out, the lead rests",
+          requestBody: body({ type: 'object', required: ['until'], properties: { until: { type: 'string', format: 'date-time' }, reason: { type: 'string', description: "The CLI's own words" } } }),
+          responses: { 200: json({ type: 'object', properties: { out_of_usage: { type: 'array', items: { type: 'object', properties: { agent: { type: 'string' }, until: { type: 'string' } } } } } }), ...errors },
+        },
       },
       '/api/projects/{key}/loop/swap': {
         parameters: [projectKey],

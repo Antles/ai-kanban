@@ -61,6 +61,8 @@ export const BUILTIN_AGENTS = {
     interactive: ['{model_args}', '--permission-mode', 'auto', '--mcp-config', '{mcp_config}', '--allowedTools', 'mcp__kanban', '--', '{prompt}'],
     model_args: ['--model', '{model}'],
     output: 'claude-json',
+    // A key or a cloud account pays per use. claude.ai and the token of `claude setup-token` are a subscription.
+    pays: { ask: ['auth', 'status'], plan: '"authMethod":\\s*"(claude\\.ai|oauth_token)"', use: '"authMethod":\\s*"(api_key|third_party)"' },
     limits: {
       web: claudeLimits('WebSearch,WebFetch,Read,Grep,Glob', '--allowedTools', 'WebSearch', 'WebFetch'),
       read: claudeLimits('Read,Grep,Glob'),
@@ -80,6 +82,7 @@ export const BUILTIN_AGENTS = {
     mcp_list: ['mcp', 'list'],
     mcp_add: ['mcp', 'add', '--header', 'X-Agent: {agent}', '{auth_header}', 'kanban', '{board}/mcp'],
     output: 'agy-json',
+    pays: 'plan', // It signs in with a Google account, and takes no key.
     // No web: without a window it can search, but has no tool that opens a page.
     limits: {
       read: agyLimits('lead-read', { allow: ['read_file({dir})'], deny: ['command(*)', 'write_file(*)'] }),
@@ -97,6 +100,7 @@ export const BUILTIN_AGENTS = {
     interactive: ['--approve-for-me', '{codex_mcp}', '{model_args}', '{prompt}'],
     model_args: ['--model', '{model}'],
     output: 'codex-jsonl',
+    pays: { ask: ['login', 'status'], plan: 'using ChatGPT', use: 'API key' },
     limits: {
       web: codexLimits(CODEX_READS, 'web_search="live"'),
       read: codexLimits(CODEX_READS, 'web_search="disabled"'),
@@ -166,6 +170,34 @@ export function findUsageLimit(screen, patterns = USAGE_LIMIT_PATTERNS) {
   return null;
 }
 
+const UNITS = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 };
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+
+// When a usage limit ends, as the CLI said it, in ms; or null. They write "resets in 4h12m", "try again at 3:28 AM", "resets Dec 28 at
+// 3pm" or a Unix time after a bar. A time of day is on this computer's clock, where the CLI ran too.
+export function resetAt(screen, patterns = USAGE_LIMIT_PATTERNS, at = Date.now()) {
+  const said = String(screen ?? '').split('\n').findLast((l) => patterns.some((re) => re.test(l)));
+  if (!said) return null;
+  let when = null;
+  const epoch = said.match(/\|(\d{10})\b/);
+  const after = said.match(/\b(?:resets?|again|available)\s+in\s+((?:\d+\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])[\s,]*(?:and\s+)?)+)/i);
+  const clock = said.match(/\b(?:resets?|again)\s+(?:at\s+|on\s+)?(?:([A-Z][a-z]{2})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:(\d{4}),?\s+)?(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i);
+  if (epoch) when = Number(epoch[1]) * 1000;
+  else if (after) when = at + [...after[1].matchAll(/(\d+)\s*([dhms])/gi)].reduce((ms, [, n, unit]) => ms + Number(n) * UNITS[unit.toLowerCase()], 0);
+  else if (clock && (clock[5] || clock[6])) {
+    const [, month, day, year, hour, minute, half] = clock;
+    const h = half ? (Number(hour) % 12) + (/pm/i.test(half) ? 12 : 0) : Number(hour);
+    const d = new Date(at);
+    if (month) d.setFullYear(year ? Number(year) : d.getFullYear(), MONTHS.indexOf(month.toLowerCase()), Number(day));
+    d.setHours(h, Number(minute ?? 0), 0, 0);
+    // It said 3:28 a moment after 3:28.
+    if (!month && d.getTime() < at - 10 * 60_000) d.setDate(d.getDate() + 1);
+    if (month && !year && d.getTime() < at - 86_400_000) d.setFullYear(d.getFullYear() + 1);
+    when = d.getTime();
+  }
+  return when > at - 10 * 60_000 && when < at + 14 * 86_400_000 ? Math.max(when, at) : null;
+}
+
 const strings = (value, field, name) => {
   if (!Array.isArray(value) || value.some((v) => typeof v !== 'string')) throw new Error(`agents.${name}.${field} must be a list of strings`);
   return value;
@@ -174,7 +206,7 @@ const strings = (value, field, name) => {
 // Checks one entry of agents.json, on top of the built-in it extends (or shares its name with).
 function normAgent(name, raw, base = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`agents.${name} must be an object`);
-  const known = ['label', 'agent', 'provider', 'bin', 'protocol', 'headless', 'interactive', 'model', 'model_args', 'mcp_list', 'mcp_add', 'output', 'usage_limit', 'roles', 'env', 'limits', 'extends'];
+  const known = ['label', 'agent', 'provider', 'bin', 'protocol', 'headless', 'interactive', 'model', 'model_args', 'mcp_list', 'mcp_add', 'output', 'usage_limit', 'roles', 'env', 'limits', 'pays', 'extends'];
   const unknown = Object.keys(raw).filter((k) => !known.includes(k) && !k.startsWith('_'));
   if (unknown.length) throw new Error(`agents.${name} has unknown fields: ${unknown.join(', ')} (known: ${known.join(', ')})`);
   const spec = { protocol: 'text', output: 'text', model_args: [], ...base, label: raw.label ?? (base.label && raw.extends ? `${base.label} (${name})` : (base.label ?? name)), ...(raw.extends && { agent: name }) };
@@ -203,6 +235,10 @@ function normAgent(name, raw, base = {}) {
       if (![...LIMITS, 'run_local'].includes(kind)) throw new Error(`agents.${name}.limits has an unknown field: ${kind} (known: ${LIMITS.join(', ')}, run_local, files)`);
       if (!Array.isArray(args) || !args.includes('{prompt}')) throw new Error(`agents.${name}.limits.${kind} must be a list of args with {prompt} in it`);
     }
+  }
+  if (spec.pays !== undefined && !['plan', 'use'].includes(spec.pays)) {
+    const { ask, plan, use } = spec.pays ?? {};
+    if (!Array.isArray(ask) || typeof plan !== 'string' || typeof use !== 'string') throw new Error(`agents.${name}.pays must be "plan" (a subscription, or a model of your own), "use" (a key that costs money per use), or {ask, plan, use}`);
   }
   // Your own patterns come on top of the shared ones.
   if (spec.usage_limit) strings(spec.usage_limit, 'usage_limit', name).forEach((p) => new RegExp(p, 'i'));
@@ -496,6 +532,20 @@ export function parseOutput(spec, out) {
   const parsed = OUTPUT_PARSERS[spec.output](out);
   const used = parsed.usage && (parsed.usage.input_tokens || parsed.usage.output_tokens || parsed.usage.cost_usd);
   return { text: parsed.text, error: parsed.error === true, usage: used ? parsed.usage : null };
+}
+
+// What a CLI reports about its turns, and so what a cap for it can be in. Minutes are counted by the board.
+const REPORTS_COST = ['claude-json', 'opencode-jsonl'];
+export const capsFor = (spec) => ['minutes', ...(spec.output === 'text' ? [] : ['tokens']), ...(REPORTS_COST.includes(spec.output) ? ['cost_usd'] : [])];
+
+// Whether using this CLI costs money each time (use), comes with a subscription or a model of your own (plan), or can't be told
+// (unknown). ask runs the CLI. What it says is only matched, never logged: it can hold an account or a part of a key.
+export async function howItPays(spec, ask) {
+  if (['plan', 'use'].includes(spec.pays)) return spec.pays;
+  if (!spec.pays) return 'unknown';
+  const said = await ask(spec.bin, spec.pays.ask).then((r) => `${r.stdout}\n${r.stderr}`, (err) => String(err.message));
+  if (new RegExp(spec.pays.use, 'i').test(said)) return 'use';
+  return new RegExp(spec.pays.plan, 'i').test(said) ? 'plan' : 'unknown';
 }
 
 export const limitPatterns = (spec) => [...USAGE_LIMIT_PATTERNS, ...(spec.usage_limit ?? []).map((p) => new RegExp(p, 'i'))];

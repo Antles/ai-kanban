@@ -67,8 +67,8 @@ test('with a brief and nothing to build, the planner looks: two of three times o
   assert.deepEqual(asked.map(([l]) => l), ['web', 'web', 'run']);
   assert.equal(new Set(asked.map(([, q]) => q)).size, 3);
   assert.equal((await next(key, 'ann', true)).action, 'wait', 'that was the round');
-  // The next round goes on where this one ended.
-  s.app.kanban.q("INSERT INTO lead_turns (project_id, kind, agent, question, about, status, started_at, seen_at, ended_at, answer) SELECT project_id, 'choose', 'ann', question, '{}', 'done', started_at, seen_at, ended_at, '{\"bets\":[]}' FROM lead_turns WHERE project_id = ? LIMIT 1").run(s.app.kanban.projectRow(key).id);
+  // It rests, and the next round goes on where this one ended.
+  s.app.kanban.q('UPDATE lead_rests SET until = started_at WHERE project_id = ?').run(s.app.kanban.projectRow(key).id);
   const again = await next(key, 'ann', true);
   assert.equal(again.lead_turn.limits, 'web');
   assert.ok(!asked.some(([, q]) => q === again.question), again.question);

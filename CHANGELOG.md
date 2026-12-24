@@ -25,6 +25,10 @@ Each version says what changed and whether you need to do anything when you upgr
   web can't run commands, and one that runs commands has no internet. Research needs agents that the bridge starts (`npm run loop`). The
   setting `research_sees_code`, off by default, lets it have the code at hand. `look_turns` in the loop's config says how often it looks.
 - In `agents.json`, `limits` says how to hold a CLI of your own to that. Without it, the CLI gets none of the lead's turns.
+- **The lead goes on for weeks.** `npm run loop -- APP --agents claude,codex --lead` starts it, and joins it again after a restart. With nothing
+  worth doing it rests, 6 to 48 hours, and says until when and why. A new finding or task is taken up at once. `--budget-minutes`,
+  `--budget-tokens` and `--budget-cost` with `--per day` or `week` limit what it uses. An agent that pays for each use needs such a cap.
+- The board knows when an agent that the bridge runs is out of usage, and until about when. The bridge reads the time from the CLI's own message.
 
 ### Fixed
 

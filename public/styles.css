@@ -1271,7 +1271,7 @@ body.capture-page { overflow: auto; display: block; }
 .loop-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: var(--space-3); }
 .loop-checks { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-5); }
 .loop-checks .check { flex-direction: row; align-items: center; gap: var(--space-2); }
-:is(#loop, #lead) .review-card :is(h2, h3, p) { margin: 0; }
+:is(#loop, #lead) .review-card :is(h2, h3, h4, p) { margin: 0; }
 #loop .settings-group p { margin-bottom: var(--space-2); }
 .loop-prompts { display: flex; flex-direction: column; gap: var(--space-3); }
 .loop-prompt-box { background: var(--surface-3); border: var(--hairline) solid var(--border); border-radius: var(--radius-md); padding: var(--space-3); display: flex; flex-direction: column; gap: var(--space-2); }

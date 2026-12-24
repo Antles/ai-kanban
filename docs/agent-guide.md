@@ -114,7 +114,8 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
      `lead_turn.limits` says what the turn may touch: `web` (search and open pages, no commands), `read` (read files) or `run` (commands,
      no web). `lead_turn.folder` says what belongs in its folder; `GET /api/lead/turns/:id/files` gives the `history` files. In an open session
      nothing holds you to that but you, so you get no turns that read the web. A worker that holds its agent to it says so with `isolated`.
-     A lead has no finish line, so `loop_complete` is refused there. While a turn takes long, send `POST /api/lead/turns/:id/heartbeat`.
+     A lead has no finish line, so `loop_complete` is refused there. While it rests, the answer is `wait` with `rest` (`why`, `note`, `until`):
+     nothing changes before then unless somebody adds a finding or a task, so ask again after `retry_after_seconds`, and not every minute. While a turn takes long, send `POST /api/lead/turns/:id/heartbeat`.
    - `product` in a briefing: who the project is for and what counts as better for them. `guesses` names the parts that nobody has
      confirmed. If your work shows that a part is wrong, change it with `update_brief`; where a person wrote it, yours is kept as a proposal.
    - **Findings** (F-012): something seen that may matter to users and isn't a task. When you notice one while you do something else,

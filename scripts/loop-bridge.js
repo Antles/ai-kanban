@@ -5,6 +5,7 @@
 //
 //   npm run loop -- APP --agents claude,codex --goal "Build X with tests"
 //   npm run loop -- APP --agents claude,opencode --enable --max-cost 20 --max-minutes 480
+//   npm run loop -- APP --agents claude,codex --lead --budget-minutes 600 --per day
 //
 // Without --agents it drives Claude Code (CLI / --resume / tmux) and Antigravity (ConversationService / tmux):
 //
@@ -17,7 +18,7 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { agentEnv, ensureMcp, keyFor, loadAgents, parseAgentList } from './agents.js';
+import { agentEnv, capsFor, ensureMcp, howItPays, keyFor, loadAgents, parseAgentList } from './agents.js';
 import { boardFetch } from './board-fetch.js';
 import { boardApi, createWorker, killRunning } from './loop-worker.js';
 import { loadRepos } from './repos.js';
@@ -51,6 +52,7 @@ export function parseBridgeArgs(argv = process.argv.slice(2), env = process.env)
     agentsFile: '',
     goal: '',
     start: false,
+    lead: false,
     enable: false,
     cwd: '',
     noRunner: false,
@@ -59,7 +61,7 @@ export function parseBridgeArgs(argv = process.argv.slice(2), env = process.env)
     retryMinutes: 30,
     budgets: {},
   };
-  const budgetFlags = { '--max-iterations': 'max_iterations', '--max-minutes': 'max_minutes', '--max-tokens': 'max_tokens', '--max-cost': 'max_cost_usd', '--task-max-tokens': 'task_max_tokens', '--task-max-cost': 'task_max_cost_usd' };
+  const budgetFlags = { '--max-iterations': 'max_iterations', '--max-minutes': 'max_minutes', '--max-tokens': 'max_tokens', '--max-cost': 'max_cost_usd', '--task-max-tokens': 'task_max_tokens', '--task-max-cost': 'task_max_cost_usd', '--budget-minutes': 'budget_minutes', '--budget-tokens': 'budget_tokens', '--budget-cost': 'budget_cost_usd', '--looks': 'look_turns' };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const next = () => argv[++i] ?? '';
@@ -72,6 +74,8 @@ export function parseBridgeArgs(argv = process.argv.slice(2), env = process.env)
       opts.goal = next();
       opts.start = true;
     } else if (arg === '--start') opts.start = true;
+    else if (arg === '--lead') opts.lead = true;
+    else if (arg === '--per') opts.budgets.budget_period = next();
     else if (arg === '--enable') opts.enable = true;
     else if (arg === '--cwd') opts.cwd = path.resolve(next());
     else if (arg === '--no-runner') opts.noRunner = true;
@@ -358,6 +362,26 @@ export async function runAgentWorker(opts, driver, state, log) {
   }
 }
 
+const CAPS = { minutes: ['budget_minutes', 'max_minutes'], tokens: ['budget_tokens', 'max_tokens'], cost_usd: ['budget_cost_usd', 'max_cost_usd'] };
+
+// A lead never finishes, so with an agent that costs money each time, only a cap would stop the bill. Subscriptions have their own.
+export async function assertCapped(specs, config, exec = execChild) {
+  const open = [];
+  for (const spec of specs) {
+    const caps = capsFor(spec);
+    if (caps.some((c) => CAPS[c].some((f) => config[f] > 0))) continue;
+    const pays = await howItPays(spec, (bin, args) => exec(bin, args, { env: spec.env }));
+    if (pays !== 'plan') open.push({ spec, caps, pays });
+  }
+  if (!open.length) return;
+  const { spec, caps } = open[0];
+  const flag = caps.includes('cost_usd') ? '--budget-cost 5 --per day' : caps.includes('tokens') ? '--budget-tokens 2000000 --per day' : '--budget-minutes 240 --per day';
+  throw new Error(
+    `${open.map((o) => (o.pays === 'use' ? `${o.spec.agent} pays for each use (an API key or a cloud account)` : `nobody can tell how ${o.spec.agent} pays`)).join(', and ')}. A lead never finishes, so it needs a cap before it starts: for example ${flag}. ` +
+      `${caps.includes('cost_usd') ? '' : `${spec.agent} doesn't report dollars, so a cap in dollars would never be reached. `}${open.some((o) => o.pays === 'unknown') ? 'If it is a subscription or a model of your own, say so in agents.json instead: "pays": "plan".' : ''}`.trim(),
+  );
+}
+
 // Runs the agents named in --agents until the loop ends, with a runner alongside when the project needs one
 // and none is up. Returns how each worker ended.
 export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new Date().toISOString().slice(11, 19)}] [${tag}] ${msg}`), state = {}, agents = loadAgents({ file: opts.agentsFile }), exec = execChild, deps = {} } = {}) {
@@ -391,10 +415,23 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
   if (textOnly.length && !project.merge_queue && !project.pull_requests) {
     throw new Error(`${textOnly.map((s) => s.label).join(', ')} can only implement tasks in a folder of its own, which needs the merge queue on ${opts.project}. Add --enable to switch it on.`);
   }
-  if (opts.start) {
+  const now = await board('GET', `${at}/loop`);
+  const leads = now.config?.mode === 'lead' && ['running', 'paused'].includes(now.status);
+  if (opts.lead || (leads && !opts.start)) await assertCapped(specs, { ...now.config, ...opts.budgets }, exec);
+  const participants = specs.map((s) => ({ agent: s.agent, ...(s.roles && { roles: s.roles }), ...(s.provider && { provider: s.provider }) }));
+  if (opts.lead && leads && now.status === 'running') {
+    // It goes on where it was: starting it again would end its rest and begin a new round.
+    const seats = (list) => list.map((p) => p.agent.toLowerCase()).sort().join();
+    const patch = { ...opts.budgets, ...(opts.goal && { goal: opts.goal }), ...(seats(now.participants) !== seats(participants) && { participants }) };
+    if (Object.keys(patch).length) await board('PATCH', `${at}/loop`, patch);
+    log('bridge', `the lead of ${opts.project} is running, and goes on`);
+  } else if (opts.lead) {
+    await board('POST', `${at}/loop/start`, { mode: 'lead', ...(opts.goal && { goal: opts.goal }), participants, config: opts.budgets });
+    log('bridge', `the lead of ${opts.project} started: it works from the brief, and goes on until somebody stops it`);
+  } else if (opts.start) {
     const loop = await board('POST', `${at}/loop/start`, {
       ...(opts.goal && { goal: opts.goal }),
-      participants: specs.map((s) => ({ agent: s.agent, ...(s.roles && { roles: s.roles }), ...(s.provider && { provider: s.provider }) })),
+      participants,
       config: opts.budgets,
       reset_iterations: true,
     });
@@ -435,6 +472,12 @@ Options:
                              add others, or a local model, in agents.json (see agents.example.json)
   --agents-file <path>       Agents file (default: $KANBAN_AGENTS, then agents.json in this repo)
   --goal <text>              Start the loop with this goal and these agents (--start reuses the saved goal)
+  --lead                     Start the project lead with these agents: it decides itself what to build, and never finishes.
+                             If it runs already, it goes on where it was
+  --budget-minutes, --budget-tokens, --budget-cost <n>, --per day|week
+                             What the lead may use per day (or week) before it rests until the next one. Off by default. An
+                             agent that pays for each use needs one
+  --looks <n>                How often the lead looks for evidence before it chooses (default: 3)
   --enable                   Switch hands-off, the merge queue and verification on for the project first
   --max-minutes, --max-tokens, --max-cost, --max-iterations, --task-max-tokens, --task-max-cost <n>
                              Budgets: the loop pauses at its own, and a task over its own is replanned

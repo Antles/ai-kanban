@@ -309,23 +309,28 @@ export class Lead {
   }
 
   // After building: rework what was sent back. With nothing left to work on (idle), look for evidence, and once that is checked, choose what
-  // comes next. In a tx.
+  // comes next. With nothing to choose from, rest. In a tx.
   decide(project, asked) {
     const { name, roles, participants, idle, looks } = asked;
     if (!roles.includes('plan') || this.briefStep(project.id)) return null;
     const revise = this.hand(project, this.kanban.bets.reviseFor(project, name, participants), asked);
     if (revise || !idle || this.kanban.bets.open(project.id).length || !this.kanban.bets.canBeJudged(project, [name], participants)) return revise;
+    this.kanban.rests.afterFruitless(project, asked.ts);
     const look = this.hand(project, this.kanban.looks.lookFor(project, asked), asked);
     if (look || this.kanban.looks.waiting(project, participants, looks)) return look;
-    return this.hand(project, this.kanban.bets.chooseStep(project.id), asked);
+    const choose = this.kanban.bets.chooseStep(project.id);
+    if (choose) return this.hand(project, choose, asked);
+    this.kanban.rests.forWantOfIdeas(project, looks, asked.ts);
+    return null;
   }
 
   // Gives a step {kind, about} to the agent that asked, if its turn can be held to what the step may touch. In a tx.
   hand(project, step, { name, limits, ts }) {
     if (!step?.kind || !Looks.may(limits, KINDS[step.kind].needs(step.about))) return null;
     const { kind, about } = step;
-    const { lastInsertRowid } = this.q('INSERT INTO lead_turns (project_id, kind, question, about, agent, started_at, seen_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+    const { lastInsertRowid } = this.q('INSERT INTO lead_turns (project_id, cycle, kind, question, about, agent, started_at, seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
       project.id,
+      this.kanban.rests.cycleOf(project.id, about),
       kind,
       KINDS[kind].question(about),
       JSON.stringify(about),
@@ -531,24 +536,41 @@ export class Lead {
 
   // What a lead with nothing to hand out is waiting for.
   waiting(projectId) {
+    const held = this.kanban.rests.current(projectId);
+    // During a rest for want of ideas, a report that came in is still checked and chosen from.
+    if (held && held.why !== 'nothing') return this.kanban.rests.say(held);
+    const why = this.whyWaiting(projectId);
+    if (why || held) return why ?? this.kanban.rests.say(held);
+    const seen = this.kanban.bets.lastChoice(projectId);
+    return `${seen ? 'It has chosen from all the evidence that is checked.' : 'The brief is ready, and there is no checked finding to choose from.'} New evidence starts it again: add a finding, or put work in To Do.`;
+  }
+
+  // In words, or null when only a rest is left.
+  whyWaiting(projectId) {
     const step = this.briefStep(projectId);
     if (step?.running) return `Waiting for ${step.running.agent}, who is ${KINDS[step.running.kind].doing()}.`;
     if (step?.until) return `Drafting the brief came to nothing ${MAX_FAILURES} times (${step.why}). It is tried again at ${new Date(step.until).toISOString().slice(0, 16)} UTC. A person can also write it, in the Lead view.`;
     const loop = this.kanban.loopRow(projectId);
     const participants = JSON.parse(loop?.participants ?? '[]');
-    const held = this.unheld(projectId, participants);
-    if (held) return held;
+    const unheld = this.unheld(projectId, participants);
+    if (unheld) return unheld;
     if (step?.kind === 'check_brief') return `The brief waits for another agent than ${step.about.by} to check it.`;
     if (step?.kind) return `The brief waits for an agent that may plan, to ${step.about.revise ? 'look again at what was doubted' : 'write it'}.`;
     const next = this.kanban.bets.chooseStep(projectId);
     if (next?.wait) return next.wait;
-    const looking = this.kanban.looks.waiting(this.projectById(projectId), participants, this.kanban.loopConfig(loop).look_turns);
+    const project = this.projectById(projectId);
+    const { look_turns: looks } = this.kanban.loopConfig(loop);
+    const looking = this.kanban.looks.waiting(project, participants, looks);
     if (looking) return looking;
     if (next) return 'There is checked evidence that no choice has seen yet. It waits for an agent that may plan, to choose what to build.';
-    const seen = this.kanban.bets.lastChoice(projectId);
-    const more = 'New evidence starts it again: add a finding, or put work in To Do.';
-    if (!seen) return `The brief is ready, and there is no checked finding to choose from. ${more}`;
-    return `${seen.nothing ? `Nothing was worth building at the last look: ${seen.nothing}` : 'It has chosen from all the evidence that is checked.'} ${more}`;
+    const rest = this.kanban.rests.active(projectId, 'nothing');
+    if (rest && Date.parse(rest.until) <= Date.now()) return `Its rest is over. The next round starts when an agent asks for its next turn (npm run loop -- ${project.key}).`;
+    if (rest) return null;
+    const round = this.kanban.looks.round(projectId);
+    if (looks && !round.done.length && !round.failed(true).length && !round.failed(false).length && !round.offline && (round.rested || !round.choice || !JSON.parse(round.choice.answer).nothing)) {
+      return `Nobody here can look for evidence. ${this.kanban.looks.research(project, participants, round).why ?? ''} You can also add a finding, or put work in To Do.`;
+    }
+    return null;
   }
 
   // An agent gets no turn that it can't be held to. Says so when a role has nobody else: planning takes reading, and reviewing also takes
@@ -577,7 +599,8 @@ export class Lead {
       project: project.key,
       mode,
       status,
-      ...(mode === 'lead' && status === 'running' && { now: this.now(project.id) }),
+      ...(mode === 'lead' && status === 'running' && { now: this.now(project.id), rest: this.kanban.rests.format(this.kanban.rests.current(project.id)), out_of_usage: this.kanban.rests.outOfUsage(loop).map(({ agent, until }) => ({ agent, until })) }),
+      ...(mode === 'lead' && { spent: this.kanban.rests.spent(project.id, this.kanban.loopConfig(loop)) }),
       ...(loop?.stop_reason && { stop_reason: loop.stop_reason }),
       brief: { ready: !this.lacksBrief(rows), parts: PARTS.map((p) => this.formatPart(p, rows[p])) },
       ...(mode === 'lead' && { research: { ...this.kanban.looks.research(project, JSON.parse(loop.participants)), sees_code: this.kanban.looks.seesCode(project.id) }, looks: this.kanban.loopConfig(loop).look_turns }),
@@ -589,8 +612,10 @@ export class Lead {
 
   now(projectId) {
     const { todo, in_progress: doing, review } = this.kanban.boardSummary(projectId);
-    const step = this.briefStep(projectId);
-    if (!step && todo + doing + review) return `Building: ${todo} to do, ${doing} in progress, ${review} in review.`;
-    return this.waiting(projectId);
+    const loop = this.kanban.loopRow(projectId);
+    const rest = this.kanban.rests.current(projectId);
+    const out = rest?.why === 'usage' ? '' : this.kanban.rests.sayOut(loop);
+    if (!['budget', 'usage'].includes(rest?.why) && !this.briefStep(projectId) && todo + doing + review) return `Building: ${todo} to do, ${doing} in progress, ${review} in review.${out}`;
+    return `${this.waiting(projectId)}${out}`;
   }
 }

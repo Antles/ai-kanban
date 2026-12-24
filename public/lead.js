@@ -24,15 +24,35 @@ function researchHtml({ research, looks }) {
   return notes.map((n) => `<p class="muted small">${n}</p>`).join('');
 }
 
-function headHtml(lead, { participants }) {
+// Why nothing is happening, until when, and what the lead has used of its budget.
+function restHtml({ rest, spent, out_of_usage: out, now }, { fullDate }) {
+  const time = (at) => `<time datetime="${esc(at)}">${esc(fullDate(at))}</time>`;
+  const used = [
+    spent?.minutes > 0 && `${Math.round(spent.minutes)} minutes of turns`,
+    spent?.tokens > 0 && `${Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(spent.tokens)} tokens`,
+    spent?.cost_usd > 0 && `$${spent.cost_usd.toFixed(2)}, as the agents report it`,
+  ].filter(Boolean);
+  const next = {
+    nothing: 'New evidence starts it again: add a finding, or put work in To Do.',
+    budget: 'You can raise the budget in the Loop view. It goes on at once then.',
+  }[rest?.why];
+  return [
+    rest ? `<p><strong>Resting until ${time(rest.until)}.</strong> ${esc(rest.note)}</p>` : `<p>${esc(now)}</p>`,
+    next && `<p class="muted small">${next}</p>`,
+    rest?.why !== 'usage' && out?.length && `<p class="muted small">${out.map((o) => `${esc(o.agent)} is out of usage until about ${time(o.until)}`).join('. ')}.</p>`,
+    used.length && `<p class="muted small">Used ${spent.period === 'day' ? 'today' : 'this week'}: ${used.join(', ')}.</p>`,
+  ].filter(Boolean).join('');
+}
+
+function headHtml(lead, { participants, fullDate }) {
   const on = lead.mode === 'lead' && ['running', 'paused'].includes(lead.status);
   const button = (action, label, kind = '') => `<button type="button" class="btn${kind}" data-lead-action="${action}">${label}</button>`;
   if (on) {
     const running = lead.status === 'running';
     return `<div class="review-card">
       <div class="loop-head-row"><h2>Project lead</h2><span class="loop-status loop-status-${esc(lead.status)}">${esc(lead.status)}</span><span class="spacer"></span>
-        ${running ? button('pause', 'Pause') : button('resume', 'Resume', ' btn-primary')}${button('stop', 'Stop', ' btn-danger')}</div>
-      <p>${esc(running ? lead.now : (lead.stop_reason ?? 'Paused.'))}</p>
+        ${running && lead.rest?.why === 'nothing' ? button('wake', 'Look again now') : ''}${running ? button('pause', 'Pause') : button('resume', 'Resume', ' btn-primary')}${button('stop', 'Stop', ' btn-danger')}</div>
+      ${running ? restHtml(lead, { fullDate }) : `<p>${esc(lead.stop_reason ?? 'Paused.')}</p>`}
       ${running ? researchHtml(lead) : ''}
     </div>`;
   }
@@ -42,7 +62,8 @@ function headHtml(lead, { participants }) {
     <p>A lead works without a goal. It works out who this project is for, and goes on until you stop it. One agent plans and builds, and another
       checks what it writes and does. You can change the brief below at any time.</p>
     <p class="muted small">It writes the brief, looks for evidence on the web and in the product, has another agent check it, chooses, and builds. The turns for that run in a copy
-      that is thrown away, with no way to the board. For research it needs agents that the bridge starts: <code>npm run loop -- ${esc(lead.project)} --agents claude,codex</code>.</p>
+      that is thrown away, with no way to the board. For research it needs agents that the bridge starts: <code>npm run loop -- ${esc(lead.project)} --agents claude,codex --lead</code>. Without a limit from you, it
+      works until those agents are out of usage, and goes on when they are back. You can set one per day or week in the Loop view.</p>
     <div class="loop-grid" data-needs-admin>
       <label class="field"><span>Agents, at least two</span>
         <input name="participants" value="${esc(participants)}" placeholder="claude, codex" spellcheck="false" />
@@ -271,8 +292,8 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
       await patchBrief({ [action]: [part] }, action === 'take' ? 'Using the suggestion' : 'Kept yours');
     } else {
       const status = { pause: 'paused', resume: 'running', stop: 'stopped' }[action];
-      const body = { status, ...(status !== 'running' && { stop_reason: `${status === 'paused' ? 'Paused' : 'Stopped'} from the board` }) };
-      if (await change(api(url('loop'), { method: 'PATCH', body }), { pause: 'Lead paused', resume: 'Lead resumed', stop: 'Lead stopped' }[action])) onLoop();
+      const body = action === 'wake' ? { wake: true } : { status, ...(status !== 'running' && { stop_reason: `${status === 'paused' ? 'Paused' : 'Stopped'} from the board` }) };
+      if (await change(api(url('loop'), { method: 'PATCH', body }), { pause: 'Lead paused', resume: 'Lead resumed', stop: 'Lead stopped', wake: 'It looks again' }[action])) onLoop();
     }
   });
 

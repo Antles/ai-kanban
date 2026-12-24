@@ -49,7 +49,7 @@ Steps 1 and 2 only run when the brief is empty, and come before everything else,
 
 So work that exists is always finished before the lead looks for more. Revising a bet comes after building on purpose: fixes that are ready shouldn't wait for an idea that isn't. It doesn't wait for the columns to be empty, so an agent that can't build anything takes it at once.
 
-**A cycle ends** when its bets are built, stopped or dropped. The next one starts right away. Results don't hold it up, because some can only be checked days later.
+**A cycle ends** when its bets are built, stopped or dropped. The next one starts right away. Results don't hold it up, because some can only be checked days later. There are two exceptions, and in both the lead rests first (section 8): when nothing was worth choosing, and when nothing of what was chosen got through. Without the second one, a lead whose ideas are all turned down would go around at full price.
 
 ## 3. How it relates to the loop
 
@@ -67,7 +67,7 @@ So work that exists is always finished before the lead looks for more. Revising 
 | Proposing completion | Ends the loop once another agent agrees | Refused (409), with how to stop the lead |
 | `max_iterations` | Pauses the loop | Not used |
 | `auto_triage_backlog` | As set | Not used. The backlog is only touched by the choosing turn |
-| Budget used up | Pauses the loop | Rests until the next period |
+| Budget used up | Pauses the loop | `budget_*` per day or week: rests until the next one. `max_*` for the whole run still pause it |
 | Planning again and again without changing anything | Pauses the loop | "Nothing" is an answer, and the lead rests |
 
 **A project with a goal loop needs no change.** `mode` is missing from every saved config, and missing means `goal`. New code in `nextLoopTurn` runs only behind `config.mode === 'lead'`. The new tables stay empty. No existing answer gets a new field, except the loop's `config`, which shows the new settings. The proof is that all existing loop tests pass without being edited.
@@ -249,18 +249,30 @@ Where nothing can be counted, it is a trial: the agent gets a user's task and tw
 
 | Why | Until |
 |---|---|
-| Nothing is worth doing | 6 hours. Each further time in a row doubles it, up to 48 |
+| Nothing is worth doing | 6 hours. Each further time in a row doubles it, up to 48, until work is finished again. 1 hour if every look failed |
 | The budget for the day or week is used up | The next one starts |
-| Every agent is out of usage, or the only one that may take the next step is | It is back (the worker waits for the reset today) |
+| Every agent is out of usage | The first of them is back |
 
-**It wakes early** from the first kind of rest when something new arrives: a finding from outside the cycle, a change to the brief, a task in To Do, or a result that is due. From a used-up budget, only a higher budget wakes it.
+**It wakes early** from the first kind of rest when something new arrives:
+
+- **A finding from outside the cycle** is checked and chosen from at once, without a new round of looks. If it comes to nothing, the rest goes on until the time that was set. So one wrong report doesn't start three turns of research.
+- **A task in To Do, or a result that is due,** is done at once, and the rest goes on after it.
+- **A person who changes the brief, resumes the loop or presses "Look again now"** (`wake: true`) ends the rest. A new round starts.
+
+From a used-up budget, only a higher budget wakes it.
+
+**When only one agent is out of usage,** the others go on. If the next step is for that one alone, the board says so and until when. The worker tells the board (`POST /api/projects/:key/loop/resting`) what its CLI said about the reset. It tries again at that time, and at least every 4 hours, since usage can also be bought.
+
+**Waiting costs nothing** for agents that the bridge starts, because the bridge asks and not the model. An open session does make a model call for each question, so the answer says how long nothing will change (`retry_after_seconds`, up to an hour).
 
 **It stops** only when somebody stops or pauses it, or when it is stuck in a way only a person can clear, as today.
 
 **Budgets** (D-011). None by default. `budget_minutes`, `budget_tokens` and `budget_cost_usd` count per `budget_period` (`day` or `week`). They are checked before each turn is handed out, so the running turn is finished.
 
-- **Minutes** count the time from handing out a turn until that agent asks again. That works for agents that report no usage, too.
-- **With a pay-per-use key,** the bridge doesn't start without a cap. Some CLIs report no dollars. For those the cap has to be in tokens or minutes, or it would never be reached.
+- **A day or a week** is one of the calendar, where the board runs. A week starts on Monday. In Docker that is UTC, unless `TZ` is set.
+- **Minutes** count the time from handing out a turn until that agent asks again. That works for agents that report no usage, too. A turn counts for 4 hours at most, so an agent that vanished doesn't use up the budget.
+- **With a pay-per-use key,** the bridge doesn't start without a cap. It asks the CLI how it is signed in (`claude auth status`, `codex login status`); `pays` in `scripts/agents.js` says how, and `"pays": "plan"` in `agents.json` answers it for a CLI that can't say. When nobody can tell, a cap is needed too. Some CLIs report no dollars. For those the cap has to be in tokens or minutes, or it would never be reached.
+- **What a cap can't see:** a turn that is ended because it took too long reports no tokens and no cost. Minutes count it.
 - **A budget is for the lead's own project.** Two projects each have their own.
 
 **Sharing agents with other loops.** In the trial, one experiment used up a subscription that another project's loop needed. So the choosing and challenging turns are told which other running loops of the team use the same agents. A bet says how many turns it needs, and an experiment gets 20 at most. The board can't see how much of a subscription is left, so this lowers the risk and doesn't remove it.
