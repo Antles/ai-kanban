@@ -161,12 +161,13 @@ export class Results {
       .map((all) => {
         all.sort(byTime);
         const named = all.filter((l) => l.commit && !again(l));
+        const commits = [...new Set(named.filter((l) => !l.there).map((l) => l.commit))];
         return {
           key: `${project}-${all[0].number}`,
           by: this.submitters(all.at(-1).task_id, all.map((l) => l.by)),
           commit: named.at(-1)?.commit ?? null,
-          commits: [...new Set(named.filter((l) => !l.there).map((l) => l.commit))],
-          there: [...new Set(named.filter((l) => l.there).map((l) => l.commit))],
+          commits,
+          there: [...new Set(named.filter((l) => l.there && !commits.includes(l.commit)).map((l) => l.commit))],
           at: all[0].at,
           first: named[0] ?? null,
         };

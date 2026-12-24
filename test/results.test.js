@@ -798,6 +798,16 @@ test('the version before is the one before the first part landed, also when a pa
 test('what takes a bet back names only its own work, also when a part was accepted once more without anything new', async () => {
   const it = await queued();
   const one = await it.lands({ 'app.js': 'new\n' });
+  const same = async (task, commit) => {
+    await post(`/api/tasks/${task}/claim`, {}, 'ann');
+    assert.equal((await post(`/api/tasks/${task}/submit`, { summary: 'Nothing to change', commit }, 'ann')).status, 200);
+    await kit.run(it.key);
+    assert.equal((await kit.review(task, 'accept')).status, 200);
+    await kit.run(it.key);
+  };
+  // Opened again at once: what is on main is its own merge, which is named already.
+  await it.reopen(one.key);
+  await same(one.key, one.sha);
   const other = (await post('/api/tasks', { project: it.key, title: 'Not of this bet', status: 'todo' }, 'ann')).body.key;
   const theirs = await it.lands({ 'other.js': '1\n' }, other);
   await it.reopen(one.key);
@@ -822,13 +832,7 @@ test('what takes a bet back names only its own work, also when a part was accept
   // The branch of a task goes once it has landed. Opened again without anything to change, its commit is whatever is on main, also for a new part.
   await it.reopen(one.key);
   const { key: idle } = (await post('/api/tasks', { project: it.key, title: 'Nothing to do', epic: it.epic, status: 'todo' }, 'ann')).body;
-  for (const task of [one.key, idle]) {
-    await post(`/api/tasks/${task}/claim`, {}, 'ann');
-    assert.equal((await post(`/api/tasks/${task}/submit`, { summary: 'Nothing to change', commit: top }, 'ann')).status, 200);
-    await kit.run(it.key);
-    assert.equal((await kit.review(task, 'accept')).status, 200);
-    await kit.run(it.key);
-  }
+  for (const task of [one.key, idle]) await same(task, top);
   const { turn, before, after } = await it.versions();
   assert.deepEqual([before.commit, after.has], [it.base, [top, mine, top]]);
   assert.equal((await post(`/api/lead/turns/${turn.lead_turn.id}/answer`, { answer: NO_HELP }, 'bob')).status, 200);
@@ -860,10 +864,11 @@ test('a version from before that has some of the bet in it is never used, whatev
       // An open session makes the folders itself, and reads in the turn what to look for and what to say.
       const { lead_turn: turn, instructions } = await s.rpc('loop_next_turn', { project: it.key, wait_seconds: 0 }, 'bob');
       assert.match(instructions, new RegExp(`before/ from ${wrong}, which must contain none of [^:]*${commit}[^:]*, or it isn't the version before: then call lead_answer with failed: "not_before: <that commit>"`));
-      assert.equal((await s.rpc('lead_answer', { turn: turn.id, failed: `not_before: ${wrong.slice(0, 10)} was to be the version before, and ${commit.slice(0, 10)}, which was built for this, is in it` }, 'bob')).status, 'released');
+      assert.equal((await s.rpc('lead_answer', { turn: turn.id, failed: `I looked. "not_before: ${commit}"` }, 'bob')).status, 'released');
     } else await work(it.key, bob, it.repo);
     const [first] = (await leadOf(it.key)).turns;
-    assert.deepEqual([first.status, first.note], ['released', `${wrong.slice(0, 10)} was to be the version before, and ${commit.slice(0, 10)}, which was built for this, is in it`], how);
+    const why = how === 'over MCP' ? `${commit}, which was built for this, is in the version before` : `${wrong.slice(0, 10)} was to be the version before, and ${commit.slice(0, 10)}, which was built for this, is in it`;
+    assert.deepEqual([first.status, first.note], ['released', why], how);
     // The one that was measured then comes without a list, or a turn could be given back for ever.
     const { versions } = s.app.kanban.results.turnFor(s.app.kanban.q('SELECT * FROM bets WHERE project_id = ?').get(idOf(it.key)), true).about;
     assert.deepEqual(versions.filter((v) => !v.has), [{ folder: versions.find((v) => !v.has).folder, commit: it.base }]);

@@ -9,8 +9,8 @@ import { RESULT_TURNS, readCommits } from './results.js';
 import { ApiError, flag, interruption, list, now, obj, oneOf, requireAgent, same, text } from './validate.js';
 
 export const LOOP_MODES = ['goal', 'lead'];
-// How the reason begins when whoever makes the folders finds work of the bet in the version from before it.
-const NOT_BEFORE = /^not_before:\s*/i;
+// What whoever makes the folders says when work of the bet is in the version from before it. Agents put quotes around it, or a sentence before it.
+const NOT_BEFORE = /^[^]*\bnot_before:\s*/i;
 export const IN_HANDS = ['merged', 'tagged', 'delivered'];
 export const BRIEF_PARTS = {
   users: { title: 'Users', ask: 'Who they are, and what they are trying to do' },
@@ -442,7 +442,8 @@ export class Lead {
         // The board was wrong about a version, not the agent: the next turn gets another one, and this was no try.
         const before = NOT_BEFORE.test(failed) && row.kind in RESULT_TURNS ? JSON.parse(row.about).versions?.find((v) => v.without) : null;
         const status = interruption(input) || before ? 'released' : 'failed';
-        this.end(row, status, failed.replace(NOT_BEFORE, ''), before ? { not_before: before.commit } : null);
+        const why = before ? failed.replace(NOT_BEFORE, '').replace(/^([0-9a-f]{7,64})\W*$/i, '$1, which was built for this, is in the version before') : failed;
+        this.end(row, status, why, before ? { not_before: before.commit } : null);
         return { project: row.project_key, turn: row.id, status };
       }
       const about = JSON.parse(row.about);
