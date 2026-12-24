@@ -22,15 +22,15 @@ How a loop goes from building what somebody asked for to deciding what is worth 
 |---|---|---|
 | 1. Draft the brief, once | `plan` | A brief from the code and its docs, with its guesses marked |
 | 2. Check the draft | `review`, another agent | Corrections, and the alternatives with their addresses |
-| 3. Look, 3 turns by default | `plan` | Findings |
+| 3. Look, 3 turns by default, 2 of them research | `plan` | Findings |
 | 4. Check the findings | `review`, another agent | Each one holds, holds partly (with a narrower wording) or is wrong |
 | 5. Choose | `plan` | One to three bets, up to three fixes, or nothing, with the reason |
 | 6. Challenge | `review`, another agent | Accept, change or drop, and the starting point, measured |
-| 7. Plan the bet's tasks | `plan` | Tasks in the bet's epic |
+| 7. Plan the bet's tasks, with the loop's `plan` turn | `plan` | Tasks in the bet's epic |
 | 8. Build, review, prove, land | as today | Merged work |
-| 9. Check the result, when it is due | `review`, an agent that built no part of it | Helped, not enough, didn't help or can't tell |
+| 9. Check the result, when it is due | `review`, an agent that built no part of it if there is one (section 7) | Helped, not enough, didn't help or can't tell |
 
-Steps 1 and 2 only run when the brief is empty. "Change" in step 6 sends the bet back to step 5 once. After a second "change" it is dropped for this cycle.
+Steps 1 and 2 only run when the brief is empty. "Change" in step 6 sends the bet back once: a `choose` turn about that bet alone, which may rewrite it or withdraw it. After a second "change" it is dropped for this cycle.
 
 **The order of turns.** An agent that asks for its next turn gets the first of these that it may take:
 
@@ -39,11 +39,11 @@ Steps 1 and 2 only run when the brief is empty. "Change" in step 6 sends the bet
 3. Check a result that is due
 4. Rethink tasks that keep failing (as today)
 5. Build (as today)
-6. Plan the tasks of an accepted bet
+6. Plan the tasks of an accepted bet, or revise a bet that the challenge sent back
 7. When To Do, In Progress and Review are empty: the next step of the cycle
 8. Rest, or wait for the others
 
-So work that exists is always finished before the lead looks for more.
+So work that exists is always finished before the lead looks for more. Revising a bet comes after building on purpose: fixes that are ready shouldn't wait for an idea that isn't. It doesn't wait for the columns to be empty, so an agent that can't build anything takes it at once.
 
 **A cycle ends** when its bets are built, stopped or dropped. The next one starts right away. Results don't hold it up, because some can only be checked days later.
 
@@ -120,9 +120,11 @@ A sighting is one place where it was seen: a web address, a file at a commit, a 
 | `helps`, `evidence` | Who it helps and how, and the findings behind it. At least one that holds, at least partly |
 | `kind` | `change` or `experiment` |
 | `expected`, `measure`, `starting_point` | What should change, how to see it, and what it is today |
+| `measured_in` | `product` (run it and look) or `history` (count in the board's records). It decides what the turns that measure can do (section 9) |
 | `check_after_days`, `gives_up_when` | When to look, and what would make us stop |
 | `turns` | How many agent turns it needs, at most 20 for an experiment |
 | `big`, `smallest` | For something big, the smallest version that shows whether the idea works |
+| `stage` | What is being built: `smallest`, `rest` or `follow_up`. Empty for a bet that is built in one go |
 | `not_picked` | What else was considered, in a line each |
 | `state` | `proposed`, `accepted`, `built`, `helped`, `not_enough`, `no_help`, `cant_tell`, `stopped` or `dropped` |
 
@@ -134,6 +136,17 @@ A sighting is one place where it was seen: a web address, a file at a commit, a 
 2. **What is the smallest version of it?** If nobody knows whether it would work, that is an experiment, and an experiment says what we'll do for each outcome.
 3. **How would we see that it helped?** The measure is about what users get, never about which files change.
 
+**Where research comes in.** D-009, the Director's decision, says that research counts most. That isn't a different order from "value first". Value is the yardstick, and D-009 says where to look for it and which evidence weighs more:
+
+- **Most look turns are research,** two of three by default.
+- **Between ideas of similar value, the one from research goes first,** then users' reports, then what the board or the code shows.
+- **A cycle in which no bet rests on research says why,** in the lead's reason for its choice.
+- **Bugs found in the code or the history go in as fixes,** so they don't take a bet's place.
+
+In the trial, everything that was built came from the board's history. That is one project and two cycles, and its research asked too little about users, so it doesn't overrule D-009. The lead counts results by kind of evidence (section 7). If they keep saying that research doesn't pay, the daily update tells the Director, who can change D-009. The lead can't.
+
+**Further rules**
+
 - **Known bugs aren't bets.** The choosing turn may move up to three to To Do as fixes. In the trial, a small known bug pushed out a better idea because it was easier to check.
 - **A competitor having something isn't evidence.** A bet that rests only on that is sent back.
 - **At most three open bets,** counted from proposed to built. Bets that wait for their result don't count, or a project that rarely releases would block its lead.
@@ -141,7 +154,26 @@ A sighting is one place where it was seen: a web address, a file at a commit, a 
 
 **The challenge** comes before anything is built. The other agent gets the bet, its findings and the code. It asks: does the evidence carry this? Is there a smaller version? Is it on the board already? Does it only copy? What did the lead turn down too quickly? It also measures the starting point, since it is there anyway and didn't propose the bet. The project's reviewer rule applies.
 
-**A big bet** gets at most three tasks until the result of its smallest version is "helped". Then the lead plans the rest. The daily update announces it, and the Director can object. Nothing waits for that.
+**From one state to the next.** Every state has a way out, and none needs a person:
+
+| From | When | To |
+|---|---|---|
+| `proposed` | The challenge accepts it, drops it, or says "change" twice | `accepted` or `dropped` |
+| `accepted` | All its tasks are done | `built` |
+| `accepted` | Its other tasks were shelved after repeated failures, and something was merged | `built`: the result judges what is there |
+| `accepted` | Nothing was merged and nothing is left to try, or two planning turns made no task | `stopped`, with the reason |
+| `built` | The check says so | `helped`, `not_enough`, `no_help` or `cant_tell` |
+| `built` | Users still don't have it after 90 days | `cant_tell`, "never reached users" |
+| `not_enough`, the bet's first | At once | `accepted`, stage `follow_up`: at most three tasks, then a second check, which is final |
+| `helped`, and it is a big bet whose rest isn't built | At once | `accepted`, stage `rest` |
+
+**A big bet** gets at most three tasks until its smallest version has helped. The daily update announces it, and the Director can object. Nothing waits for that. What follows depends on the result of the smallest version:
+
+- **`helped`:** the lead plans the rest (step 7) and builds it, and the whole is checked once more. If that check says `no_help`, only the rest is undone.
+- **`not_enough`:** one follow-up on the smallest version. If that helps, the rest follows.
+- **`no_help` or `cant_tell`:** the rest is never planned. A new bet may try the idea again, with a measure that can tell.
+
+A bet that comes back like this is open again and counts toward the three. If three are already open it goes on anyway, because its idea has been shown to work, and no new bet is chosen until there is room.
 
 **Stopping a bet.** The Director can do it at any moment. Unstarted tasks go back to the backlog and leave the bet, running ones are released with a checkpoint, and submitted ones aren't merged.
 
@@ -158,9 +190,16 @@ A sighting is one place where it was seen: a web address, a file at a commit, a 
 - **Projects that never release** use `merged`. Then the result says "tried by an agent", not "used by people".
 - **A bet that waits** says for what. The lead doesn't release anything itself in this version (KB-109 is about that).
 
+**Who checks.** An agent that built no part of the bet. In a loop of two that both build, there may be none, so:
+
+1. **To keep one free,** an agent is offered a bet's tasks last if it has built nothing of that bet and another agent has. That is only an order. Nobody sits idle for it.
+2. **If all of them built part of it,** or the one that didn't hasn't asked for a turn in 24 hours, the check goes to the agent that built the fewest of its tasks. The result is marked "checked by an agent that built part of it", and is counted separately.
+
+That is weaker, and acceptable: the measure and the starting point were fixed before building, by another agent, and the answer has to show the command and what it printed. Turned down: keeping an agent from building so that it can check later. With two agents that halves the work for a check that takes minutes.
+
 **A check has two parts.** In the trial, one check passed and missed three side effects.
 
-1. **The measure** that was fixed before building, repeated by an agent that built no part of the bet, on the version before and the version after.
+1. **The measure** that was fixed before building, repeated on the version before and the version after. If it is `measured_in` the history, it compares the time before with the time after. Where one of the board's fixed rules counts it (KB-100), the board does the counting both times.
 2. **An open question:** what else changed, for better or worse?
 
 Where nothing can be counted, it is a trial: the agent gets a user's task and two versions, and isn't told which is newer.
@@ -168,7 +207,7 @@ Where nothing can be counted, it is a trial: the agent gets a user's task and tw
 | Result | What follows |
 |---|---|
 | `helped` | It stays |
-| `not_enough` | One follow-up, with the reason |
+| `not_enough` | One follow-up, with the reason. The second time, it stays as it is |
 | `no_help` | A task to undo it, which goes through review and proof like any other |
 | `cant_tell` | Counted and shown. Many of these mean that the bets are too vague |
 
@@ -178,7 +217,7 @@ Where nothing can be counted, it is a trial: the agent gets a user's task and tw
 
 **It starts** when somebody turns lead mode on: in the Loop view, over HTTP or MCP, with `npm run loop -- APP --lead`, or with the one command (KB-108).
 
-**It needs two agents.** Steps 2, 4, 6 and 9 are for another agent than the one whose work is judged, so lead mode doesn't start unless somebody else may review under the project's reviewer rule. Two models of one CLI will do.
+**It needs two agents.** Steps 2, 4 and 6 are for another agent than the one whose work is judged, so lead mode doesn't start unless somebody else may review under the project's reviewer rule. Two models of one CLI will do.
 
 **It rests** in three cases. The loop stays `running`, the board says until when and why, and agents that wait make no model calls.
 
@@ -186,7 +225,7 @@ Where nothing can be counted, it is a trial: the agent gets a user's task and tw
 |---|---|
 | Nothing is worth doing | 6 hours. Each further time in a row doubles it, up to 48 |
 | The budget for the day or week is used up | The next one starts |
-| Every agent is out of usage | The first one is back (the worker does this today) |
+| Every agent is out of usage, or the only one that may take the next step is | It is back (the worker waits for the reset today) |
 
 **It wakes early** from the first kind of rest when something new arrives: a finding from outside the cycle, a change to the brief, a task in To Do, or a result that is due. From a used-up budget, only a higher budget wakes it.
 
@@ -213,13 +252,18 @@ Loop agents run commands unattended. Text from strangers can try to give them or
 | Look: research | Yes | No | No |
 | Check research findings | Yes | No | Only those findings |
 | Look: use the product, read the code | No | Yes | No |
+| Check findings from use and code | No | Yes | Only those findings |
 | Look: history, and checking it | No | No | As files in the folder |
-| Choose | No | No | Findings, bets, open work, as text |
-| Challenge, check a result | No | Yes | The bet and its findings, as text |
+| Choose, or revise a bet | No | No | Findings, bets, open work, as text |
+| Challenge, check a result: `measured_in` the product | No | Yes | The bet and its findings, as text |
+| Challenge, check a result: `measured_in` the history | No | No | The same, and the history as files in the folder |
 | Plan, build, review | As today | As today | As today |
 
 - **No turn has both the web and the board's records.** Otherwise a page could ask for them.
+- **"Web: no" means no web tools.** A turn that may run commands could still reach the network with one, unless its CLI's sandbox prevents that. That is why such a turn gets the text it needs and never the history files. KB-97 finds out what each CLI prevents.
+- **One set of findings to check is of one kind,** so a turn never needs two rows of this table.
 - **A turn that reads the web can't run commands or write.** It can read the copy of the code. For a private project that means a page could try to get code into a web address or a search. So the setting `research_sees_code` is off for a project unless somebody turns it on, and the turn works from the brief alone. That is also why drafting the brief and looking up its alternatives are two turns.
+- **What that setting costs.** With it off, neither research nor its checker can say "this exists here already", which was the checker's most useful line in the trial. The question isn't dropped. Such a finding is marked "not compared with the code", and the choosing turn, which can read the code, has to answer it before using the finding. For public code there is nothing to protect, so the Lead view and the guide say to turn it on.
 - **What comes out of these turns** is stored as outside text: quoted, cleaned and marked, as with pull request comments. Later turns see it as evidence. KB-114, a hole in that cleaning, is fixed first.
 - **How a CLI is held to this** is written down per CLI in `scripts/agents.js`, as arguments for `web`, `read` and `run`. A CLI without them doesn't get those turns.
 - **A turn that ends with nothing usable** counts as failed, and is recorded. After two failures the step is skipped for this cycle. What a vendor's safety filter refuses isn't reworded to get past it.
@@ -260,7 +304,7 @@ Findings and bets belong to a project, so the team check on projects covers them
 | `POST /api/lead/turns/:id/answer` | `lead_answer` | |
 | `POST /api/bets/:ref/stop`, `/delivered` | | For people |
 
-Four new MCP tools. `loop_next_turn` gets new actions (`look`, `check_findings`, `draft_brief`, `check_brief`, `choose`, `challenge`, `check_result`), each with its question, its material and the shape of the answer. Lead mode has a view of its own, the **Lead view**, which each task adds its part to.
+Four new MCP tools. `loop_next_turn` gets new actions (`look`, `check_findings`, `draft_brief`, `check_brief`, `choose`, `challenge`, `check_result`), each with its question, its material and the shape of the answer. Planning a bet's tasks is no new action: it is today's `plan` with `why: "bet"` and the bet. Lead mode has a view of its own, the **Lead view**, which each task adds its part to.
 
 ## 13. The design on paper: one cycle for AI Kanban
 
@@ -268,26 +312,27 @@ This uses findings that are really on the board or in the trial. The question is
 
 **The brief.** *Users:* solo builders with several agents on their own Mac. *Value:* they come back to finished work that they can trust. *Different:* a second agent from another vendor checks everything. *Signals:* the board's own history. *In users' hands when:* merged.
 
-**Look: three questions.**
+**Look: three questions, two of them research.** What the board's own rules find needs no turn.
 
 | Question | Kind | Finding |
 |---|---|---|
-| Where does work get stuck on this board? | history, by rule | `F-001` 74 claims in one project ran out, and 69 went back to the same agent |
-| | history, by rule | `F-002` The side window removed waiting agents 28 times in one day |
+| None: found by rule (KB-100) | history | `F-001` 74 claims in one project ran out, and 69 went back to the same agent |
+| | history | `F-002` The side window removed waiting agents 28 times in one day |
 | Is accepted work good? | history | `F-003` All 20 tasks of version 1 passed their first review, and at least three had a fault found later |
 | | history | `F-004` The run report leaves out what builders said they didn't test |
 | What do people say about unattended agents? | research | `F-005` Some lose track of what was changed while they were away |
+| How far can a second agent's review be trusted? | research | `F-006` Reviewers accept many selected wrong patches |
 
-**Check.** `F-001`, `F-002` and `F-004` hold. `F-003` holds partly: one of the faults isn't shown to be in the accepted code. `F-005` holds partly: one developer says it, and the survey shows related worries.
+**Check.** `F-001`, `F-002` and `F-004` hold. `F-003` holds partly: one of the faults isn't shown to be in the accepted code. `F-005` holds partly: one developer says it, and the survey shows related worries. `F-006` holds partly: how many depends on the model and its effort.
 
 **Choose.** By value to these users:
 
-1. *Bet, an experiment:* do other review instructions find more faults? From `F-003`. 32 turns.
-2. *Bet, a change:* the report shows what wasn't tested. From `F-004` and `F-005`.
+1. *Bet, an experiment:* do other review instructions find more faults? From `F-006` (research) and `F-003`. 32 turns.
+2. *Bet, a change:* the report shows what wasn't tested. From `F-005` (research) and `F-004`. `measured_in` the history.
 3. *Fixes:* `F-002`, which is KB-68, and KB-66, which is KB-67 as well.
 4. *Not picked:* claims that survive long commands (`F-001`). The same agent gets nearly all of them back.
 
-**Challenge.** Bet 1 is sent back: 32 turns is over the limit of 20, another loop uses the same agents, and the prompt it tests isn't the one that agents get. The second version tests 5 faults with 20 reviews. Bet 2 is accepted. Its starting point: 8 of 20 handoffs name something untested, and the report shows none of them.
+**Challenge.** Bet 1 is sent back: 32 turns is over the limit of 20, another loop uses the same agents, and the prompt it tests isn't the one that agents get. The second version tests 5 faults with 20 reviews. Bet 2 is accepted. Its starting point, counted in the handoffs, which that turn has as files: 8 of 20 name something untested, and the report shows none of them.
 
 **Build.** Two fixes, one small change, and the experiment.
 
