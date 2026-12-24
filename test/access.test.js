@@ -112,6 +112,7 @@ before(async () => {
   for (const key of ['OPEN', 'DONE', 'SIGN']) {
     await ann('POST', `/api/projects/${key}/loop/start`, { goal: SECRET, participants: ['max-bot', 'max-peer'], ...(key !== 'OPEN' && { allow_task_generation: false }) });
   }
+  s.app.kanban.q("INSERT INTO lead_days (project_id, day) SELECT id, '2026-12-20' FROM projects WHERE key IN ('OPEN', 'SHUT', 'DONE', 'SIGN')").run();
   await bot('POST', '/api/projects/SIGN/loop/complete', { summary: SECRET });
   const spare = await ann('POST', '/api/teams/1/invites', { role: 'member' });
   Object.assign(ids, { invite: spare.id, secret: spare.secret });
@@ -175,6 +176,8 @@ const REQUESTS = {
   'POST /api/lead/turns/:id/heartbeat': ({ c }) => ({ id: c.turn }),
   'GET /api/projects/:key/loop/runs/:id': () => ({ id: 'latest' }),
   'GET /api/projects/:key/loop/runs/:id/report.html': () => ({ id: 'latest' }),
+  'GET /api/projects/:key/updates/:day': () => ({ day: 'latest' }),
+  'GET /api/projects/:key/updates/:day/page.html': () => ({ day: 'latest' }),
   'POST /api/projects/:key/usage': () => ({ body: { input_tokens: 5 } }),
   'POST /api/projects/:key/lessons': () => ({ body: { text: 'Test first' } }),
   'PATCH /api/projects/:key/lessons/:id': () => ({ id: 'L-1', body: { text: 'Test last' } }),

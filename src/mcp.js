@@ -494,11 +494,12 @@ const TOOLS = [
       {
         task,
         agent,
-        summary: str('Markdown: what you changed and why, and anything the reviewer should know (trade-offs, follow-ups)'),
+        summary: str('Markdown: what you changed and why, and what the reviewer should know'),
+        untested: str("What you didn't test"),
         branch: str('Git branch with the work'),
         commit: str('Commit SHA. With repo_path it must exist in that repo (409 otherwise); working in a clone the board can\'t see, leave it out.'),
         files: strList('Files you changed. With repo_path and a commit/branch, leave it out to take it from the git diff; if you list them, the diff is compared.'),
-        verify: str('Markdown: exact steps to see it working (page to open, command to run, what to look for)'),
+        verify: str('Markdown: exact steps to see it working (page, command, what to look for)'),
         media: strList(
           'Screenshots, clips or logs. "repo:<path>" attaches a file from the project repo (needs repo_path; path relative to its top; images, video, .txt/.log/.json up to 20 MB). ' +
             'Or attachment URLs from POST /api/tasks/:key/attachments?filename=NAME (raw file body, its Content-Type, X-Agent header), or http(s) URLs. Other local paths are stored as text and can\'t be opened.',

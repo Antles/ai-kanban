@@ -45,6 +45,10 @@ Each version says what changed and whether you need to do anything when you upgr
   minutes is used up. Work that sleep cut off starts again at once.
 - **An agent that can't work rests, and the others go on:** when its sign-in ran out, when there is no connection, or when its CLI is gone. The Lead view
   says what to do. Its work goes back without counting as a failed try, and it is back soon after somebody put it right.
+- **One update a day from the lead,** at the top of the Lead view and as one file: what changed, whether it helped, what went wrong, what needs you, what
+  comes next and what nobody tested. It takes about a minute, and each line leads to what it rests on. The board makes it from its records, without a model.
+- **The rest of a big bet waits until an update has named it,** so that you can stop it first. Nothing waits for an answer.
+- A handoff has a field for what wasn't tested (`untested`). The reviewer, the run report and the daily update show it.
 
 ### Fixed
 

@@ -116,7 +116,7 @@ export function buildTurnPrompt(project, agentName, turn, boardUrl) {
       t.checkpoint ? `Checkpoint:\n${t.checkpoint.body}` : '',
       `Instructions: ${turn.instructions}`,
       `Always pass agent: "${agentName}" on kanban MCP calls (or header X-Agent: ${agentName} on HTTP).`,
-      'Complete this single turn thoroughly, commit your work, tick criteria with evidence, call submit_for_review, and exit.',
+      'Complete this single turn thoroughly, commit your work, tick criteria with evidence, call submit_for_review (with what you did not test in untested), and exit.',
     ]
       .filter(Boolean)
       .join('\n\n');

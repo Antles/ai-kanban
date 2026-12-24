@@ -149,6 +149,7 @@ End your answer with these lines:
 SUMMARY: <what you changed and why, in a few sentences>
 CRITERION <number>: <how you know it's met>      (one line for each criterion that is)
 CHECK <name>: <passed or failed>                 (one line for each check you ran on your final version)
+UNTESTED: <what you didn't test and somebody should know, or: nothing>
 ${t.external_id?.startsWith('lead:first-check') ? 'CHECK_COMMAND: <the command that runs the check, on one line. Required for this task>\nSETUP_COMMAND: <what a clean checkout needs first, on one line. Leave it out if that is nothing>\n' : ''}If the task needs no file change at all, add a line saying only NO_CODE.
 If you can't finish, write this instead:
 BLOCKED: <why, and what the next agent should know>`,
@@ -161,6 +162,7 @@ BLOCKED: <why, and what the next agent should know>`,
       section(`What ${h.submitted_by ?? 'the author'} says`, clip(h.summary, 4000)),
       section('The check it gives the project', h.first_check ? `\`${h.first_check.command}\`${h.first_check.setup ? `, after \`${h.first_check.setup}\`` : ''}. Once this is merged, all work has to pass it. The runner has tried that it passes. Break something that people use, and see whether it fails.` : ''),
       section('How to try it', clip(h.verify, 3000)),
+      section('What the builder says was not tested', clip(h.untested, 2000)),
       section('Things to look at', has(h.warnings) ? bullets(h.warnings) : ''),
       section('Files changed', t.diff_stat ?? (has(h.files) ? bullets(h.files) : '')),
       comments(t),
@@ -238,7 +240,7 @@ ${PLAN_FORMAT}`,
   return lines.filter(Boolean).join('\n\n');
 }
 
-const MARKERS = 'SUMMARY|CHECK_COMMAND|SETUP_COMMAND|CRITERION\\s+\\d+|CHECK\\s+[^:\\n]{1,100}|NO_CODE|BLOCKED|VERDICT|FEEDBACK|LESSON';
+const MARKERS = 'SUMMARY|UNTESTED|CHECK_COMMAND|SETUP_COMMAND|CRITERION\\s+\\d+|CHECK\\s+[^:\\n]{1,100}|NO_CODE|BLOCKED|VERDICT|FEEDBACK|LESSON';
 
 // Reads an agent's closing lines. Takes the last of each, since it may have thought out loud before; markdown
 // around a marker (bold, bullets, headings) doesn't matter.
@@ -284,6 +286,7 @@ export function parseReply(raw, prompt = '') {
   }
   return {
     summary: real(last('SUMMARY')),
+    untested: real(last('UNTESTED')).split(/\n\s*\n/)[0].slice(0, 2000),
     blocked: real(last('BLOCKED')),
     no_code: parts.some((p) => p.name === 'NO_CODE'),
     verdict: verdict ? (verdict.startsWith('accept') ? 'accept' : verdict.startsWith('reject') ? 'reject' : 'changes') : null,

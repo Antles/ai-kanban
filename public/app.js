@@ -271,7 +271,9 @@ function setHash() {
 async function applyHash() {
   const ref = decodeURIComponent(location.hash.replace(/^#\/?/, '')).toUpperCase();
   const taskKey = TASK_KEY_RE.test(ref) ? ref : null;
-  const wanted = taskKey ? taskKey.replace(/-\d+$/, '') : ref;
+  // From a daily update: APP/B-001, APP/F-012 or APP/LEAD.
+  const [, ofLead, item] = /^([A-Z][A-Z0-9]*)\/(LEAD|[BF]-\d+)$/.exec(ref) ?? [];
+  const wanted = ofLead ?? (taskKey ? taskKey.replace(/-\d+$/, '') : ref);
   // A link to a project created since the page loaded.
   if (wanted && !state.projects.some((p) => p.key === wanted)) await loadProjects();
   const project =
@@ -282,6 +284,10 @@ async function applyHash() {
   if ((project?.key ?? null) !== state.projectKey || !state.board) await selectProject(project?.key ?? null);
   if (taskKey) await openTask(taskKey);
   else if (state.task) closeModal();
+  if (ofLead && project?.key === ofLead) {
+    setView('lead');
+    if (item !== 'LEAD') await leadView.show(item);
+  }
   setHash();
 }
 
@@ -2159,6 +2165,7 @@ function handoffHtml(t, { skipLead = false } = {}) {
           : ''
       }
       ${checkPillsHtml(h)}
+      ${h.untested ? `<div class="verify"><h4>Not tested</h4><div class="markdown">${markdown(h.untested)}</div></div>` : ''}
       ${h.verify ? `<div class="verify"><h4>How to verify</h4><div class="markdown">${markdown(h.verify)}</div></div>` : ''}
       ${h.media.length ? `<div class="gallery">${h.media.map((ref) => mediaHtml(ref, t.attachments ?? [])).join('')}</div>` : ''}
     </div>`;
@@ -3934,6 +3941,7 @@ function reviewCardHtml(t, index = 0) {
   const detailBits = h
     ? [
         h.files.length && `${h.files.length} file${h.files.length === 1 ? '' : 's'}`,
+        h.untested && 'what wasn’t tested',
         h.verify && 'how to verify',
         h.media.length && `${h.media.length} media`,
         agentItems.length && 'criteria with evidence',

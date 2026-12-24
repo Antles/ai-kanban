@@ -259,6 +259,7 @@ export function createWorker(opts, spec, deps = {}) {
       await api('POST', `${taskUrl(task.key)}/submit`, {
         summary: reply.summary || `(${me} gave no summary)`,
         checks: reply.checks,
+        ...(reply.untested && { untested: reply.untested }),
         ...(reply.first_check && { first_check: reply.first_check }),
         ...(changed ? { commit: head, branch: task.workspace.branch } : { no_code: true }),
       });

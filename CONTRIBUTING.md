@@ -73,7 +73,7 @@ To rehearse without publishing, run the Release workflow by hand from the Action
 | `src/access.js` | Who may use each route and tool on a team board. A new one needs a row there and in `docs/design/teams.md`, or the server doesn't start |
 | `src/runner-jobs.js`, `scripts/runner.js` | Proof and merges: the queue on the board, the work on the host |
 | `src/teams.js` | Teams, people and their roles; the design is in `docs/design/teams.md` |
-| `src/lead.js`, `src/looks.js`, `src/findings.js`, `src/history.js`, `src/bets.js`, `src/results.js`, `src/rests.js`, `public/lead.js`, `public/findings.js`, `public/bets.js` | The project lead: its brief, its turns, how it looks for evidence, what was found, what the board's own records show, the bets it builds, whether they helped, and when it rests. The design is in `docs/design/lead.md` |
+| `src/lead.js`, `src/looks.js`, `src/findings.js`, `src/history.js`, `src/bets.js`, `src/results.js`, `src/rests.js`, `src/updates.js`, `src/update-page.js`, `public/lead.js`, `public/findings.js`, `public/bets.js`, `public/updates.js` | The project lead: its brief, its turns, how it looks for evidence, what was found, what the board's own records show, the bets it builds, whether they helped, when it rests, and its daily update. The design is in `docs/design/lead.md` |
 | `src/scores.js`, `src/lessons.js`, `src/loop-runs.js` | Scoreboard and routing, lessons, run reports |
 | `scripts/loop-bridge.js`, `scripts/loop-worker.js` | Runs agent CLIs one turn at a time |
 | `scripts/lead.js`, `scripts/find-checks.js` | The one command that starts a lead on a repo, and how it finds the repo's tests |

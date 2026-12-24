@@ -638,6 +638,15 @@ export const MIGRATIONS = [
 
   // KB-112: the time in which the machine slept during a turn, which nobody used.
   "ALTER TABLE lead_clock ADD COLUMN slept_ms INTEGER NOT NULL DEFAULT 0;",
+
+  // One row for each day on which a lead ran (KB-103). data: its update, kept as it was once the day was over. Until then it is worked out anew.
+  `CREATE TABLE lead_days (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    day        TEXT NOT NULL,
+    data       TEXT,
+    made_at    TEXT,
+    PRIMARY KEY (project_id, day)
+  );`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

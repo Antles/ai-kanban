@@ -172,16 +172,22 @@ export class Rests {
   // What the lead has used of its day or week: {period, from, until, minutes, tokens, cost_usd}. Minutes are those of the agents' turns.
   spent(projectId, config) {
     const { from, until } = periodOf(config.budget_period);
+    const { tokens, cost_usd: cost } = this.kanban.scores.spent('project_id = ? AND created_at >= ?', projectId, from);
+    return { period: config.budget_period, from, until, minutes: Math.round(this.minutesOfTurns(projectId, from) * 10) / 10, tokens, cost_usd: cost };
+  }
+
+  // Minutes that the agents' turns took from one moment on, up to another one or now.
+  minutesOfTurns(projectId, from, until = null) {
     const at = Date.now();
     const ms = this.q('SELECT started_at, ended_at, slept_ms FROM lead_clock WHERE project_id = ? AND (ended_at IS NULL OR ended_at >= ?)')
       .all(projectId, from)
       .reduce((sum, t) => {
-        const started = Date.parse(t.started_at);
-        const used = Math.min((t.ended_at ? Date.parse(t.ended_at) : at) - started - t.slept_ms, MAX_TURN_MS);
-        return sum + Math.max(0, used - Math.max(0, Date.parse(from) - started));
+        const [started, ended] = [Date.parse(t.started_at), t.ended_at ? Date.parse(t.ended_at) : at];
+        const used = Math.min(ended - started - t.slept_ms, MAX_TURN_MS);
+        const outside = Math.max(0, Date.parse(from) - started) + (until ? Math.max(0, ended - Date.parse(until)) : 0);
+        return sum + Math.max(0, used - outside);
       }, 0);
-    const { tokens, cost_usd: cost } = this.kanban.scores.spent('project_id = ? AND created_at >= ?', projectId, from);
-    return { period: config.budget_period, from, until, minutes: Math.round((ms / 60_000) * 10) / 10, tokens, cost_usd: cost };
+    return ms / 60_000;
   }
 
   // The rest that a used-up budget asks for, or null. It ends with the period, or with a higher budget. In a tx.

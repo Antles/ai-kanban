@@ -209,11 +209,11 @@ In the trial, everything that was built came from the board's history. That is o
 | `built` | The check says so | `helped`, `not_enough`, `no_help` or `cant_tell` |
 | `built` | Users still don't have it after 90 days | `cant_tell`, "never reached users" |
 | `not_enough`, the bet's first | At once | `accepted`, stage `follow_up`: at most three tasks, then a second check, which is final |
-| `helped`, and it is a big bet whose rest isn't built | At once | `accepted`, stage `rest` |
+| `helped`, and it is a big bet whose rest isn't built | At once | `accepted`, stage `rest`. It takes tasks once a daily update has named it |
 
-**A big bet** gets at most three tasks until its smallest version has helped. Neither a task that was given up on nor, in a follow-up, one that was finished before the last result takes up a place. So every change of status asks one question: did this task take up a place before, and does it after? If it would take a new one, it needs room, also on its way to the backlog or to done. While a bet is over, what it built stays as it is; a task can be taken out of its epic and worked on apart. A test makes thousands of random calls and checks these rules after each one. The only way past them is a merge on the git host: what has landed counts. The daily update announces it, and the Director can object. Nothing waits for that. What follows depends on the result of the smallest version:
+**A big bet** gets at most three tasks until its smallest version has helped. Neither a task that was given up on nor, in a follow-up, one that was finished before the last result takes up a place. So every change of status asks one question: did this task take up a place before, and does it after? If it would take a new one, it needs room, also on its way to the backlog or to done. While a bet is over, what it built stays as it is; a task can be taken out of its epic and worked on apart. A test makes thousands of random calls and checks these rules after each one. The only way past them is a merge on the git host: what has landed counts. A daily update has to name the bet before more of it is built than that (section 8). What follows depends on the result of the smallest version:
 
-- **`helped`:** the lead plans the rest (step 7) and builds it, and the whole is checked once more. If that check says `no_help`, only the rest is undone.
+- **`helped`:** once an update has named the bet, the lead plans the rest (step 7) and builds it, and the whole is checked once more. If that check says `no_help`, only the rest is undone.
 - **`not_enough`:** one follow-up on the smallest version. If that helps, the rest follows.
 - **`no_help` or `cant_tell`:** the rest is never planned. A new bet may try the idea again, with a measure that can tell.
 
@@ -333,6 +333,25 @@ From a used-up budget, only a higher budget wakes it.
 - **A budget is for the lead's own project.** Two projects each have their own.
 
 **Sharing agents with other loops.** In the trial, one experiment used up a subscription that another project's loop needed. So the choosing and challenging turns are told which other running loops of the team use the same agents. A bet says how many turns it needs, and an experiment gets 20 at most. The board can't see how much of a subscription is left, so this lowers the risk and doesn't remove it.
+
+### The daily update
+
+One page for each day on which the lead ran, for somebody who didn't watch (D-011, D-031). `src/updates.js` makes it, `src/update-page.js` and `public/updates.js` show it.
+
+- **The board writes it, no model does.** Each line is made from a record and has a reference to it, so it can't claim what isn't there. It costs nothing, and there is one on the day when every agent is out of usage, which is when somebody needs to hear of it. The price is plainer language.
+- **Kept when the day is over.** What comes next and what needs a person can't be worked out afterwards. A day is one of the calendar where the board runs (in Docker that is UTC unless `TZ` is set). If the machine slept past midnight, the day is closed right after it wakes.
+- **A day counts** when an agent asked for work, or when all that could be said is that none can work. A lead that nobody started has no update, rather than an empty one.
+- **About a minute.** At most 240 words, and 400 for a longer stretch. First it leaves out what matters least and says how many there are, then it says things shorter. Each part keeps its first lines, so a full day never hides what needs a person, a big bet, or what went wrong. The names of tasks and pages aren't counted, since nobody reads those one by one.
+- **In this order:** what changed, in one sentence, or that nothing did. Then what needs somebody, what changed and whether it helped, results of earlier changes, what went wrong, what was learned, what comes next, and what wasn't tested. Builders say the last in `untested` of their handoff.
+- **A big bet waits for one update.** "Nobody is surprised" and "nothing waits for a person" (D-010) both hold: the rest of it waits until midnight at the latest, not for an answer. An update that named the bet while its smallest version was being built is enough, so mostly nothing waits. A bet that does wait doesn't hold up other work, and it still counts toward the three.
+
+| Road | For |
+|---|---|
+| `GET /api/projects/:key/updates` | The days, newest first, with their first sentence |
+| `GET /api/projects/:key/updates/:day` | One of them. `latest`, and `?from=` for a stretch |
+| `GET /api/projects/:key/updates/:day/page.html` | The same as one file, without scripts or requests |
+
+There is no tool for it, because agents have no use for it: they see the records themselves.
 
 ## 9. Text from outside, and what each turn can do
 

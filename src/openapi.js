@@ -195,6 +195,7 @@ const handoffProps = {
   commit: { type: 'string' },
   files: { type: 'array', items: { type: 'string' } },
   verify: { type: 'string', description: 'Markdown: steps to see it working' },
+  untested: { type: 'string', description: "What the builder didn't test, and why. The daily update and the run report show it" },
   media: {
     type: 'array',
     items: { type: 'string' },
@@ -1037,6 +1038,18 @@ export function buildOpenApi(baseUrl) {
       '/api/projects/{key}/loop/runs/{id}/report.html': {
         parameters: [projectKey, runId],
         get: { summary: 'The same report as one self-contained page', responses: { 200: { description: 'The page', content: { 'text/html': { schema: { type: 'string' } } } }, ...errors } },
+      },
+      '/api/projects/{key}/updates': {
+        parameters: [projectKey],
+        get: { summary: "The project lead's daily updates, newest first: one for each day on which it ran", responses: { 200: json({ type: 'object', properties: { project: { type: 'string' }, days: { type: 'array', items: { type: 'object', properties: { day: { type: 'string', format: 'date' }, headline: { type: 'string' }, so_far: { type: 'boolean' } } } } } }), ...errors } },
+      },
+      '/api/projects/{key}/updates/{day}': {
+        parameters: [projectKey, pathParam('day', 'Such as 2026-12-24, or latest'), { name: 'from', in: 'query', schema: { type: 'string', format: 'date' }, description: 'One update for all the days from this one on' }],
+        get: { summary: 'One of them: what changed, whether it helped, what needs a person, what comes next. Each item has refs to the task, bet, finding or page behind it', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/projects/{key}/updates/{day}/page.html': {
+        parameters: [projectKey, pathParam('day', 'Such as 2026-12-24, or latest'), { name: 'from', in: 'query', schema: { type: 'string', format: 'date' } }, { name: 'download', in: 'query', schema: { type: 'boolean' } }],
+        get: { summary: 'The same update as one self-contained page', responses: { 200: { description: 'The page', content: { 'text/html': { schema: { type: 'string' } } } }, ...errors } },
       },
       '/api/projects/{key}/usage': {
         parameters: [projectKey],

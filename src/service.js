@@ -16,6 +16,7 @@ import { Bets, isBet } from './bets.js';
 import { Findings } from './findings.js';
 import { History } from './history.js';
 import { BUDGET_FIELDS, PERIODS, Rests } from './rests.js';
+import { Updates } from './updates.js';
 import { Results } from './results.js';
 import { FirstCheck } from './first-check.js';
 import { Lead, LOOP_MODES } from './lead.js';
@@ -844,12 +845,15 @@ function normHandoff(input, actor) {
   if (files.length > 300) throw new ApiError(400, 'handoff files: at most 300 entries');
   const media = lines(input.media);
   if (media.length > 30) throw new ApiError(400, 'handoff media: at most 30 entries');
+  const untested = text(input.untested, 'untested', { max: 2000 });
   return {
     summary: text(input.summary, 'summary', { max: 20000, required: true }),
     branch: text(input.branch, 'branch', { max: 200 }) || null,
     commit: text(input.commit, 'commit', { max: 100 }) || null,
     files,
     verify: text(input.verify, 'verify', { max: 20000 }) || null,
+    // What the builder says it didn't try. "Nothing" is no news.
+    ...(untested && !/^(nothing|none|n\/a|no|-)[.!]?$/i.test(untested) && { untested }),
     media,
     submitted_by: actor,
     submitted_at: now(),
@@ -1144,6 +1148,7 @@ export class Kanban {
     this.looks = new Looks(this);
     this.rests = new Rests(this);
     this.results = new Results(this);
+    this.updates = new Updates(this);
     this.firstCheck = new FirstCheck(this);
     this.runs = new LoopRuns(this);
     this.teams = new Teams(this);
@@ -5423,6 +5428,7 @@ export class Kanban {
         } else if (!fresh.active_plan_agent) this.setEscalations(project.id, 'planning', 'open');
 
         const leading = config.mode === 'lead';
+        if (leading) this.updates.ran(project.id);
         this.rests.asks(project, fresh, name, ts);
         if (!leading && fresh.iteration >= config.max_iterations) {
           return pause(`Reached max_iterations (${config.max_iterations}). Review progress and resume or increase max_iterations.`);

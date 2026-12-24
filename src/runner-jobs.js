@@ -223,8 +223,12 @@ export class RunnerJobs {
   }
 
   // What keeps accepted work from landing until a person does something, in words, or ''.
+  heldMerges(projectId) {
+    return this.q("SELECT * FROM tasks WHERE project_id = ? AND status = 'review' ORDER BY number").all(projectId).map((r) => ({ number: r.number, ...this.mergeOf(r) })).filter((m) => m.problem);
+  }
+
   sayHeld(projectId) {
-    const held = this.q("SELECT * FROM tasks WHERE project_id = ? AND status = 'review' ORDER BY number").all(projectId).map((r) => this.mergeOf(r)).filter((m) => m?.problem);
+    const held = this.heldMerges(projectId);
     if (!held.length) return '';
     const [{ problem, fix }] = held;
     return ` ${held.length === 1 ? 'One accepted task waits' : `${held.length} accepted tasks wait`} for you: ${problem.replace(/\.$/, '')}.${fix ? ` ${fix}` : ''}`;

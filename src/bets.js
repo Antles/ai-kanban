@@ -205,6 +205,7 @@ export class Bets {
   nowOf(row, authors, tasks) {
     if (row.state === 'proposed') return row.awaits === 'revise' ? `Sent back. It waits for ${authors.at(-1)} to rework it.` : `It waits for another agent than ${authors.join(' and ')} to challenge it.`;
     const stage = { follow_up: 'It helped, but not enough. Its follow-up is', rest: 'Its smallest version helped. The rest is' }[row.stage];
+    if (this.unannounced(row)) return 'Its smallest version helped. The rest is planned once a daily update has named it, after midnight, so that you can object first.';
     if (row.state === 'accepted') return tasks.moving ? `${stage ?? 'Being'}${stage ? ' being' : ''} built: ${tasks.done} of ${plural(tasks.total, 'task')} done.` : stage ? `${stage} planned next.` : 'Accepted. Its tasks are planned next.';
     if (row.state === 'built') return this.kanban.results.nowOf(row);
     return JSON.parse(row.ended ?? '{}').why ?? '';
@@ -306,7 +307,17 @@ export class Bets {
 
   // An accepted bet with nothing to work on needs its tasks planned.
   toPlan(projectId) {
-    return this.open(projectId).find((b) => b.state === 'accepted' && !this.tasksOf(b).moving) ?? null;
+    return this.busy(projectId).find((b) => b.state === 'accepted' && !this.tasksOf(b).moving) ?? null;
+  }
+
+  // The rest of a big bet waits until a daily update has named that bet, so that a person can object before it is built. Meanwhile the lead
+  // does other things.
+  unannounced(bet) {
+    return bet.stage === 'rest' && bet.state === 'accepted' && !this.kanban.updates.announced(bet);
+  }
+
+  busy(projectId) {
+    return this.open(projectId).filter((b) => !this.unannounced(b));
   }
 
   // The bet that `name` reworks: its author does, or anyone that plans once its author has left, as long as somebody else can judge it.
@@ -330,8 +341,9 @@ export class Bets {
   chooseStep(projectId) {
     const running = this.running(projectId);
     if (running) return { wait: `Waiting for ${running.agent}, who is choosing what to build next.` };
-    const open = this.open(projectId);
-    if (open.length) return { wait: `${open.map((b) => `${betRef(b.number)}: ${this.nowOf(b, JSON.parse(b.authors), this.tasksOf(b))}`).join(' ')}` };
+    const open = this.busy(projectId);
+    const room = MAX_OPEN - (this.open(projectId).length - open.length);
+    if (open.length || room < 1) return { wait: `${this.open(projectId).map((b) => `${betRef(b.number)}: ${this.nowOf(b, JSON.parse(b.authors), this.tasksOf(b))}`).join(' ')}` };
     const last = this.lastTurn(projectId, 'done');
     const failed = this.q("SELECT * FROM lead_turns WHERE project_id = ? AND kind = 'choose' AND status = 'failed' AND json_extract(about, '$.bet') IS NULL AND id > ? ORDER BY id").all(projectId, last?.id ?? 0);
     const until = failed.length >= MAX_FAILURES && Date.parse(failed.at(-1).ended_at) + AGAIN_MS;
@@ -341,7 +353,7 @@ export class Bets {
     const fresh = this.q(
       "SELECT 1 FROM findings WHERE project_id = ? AND state IN ('holds', 'partly') AND same_as IS NULL AND (json_extract(checked, '$.at') > ? OR json_extract(dismissed, '$.back_at') > ?) LIMIT 1",
     ).get(projectId, since, since);
-    return fresh || this.kanban.results.news(projectId, since) ? { kind: 'choose', about: { room: MAX_OPEN } } : null;
+    return fresh || this.kanban.results.news(projectId, since) ? { kind: 'choose', about: { room } } : null;
   }
 
   // ------------------------------------------------------------- what the turns get
@@ -825,6 +837,7 @@ export class Bets {
       const more = bet.state === 'built' ? `is built and waits for its result${bet.big ? '. Its rest is planned once its smallest version has helped' : ''}` : bet.state === 'stopped' ? `was stopped${JSON.parse(bet.ended)?.by_person ? ` by ${JSON.parse(bet.ended).by}` : ''}` : `is over (${bet.state})`;
       throw new ApiError(409, `${ref} ${more}, so it takes no more tasks${apart}`);
     }
+    if (this.unannounced(bet)) throw new ApiError(409, `${ref} is a big bet, and its smallest version helped. The rest is planned once a daily update has named it, after midnight, so that a person can object first${apart}`);
     if (!['smallest', 'follow_up'].includes(bet.stage)) return;
     const { total, shelved } = this.tasksOf(bet);
     if (total - shelved < MAX_FIRST_TASKS) return;

@@ -340,6 +340,9 @@ compares it with this section.
 | `GET /api/projects/:key/loop/runs` | viewer | yes | no | |
 | `GET /api/projects/:key/loop/runs/:id` | viewer | yes | no | |
 | `GET /api/projects/:key/loop/runs/:id/report.html` | viewer | yes | no | |
+| `GET /api/projects/:key/updates` | viewer | yes | no | The lead's daily updates |
+| `GET /api/projects/:key/updates/:day` | viewer | yes | no | |
+| `GET /api/projects/:key/updates/:day/page.html` | viewer | yes | no | |
 | `POST /api/projects/:key/usage` | no | yes | no | Recorded under the token's name |
 | `GET /api/projects/:key/scoreboard` | viewer | yes | no | |
 | `GET /api/projects/:key/lessons` | viewer | yes | no | |

@@ -4,6 +4,7 @@ import { betsHtml } from './bets.js';
 import { findingsHtml, placeOf } from './findings.js';
 import { esc, markdown } from './markdown.js';
 import { menuButton } from './menu.js';
+import { addressOf, updateHtml } from './updates.js';
 
 const TURN_NAMES = { draft_brief: 'Drafted the brief', check_brief: 'Checked the brief', choose: 'Chose what to build', challenge: 'Challenged a bet', look: 'Looked for evidence', check_findings: 'Checked what was found', look_up: 'Looked up what users could use instead', check_result: 'Checked whether a bet helped', trial: 'Tried two versions as a user' };
 const NOW_NAMES = { draft_brief: 'Drafting the brief', check_brief: 'Checking the brief', choose: 'Choosing what to build', challenge: 'Challenging a bet', look: 'Looking for evidence', check_findings: 'Checking what was found', look_up: 'Looking up what users could use instead', check_result: 'Checking whether a bet helped', trial: 'Trying two versions as a user' };
@@ -135,9 +136,10 @@ function turnsHtml(turns, { ago, fullDate }) {
 }
 
 // The whole view as HTML. view: {participants, editing, draft, onPick, ago, fullDate, taskLink}, findings: {data, ...} as findings.js
-// wants it, and bets: {open, stopping, reason} as bets.js does
+// wants it, bets: {open, stopping, reason, from} as bets.js does, and updates: {shown, days, picked} as updates.js does
 export function leadHtml(lead, view) {
   return `<div class="review-main">${headHtml(lead, view)}
+    ${view.updates ? updateHtml(view.updates, view) : ''}
     ${lead.bets && view.bets ? betsHtml(lead.bets, { ...view, ...view.bets }) : ''}
     <div class="review-card"><h2>The brief</h2>
       <p class="muted small">Who the product is for and what counts as better for them. The lead judges every idea by this. What you write here stays: agents can suggest
@@ -156,6 +158,8 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
   let found = noFindings();
   const noBets = () => ({ open: new Set(), stopping: null, reason: '' });
   let bets = noBets();
+  const noUpdates = () => ({ shown: null, days: [], picked: null });
+  let updates = noUpdates();
   const url = (path) => `/api/projects/${projectKey()}/${path}`;
 
   function render() {
@@ -164,7 +168,7 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
       root.innerHTML = placeholder();
       return;
     }
-    root.innerHTML = leadHtml(lead, { participants: agents ?? participants(), editing, draft, onPick: (value) => patchBrief({ in_hands_when: value }, 'Saved'), ago, fullDate, taskLink, bets, findings: { ...found, onFilter } });
+    root.innerHTML = leadHtml(lead, { participants: agents ?? participants(), editing, draft, onPick: (value) => patchBrief({ in_hands_when: value }, 'Saved'), ago, fullDate, taskLink, bets, updates, onUpdate, findings: { ...found, onFilter } });
   }
 
   async function onFilter(filter) {
@@ -172,16 +176,24 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
     await load({ force: true });
   }
 
+  async function onUpdate(value) {
+    updates.picked = value === updates.days[0]?.day ? null : value;
+    await load({ force: true });
+  }
+
   async function load({ force = false } = {}) {
     const key = projectKey();
     if (!key) return;
     if (lead?.project !== key) {
-      [lead, editing, draft, agents, found, bets] = [null, null, '', null, noFindings(), noBets()];
+      [lead, editing, draft, agents, found, bets, updates] = [null, null, '', null, noFindings(), noBets(), noUpdates()];
       render();
     }
     const { filter } = found;
-    const [fresh, findings] = await Promise.all([api(url('lead')).catch(() => null), api(url(`findings?state=${filter}`)).catch(() => null)]);
-    if (!fresh || key !== projectKey() || filter !== found.filter) return;
+    const { picked } = updates;
+    const [fresh, findings, listed] = await Promise.all([api(url('lead')).catch(() => null), api(url(`findings?state=${filter}`)).catch(() => null), api(url('updates')).catch(() => null)]);
+    const shown = listed?.days.length ? await api(url(`updates/${addressOf(picked ?? 'latest')}`)).catch(() => null) : null;
+    if (!fresh || key !== projectKey() || filter !== found.filter || picked !== updates.picked) return;
+    updates = { shown, days: listed?.days ?? [], picked };
     lead = fresh;
     found.data = findings ?? found.data;
     const typing = root.contains(document.activeElement) && document.activeElement.matches('input, textarea');
@@ -248,7 +260,23 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
     }
   });
 
+  // Opens a bet or a finding, and goes there.
+  async function show(ref) {
+    const isBet = /^B-/.test(ref);
+    if (isBet) bets.open.add(ref);
+    else {
+      found.open.add(ref);
+      if (!found.data?.findings.some((f) => f.ref === ref)) found.filter = 'all';
+    }
+    await load({ force: true });
+    const head = root.querySelector(isBet ? `[data-bet="${CSS.escape(ref)}"] [data-bet-toggle]` : `[data-finding="${CSS.escape(ref)}"] [data-finding-toggle]`);
+    head?.scrollIntoView({ block: 'center' });
+    head?.focus({ preventScroll: true });
+  }
+
   root.addEventListener('click', async (e) => {
+    const wanted = e.target.closest('[data-update-ref]')?.dataset.updateRef;
+    if (wanted) return void (await show(wanted));
     const ref = e.target.closest('[data-finding]')?.dataset.finding;
     if (e.target.closest('[data-finding-toggle]')) {
       if (!found.open.delete(ref)) found.open.add(ref);
@@ -285,7 +313,7 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
     } else if (action === 'bet-delivered') {
       await change(api(url(`bets/${bet}/delivered`), { method: 'POST', body: {} }), 'Noted. Whether it helped is checked next, or after the days it names');
     } else if (action === 'bet-stop' || action === 'bet-keep') {
-      Object.assign(bets, { stopping: action === 'bet-stop' ? bet : null, reason: '' });
+      Object.assign(bets, { stopping: action === 'bet-stop' ? bet : null, reason: '', from: e.target.closest('[data-from]')?.dataset.from });
       render();
       root.querySelector('[data-form="stop-bet"] [name="reason"]')?.focus();
     } else if (action === 'history') {
@@ -305,5 +333,5 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
     }
   });
 
-  return { load, render };
+  return { load, render, show };
 }

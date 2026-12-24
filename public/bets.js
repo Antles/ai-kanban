@@ -51,9 +51,14 @@ function resultHtml(r, { taskLink }, b, last) {
     <p class="muted small">${r.by === 'system' ? 'Decided by the board.' : `Checked by ${esc(r.by)}${r.built_part ? ', who built part of it: weaker, and counted apart' : ''}.`} ${WAY[r.way]}${r.blind ? ' It was not told which version is the newer one.' : ''}</p></div>`;
 }
 
+// Asks why a bet is stopped.
+export const stopFormHtml = (ref, reason) => `<form data-form="stop-bet" data-bet="${ref}"><label class="field"><span>Why? The lead reads it when it chooses again</span><input name="reason" maxlength="1000" value="${esc(reason)}" /></label>
+        <p class="muted small">Its unfinished tasks go back to the backlog, and nothing more of it is merged. What is merged stays.</p>
+        <div class="actions"><button type="button" class="btn" data-lead-action="bet-keep">Cancel</button><button type="submit" class="btn btn-danger">Stop the bet</button></div></form>`;
+
 function bodyHtml(b, view) {
   const start = b.starting_point;
-  const stopping = view.stopping === b.ref;
+  const stopping = view.stopping === b.ref && view.from !== 'update'; // There the form is at the line that it was asked for from.
   return `<div class="finding-body">
     ${(b.results ?? []).map((r, i, all) => resultHtml(r, view, b, i === all.length - 1)).join('')}
     ${line('Helps', b.helps)}
@@ -71,9 +76,7 @@ function bodyHtml(b, view) {
       !['proposed', 'accepted', 'built'].includes(b.state)
         ? ''
         : stopping
-          ? `<form data-form="stop-bet" data-bet="${b.ref}"><label class="field"><span>Why? The lead reads it when it chooses again</span><input name="reason" maxlength="1000" value="${esc(view.reason)}" /></label>
-        <p class="muted small">Its unfinished tasks go back to the backlog, and nothing more of it is merged. What is merged stays.</p>
-        <div class="actions"><button type="button" class="btn" data-lead-action="bet-keep">Cancel</button><button type="submit" class="btn btn-danger">Stop the bet</button></div></form>`
+          ? stopFormHtml(b.ref, view.reason)
           : `<div class="actions">${b.state === 'built' && !b.in_hands ? '<button type="button" class="btn" data-lead-action="bet-delivered">Users have it now</button>' : ''}<button type="button" class="btn" data-lead-action="bet-stop">Stop this bet</button></div>`
     }</div>`;
 }

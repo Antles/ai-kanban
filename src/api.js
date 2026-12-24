@@ -17,6 +17,7 @@ import {
 import { LOOP_MODES } from './lead.js';
 import { MAX_ANSWER_BYTES } from './repo-reads.js';
 import { interruption } from './validate.js';
+import { pageHtml } from './update-page.js';
 import { VERSION } from './version.js';
 
 export function registerApi(router, kanban, { guide, openapi, directorLocked = false, backups = null }) {
@@ -150,6 +151,20 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
       'content-disposition': `${ctx.query.download ? 'attachment' : 'inline'}; filename="${ctx.params.key.toUpperCase()}-loop-report.html"`,
     };
     return kanban.runs.html(ctx.params.key, ctx.params.id);
+  });
+
+  // The daily update of a lead: as data, or as one page that makes no requests.
+  router.get('/api/projects/:key/updates', (ctx) => kanban.updates.list(ctx.params.key));
+  router.get('/api/projects/:key/updates/:day', (ctx) => kanban.updates.get(ctx.params.key, ctx.params.day, { from: ctx.query.from }));
+  router.get('/api/projects/:key/updates/:day/page.html', (ctx) => {
+    const update = kanban.updates.get(ctx.params.key, ctx.params.day, { from: ctx.query.from });
+    ctx.type = 'text/html; charset=utf-8';
+    ctx.responseHeaders = {
+      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox allow-popups allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation",
+      'x-content-type-options': 'nosniff',
+      'content-disposition': `${ctx.query.download ? 'attachment' : 'inline'}; filename="${update.project}-${update.day}.html"`,
+    };
+    return pageHtml(update, { base: ctx.baseUrl });
   });
 
   // Spend, the scoreboard worked out from the activity log, and lessons from reviews

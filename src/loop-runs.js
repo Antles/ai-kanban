@@ -137,6 +137,7 @@ export class LoopRuns {
         reviewed_by: mine.findLast?.((e) => e.action === 'reviewed' && e.detail.verdict === 'accepted')?.actor ?? handoff?.merged?.accepted_by ?? null,
         rounds: mine.filter((e) => e.action === 'submitted').length,
         summary: handoff?.summary ? clip(handoff.summary.split(/\n\s*\n/)[0], 400) : null,
+        untested: handoff?.untested ? clip(handoff.untested, 400) : null,
         commit: handoff?.merged?.sha ?? handoff?.commit_sha ?? handoff?.commit ?? null,
         merged: Boolean(handoff?.merged),
         pull_request: this.kanban.jobs.pullOf(t.id),
@@ -235,6 +236,7 @@ export class LoopRuns {
     const pullLine = (p) => `<a href="${esc(p.url)}">${esc(gitHost(p.host).label)} ${esc(gitHost(p.host).pull)} ${p.number}</a>, ${p.state}${p.checks?.state === 'failed' ? ` · <span class="warn">${esc(p.checks.failed.map((c) => c.name).join(', '))} failed there</span>` : ''}`;
     const taskHtml = (t) => `<article><h3><code>${esc(t.key)}</code> ${esc(t.title)}</h3>
       ${t.summary ? `<p>${esc(t.summary)}</p>` : ''}
+      ${t.untested ? `<p class="meta"><strong>Not tested:</strong> ${esc(t.untested)}</p>` : ''}
       <p class="meta">${proofLine(t)}</p>
       ${t.pull_request ? `<p class="meta">${pullLine(t.pull_request)}${t.merged ? ` as <code>${esc(String(t.commit).slice(0, 10))}</code>` : ''}</p>` : ''}
       <p class="meta">Built by ${esc(t.built_by ?? 'nobody yet')}${t.reviewed_by ? `, accepted by ${esc(t.reviewed_by)}` : ''} · ${plural(t.rounds, 'submission')}${t.tokens ? ` · ${count(t.tokens)} tokens` : ''}${t.cost_usd ? ` · ${money(t.cost_usd)}` : ''}</p>

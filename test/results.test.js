@@ -323,10 +323,21 @@ test('what did not help is taken back by a normal task, not by a change to the b
   fs.rmSync(repo.dir, { recursive: true, force: true });
 });
 
+// The day is over, and its update goes out.
+const midnight = () => s.app.kanban.updates.tick(Date.now() + 24 * 3_600_000);
+
 test('a big bet goes on to its rest once its smallest version helped, and only the rest is taken back if that did not', async () => {
   const { key, epic } = await accepted({ bet: { big: true, smallest: 'One line' } });
   const small = await built(key, epic);
   assert.equal((await answer(await next(key, 'bob'), 'bob', RESULT)).state, 'accepted');
+  // Nobody has been told of it yet. Until then the lead does other things.
+  const other = await next(key, 'ann');
+  assert.ok(other.action !== 'plan' && !other.bet, JSON.stringify(other).slice(0, 200));
+  assert.match((await betOf(key)).now, /The rest is planned once a daily update has named it, after midnight, so that you can object first/);
+  const early = await post('/api/tasks', { project: key, title: 'Early', epic, status: 'todo' }, 'ann');
+  assert.equal(early.status, 409);
+  assert.match(early.body.error, /once a daily update has named it/);
+  midnight();
   const plan = await next(key, 'ann');
   assert.deepEqual([plan.why, plan.bet.stage, plan.most_tasks], ['bet', 'rest', undefined]);
   assert.match(plan.instructions, /smallest version is built and has helped.*Plan the rest now/);
@@ -348,6 +359,7 @@ test('what was built before a result stays that, also when the clock was put bac
   const { key, epic } = await accepted({ bet: { big: true, smallest: 'One line' } });
   const small = await built(key, epic, 'ann', { days: -2 / 86_400 });
   assert.equal((await answer(await next(key, 'bob'), 'bob', RESULT)).state, 'accepted');
+  midnight();
   const plan = await next(key, 'ann');
   assert.deepEqual([plan.why, plan.bet?.stage], ['bet', 'rest']);
   const rest = await built(key, epic, 'ann', { days: -4 / 86_400 });

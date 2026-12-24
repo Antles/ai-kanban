@@ -328,7 +328,7 @@ export class Lead {
     const { name, roles, participants, idle, looks } = asked;
     if (!roles.includes('plan') || this.briefStep(project.id)) return null;
     const revise = this.hand(project, this.kanban.bets.reviseFor(project, name, participants), asked);
-    if (revise || !idle || this.kanban.bets.open(project.id).length || !this.kanban.bets.canBeJudged(project, [name], participants)) return revise;
+    if (revise || !idle || this.kanban.bets.busy(project.id).length || !this.kanban.bets.canBeJudged(project, [name], participants)) return revise;
     this.kanban.rests.afterFruitless(project, asked.ts);
     const look = this.hand(project, this.kanban.looks.lookFor(project, asked), asked);
     if (look || this.kanban.looks.waiting(project, participants, looks)) return look;
