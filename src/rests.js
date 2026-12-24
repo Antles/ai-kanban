@@ -27,7 +27,7 @@ function sayOne({ agent, why = 'usage', until, reason, fix }) {
   if (why === 'signed_out') return `${agent} is signed out, and goes on once somebody signs in${fix ? `: ${fix}` : ''}`;
   if (why === 'offline') return `${agent} has no connection. ${again}`;
   if (why === 'missing') return `${agent} can't be started${fix ? `: ${fix}` : ''}. ${again}`;
-  if (why === 'uncapped') return `${agent} pays for each use, and the lead has no limit that it could keep to${fix ? `: ${fix}` : ''}`;
+  if (why === 'uncapped') return `${agent} may cost money with each use, and the lead has no limit that it could keep to${fix ? `: ${fix}` : ''}`;
   return `${agent} can't work now${reason ? ` (${reason.replace(/\.$/, '')})` : ''}. ${again}`;
 }
 

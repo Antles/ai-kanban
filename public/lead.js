@@ -26,7 +26,7 @@ function researchHtml({ research, looks }) {
 }
 
 // Why an agent can't work, other than its usage.
-const CANT = { signed_out: 'is signed out', offline: 'has no connection', missing: 'can’t be started', uncapped: 'pays for each use, and has no limit' };
+const CANT = { signed_out: 'is signed out', offline: 'has no connection', missing: 'can’t be started', uncapped: 'may cost money with each use, and has no limit' };
 
 // Why nothing is happening, until when, and what the lead has used of its budget.
 function restHtml({ rest, spent, out_of_usage: out, now }, { fullDate }) {

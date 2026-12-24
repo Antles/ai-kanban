@@ -34,7 +34,8 @@ Each version says what changed and whether you need to do anything when you upgr
   worth doing it rests, 6 to 48 hours, and says until when and why. A new finding or task is taken up at once. `--budget-minutes`,
   `--budget-tokens` and `--budget-cost` with `--per day` or `week` limit what it uses. An agent that pays for each use needs such a cap, and
   rests if somebody takes it away later.
-- Options of `npm run loop` that limit something, such as `--max-cost`, refuse a value that isn't a plain number. `$5` used to mean no limit.
+- `npm run loop` refuses an option that it doesn't know, one without its value, and a limit that isn't a plain number. It used to go on without: `--max-cost '$5'` and `--max-cost=5`
+  meant no limit. It also notices when the `--` before the options is missing, since npm keeps them for itself then.
 - Closing the window of `npm run loop` stops its agents and hands their work back, as Ctrl-C twice does.
 - The board knows when an agent that the bridge runs is out of usage, and until about when. The bridge reads the time from the CLI's own message.
 - **One command starts the lead on any repo:** `npm run lead -- ~/code/my-app`. It starts a board if none is running, makes the project, finds the

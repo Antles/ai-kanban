@@ -20,7 +20,7 @@ import { Login, labelOf, nodePath } from './at-login.js';
 import { boardFetch, rest } from './board-fetch.js';
 import { readJson, writeJson } from './files.js';
 import { findChecks, ranNothing } from './find-checks.js';
-import { execChild, hereZone, parseBridgeArgs, participantsOf, runAgents, stopNow, uncapped } from './loop-bridge.js';
+import { assertNotKept, execChild, hereZone, parseBridgeArgs, participantsOf, runAgents, stopNow, uncapped, unknownOption } from './loop-bridge.js';
 import { NotSetUp, addBoard, readMail, setUpMail } from './mailer.js';
 import { isStill, newProcess, outliveReader, thisProcess } from './processes.js';
 import { loadRepos } from './repos.js';
@@ -49,6 +49,11 @@ export function parseLeadArgs(argv = process.argv.slice(2), env = process.env) {
   const opts = { folder: '', key: '', agents: '', base: '', test: '', setup: '', url: '', stopBoard: false, help: false, keepRunning: false, stayAwake: false, background: false, status: false, stop: false, bridge: [] };
   const flags = { '-h': 'help', '--help': 'help', '--stop-board': 'stopBoard', '--keep-running': 'keepRunning', '--stay-awake': 'stayAwake', '--background': 'background', '--status': 'status', '--stop': 'stop' };
   const own = { '--key': 'key', '--agents': 'agents', '--base': 'base', '--test': 'test', '--setup': 'setup', '--url': 'url' };
+  try {
+    assertNotKept([...Object.keys(flags), '--email', ...Object.keys(own), ...WITH_VALUE], env, 'npm run lead -- ~/code/my-app --status');
+  } catch (err) {
+    throw new Stop(err.message);
+  }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const value = () => {
@@ -60,7 +65,7 @@ export function parseLeadArgs(argv = process.argv.slice(2), env = process.env) {
     else if (arg === '--email') opts.email = argv[i + 1] === 'off' ? argv[++i] : 'on';
     else if (own[arg]) opts[own[arg]] = value();
     else if (WITH_VALUE.includes(arg)) opts.bridge.push(arg, value());
-    else if (arg.startsWith('-')) throw new Stop(`Unknown option: ${arg} (npm run lead -- --help)`);
+    else if (arg.startsWith('-')) throw new Stop(unknownOption(arg, 'npm run lead'));
     else if (opts.folder) throw new Stop(`One repo at a time: ${opts.folder} or ${arg}? Quote a path that has spaces in it.`);
     else opts.folder = arg;
   }

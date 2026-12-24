@@ -2,7 +2,7 @@
 // sections 2, 3 and 8.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -678,7 +678,9 @@ test('an agent that pays for each use gets no lead without a cap that can be rea
   await refused([agents.opencode], {}, /nobody can tell how opencode pays/, /"pays": "plan"/);
   await refused([agents.claude, agents.codex], { budget_cost_usd: 5 }, /codex/);
   for (const config of [{ budget_minutes: 60 }, { budget_tokens: 1e6 }, { max_tokens: 1e6 }]) await assertCapped([agents.claude, agents.codex], config, key);
-  const words = await assertCapped([agents.codex], {}, async () => ({ stdout: 'API key configured - sk-secret-part', stderr: '' })).catch((e) => e.message);
+  let patience = null;
+  const words = await assertCapped([agents.codex], {}, async (bin, args, { timeout }) => ((patience = timeout), { stdout: 'API key configured - sk-secret-part', stderr: '' })).catch((e) => e.message);
+  assert.equal(patience, 30_000, 'a CLI that hangs doesn\'t hold up the lead');
   assert.doesNotMatch(words, /sk-secret/, 'what the CLI said stays out of it');
 });
 
@@ -719,6 +721,46 @@ test('a limit that can\'t be read is refused, not dropped', () => {
   }
   assert.deepEqual(parseBridgeArgs(['app', '--budget-minutes', '0', '--budget-cost', '2.5'], {}).budgets, { budget_minutes: 0, budget_cost_usd: 2.5 });
   assert.throws(() => parseLeadArgs(['.', '--budget-cost', '5usd'], {}), (err) => err instanceof Stop && /--budget-cost needs a plain number/.test(err.message));
+  for (const option of ['--turn-timeout', '--retry-minutes', '--wait', '--poll']) assert.throws(() => parseBridgeArgs(['app', option, '2h'], {}), /needs a plain number/);
+  const { turnTimeoutMinutes, retryMinutes, waitSeconds, pollSeconds } = parseBridgeArgs(['app', '--turn-timeout', '0', '--retry-minutes', '0.5', '--wait', '600', '--poll', '3'], {});
+  assert.deepEqual([turnTimeoutMinutes, retryMinutes, waitSeconds, pollSeconds], [90, 1, 60, 3]);
+});
+
+test('an option that the bridge doesn\'t know is refused, and so is one without its value', () => {
+  const refused = (argv, message, env = {}) => assert.throws(() => parseBridgeArgs(argv, env), (err) => (assert.match(err.message, message), true), argv.join(' '));
+  refused(['app', '--lead', '--budget-cost=5', '--per=day'], /^Unknown option: --budget-cost=5\. Write its value after a space: --budget-cost 5 \(npm run loop -- --help\)$/);
+  refused(['app', '--max-cost=20'], /Unknown option: --max-cost=20/);
+  refused(['app', '--budget-costs', '5'], /^Unknown option: --budget-costs \(npm run loop -- --help\)$/);
+  refused(['app', '-x'], /Unknown option: -x/);
+  refused(['app', '5'], /One project at a time: APP or 5\?/);
+  refused(['app', '--agents', '--lead'], /--agents needs a value/);
+  refused(['app', '--lead', '--per'], /--per needs a value/);
+  assert.throws(() => parseLeadArgs(['.', '--budget-cost=5'], {}), /Unknown option: --budget-cost=5\. Write its value after a space: --budget-cost 5 \(npm run lead -- --help\)/);
+  // An empty one says something: no key, though the environment has one.
+  assert.equal(parseBridgeArgs(['app', '--api-key', ''], { KANBAN_API_KEY: 'k' }).apiKey, '');
+  assert.equal(parseBridgeArgs(['-h'], {}).help, true);
+});
+
+test('without "--", npm keeps the options for itself, and then nothing starts', async () => {
+  const dir = path.join(tmp, 'npm');
+  fs.mkdirSync(dir);
+  const scripts = path.resolve(import.meta.dirname, '../scripts');
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'x', version: '1.0.0', scripts: { lead: `node ${JSON.stringify(path.join(scripts, 'lead.js'))}`, loop: `node ${JSON.stringify(path.join(scripts, 'loop-bridge.js'))}` } }));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(npm_|KANBAN_|API_KEY)/i.test(k)));
+  // A folder that isn't there: also without the check, nothing would start.
+  const npm = (...args) => new Promise((resolve) => execFile('npm', ['run', ...args], { cwd: dir, env: { ...env, KANBAN_URL: 'http://127.0.0.1:9' } }, (err, stdout, stderr) => resolve(`${err ? 'failed' : 'worked'}: ${stdout}${stderr}`)));
+  const all = await Promise.all([
+    npm('lead', '--stop', '/nowhere/app'),
+    npm('lead', '/nowhere/app', '--budget-cost=5', '--per=day'),
+    npm('loop', 'app', '--lead', '--budget-cost', '5'),
+    npm('loop', 'app', '--no-runner'),
+    npm('lead', '--', '/nowhere/app', '--budget-cost', '5'),
+  ]);
+  assert.match(all[0], /^failed: [^]*Nothing was done, because npm kept --stop for itself\. Put "--" before the options: npm run lead -- /);
+  assert.match(all[1], /npm kept --budget-cost, --per for itself/);
+  assert.match(all[2], /npm kept --lead, --budget-cost for itself\. Put "--" before the options: npm run loop -- APP/);
+  assert.match(all[3], /npm kept --no-runner for itself/);
+  assert.match(all[4], /There is no \/nowhere\/app/);
 });
 
 test('when somebody takes the limit away while the lead runs, an agent that pays for each use takes no more turns until there is one', async () => {
@@ -745,7 +787,7 @@ test('when somebody takes the limit away while the lead runs, an agent that pays
     assert.equal(await out(), '');
     await ok(patchLoop(key, { budget_minutes: 0 }));
     await until(async () => (await out()) === 'zed: uncapped');
-    assert.match(log.join('\n'), /zed: it pays for each use, and the lead has no limit .*To put that right: start the lead again with a limit.* or as soon as that is over/);
+    assert.match(log.join('\n'), /zed: it may cost money with each use, and the lead has no limit .*To put that right: start the lead again with a limit.* or as soon as that is over/);
     const last = asked().zed;
     await until(() => at > Date.now() + 9 * HOUR);
     assert.equal(asked().zed, last, 'also after its longest rest');
@@ -756,6 +798,91 @@ test('when somebody takes the limit away while the lead runs, an agent that pays
     await until(async () => (await out()) === 'zed: uncapped');
     await ok(patchLoop(key, { status: 'paused' }));
     assert.deepEqual((await all).map((e) => e.ended), ['paused', 'paused']);
+  } finally {
+    state.stopping = true;
+    await all;
+  }
+});
+
+test('an agent that is signed in with a key while the lead runs takes no turns without a limit', async () => {
+  const key = `BR${n++}`;
+  const repo = tempRepo();
+  repo.commit({ 'a.txt': 'a' }, 'Start');
+  await ok(s.director('POST', '/api/projects', { key, name: key, hands_off: true, merge_queue: true, repo_path: repo.dir, checks: [{ name: 't', command: 'true', required: true }] }));
+  await ok(s.director('PATCH', `/api/projects/${key}/brief`, BRIEF));
+  for (let i = 0; i < 9; i++) await ok(s.director('POST', '/api/tasks', { project: key, title: `Do ${i}`, status: 'todo' }));
+  // The reviewer works elsewhere, so nobody else moves the clock of this one.
+  await ok(s.director('POST', `/api/projects/${key}/loop/start`, { mode: 'lead', participants: [{ agent: 'codex', roles: ['plan', 'implement'] }, { agent: 'bob', roles: ['review'] }] }));
+  const PLAN = 'Logged in using ChatGPT';
+  const KEY = 'Logged in using an API key - sk-…';
+  const NOT = 'Not logged in';
+  const MIN = 60_000;
+  const state = {};
+  const log = []; // [what the bridge said, when]
+  const turns = []; // [how codex was signed in, when]
+  let at = Date.now();
+  let step = MIN;
+  let takes = MIN; // a turn
+  let login = PLAN;
+  let changed = 0;
+  const change = (to) => ((login = to), (changed = at));
+  // Signed out during its first turn, and signed in again with a key before it is asked the second time.
+  let asked = 0;
+  const status = () => {
+    if (login === NOT && turns.length === 1 && ++asked === 2) change(KEY);
+    return login === NOT ? Promise.reject(Object.assign(new Error('status 1'), { stderr: login })) : Promise.resolve({ stdout: login, stderr: '' });
+  };
+  const deps = {
+    now: () => at,
+    sleep: async (ms) => ((at += Math.max(ms, step)), new Promise((r) => setTimeout(r, 1))),
+    run: async () => {
+      const out = { stdout: '', stderr: '', timedOut: false, slept: 0, code: 0 };
+      turns.push([login, at]);
+      at += takes;
+      if (turns.length === 2) change(KEY); // While it works, without being signed out.
+      if (turns.length > 1) return out;
+      login = NOT;
+      return { ...out, stderr: NOT, code: 1 };
+    },
+  };
+  const exec = (bin, args) => (args.join(' ') === 'login status' ? status() : Promise.resolve({ stdout: 'kanban: configured', stderr: '' }));
+  const all = runAgents({ ...parseBridgeArgs([key, '--agents', 'codex', '--no-runner'], {}), url: s.base, waitSeconds: 0, notesDir: tmp }, { agents: loadAgents({ env: {} }), exec, state, deps, log: (tag, m) => log.push([`${tag}: ${m}`, at]) });
+  const until = async (what) => {
+    for (let i = 0; !(await what()); i++) {
+      assert.ok(i < 1000, log.slice(-20).map(([m]) => m).join('\n'));
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
+  const says = (what) => until(async () => ((await leadOf(key)).out_of_usage ?? []).some((o) => `${o.agent}: ${o.why}` === what));
+  const told = () => (log.findLast(([m]) => /^codex: it may cost money/.test(m))[1] - changed) / MIN;
+  const withKey = () => turns.filter(([how]) => how === KEY).map(([, when]) => (when - changed) / MIN);
+  const longest = async () => {
+    step = 4 * MIN;
+    const from = at;
+    await until(() => at > from + 9 * HOUR);
+  };
+  try {
+    await says('codex: uncapped');
+    assert.ok(told() <= 6, `it no longer says that it is signed out, ${told()} min after that was over`);
+    await longest();
+    assert.deepEqual(withKey(), [], 'also after its longest rest');
+
+    // Signed in another way without being signed out: noticed within ten minutes, or after the turn that runs then.
+    [step, takes] = [MIN, 4 * MIN];
+    login = PLAN;
+    await until(() => turns.length > 1 && login === KEY);
+    await says('codex: uncapped');
+    assert.ok(told() <= 15, `${told()} min`);
+    await longest();
+    assert.ok(withKey().every((when) => when <= 10), withKey().join());
+
+    // One that can't say how it pays because it is signed out says that, and not that it needs a limit.
+    login = NOT;
+    await says('codex: signed_out');
+    login = KEY;
+    const none = withKey().length;
+    await ok(patchLoop(key, { budget_minutes: 600 }));
+    await until(() => withKey().length > none);
   } finally {
     state.stopping = true;
     await all;

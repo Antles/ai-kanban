@@ -30,7 +30,7 @@ const CUT_OFF = {
   offline: 'it had no connection',
   asleep: 'the machine slept, and that ended its session',
   stopped: 'the lead was stopped',
-  uncapped: 'it pays for each use, and the lead has no limit that it could keep to',
+  uncapped: 'it may cost money with each use, and the lead has no limit that it could keep to',
 };
 // How long a finished turn waits for a board that isn't there. A claim lasts longer than this without a heartbeat.
 const OUTAGE_MS = 60 * 60_000;
@@ -483,21 +483,22 @@ export function createWorker(opts, spec, deps = {}) {
     const [first, longest] = RESTS[why];
     const delayMs = resting?.why === why ? Math.min(resting.delayMs * 2, longest) : first;
     const fix = known ?? { signed_out: spec.signed_out?.fix, missing: `install ${spec.label}, or put ${spec.bin} on the PATH`, uncapped: 'start the lead again with a limit, such as --budget-cost 5 --per day' }[why];
-    // What can be seen to be over ends the rest at once: somebody signed in, or the connection is back.
-    const seen = !known && FIXABLE.includes(why) && (await signIn(spec)) !== 'ready';
+    // What can be seen to be over ends the rest at once: somebody signed in, or the connection is back. Also if it is something else now,
+    // such as signed in with a key that costs money: then that is told.
+    const seen = !known && FIXABLE.includes(why) && (await signIn(spec)) === why;
     const gone = why === 'offline' && !online();
     let asked = now();
     const ready = async () => {
       if (gone) return online();
       if (!seen || now() - asked < SIGN_IN_MS) return false;
       asked = now();
-      return (await signIn(spec)) === 'ready';
+      return (await signIn(spec)) !== why;
     };
     await quietly(api('POST', `${projectUrl}/loop/resting`, { agent: me, until: new Date(now() + delayMs).toISOString(), reason: reason.slice(0, 300), why, ...(fix && { fix }) }));
     log(`${reason.slice(0, 500)}${fix ? `. To put that right: ${fix}` : ''}. Trying again in ${Math.round(delayMs / MINUTE)} min${seen || gone ? ', or as soon as that is over' : ''}.`);
     const ended = await rest(delayMs, state, ready);
     // Still the same, as far as can be seen, so a turn would only fail. After the longest rest it takes one anyway: a CLI can be wrong about itself.
-    const still = async () => (gone ? !online() : seen && (await signIn(spec)) !== 'ready');
+    const still = async () => (gone ? !online() : seen && (await signIn(spec)) === why);
     if (ended === null && !state.stopping && delayMs < longest && (await still())) return sitOut(why, reason, { why, delayMs }, state);
     return { why, delayMs };
   }
@@ -529,15 +530,16 @@ export function createWorker(opts, spec, deps = {}) {
       if (await settle(before, { reason: CUT_OFF.stopped, dir: before.dir, cut: 'stopped' }).catch((err) => (log(`(${err.message})`), false))) log(`gave back ${before.task?.key ?? `the turn (${before.action.replaceAll('_', ' ')})`}, which it was working on when it was stopped`);
       note.end();
     }
-    if (opts.keep) {
+    // Whether it can work at all. If not, it has rested by the time this is answered.
+    const fit = async () => {
       const at = await signIn(spec);
-      if (at !== 'ready') resting = await sitOut(at, at === 'missing' ? `${spec.bin} isn't installed or isn't on the PATH` : CUT_OFF[at], null, state);
-    }
+      if (at !== 'ready') resting = await sitOut(at, at === 'missing' ? `${spec.bin} isn't installed or isn't on the PATH` : CUT_OFF[at], resting, state);
+      return at === 'ready';
+    };
+    if (opts.keep) await fit();
     while (!state.stopping) {
-      if (!opts.once && (await noCap(spec))) {
-        resting = await sitOut('uncapped', CUT_OFF.uncapped, resting, state);
-        continue;
-      }
+      // One that was signed out can't say how it pays either. Then that is what it says it needs.
+      if (!opts.once && (await noCap(spec)) && !(await fit())) continue;
       let turn;
       try {
         turn = await ask('POST', `${projectUrl}/loop/next`, { agent: me, wait_seconds: opts.once ? 0 : opts.waitSeconds, isolated: limitsOf(spec) }, { signal });

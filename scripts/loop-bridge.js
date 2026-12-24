@@ -45,7 +45,30 @@ function limitOf(option, value) {
   throw new Error(`${option} needs a plain number, such as 5${given ? `, not "${given}"` : ''}.`);
 }
 
+// Without "--" before them, npm keeps the options for itself and passes on the rest: "npm run lead --stop ~/my-app" would start a lead, and
+// a limit would be gone. What npm kept is in its environment.
+export function assertNotKept(options, env, example) {
+  const kept = options.filter((o) => env[`npm_config_${o.replace(/^--(no-)?/, '').replaceAll('-', '_')}`] !== undefined);
+  if (kept.length) throw new Error(`Nothing was done, because npm kept ${kept.join(', ')} for itself. Put "--" before the options: ${example}`);
+}
+
+export const unknownOption = (arg, command) => `Unknown option: ${arg}${/^--[\w-]+=/.test(arg) ? `. Write its value after a space: ${arg.replace('=', ' ')}` : ''} (${command} -- --help)`;
+
+const FLAGS = { '--help': 'help', '--dry-run': 'dryRun', '--once': 'once', '--start': 'start', '--lead': 'lead', '--enable': 'enable', '--no-runner': 'noRunner', '--exit-on-limit': 'exitOnLimit' };
+const TEXTS = {
+  '--agents': 'agents', '--agents-file': 'agentsFile', '--goal': 'goal', '--url': 'url', '--api-key': 'apiKey', '--cwd': 'cwd',
+  '--claude-agent': 'claudeAgent', '--claude-mode': 'claudeMode', '--claude-session': 'claudeSession', '--claude-tmux': 'claudeTmux', '--claude-cwd': 'claudeCwd', '--claude-bin': 'claudeBin',
+  '--ag-agent': 'agAgent', '--ag-mode': 'agMode', '--ag-tmux': 'agTmux', '--ag-model': 'agModel', '--ag-address': 'agAddress', '--ag-csrf': 'agCsrf', '--ag-project-id': 'agProjectId',
+};
+const BUDGETS = {
+  '--max-iterations': 'max_iterations', '--max-minutes': 'max_minutes', '--max-tokens': 'max_tokens', '--max-cost': 'max_cost_usd', '--task-max-tokens': 'task_max_tokens', '--task-max-cost': 'task_max_cost_usd',
+  '--budget-minutes': 'budget_minutes', '--budget-tokens': 'budget_tokens', '--budget-cost': 'budget_cost_usd', '--looks': 'look_turns',
+};
+// [name, least, most, what 0 means]
+const TIMES = { '--turn-timeout': ['turnTimeoutMinutes', 0.05, Infinity, 90], '--retry-minutes': ['retryMinutes', 1, Infinity, 30], '--wait': ['waitSeconds', 0, 60, 25], '--poll': ['pollSeconds', 1, Infinity, 5] };
+
 export function parseBridgeArgs(argv = process.argv.slice(2), env = process.env) {
+  assertNotKept([FLAGS, TEXTS, BUDGETS, TIMES, { '--per': 1 }].flatMap(Object.keys), env, 'npm run loop -- APP --agents claude,codex');
   const opts = {
     project: '',
     url: env.KANBAN_URL || 'http://localhost:8080',
@@ -82,47 +105,27 @@ export function parseBridgeArgs(argv = process.argv.slice(2), env = process.env)
     retryMinutes: 30,
     budgets: {},
   };
-  const budgetFlags = { '--max-iterations': 'max_iterations', '--max-minutes': 'max_minutes', '--max-tokens': 'max_tokens', '--max-cost': 'max_cost_usd', '--task-max-tokens': 'task_max_tokens', '--task-max-cost': 'task_max_cost_usd', '--budget-minutes': 'budget_minutes', '--budget-tokens': 'budget_tokens', '--budget-cost': 'budget_cost_usd', '--looks': 'look_turns' };
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    const next = () => argv[++i] ?? '';
-    if (arg === '-h' || arg === '--help') opts.help = true;
-    else if (arg === '--dry-run') opts.dryRun = true;
-    else if (arg === '--once') opts.once = true;
-    else if (arg === '--agents') opts.agents = next();
-    else if (arg === '--agents-file') opts.agentsFile = next();
-    else if (arg === '--goal') {
-      opts.goal = next();
-      opts.start = true;
-    } else if (arg === '--start') opts.start = true;
-    else if (arg === '--lead') opts.lead = true;
-    else if (arg === '--per') opts.budgets.budget_period = next();
-    else if (arg === '--enable') opts.enable = true;
-    else if (arg === '--cwd') opts.cwd = path.resolve(next());
-    else if (arg === '--no-runner') opts.noRunner = true;
-    else if (arg === '--exit-on-limit') opts.exitOnLimit = true;
-    else if (arg === '--turn-timeout') opts.turnTimeoutMinutes = Math.max(0.05, Number(next()) || 90);
-    else if (arg === '--retry-minutes') opts.retryMinutes = Math.max(1, Number(next()) || 30);
-    else if (budgetFlags[arg]) opts.budgets[budgetFlags[arg]] = limitOf(arg, argv[++i]);
-    else if (arg === '--url') opts.url = next().replace(/\/+$/, '');
-    else if (arg === '--api-key') opts.apiKey = next();
-    else if (arg === '--claude-agent') opts.claudeAgent = next();
-    else if (arg === '--claude-mode') opts.claudeMode = next();
-    else if (arg === '--claude-session') opts.claudeSession = next();
-    else if (arg === '--claude-tmux') opts.claudeTmux = next();
-    else if (arg === '--claude-cwd') opts.claudeCwd = next();
-    else if (arg === '--claude-bin') opts.claudeBin = next();
-    else if (arg === '--ag-agent') opts.agAgent = next();
-    else if (arg === '--ag-mode') opts.agMode = next();
-    else if (arg === '--ag-tmux') opts.agTmux = next();
-    else if (arg === '--ag-model') opts.agModel = next();
-    else if (arg === '--ag-address') opts.agAddress = next();
-    else if (arg === '--ag-csrf') opts.agCsrf = next();
-    else if (arg === '--ag-project-id') opts.agProjectId = next();
-    else if (arg === '--wait') opts.waitSeconds = Math.max(0, Math.min(60, Number(next()) || 25));
-    else if (arg === '--poll') opts.pollSeconds = Math.max(1, Number(next()) || 5);
-    else if (!arg.startsWith('-') && !opts.project) opts.project = arg.toUpperCase();
+    const arg = argv[i] === '-h' ? '--help' : argv[i];
+    const text = () => {
+      const given = argv[++i];
+      if (given === undefined || given.startsWith('--')) throw new Error(`${arg} needs a value (npm run loop -- --help)`);
+      return given;
+    };
+    if (FLAGS[arg]) opts[FLAGS[arg]] = true;
+    else if (TEXTS[arg]) opts[TEXTS[arg]] = text();
+    else if (BUDGETS[arg]) opts.budgets[BUDGETS[arg]] = limitOf(arg, argv[++i]);
+    else if (arg === '--per') opts.budgets.budget_period = text();
+    else if (TIMES[arg]) {
+      const [name, least, most, usual] = TIMES[arg];
+      opts[name] = Math.min(most, Math.max(least, limitOf(arg, argv[++i]) || usual));
+    } else if (arg.startsWith('-')) throw new Error(unknownOption(arg, 'npm run loop'));
+    else if (opts.project) throw new Error(`One project at a time: ${opts.project} or ${arg}? (npm run loop -- --help)`);
+    else opts.project = arg.toUpperCase();
   }
+  if (argv.includes('--goal')) opts.start = true;
+  if (opts.cwd) opts.cwd = path.resolve(opts.cwd);
+  opts.url = opts.url.replace(/\/+$/, '');
   return opts;
 }
 
@@ -386,6 +389,8 @@ export async function runAgentWorker(opts, driver, state, log) {
   }
 }
 
+// How long the answer to how an agent pays is good for. Somebody can sign it in another way while the lead runs.
+const PAYS_MS = 10 * 60_000;
 const hasCap = (spec, config) => capsFor(spec).some((c) => CAPS[c].some((f) => config[f] > 0));
 const CAPS = { minutes: ['budget_minutes', 'max_minutes'], tokens: ['budget_tokens', 'max_tokens'], cost_usd: ['budget_cost_usd', 'max_cost_usd'] };
 
@@ -395,7 +400,7 @@ export async function uncapped(specs, config, exec = execChild) {
   for (const spec of specs) {
     const caps = capsFor(spec);
     if (hasCap(spec, config)) continue;
-    const pays = await howItPays(spec, (bin, args) => exec(bin, args, { env: spec.env }));
+    const pays = await howItPays(spec, (bin, args) => exec(bin, args, { env: spec.env, timeout: 30_000 }));
     if (pays !== 'plan') open.push({ spec, caps, pays });
   }
   return open;
@@ -500,18 +505,21 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
   };
   const runner = opts.noRunner || opts.dryRun ? null : keepRunner(await lacksRunner(project));
   // Whether an agent that pays for each use has nothing that stops the bill (any more): somebody can take a limit away while it runs.
-  const plans = new Set();
+  const plans = new Map(); // agent → when it was last seen to have a plan
+  const clock = deps.now ?? Date.now;
   const noCap = async (s) => {
-    if (!opts.keep || plans.has(s.agent)) return false;
+    if (!opts.keep || clock() - (plans.get(s.agent) ?? -Infinity) < PAYS_MS) return false;
     const { config, status } = await board('GET', `${at}/loop`).catch(() => ({}));
     // With the board away, no turn comes from it before it is back, and then this is asked again.
     if (config?.mode !== 'lead' || status !== 'running' || hasCap(s, config)) return false;
     const open = (await uncapped([s], config, exec)).length > 0;
-    if (!open) plans.add(s.agent);
+    if (open) plans.delete(s.agent);
+    else plans.set(s.agent, clock());
     return open;
   };
   const signIn = async (s) => {
     const is = await askSignIn(s, exec);
+    plans.delete(s.agent); // It may have been signed in with a key this time.
     return is === 'ready' && (await noCap(s)) ? 'uncapped' : is;
   };
   // What the agents of this program share, since they work next to each other on one machine.
