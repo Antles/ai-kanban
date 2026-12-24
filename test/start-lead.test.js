@@ -2,6 +2,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,6 +11,7 @@ import { findChecks, ranNothing } from '../scripts/find-checks.js';
 import { hereZone } from '../scripts/loop-bridge.js';
 import { chooseAgents, ensureBoard, leadStatus, lookAtRepo, lookForAgents, parseLeadArgs, projectKey, startLead, stopBoard, stopLead } from '../scripts/lead.js';
 import { saveMail } from '../scripts/mailer.js';
+import { newProcess } from '../scripts/processes.js';
 import { installFakes } from './fake-agent-cli.js';
 import { tempRepo } from './helpers.js';
 
@@ -369,6 +371,25 @@ test('a board that hangs keeps neither --status nor --stop waiting', async () =>
   assert.match(lines[1], /The lead of APP was not running\..* The board couldn't be told \(it doesn't answer\), so it doesn't know yet/);
   frozen.closeAllConnections();
   frozen.close();
+});
+
+test('--status gives every time as the clock on this machine shows it', async () => {
+  const lead = { status: 'running', now: 'Resting until 2026-12-24 23:28 UTC. codex until about 2026-12-25 01:05 UTC.', out_of_usage: [{ agent: 'codex', why: 'usage', until: '2026-12-25T01:05:00.000Z' }] };
+  const board = createServer((req, res) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(lead)));
+  await new Promise((r) => board.listen(0, '127.0.0.1', r));
+  const files = await home();
+  fs.mkdirSync(path.join(files.data, 'leads'), { recursive: true });
+  const lasting = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); // stands in for the lead
+  fs.writeFileSync(path.join(files.data, 'leads', 'a.json'), JSON.stringify({ url: `http://localhost:${board.address().port}`, key: 'APP', repo: tmp, chosen: 'a,b', since: '2026-12-24T16:51:00.000Z', ...newProcess(lasting.pid) }));
+  const lines = [];
+  await leadStatus({ files, env, say: (l) => lines.push(l), login: launchd([]) });
+  lasting.kill();
+  board.closeAllConnections();
+  board.close();
+  const local = (at) => new Date(at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+  assert.ok(lines[0].includes(`Resting until ${local('2026-12-24T23:28Z')}. codex until about ${local('2026-12-25T01:05Z')}.`), lines[0]);
+  assert.ok(lines[0].includes(`running since ${local('2026-12-24T16:51Z')}`), lines[0]);
+  assert.doesNotMatch(lines[0], /UTC/);
 });
 
 test('the options are read strictly, and a path is meant from where the person is', () => {

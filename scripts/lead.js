@@ -709,6 +709,10 @@ export async function keepLead(opts, deps = {}) {
 // How long somebody in front of the screen waits for a board that hangs.
 const BOARD_MS = 10_000;
 
+const local = (at) => new Date(at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+// The board writes its times in UTC, since it doesn't know who reads them.
+const inLocal = (text) => String(text).replace(/(\d{4}-\d\d-\d\d) (\d\d:\d\d) UTC/g, (_, day, time) => local(`${day}T${time}Z`));
+
 // Says for each lead whether it runs, what it is doing, and what a person has to do.
 export async function leadStatus({ say = console.log, exec = execChild, files = FILES, env = process.env, login = new Login({ exec }), timeout = BOARD_MS } = {}) {
   const leads = leadsOf(files);
@@ -721,11 +725,11 @@ export async function leadStatus({ say = console.log, exec = execChild, files = 
     all &&= alive;
     const board = await boardAs({ ...saved, url: l.url }, { timeout })('GET', `/api/projects/${l.key}/lead`).catch((err) => ({ trouble: err.status ? err.message : `The board at ${l.url} doesn't answer.` }));
     if (board.trouble) all = false;
-    const runs = alive ? `running since ${new Date(l.since).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` : atLogin ? 'not running, although it should be' : 'not running';
+    const runs = alive ? `running since ${local(l.since)}` : atLogin ? 'not running, although it should be' : 'not running';
     const lines = [`${l.key}  ${runs}${atLogin ? ', starts at login' : ''}`, `  ${short(l.repo)}, ${l.url}/#/${l.key}`];
     if (board.trouble) lines.push(`  ${board.trouble}`);
-    else if (alive || board.status !== 'running') lines.push(`  ${board.status === 'running' ? board.now : `The lead is ${board.status} on the board.`}`);
-    for (const o of board.out_of_usage ?? []) lines.push(`  ${o.agent}: ${o.fix ? `${{ signed_out: 'is signed out', missing: "can't be started", uncapped: 'has no limit' }[o.why] ?? "can't work"}. ${o.fix}` : `${o.why === 'usage' ? 'out of usage' : o.reason || o.why} until about ${new Date(o.until).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`}`);
+    else if (alive || board.status !== 'running') lines.push(`  ${board.status === 'running' ? inLocal(board.now) : `The lead is ${board.status} on the board.`}`);
+    for (const o of board.out_of_usage ?? []) lines.push(`  ${o.agent}: ${o.fix ? `${{ signed_out: 'is signed out', missing: "can't be started", uncapped: 'has no limit' }[o.why] ?? "can't work"}. ${o.fix}` : `${o.why === 'usage' ? 'out of usage' : o.reason || o.why} until about ${local(o.until)}`}`);
     if (!alive && atLogin) lines.push(`  See the end of ${short(l.log ?? path.join(files.data, `lead-${l.key}.log`))}`);
     if (!alive) lines.push(`  To go on: npm run lead -- ${typed(l.repo)}${atLogin ? ' --keep-running' : ''}`);
     say(lines.join('\n'));
