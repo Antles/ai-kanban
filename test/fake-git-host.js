@@ -229,7 +229,8 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
         const send = (out) => reply(req, res, host.broken?.test(url.pathname) ? [500, { message: 'Try again later' }] : out);
         const by = whose(auth.replace(/^Bearer /, ''));
         if (!by) return send([401, { message: '401 Unauthorized' }]);
-        return send(labApi(req.method, url.pathname.slice('/api/v4'.length), url.searchParams, input.length ? JSON.parse(input) : {}, by));
+        const answer = labApi(req.method, url.pathname.slice('/api/v4'.length), url.searchParams, input.length ? JSON.parse(input) : {}, by);
+        return host.drop === req.method ? req.socket.destroy() : send(answer);
       }
     }
     if (url.pathname.startsWith('/api/v3/')) {

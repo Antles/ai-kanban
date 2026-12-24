@@ -19,6 +19,7 @@ const MAX_FAILURES = 3;
 const TRY_AGAIN_MS = [10 * 60_000, 60 * 60_000];
 const MAX_SIDE_EFFECTS = 5;
 const MAX_ALSO = 30;
+const MAX_SENT = 100;
 // Fewer results than this say nothing about a kind of evidence.
 export const MIN_RESULTS = 5;
 const TAGS_EVERY_MS = 10 * 60_000;
@@ -42,14 +43,18 @@ const isSha = (value) => /^[0-9a-f]{7,64}$/i.test(value ?? '');
 const same = (a, b) => line(a, 1000).toLowerCase() === line(b, 1000).toLowerCase();
 
 const byTime = (a, b) => Date.parse(a.at) - Date.parse(b.at);
-// Where the work of a finished task is, from its handoff: {commit, at, by, proven, before, before_at}. Only the runner's word counts for before. The
-// commit under a merged one won't do: after a rebase it has the first part of the work.
+// Where the work of a finished task is, from its handoff: {commit, work, there, at, by, proven, before, before_at}. work: the commit that was
+// accepted. there: it was on the base branch already when the runner came to merge it. What the runner names then is the tip of that branch, which
+// can be anybody's. Only the runner's word counts for before. The commit under a merged one won't do: after a rebase it has the first part of the work.
 function landing({ handoff, done_at: done }) {
   const { merged, pull_request: pull, commit_sha: sha, commit, submitted_by: by } = JSON.parse(handoff ?? '{}');
   const at = merged?.at ?? done;
-  // It was on the base branch already when the runner came to merge it: then nobody knows since when.
-  const known = merged?.via === 'pull_request' ? { sha: merged.base_sha ?? pull?.base_sha, at: merged.based_at ?? pull?.at } : merged?.base_sha === merged?.sha ? null : { sha: merged.base_sha, at };
-  return { commit: merged?.sha ?? sha ?? commit ?? null, at, by, proven: Boolean(merged), ...(known?.sha && { before: known.sha, before_at: known.at ?? at }) };
+  const work = sha ?? commit ?? null;
+  const onHost = merged?.via === 'pull_request';
+  const there = Boolean(merged) && !onHost && merged.base_sha === merged.sha;
+  // What was there already: nobody knows since when.
+  const known = onHost ? { sha: merged.base_sha ?? pull?.base_sha, at: merged.based_at ?? pull?.at } : there ? null : { sha: merged?.base_sha, at };
+  return { commit: (there ? null : merged?.sha) ?? work, work, there, at, by, proven: Boolean(merged), ...(known?.sha && { before: known.sha, before_at: known.at ?? at }) };
 }
 
 // The lead turns that check a bet, as KINDS in lead.js has them.
@@ -141,9 +146,12 @@ export class Results {
     if (!bet.epic_id) return [];
     const { key: project } = this.q('SELECT key FROM projects WHERE id = ?').get(bet.project_id);
     const done = this.q("SELECT id AS task_id, number, handoff, completed_at AS done_at FROM tasks WHERE epic_id = ? AND status = 'done' AND completed_at >= ?").all(bet.epic_id, since);
-    const earlier = this.q('SELECT task_id, number, handoff, done_at FROM landings WHERE epic_id = ? AND done_at >= ?').all(bet.epic_id, since);
+    const ever = this.q('SELECT task_id, number, handoff, done_at FROM landings WHERE epic_id = ?').all(bet.epic_id);
+    const known = ever.map((row) => ({ number: row.number, ...landing(row) }));
+    // The same commit accepted once more, after it had landed, brought nothing in.
+    const again = (l) => l.there && known.some((k) => k.number === l.number && !k.there && k.work && k.work === l.work);
     const parts = new Map(); // number → its landings
-    for (const row of [...earlier, ...done]) {
+    for (const row of [...ever.filter((l) => l.done_at >= since), ...done]) {
       const one = { ...row, ...landing(row) };
       // Without the runner's word nobody knows whether what is open again had landed.
       if (one.proven || done.some((t) => t.number === row.number)) parts.set(row.number, [...(parts.get(row.number) ?? []), one]);
@@ -151,7 +159,7 @@ export class Results {
     return [...parts.values()]
       .map((all) => {
         all.sort(byTime);
-        const named = all.filter((l) => l.commit);
+        const named = all.filter((l) => l.commit && !again(l));
         return {
           key: `${project}-${all[0].number}`,
           by: this.submitters(all.at(-1).task_id, all.map((l) => l.by)),
@@ -165,10 +173,27 @@ export class Results {
   }
 
   // A round of a task was merged on its git host while the next one was on its way: that one gets a landing of its own. In a tx.
-  landedEarly(task, { sha, at, base_sha, based_at }, ts) {
+  landedEarly(task, { sha, at, base_sha, based_at, work = null }, ts) {
     if (!task.epic_id || !this.kanban.bets.ofEpic(task.epic_id)) return;
-    const handoff = { submitted_by: this.kanban.latestSubmitter(task), merged: { sha, at, via: 'pull_request', base_sha, based_at } };
+    const handoff = { submitted_by: this.kanban.latestSubmitter(task), commit_sha: work, merged: { sha, at, via: 'pull_request', base_sha, based_at } };
     this.q('INSERT INTO landings (project_id, epic_id, task_id, number, handoff, done_at) VALUES (?, ?, ?, ?, ?, ?)').run(task.project_id, task.epic_id, task.id, task.number, JSON.stringify(handoff), ts);
+  }
+
+  // The commits of a bet's work that a runner was given to land or to push since a moment. Any of them can be on the base branch without the
+  // board knowing: an answer got lost, or the task was given up on before anybody looked.
+  sent(bet, since) {
+    return this.q(
+      `SELECT commit_sha, MAX(at) AS last FROM (
+         SELECT commit_sha, at FROM bet_commits WHERE epic_id = ? AND at >= ?
+         UNION ALL SELECT j.commit_sha, j.created_at FROM runner_jobs j JOIN tasks t ON t.id = j.task_id WHERE t.epic_id = ? AND j.kind IN ('merge', 'pull_request', 'share') AND j.created_at >= ?)
+       WHERE commit_sha IS NOT NULL GROUP BY commit_sha ORDER BY last DESC LIMIT ${MAX_SENT}`,
+    ).all(bet.epic_id, since, bet.epic_id, since).map((r) => r.commit_sha);
+  }
+
+  // Whoever made the folder found work of the bet in this version, so it isn't one from before.
+  isNotBefore(bet, commit) {
+    return this.q("SELECT answer FROM lead_turns WHERE project_id = ? AND kind IN ('check_result', 'trial') AND status = 'released' AND answer IS NOT NULL AND json_extract(about, '$.bet') = ?").all(bet.project_id, bet.id)
+      .some((t) => JSON.parse(t.answer).not_before === commit);
   }
 
   // Everybody who handed in a round of a task: whoever took it over after a review didn't build all of it. names: who is known to have, also for
@@ -374,18 +399,22 @@ export class Results {
     if (where === 'history') return { kind: 'check_result', about };
     // The base branch just before the first part landed for the first time, or else the version that was measured then. A part without a commit
     // changed no code. If the first one that did has no "before", a later one won't do: that has the first in it.
-    const [first] = this.landed(bet, this.about(bet).since).map((t) => t.first).filter(Boolean).sort(byTime);
+    const { since } = this.about(bet);
+    const [first] = this.landed(bet, since).map((t) => t.first).filter(Boolean).sort(byTime);
     const start = this.start(bet);
-    const before = first?.before ? { commit: first.before, at: first.before_at } : { commit: start.commit, at: start.at };
+    const before = first?.before && !this.isNotBefore(bet, first.before) ? { commit: first.before, at: first.before_at } : { commit: start.commit, at: start.at };
+    // without: what must not be in it. The version that was measured then is from before anything was built.
+    const without = before.commit && before.commit !== start.commit ? this.sent(bet, since) : [];
+    const older = { commit: before.commit, ...(without.length && { without }) };
     about.since = before.at;
     // commit null: the base branch as it is. has: what must be in it. Whoever makes the folder looks, since a clone can be behind.
     const after = { commit: JSON.parse(bet.in_hands).commit ?? null, has: this.landed(bet).map((t) => t.commit).filter(isSha) };
     // Only a worker can keep from its agent which version is which.
     if (where === 'trial' && before.commit && limits) {
       const newer = randomInt(1, 3);
-      return { kind: 'trial', about: { ...about, newer, versions: [1, 2].map((n) => ({ folder: `version-${n}`, ...(n === newer ? after : { commit: before.commit }) })) } };
+      return { kind: 'trial', about: { ...about, newer, versions: [1, 2].map((n) => ({ folder: `version-${n}`, ...(n === newer ? after : older) })) } };
     }
-    return { kind: 'check_result', about: { ...about, versions: [...(before.commit ? [{ folder: 'before', commit: before.commit }] : []), { folder: 'after', ...after }] } };
+    return { kind: 'check_result', about: { ...about, versions: [...(before.commit ? [{ folder: 'before', ...older }] : []), { folder: 'after', ...after }] } };
   }
 
   // Whether to offer a bet's tasks to `name` last: it has built nothing of that bet and somebody else has, so it could check it later.
@@ -640,7 +669,7 @@ export class Results {
       `**What the check said:** ${result.why}`,
       `**What it brought in:**\n${parts.map((p) => `- ${p.key}${p.commits.length ? ` (${p.commits.map((c) => c.slice(0, 10)).join(', ')})` : ''}`).join('\n')}`,
       ...(stage === 'rest' ? ['Its smallest version, which was built before that, helped. It stays.'] : []),
-      'Use `git revert` where it fits. Keep what was built on top of it since, and fixes in it that stand by themselves.',
+      'That is what the board saw land. Look in `git log` for more of these tasks. Use `git revert` where it fits. Keep what was built on top of it since, and fixes in it that stand by themselves.',
       ...(result.side_effects?.length ? [`Side effects that the check saw: ${result.side_effects.join(', ')}. They may go away with this.`] : []),
     ].join('\n\n');
     const id = this.kanban.insertTask(

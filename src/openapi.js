@@ -1027,7 +1027,7 @@ export function buildOpenApi(baseUrl) {
         parameters: [pathParam('id', 'lead_turn.id of the turn')],
         post: {
           summary: 'Answer a lead turn, once, by the agent that got it. An incomplete answer is a 400 that lists what is missing, and saves nothing',
-          requestBody: body({ type: 'object', properties: { answer: { type: 'object', description: "In the shape of the turn's answer_format" }, failed: { type: 'string', description: 'Instead of an answer: why there is none' }, interrupted: { type: 'string', enum: INTERRUPTED, description: "With failed: what stopped the agent, when that says nothing about the work. It doesn't count as a failure" } } }),
+          requestBody: body({ type: 'object', properties: { answer: { type: 'object', description: "In the shape of the turn's answer_format" }, failed: { type: 'string', description: 'Instead of an answer: why there is none' }, interrupted: { type: 'string', enum: INTERRUPTED, description: "With failed: what stopped the agent, when that says nothing about the work. It doesn't count as a failure" }, not_before: { type: 'boolean', description: 'With failed, for a turn that compares two versions: the one from before the bet has one of the commits under without in it. The next turn gets an older one, and this is no failure' } } }),
           responses: { 200: json({ type: 'object' }), ...errors },
         },
       },

@@ -795,6 +795,68 @@ test('the version before is the one before the first part landed, also when a pa
   }
 });
 
+test('what takes a bet back names only its own work, also when a part was accepted once more without anything new', async () => {
+  const it = await queued();
+  const one = await it.lands({ 'app.js': 'new\n' });
+  const other = (await post('/api/tasks', { project: it.key, title: 'Not of this bet', status: 'todo' }, 'ann')).body.key;
+  const theirs = await it.lands({ 'other.js': '1\n' }, other);
+  await it.reopen(one.key);
+  await post(`/api/tasks/${one.key}/claim`, {}, 'ann');
+  const { commit_sha: commit } = JSON.parse(s.app.kanban.q("SELECT handoff FROM landings WHERE task_id = ?").get(s.app.kanban.taskRow(one.key).id).handoff);
+  assert.equal((await post(`/api/tasks/${one.key}/submit`, { summary: 'As it was', commit }, 'ann')).status, 200);
+  await kit.run(it.key);
+  assert.equal((await kit.review(one.key, 'accept')).status, 200);
+  await kit.run(it.key);
+  assert.equal((await get(`/api/tasks/${one.key}`)).merge.sha, theirs.sha, 'the tip of the branch, which is not its own');
+  // And one that a person had merged by hand, before other work landed on top of it.
+  const { key: byHand } = (await post('/api/tasks', { project: it.key, title: 'By hand', epic: it.epic, status: 'todo' }, 'ann')).body;
+  await post(`/api/tasks/${byHand}/claim`, {}, 'ann');
+  const mine = kit.commitOn(it.repo, `kanban/${byHand.toLowerCase()}`, { 'docs.md': 'x\n' });
+  it.repo.git('merge', '-q', '--no-ff', '-m', 'By hand', mine);
+  const top = it.repo.commit({ 'top.js': '1\n' });
+  assert.equal((await post(`/api/tasks/${byHand}/submit`, { summary: 'Done', commit: mine }, 'ann')).status, 200);
+  await kit.run(it.key);
+  assert.equal((await kit.review(byHand, 'accept')).status, 200);
+  await kit.run(it.key);
+  assert.equal((await get(`/api/tasks/${byHand}`)).merge.sha, top);
+  const { turn, before, after } = await it.versions();
+  assert.deepEqual([before.commit, after.has], [it.base, [one.sha, mine]]);
+  assert.equal((await post(`/api/lead/turns/${turn.lead_turn.id}/answer`, { answer: NO_HELP }, 'bob')).status, 200);
+  const { description } = await get(`/api/tasks/${(await betOf(it.key)).undo.key}`);
+  assert.ok(description.includes(`- ${one.key} (${one.sha.slice(0, 10)})\n- ${byHand} (${mine.slice(0, 10)})\n`), description);
+  it.repo.remove();
+});
+
+test('a version from before that has some of the bet in it is never used, whatever the board was told', async () => {
+  const see = "say({ before: { is: fs.readFileSync('before/app.js', 'utf8').trim(), how: 'cat' }, after: { is: fs.readFileSync('after/app.js', 'utf8').trim(), how: 'cat' }, result: 'helped', why: 'x', what_else: 'Nothing', side_effects: [] });";
+  for (const [how, bet, squash] of [['as itself', {}, false], ['squashed', {}, true], ['in a trial', TRIAL, false]]) {
+    const it = await queued(bet);
+    // Its first round reached the base branch, and nobody told the board. Then the task was deleted.
+    const { key: lost } = (await post('/api/tasks', { project: it.key, title: 'Lost', epic: it.epic, status: 'todo' }, 'ann')).body;
+    const commit = kit.commitOn(it.repo, 'work', { 'app.js': 'new\n' });
+    sql("INSERT INTO runner_jobs (project_id, task_id, kind, status, commit_sha, created_at) VALUES (?, ?, 'pull_request', 'cancelled', ?, ?)", idOf(it.key), s.app.kanban.taskRow(lost).id, commit, new Date().toISOString());
+    assert.equal((await s.director('DELETE', `/api/tasks/${lost}`)).status, 200);
+    it.repo.git('merge', '-q', ...(squash ? ['--squash'] : ['--no-ff', '-m', 'Merged']), 'work');
+    if (squash) it.repo.git('commit', '-q', '-m', 'Squashed');
+    const wrong = it.repo.git('rev-parse', 'main');
+    await it.lands({ 'b.txt': 'b\n' });
+
+    const bob = fake('bob', how === 'in a trial' ? "const [a, b] = [1, 2].map((v) => fs.readFileSync(`version-${v}/app.js`, 'utf8').trim()); say({ versions: [{ version: 1, went: a }, { version: 2, went: b }], better: a === 'new' ? 1 : 2, how_much: 'clearly', why: `${a} and ${b}`, what_else: 'Nothing', side_effects: [] });" : see);
+    await work(it.key, bob, it.repo);
+    const [first] = (await leadOf(it.key)).turns;
+    assert.deepEqual([first.status, first.note], ['released', `${wrong.slice(0, 10)} was to be the version before, and ${commit.slice(0, 10)}, which was built for this, is in it`], how);
+    // The one that was measured then comes without a list, or a turn could be given back for ever.
+    const { versions } = s.app.kanban.results.turnFor(s.app.kanban.q('SELECT * FROM bets WHERE project_id = ?').get(idOf(it.key)), true).about;
+    assert.deepEqual(versions.filter((v) => !v.has), [{ folder: versions.find((v) => !v.has).folder, commit: it.base }]);
+    // At once, not after a pause: it was no try.
+    await work(it.key, bob, it.repo);
+    const { state, results } = await betOf(it.key);
+    assert.deepEqual([state, results[0].before.commit], ['helped', it.base], how);
+    if (how !== 'in a trial') assert.deepEqual([results[0].before.is, results[0].after.is], ['old', 'new'], how);
+    it.repo.remove();
+  }
+});
+
 test('a bet whose only finished work was given up on later is judged all the same, since users have it', async () => {
   const it = await queued();
   const { key, sha } = await it.lands({ 'app.js': 'new\n' });

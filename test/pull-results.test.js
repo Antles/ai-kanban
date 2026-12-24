@@ -4,14 +4,21 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
-import { runRunner } from '../scripts/runner.js';
+import { isIn, runRunner } from '../scripts/runner.js';
 import { outsideText } from '../src/pull-request.js';
 import { activityOf, assertGentle, hosted } from './fake-git-host.js';
 import { startServer } from './helpers.js';
 import { runnerKit, workDir } from './runner-helpers.js';
 
 let s;
-before(async () => (s = await startServer()));
+before(async () => {
+  s = await startServer();
+  // The runner looks right after its jobs here, and only once a minute in real life.
+  const { pulls } = s.app.kanban;
+  const open = pulls.open.bind(pulls);
+  pulls.open = (id, ...rest) => (blind.has(id) ? [] : open(id, ...rest));
+});
+const blind = new Set(); // The projects whose pull requests it doesn't get to see now.
 after(() => s.close());
 const { get, review, commitOn } = runnerKit(() => s);
 const inbox = async (key) => (await s.call('GET', `/api/projects/${key}/inbox`)).body.items;
@@ -65,7 +72,9 @@ describe('what becomes of a pull request', { concurrency: 4 }, () => {
         await again.submit();
         const early = host.merge(11, 'octo');
         await run();
+        const calls = host.calls.length;
         await again.accept();
+        assert.ok(!host.calls.slice(calls).some((c) => c.path.endsWith('/11')), 'the board has that one: nobody asks again');
         return { before: base, commits: [early, await again.merged(12)], says: 'Once this round is accepted' };
       },
       'the next round was pushed before the board looked': async ({ host, base, again }) => {
@@ -89,7 +98,7 @@ describe('what becomes of a pull request', { concurrency: 4 }, () => {
         await again.submit(repo.git('rev-parse', `kanban/${key.toLowerCase()}`));
         const early = host.merge(11, 'octo');
         await again.accept();
-        return { before: base, commits: [early], says: 'This round was on the base branch already', pulls: 1 };
+        return { before: base, commits: [early], says: 'This round is on the base branch already', pulls: 1 };
       },
       'it was merged right after the push, with the next round in it': async ({ host, base, again }) => {
         await again.submit();
@@ -104,6 +113,50 @@ describe('what becomes of a pull request', { concurrency: 4 }, () => {
         host.asked = () => (early = host.merge(11, 'octo', { squash: true }));
         await again.accept();
         return { before: base, commits: [early], pulls: 1 };
+      },
+      'the answer about the next one was lost': async ({ host, base, again, unseen }) => {
+        await again.submit();
+        const early = host.merge(11, 'octo');
+        await unseen(async (retry) => {
+          host.drop = 'POST';
+          await again.accept();
+          host.drop = null;
+          assert.equal(host.pulls.length, 2, 'it is there, and the board does not know');
+          await retry();
+        });
+        return { before: base, commits: [early, await again.merged(12)], says: `This round has a ${pull} of its own` };
+      },
+      'so was the next one, and the board had never heard of that': async ({ host, base, again, unseen, reopen }) => {
+        await again.submit();
+        const early = [host.merge(11, 'octo')];
+        await unseen(async () => {
+          host.drop = 'POST';
+          await again.accept();
+          host.drop = null;
+          await reopen();
+          early.push(host.merge(12, 'octo'));
+          await again.submit(again.more({ 'more.md': 'x\n' }));
+          await again.accept();
+        });
+        return { before: base, commits: [...early, await again.merged(13)], says: `This round has a ${pull} of its own`, pulls: 3, early: 2 };
+      },
+      'the next round does not fit on it': async ({ host, repo, run, key, base, again, unseen }) => {
+        await again.submit(again.more({ 'new.txt': 'two\n' }));
+        const early = host.merge(11, 'octo', { squash: true });
+        await unseen(() => again.accept());
+        const { status, comments } = await get(key);
+        assert.equal(status, 'todo');
+        assert.ok(comments.some((c) => c.body.includes("This round isn't in it.")));
+        await run();
+        assert.equal((await get(key)).status, 'todo', 'the accepted round is not forgotten because the one before it was merged');
+        // The runner fetched main when it came to push.
+        repo.git('checkout', '-q', '-B', `kanban/${key.toLowerCase()}`, 'origin/main');
+        const next = repo.commit({ 'new.txt': 'two\n' });
+        repo.git('checkout', '-q', 'main');
+        host.git('update-ref', '-d', `refs/heads/kanban/${key.toLowerCase()}`);
+        await again.submit(next);
+        await again.accept();
+        return { before: base, commits: [early, await again.merged(12)] };
       },
       'the next round had been sent back': async ({ host, run, key, base, again }) => {
         await again.submit();
@@ -136,8 +189,20 @@ describe('what becomes of a pull request', { concurrency: 4 }, () => {
         assert.equal((await s.call('PATCH', `/api/tasks/${key}`, { epic: epic.key })).status, 200);
         host.ask(11, 'octo', 'And the docs?');
         await run();
+        const project_ = kanban.projectRow(project).id;
+        const retry = async () => {
+          kanban.q('UPDATE runner_jobs SET not_before = NULL WHERE project_id = ?').run(project_);
+          await run();
+        };
+        const unseen = async (fn) => {
+          blind.add(project_);
+          await fn(retry);
+          blind.delete(project_);
+        };
+        const reopen = async () => assert.equal((await s.director('POST', `/api/tasks/${key}/move`, { status: 'todo' })).status, 200);
         const again = {
-          submit: async (commit = commitOn(repo, `kanban/${key.toLowerCase()}`, { 'docs.md': 'x\n' })) => {
+          more: (files) => commitOn(repo, `kanban/${key.toLowerCase()}`, files),
+          submit: async (commit = again.more({ 'docs.md': 'x\n' })) => {
             await s.call('POST', `/api/tasks/${key}/claim`, {}, 'ann');
             const res = await s.call('POST', `/api/tasks/${key}/submit`, { summary: 'With docs', commit, checks: [{ name: 'test', passed: true }] }, 'ann');
             assert.equal(res.status, 200, JSON.stringify(res.body));
@@ -153,20 +218,38 @@ describe('what becomes of a pull request', { concurrency: 4 }, () => {
             return sha;
           },
         };
-        const { before, commits, says, pulls = 2 } = await go({ host, repo, run, key, base, again, elsewhere });
+        const { before, commits, says, pulls = 2, early = 1 } = await go({ host, repo, run, key, base, again, elsewhere, unseen, reopen });
         assert.deepEqual([(await get(key)).status, host.pulls.length], ['done', pulls]);
         assert.ok(!host.git('ls-tree', '--name-only', before).includes('new.txt'));
         // A look and a push can both have seen it.
-        kanban.tx(() => kanban.pulls.overtaken(kanban.taskRow(key), { number: 11, state: 'merged', at: ts, merged_sha: base }, { replaced: false }, ts));
+        kanban.tx(() => kanban.pulls.overtaken(kanban.taskRow(key), { number: 11, state: 'merged', at: ts, merged_sha: base }, { now: 'there' }, ts));
         if (says) assert.ok((await get(key)).comments.some((c) => c.body.includes(says)), says);
-        assert.equal((await activityOf(s, key)).filter((a) => a.action === 'pull_request_merged_early').length, says?.startsWith('as it') || way.startsWith('something') ? 0 : 1);
+        assert.equal((await activityOf(s, key)).filter((a) => a.action === 'pull_request_merged_early').length, says?.startsWith('as it') || way.startsWith('something') ? 0 : early);
+        const sent = [...new Set(kanban.q('SELECT commit_sha FROM runner_jobs WHERE project_id = ? AND commit_sha IS NOT NULL').all(project_).map((j) => j.commit_sha))];
         const bet = { ...kanban.q('SELECT * FROM bets WHERE project_id = ?').get(kanban.projectRow(project).id), state: 'built', in_hands: JSON.stringify({ at: ts }) };
         const [part] = kanban.results.landed(bet);
-        assert.deepEqual([part.commits.slice(0, commits.length), part.by], [commits, ['ann']]);
-        assert.deepEqual(kanban.results.turnFor(bet).about.versions, [{ folder: 'before', commit: before }, { folder: 'after', commit: null, has: [part.commit] }]);
+        // Whatever is named was merged for this task, or is its own commit.
+        assert.deepEqual([part.commits.filter((c) => !sent.includes(c)), part.by], [commits, ['ann']]);
+        const [older, newer] = kanban.results.turnFor(bet).about.versions;
+        assert.deepEqual([older.folder, older.commit, [...older.without].sort()], ['before', before, [...sent].sort()]);
+        for (const commit of older.without) assert.equal(await isIn(repo.dir, commit, before), false);
+        assert.deepEqual(newer, { folder: 'after', commit: null, has: [part.commit] });
         assertGentle({ ...host, pushes: () => host.pushes().filter((p) => p.ref !== 'refs/heads/main') });
       });
     }
+
+    test(`${label}: a merged ${pull} of another board's task with the same name isn't taken for this one's`, async (t) => {
+      const { host, repo, accepted } = await on(t, 'NAME');
+      const branch = `kanban/${short.toLowerCase()}name-1`;
+      const at = '2020-01-01T00:00:00Z';
+      const merged = { merged_at: at, merged_as: repo.git('rev-parse', 'main'), merger: 'octo', wrote: [], checks: {} };
+      host.pulls.push(kind === 'github' ? { ...merged, number: 11, state: 'closed', head: { ref: branch }, base: { ref: 'main' } } : { ...merged, iid: 11, state: 'merged', source_project_id: 7, source_branch: branch, target_branch: 'main' });
+      const { key } = await accepted({ 'a.txt': 'one\n' });
+      const task = await get(key);
+      assert.deepEqual([key.toLowerCase(), task.pull_request.number], [branch.slice(7), 12]);
+      assert.ok(!task.comments.some((c) => c.body.startsWith('**Merged')));
+      assert.ok(!(await activityOf(s, key)).some((a) => a.action === 'pull_request_merged_early'));
+    });
 
     test(`${label}: a closed ${pull} goes back with the reason, and the next round opens it again`, async (t) => {
       const { host, repo, run, accepted, again } = await on(t, 'SHUT');

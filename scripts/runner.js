@@ -660,16 +660,16 @@ async function pushTask(job, opts, log) {
   await fetchBase(net, base, ...(tip ? [`refs/heads/${branch}`] : []));
   if (await isAncestor(repo, job.commit, baseTip)) {
     log(`already on ${base}`);
-    return { done: { status: 'passed', checks: [], base_sha: baseTip, ...(!review && { merged_sha: baseTip, ...(await earlierPull(job, host)) }) } };
+    return { host, done: { status: 'passed', checks: [], base_sha: baseTip, ...(!review && { merged_sha: baseTip }) } };
   }
   // Before the review that can still change: the base branch moves on.
   const conflicts = review ? [] : await conflictsWith(repo, baseTip, job.commit);
-  if (conflicts.length) return { done: { status: 'failed', checks: [], conflicts, base_sha: baseTip } };
+  if (conflicts.length) return { host, done: { status: 'failed', checks: [], conflicts, base_sha: baseTip } };
 
   const { head, foreign } = await headFor({ ...job, pull_request: { ours } }, tip, await committer(repo));
   if (foreign) {
     const message = `${but}, but someone else has pushed to \`${branch}\` on ${host.label}, and that isn't in your work. Run \`git fetch origin ${branch}\`, merge \`FETCH_HEAD\` into your branch, check the result, commit, and submit again.`;
-    return { done: { status: 'failed', checks: [], message } };
+    return { host, done: { status: 'failed', checks: [], message } };
   }
   if (head !== tip) {
     // Cancelled in the meantime (sent back, or pull requests switched off): then nothing leaves this machine.
@@ -681,7 +681,7 @@ async function pushTask(job, opts, log) {
     } catch (err) {
       // The git host looked at the commits and won't have them: only the agent can change that.
       if (host.refuses.test(err.said ?? '')) {
-        return { done: { status: 'failed', checks: [], message: `${but}, but ${host.label} refuses these commits:\n\n\`\`\`\n${err.said.replaceAll('```', "'''")}\n\`\`\`\n\nTake it out of the commits themselves (rewrite them), and submit again.` } };
+        return { host, done: { status: 'failed', checks: [], message: `${but}, but ${host.label} refuses these commits:\n\n\`\`\`\n${err.said.replaceAll('```', "'''")}\n\`\`\`\n\nTake it out of the commits themselves (rewrite them), and submit again.` } };
       }
       throw err;
     }
@@ -696,29 +696,35 @@ async function share(job, opts, log) {
   return done ?? { status: 'passed', checks: [], pull_request: { head_sha: head } };
 }
 
-// What became of the pull request that the board follows for this task, once that is merged: {earlier: {number, ...what look says}}, or {}.
-// The board looks now and then, and a push can come first. Nothing may take its place, or finish the task, before the board knows.
-async function earlierPull(job, host) {
-  const { follows } = job.pull_request;
-  if (!follows) return {};
-  try {
-    const seen = await host.look(follows);
-    return seen.state === 'merged' ? { earlier: { number: follows, ...seen } } : {};
-  } catch (err) {
-    if (err.wait || !/answered 404/.test(err.message)) throw err;
-    return {}; // Gone there: nobody will ever know more.
+// The merged pull requests of this task that the board doesn't have yet: {earlier: [{number, url, ...what look says}]}, or {}. The board looks
+// now and then, and a push can come first. Nothing may take the place of one, finish the task or send it back, before the board knows. That goes
+// for all of them, not only for the one it follows: the answer about a new one can get lost, and people open some themselves.
+async function mergedSoFar(job, host, known) {
+  const { branch, follows, settled, since } = job.pull_request;
+  if (!settled) return {}; // A board from before it wanted to know.
+  known ??= await host.find(branch);
+  const earlier = [];
+  for (const { number, url } of known.filter((p) => p.state === 'merged' && !settled.includes(p.number))) {
+    try {
+      const seen = await host.look(number);
+      // Another board may have had a task of the same name in this repo, and its branch.
+      if (seen.state === 'merged' && (number === follows || !(Date.parse(seen.at) < Date.parse(since)))) earlier.push({ number, url, ...seen });
+    } catch (err) {
+      if (err.wait || !/answered 404/.test(err.message)) throw err; // Gone there: nobody will ever know more.
+    }
   }
+  return earlier.length ? { earlier } : {};
 }
 
 async function pullRequest(job, opts, log) {
   const { done, host, base, baseTip, head } = await pushTask(job, opts, log);
-  if (done) return done;
+  if (done) return host ? { ...done, ...(await mergedSoFar(job, host)) } : done;
   const { branch, title, body } = job.pull_request;
   const pushed = { head_sha: head };
   try {
     const known = await host.find(branch);
     const open = known.find((p) => p.state === 'open');
-    const before = open ? {} : await earlierPull(job, host);
+    const before = await mergedSoFar(job, host, known);
     if (!open && known.some((p) => p.state === 'merged')) {
       // Somebody may have merged it in the moment since the push, with this work in it. Another one would have nothing to merge.
       await fetchBase(overNetwork(job.repo_path, host), base);

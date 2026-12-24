@@ -707,6 +707,20 @@ export const MIGRATIONS = [
     began_at INTEGER NOT NULL,
     ended_at INTEGER NOT NULL
   );`,
+
+  // KB-99: each commit of a bet's work that a runner was given to land or to push. From then on it can be on the base branch without the board
+  // hearing of it, so a version from before the bet is only one if none of these is in it. A task that is deleted takes its jobs with it.
+  `CREATE TABLE bet_commits (
+    epic_id    INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    commit_sha TEXT NOT NULL,
+    at         TEXT NOT NULL,
+    PRIMARY KEY (epic_id, commit_sha, at)
+  );
+  CREATE TRIGGER bet_commits_sent AFTER INSERT ON runner_jobs
+    WHEN NEW.kind IN ('merge', 'pull_request', 'share') AND NEW.commit_sha IS NOT NULL
+  BEGIN
+    INSERT OR IGNORE INTO bet_commits (epic_id, commit_sha, at) SELECT t.epic_id, NEW.commit_sha, NEW.created_at FROM tasks t WHERE t.id = NEW.task_id AND EXISTS (SELECT 1 FROM bets WHERE epic_id = t.epic_id);
+  END;`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

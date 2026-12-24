@@ -381,7 +381,7 @@ export class Lead {
       ...(before?.status === 'failed' && before.kind === row.kind && row.kind !== 'trial' && mayHear(row.kind, about, { kind: before.kind, about: JSON.parse(before.about) }) && { last_attempt: `The last attempt came to nothing: ${before.note}` }),
       answer_format: kind.format(about),
       repo_path: project.repo_path,
-      instructions: `${row.question} ${guidance} ${folder.includes('history') ? `Without a folder board-history/, get its files from GET /api/lead/turns/${row.id}/files. ` : ''}${versions ? `Without the folders, make them outside the repo with git archive: ${versions.map((v) => `${v.folder}/ from ${v.commit ?? 'the base branch'}${v.has?.length && !v.blind ? `, which must contain ${v.has.join(', ')} (git merge-base --is-ancestor), or it isn't what users have` : ''}`).join('; ')}. ` : ''}Answer with lead_answer (turn: ${row.id}, answer: an object like answer_format). If you can't, call it with failed: "why". Then call loop_next_turn again.`,
+      instructions: `${row.question} ${guidance} ${folder.includes('history') ? `Without a folder board-history/, get its files from GET /api/lead/turns/${row.id}/files. ` : ''}${versions ? `Without the folders, make them outside the repo with git archive: ${versions.map((v) => `${v.folder}/ from ${v.commit ?? 'the base branch'}${v.has?.length && !v.blind ? `, which must contain ${v.has.join(', ')} (git merge-base --is-ancestor), or it isn't what users have` : ''}${v.without && !v.blind ? `, which must contain none of ${v.without.join(', ')}, or it isn't the version before` : ''}`).join('; ')}. ` : ''}Answer with lead_answer (turn: ${row.id}, answer: an object like answer_format). If you can't, call it with failed: "why". Then call loop_next_turn again.`,
     };
     return { ...turn, ...this.material(row, about, project, JSON.stringify(turn).length) };
   }
@@ -437,8 +437,10 @@ export class Lead {
       const row = this.turnRow(id);
       this.assertTheirs(row, name);
       if (failed) {
-        const status = interruption(input) ? 'released' : 'failed';
-        this.end(row, status, failed);
+        // The board was wrong about a version, not the agent: the next turn gets another one, and this was no try.
+        const before = input.not_before && row.kind in RESULT_TURNS ? JSON.parse(row.about).versions?.find((v) => v.without) : null;
+        const status = interruption(input) || before ? 'released' : 'failed';
+        this.end(row, status, failed, before ? { not_before: before.commit } : null);
         return { project: row.project_key, turn: row.id, status };
       }
       const about = JSON.parse(row.about);

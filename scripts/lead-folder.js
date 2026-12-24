@@ -61,7 +61,8 @@ const setUp = (dir, command) =>
   });
 
 // Makes the folder for a turn, runs fn(dir, {setup, commits}) in it, and removes it. files() asks the board for what else belongs in it.
-// commits: which one is in which folder, for the board. The agent isn't told.
+// commits: which one is in which folder, for the board. The agent isn't told. It throws when a version isn't what the board takes it for: with
+// not_before when the one from before the bet has some of the bet in it. Then the board has to name another one.
 export async function withFolder(turn, { repo, base, spec, files, open }, fn) {
   const { folder = [], versions = [], setup, limits } = turn.lead_turn;
   const commits = {};
@@ -69,9 +70,13 @@ export async function withFolder(turn, { repo, base, spec, files, open }, fn) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), PREFIX)));
   try {
     if (folder.includes('code')) commits.code = await copyCode(repo, base, dir);
-    for (const { folder: name, commit, blind, has = [] } of folder.includes('versions') ? versions : []) {
+    for (const { folder: name, commit, blind, has = [], without = [] } of folder.includes('versions') ? versions : []) {
       fs.mkdirSync(path.join(dir, name));
       commits[name] = await copyCode(repo, commit ?? base, path.join(dir, name), { bare: blind });
+      for (const part of without) {
+        if (!(await isIn(repo, part, commits[name]))) continue;
+        throw Object.assign(new Error(`${commits[name].slice(0, 10)} was to be the version before, and ${part.slice(0, 10)}, which was built for this, is in it`), { not_before: true });
+      }
       for (const part of has) {
         if (await isIn(repo, part, commits[name])) continue;
         throw new Error(`${commit ?? base} in ${repo} is at ${commits[name].slice(0, 10)}, and ${part.slice(0, 10)}, which was built for this, isn't in it. If another machine merged it, fetch it there (git fetch). If nobody did, merge it first`);

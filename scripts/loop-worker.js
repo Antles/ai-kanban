@@ -230,7 +230,7 @@ export function createWorker(opts, spec, deps = {}) {
 
   // Gives back whatever of this turn the agent still holds, with a note for whoever is next. Returns
   // whether there was anything, which means the turn came to nothing.
-  async function settle(turn, { reason, dir, cut = null, tail = '' }) {
+  async function settle(turn, { reason, dir, cut = null, tail = '', notBefore = false }) {
     if (turn.action === 'plan') {
       // What it had planned by then is on the board. A turn that was cut short says nothing about the bet or the tasks it was for.
       return cut ? (await api('POST', `${projectUrl}/loop/release`, { interrupted: cut })).released : false;
@@ -238,7 +238,7 @@ export function createWorker(opts, spec, deps = {}) {
     if (turn.lead_turn) {
       if (turn.answered) return false;
       // Without an answer by now, there won't be one. If there is, the board says that the turn is over.
-      return api('POST', `${leadUrl(turn)}/answer`, { failed: reason.slice(0, 1000), ...(cut && { interrupted: cut }) }).then(() => true, (err) => {
+      return api('POST', `${leadUrl(turn)}/answer`, { failed: reason.slice(0, 1000), ...(cut && { interrupted: cut }), ...(notBefore && { not_before: true }) }).then(() => true, (err) => {
         if (err.status === 409) return false;
         throw err;
       });
@@ -582,7 +582,7 @@ export function createWorker(opts, spec, deps = {}) {
         outcome = await runTurn(turn);
       } catch (err) {
         outcome = { why: err.message };
-        await settle(turn, { reason: err.message, cut: signal?.aborted ? 'stopped' : null }).catch((e) => {
+        await settle(turn, { reason: err.message, cut: signal?.aborted ? 'stopped' : null, notBefore: err.not_before === true }).catch((e) => {
           log(`(${e.message})`);
           told = !boardIsAway(e);
         });

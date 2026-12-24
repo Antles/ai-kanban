@@ -38,6 +38,7 @@ export function normSeen(value, at) {
   return {
     task: text(s.task, `${at}.task`, { max: 40, required: true }).toUpperCase(),
     number: Number(s.number),
+    url: webAddress(s.url),
     state: oneOf(s.state, STATES, `${at}.state`),
     by: login(s.by),
     at: Number.isNaN(Date.parse(s.at ?? '')) ? null : new Date(s.at).toISOString(),
@@ -235,13 +236,23 @@ export class PullFollower {
     return comments.length || JSON.stringify(before) !== JSON.stringify(checks) || !pull.looked_at ? { event: 'task.updated' } : {};
   }
 
-  // The runner found a task's pull request merged before the board had looked, when it came to push the next round. replaced: that round has
-  // one of its own now. Otherwise it was on the base branch already. In a tx.
-  overtaken(row, seen, { replaced }, ts) {
+  // The numbers of a task's pull requests that the board knows to be merged.
+  settled(taskId, host) {
+    const said = this.q("SELECT detail FROM activity WHERE task_id = ? AND action IN ('merged', 'pull_request_merged_early')").all(taskId).map((a) => readJson(a.detail, {}));
+    const pull = this.q("SELECT number, host FROM pull_requests WHERE task_id = ? AND state = 'merged'").get(taskId);
+    return [...new Set([...said, ...(pull ? [pull] : [])].filter((p) => p.number && p.host === host).map((p) => p.number))];
+  }
+
+  // The runner found a pull request of a task merged that the board didn't know to be, when it came to push the next round. now: what becomes of
+  // that round: it has one of its own ("replaced"), it was on the base branch already ("there"), or it goes "back". In a tx.
+  overtaken(row, seen, { now: next }, ts) {
+    const host = this.kanban.settingsFor(row.project_id).pull_requests;
+    if (!host || seen.state !== 'merged' || this.settled(row.id, host).includes(seen.number)) return;
     const pull = this.q('SELECT * FROM pull_requests WHERE task_id = ?').get(row.id);
-    if (pull?.number !== seen.number || pull.state === 'merged' || seen.state !== 'merged') return;
-    this.q("UPDATE pull_requests SET state = 'merged', looked_at = ? WHERE task_id = ?").run(ts, row.id);
-    this.early(row, pull, seen, replaced ? `This round has a ${gitHost(pull.host).pull} of its own.` : 'This round was on the base branch already.', ts);
+    const followed = pull?.host === host && pull.number === seen.number;
+    if (followed) this.q("UPDATE pull_requests SET state = 'merged', looked_at = ? WHERE task_id = ?").run(ts, row.id);
+    // For one that the board never heard of, nobody knows what the base branch was.
+    this.early(row, followed ? pull : { host, number: seen.number, url: seen.url }, seen, { replaced: `This round has a ${gitHost(host).pull} of its own.`, there: 'This round is on the base branch already.', back: "This round isn't in it." }[next], ts);
   }
 
   // A round of the work was merged while a newer one is on its way.
@@ -249,8 +260,9 @@ export class PullFollower {
     const host = gitHost(pull.host);
     const by = s.by && { by: s.by };
     this.kanban.log(row.project_id, row.id, `${row.project_key}-${row.number}`, 'runner', 'pull_request_merged_early', { host: pull.host, number: pull.number, url: pull.url, ...by });
-    this.kanban.results.landedEarly(row, { sha: s.merged_sha ?? pull.head_sha, at: s.at ?? ts, base_sha: pull.base_sha, based_at: pull.based_at }, ts);
-    this.kanban.insertComment(row, `**Merged on ${host.label}**\n\nThe [${host.pull} ${pull.number}](${pull.url}) was merged${s.by ? ` by ${s.by}` : ''} with the round before this one. ${next}`, 'runner', ts);
+    this.kanban.results.landedEarly(row, { sha: s.merged_sha ?? pull.head_sha, at: s.at ?? ts, base_sha: pull.base_sha, based_at: pull.based_at, work: pull.head_sha }, ts);
+    const name = `${host.pull} ${pull.number}`;
+    this.kanban.insertComment(row, `**Merged on ${host.label}**\n\nThe ${pull.url ? `[${name}](${pull.url})` : name} was merged${s.by ? ` by ${s.by}` : ''} with the round before this one. ${next}`, 'runner', ts);
   }
 
   // Why the board doesn't know what becomes of a project's pull requests, or null.
