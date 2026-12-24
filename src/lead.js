@@ -33,7 +33,7 @@ const DRAFT_AGAIN_MS = 60 * 60_000;
 const NOT_LOOKED_UP = 'Not looked up: no agent here can read the web in a turn that is kept apart from the board.';
 
 // Each kind of lead turn: who takes it, what it may touch (needs: one of LIMITS in looks.js; folder: what is in the folder it works in),
-// what it is told and the shape of its answer. A method of the same name checks the answer and writes it down.
+// what it is told and the shape of its answer. apart: only for a turn that is kept apart, whatever it needs. A method of the same name checks the answer and writes it down.
 const KINDS = {
   draft_brief: {
     role: 'plan',
@@ -72,6 +72,11 @@ const KINDS = {
   ...LOOK_TURNS,
   ...RESULT_TURNS,
 };
+
+// Whether a turn can be held to what it may touch when it goes to an agent with these limits.
+const mayTake = (limits, kind, about) => (Boolean(limits) || !KINDS[kind].apart?.(about)) && Looks.may(limits, KINDS[kind].needs(about));
+// Whether a turn has the web, or is about what came from there.
+const outward = (kind, about) => KINDS[kind].needs(about) === 'web' || about.group === 'research';
 
 export class Lead {
   constructor(kanban) {
@@ -278,9 +283,14 @@ export class Lead {
   next(project, asked) {
     const { name, roles, participants, limits, ttlMinutes, planning, ts } = asked;
     this.kanban.history.readNowAndThen(project, ts);
-    this.kanban.looks.heard(project.id, name, limits);
-    for (const row of this.q("SELECT * FROM lead_turns WHERE project_id = ? AND status = 'running'").all(project.id)) {
-      if (this.kanban.oneAgent(row.agent, name)) {
+    const running = this.q("SELECT * FROM lead_turns WHERE project_id = ? AND status = 'running'").all(project.id).map((row) => ({ row, about: JSON.parse(row.about) }));
+    // Two sessions can have one name. A turn that this one couldn't be given stays with the other, until nothing is heard of that one.
+    const elsewhere = running.filter(({ row, about }) => this.kanban.oneAgent(row.agent, name) && !mayTake(limits, row.kind, about));
+    if (!elsewhere.length) this.kanban.looks.heard(project.id, name, limits);
+    for (const { row, about } of running) {
+      if (about.sees_code && !this.kanban.looks.seesCode(project.id)) {
+        this.end(row, 'released', 'Research may not see the code any more');
+      } else if (this.kanban.oneAgent(row.agent, name) && !elsewhere.some((x) => x.row === row)) {
         // It asks again without having answered: it lost the turn on the way, so it gets it again.
         if (row.handed < MAX_HANDED) {
           this.q('UPDATE lead_turns SET handed = handed + 1, seen_at = ? WHERE id = ?').run(ts, row.id);
@@ -329,7 +339,7 @@ export class Lead {
 
   // Gives a step {kind, about} to the agent that asked, if its turn can be held to what the step may touch. In a tx.
   hand(project, step, { name, limits, ts }) {
-    if (!step?.kind || !Looks.may(limits, KINDS[step.kind].needs(step.about))) return null;
+    if (!step?.kind || !mayTake(limits, step.kind, step.about)) return null;
     const { kind, about } = step;
     const { lastInsertRowid } = this.q('INSERT INTO lead_turns (project_id, cycle, kind, question, about, agent, started_at, seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
       project.id,
@@ -350,7 +360,7 @@ export class Lead {
     const kind = KINDS[row.kind];
     const about = JSON.parse(row.about);
     const project = this.kanban.getProject(row.project_key);
-    const before = this.q("SELECT kind, status, note FROM lead_turns WHERE project_id = ? AND id < ? AND status <> 'released' ORDER BY id DESC LIMIT 1").get(row.project_id, row.id);
+    const before = this.q("SELECT kind, status, note, about FROM lead_turns WHERE project_id = ? AND id < ? AND status <> 'released' ORDER BY id DESC LIMIT 1").get(row.project_id, row.id);
     const guidance = kind.guidance(about);
     const limits = kind.needs(about);
     const folder = kind.folder(about);
@@ -362,7 +372,8 @@ export class Lead {
       question: row.question,
       guidance,
       brief: this.briefFor(row.project_id),
-      ...(before?.status === 'failed' && before.kind === row.kind && { last_attempt: `The last attempt came to nothing: ${before.note}` }),
+      // Why a look inside the project failed can have words from there, so a turn about the web doesn't hear of it.
+      ...(before?.status === 'failed' && before.kind === row.kind && (!outward(row.kind, about) || outward(before.kind, JSON.parse(before.about))) && { last_attempt: `The last attempt came to nothing: ${before.note}` }),
       answer_format: kind.format(about),
       repo_path: project.repo_path,
       instructions: `${row.question} ${guidance} ${folder.includes('history') ? `Without a folder board-history/, get its files from GET /api/lead/turns/${row.id}/files. ` : ''}${versions ? `Without the folders, make them outside the repo with git archive: ${versions.map((v) => `${v.folder}/ from ${v.commit ?? 'the base branch'}`).join(', ')}. ` : ''}Answer with lead_answer (turn: ${row.id}, answer: an object like answer_format). If you can't, call it with failed: "why". Then call loop_next_turn again.`,

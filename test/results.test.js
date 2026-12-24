@@ -406,6 +406,15 @@ test('a trial does not say which version is newer or what changed, and only the 
   }
 });
 
+test('a blind trial stays with the worker that has it, and never goes to an open session of the same name', async () => {
+  const { key, epic } = await accepted({ bet: TRIAL, commit: 'a'.repeat(40) });
+  await built(key, epic, 'ann', { handoff: { merged: { sha: 'c'.repeat(40), base_sha: 'b'.repeat(40) } } });
+  const turn = await next(key, 'bob', { isolated: true });
+  assert.equal(turn.action, 'trial');
+  assert.equal((await next(key, 'bob')).lead_turn, undefined);
+  assert.equal((await next(key, 'bob', { isolated: true })).lead_turn.id, turn.lead_turn.id);
+});
+
 test('a trial counts as a trial, and one that cannot be blind says so', async () => {
   const { key, epic } = await accepted({ bet: TRIAL });
   await built(key, epic);

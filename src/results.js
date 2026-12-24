@@ -69,6 +69,7 @@ export const RESULT_TURNS = {
     role: 'review',
     doing: () => 'trying two versions as a user would',
     needs: () => 'run',
+    apart: () => true, // In an open session the agent could see which version is newer.
     folder: () => ['versions'],
     versions: ({ versions }) => versions.map((v) => ({ ...v, blind: true })),
     question: () => 'Which of these two versions serves this user better?',

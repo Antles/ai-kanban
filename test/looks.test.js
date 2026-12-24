@@ -230,6 +230,132 @@ test('every finding is checked by an agent that did not write it before a choice
   assert.deepEqual([choice.lead_turn.limits, choice.lead_turn.folder], ['read', ['code']]);
 });
 
+test('a turn that needs to be kept apart never goes to another session of the same name, in whatever order they ask', async () => {
+  const OPEN = undefined;
+  // The worker asks first and gets a look on the web.
+  const key = await lead();
+  meet(key);
+  const mine = await next(key, 'ann', true);
+  assert.deepEqual([mine.action, mine.lead_turn.web], ['look', true]);
+  for (const isolated of [OPEN, ['read'], ['read', 'run'], []]) {
+    const got = await next(key, 'ann', isolated);
+    assert.notEqual(got.lead_turn?.id, mine.lead_turn.id, JSON.stringify(isolated));
+    assert.notEqual(got.lead_turn?.web, true);
+    if (got.lead_turn) await send(got, 'ann', { failed: 'Not now' });
+  }
+  assert.equal((await leadOf(key)).research.ok, true, 'what the worker can do is still known');
+  const again = await next(key, 'ann', ['web']);
+  assert.equal(again.lead_turn.id, mine.lead_turn.id, 'the worker gets its own turn again');
+  assert.equal((await answer(again, 'ann', look(web()))).findings.length, 1);
+
+  // Checking research reads strangers' pages, so it is kept apart even when it needs no more than files.
+  for (const [first, ...others] of [[true, OPEN, ['read'], ['run']], [['read'], OPEN, ['run'], []]]) {
+    const check = await next(key, 'bob', first);
+    assert.deepEqual([check.action, check.lead_turn.limits], ['check_findings', first === true ? 'web' : 'read']);
+    for (const isolated of others) assert.equal((await next(key, 'bob', isolated)).lead_turn?.id, undefined, JSON.stringify([first, isolated]));
+    assert.equal((await next(key, 'bob', first)).lead_turn.id, check.lead_turn.id);
+    await send(check, 'bob', { failed: 'Not now' });
+    await s.app.kanban.q("DELETE FROM lead_turns WHERE kind = 'check_findings'").run();
+  }
+
+  // The other way round: the open session gets what it may have, and the worker of that name gets that turn again.
+  const other = await lead();
+  meet(other);
+  const inside = await next(other, 'ann', OPEN);
+  assert.equal(inside.lead_turn?.web ?? false, false);
+  const worker = await next(other, 'ann', true);
+  assert.equal(worker.lead_turn.id, inside.lead_turn?.id ?? worker.lead_turn.id);
+  if (!inside.lead_turn) assert.equal((await next(other, 'ann', OPEN)).lead_turn, undefined);
+
+  // Nothing more is heard of the worker: the turn ends as any other does, also when only the open session asks.
+  const quiet = await lead();
+  meet(quiet);
+  const lost = await next(quiet, 'ann', true);
+  s.app.kanban.q("UPDATE lead_turns SET seen_at = '2026-01-01T00:00:00.000Z' WHERE id = ?").run(lost.lead_turn.id);
+  await next(quiet, 'ann', OPEN);
+  const [turn] = (await leadOf(quiet)).turns.filter((t) => t.id === lost.lead_turn.id);
+  assert.deepEqual([turn.status, /Nothing was heard from ann/.test(turn.note)], ['failed', true]);
+});
+
+test('a turn that may see the code ends when research may not any more', async () => {
+  const key = await lead({ settings: { research_sees_code: true } });
+  meet(key);
+  const turn = await next(key, 'ann', true);
+  assert.deepEqual(turn.lead_turn.folder, ['code']);
+  await s.director('PATCH', `/api/projects/${key}`, { research_sees_code: false });
+  const now = await next(key, 'ann', true);
+  assert.notEqual(now.lead_turn.id, turn.lead_turn.id);
+  assert.deepEqual([now.lead_turn.web, now.lead_turn.folder], [true, []]);
+  assert.equal((await send(turn, 'ann', { answer: look(web({ here: 'Not there' })) })).status, 409);
+});
+
+test('whoever checks research gets nothing that did not come from the web, however it got into the finding', async () => {
+  const key = await lead({ config: { look_turns: 3 } });
+  meet(key);
+  const post = (body, agent = 'ann') => s.call('POST', `/api/projects/${key}/findings`, body, agent);
+  const { findings: [ref] } = await answer(await next(key, 'ann', true), 'ann', look(web({ title: 'Builders stop trusting it', quote: 'I stopped trusting it' })));
+  const secret = (i) => `PRIVATE_${i}`;
+  // A later look inside saw the same.
+  const project = s.app.kanban.projectRow(key);
+  s.app.kanban.tx(() => s.app.kanban.findings.insert(project, { kind: 'use', same_as: ref, file: `src/${secret(1)}.js`, quote: secret(1) }, 'ann', { ts: new Date().toISOString() }));
+  assert.equal((await post({ same_as: ref, command: `npm run ${secret(2)}`, quote: secret(2) })).status, 200);
+  assert.equal((await post({ kind: 'use', same_as: ref, url: `http://wiki.internal/${secret(3)}`, quote: secret(3) })).status, 200);
+  // Findings from inside were joined with it: one with a page of its own, and one that a rule counted in the board's records.
+  const joined = (await post({ kind: 'use', title: secret(4), claim: secret(4), url: `http://wiki.internal/${secret(4)}`, quote: secret(4) })).body.finding.ref;
+  s.app.kanban.q("INSERT INTO sightings (finding_id, place, source, quote, by, at, event, came_with) VALUES ((SELECT id FROM findings WHERE project_id = ? AND number = ?), 'task', ?, ?, 'system', '2026-12-01', 'activity:1', 'history')").run(project.id, Number(joined.slice(2)), secret(5), secret(5));
+  assert.equal((await s.call('PATCH', `/api/projects/${key}/findings/${joined}`, { same_as: ref }, 'ann')).status, 200);
+  assert.equal((await findingOf(key, ref)).sightings.length, 6);
+  // It was checked before by somebody who had the code, and what they wrote stays with it.
+  s.app.kanban.q('UPDATE findings SET checked = ?, claim = claim || ? WHERE project_id = ? AND number = ?').run(
+    JSON.stringify({ verdict: 'partly', narrower: secret(6), found: secret(7), here: secret(8), compared: true, caused_by: secret(9), by: 'bob', at: '2026-12-01' }), `\n\nIn this product today: ${secret(10)}`, project.id, Number(ref.slice(2)));
+  // A look inside failed, and says why.
+  const task = (await s.call('POST', '/api/tasks', { project: key, title: secret(11) }, 'ann')).body.key;
+  await s.call('PATCH', `/api/projects/${key}/findings/${ref}`, { same_as: task }, 'ann');
+  s.app.kanban.q("INSERT INTO lead_turns (project_id, cycle, kind, question, about, agent, status, note, started_at, seen_at, ended_at) VALUES (?, 1, 'check_findings', 'x', '{\"group\":\"inside\",\"findings\":[],\"refs\":[]}', 'bob', 'failed', ?, '2026-12-01', '2026-12-01', '2026-12-01')").run(project.id, secret(12));
+
+  for (const isolated of [true, ['read']]) {
+    const check = await next(key, 'bob', isolated);
+    assert.deepEqual([check.action, check.lead_turn.folder], ['check_findings', ['pages']]);
+    const prompt = buildTextPrompt(check, { project: key, agent: 'bob', dir: '/tmp/x' });
+    assert.match(prompt, /Builders stop trusting it/);
+    assert.match(prompt, /I stopped trusting it/);
+    assert.match(prompt, /Three people in the thread stopped using such a tool/);
+    assert.deepEqual(prompt.match(/PRIVATE_\d+/g), null, prompt);
+    const { repo_path: _, ...sent } = check;
+    assert.doesNotMatch(JSON.stringify(sent), /PRIVATE_|wiki\.internal/);
+    const opened = [];
+    await pagesOf(check.findings, { open: async (url) => (opened.push(url), { url, status: 200, text: 'I stopped trusting it' }) });
+    assert.deepEqual(opened, ['https://example.com/thread'], 'no other page is opened');
+    if (isolated === true) {
+      // Joined with a finding from inside while the check runs, it is that one's words that stand.
+      const inside = (await post({ kind: 'use', title: secret(13), claim: secret(13), command: 'x', quote: secret(13) })).body.finding.ref;
+      s.app.kanban.q('UPDATE findings SET same_as = (SELECT id FROM findings WHERE project_id = ? AND number = ?) WHERE project_id = ? AND number = ?').run(project.id, Number(inside.slice(2)), project.id, Number(ref.slice(2)));
+      const again = await next(key, 'bob', true);
+      assert.equal(again.lead_turn.id, check.lead_turn.id);
+      assert.deepEqual(again.findings, []);
+      assert.doesNotMatch(buildTextPrompt(again, { project: key, agent: 'bob', dir: '/tmp/x' }), /PRIVATE_/);
+      s.app.kanban.q('UPDATE findings SET same_as = NULL WHERE project_id = ? AND number = ?').run(project.id, Number(ref.slice(2)));
+      s.app.kanban.q("UPDATE findings SET state = 'dismissed' WHERE project_id = ? AND number = ?").run(project.id, Number(inside.slice(2)));
+      s.app.kanban.q('DELETE FROM lead_turns WHERE id = ?').run(check.lead_turn.id);
+    }
+  }
+  // Whoever chooses has no web, and sees all of it.
+  assert.equal((await findingOf(key, ref)).seen, 6);
+});
+
+test('why a look inside failed is not told to a turn that has the web', async () => {
+  const key = await lead({ config: { look_turns: 3 } });
+  meet(key);
+  const row = s.app.kanban.projectRow(key);
+  const failed = (about, note) => s.app.kanban.q("INSERT INTO lead_turns (project_id, cycle, kind, question, about, agent, status, note, started_at, seen_at, ended_at) VALUES (?, 1, 'look', 'x', ?, 'ann', 'failed', ?, '2026-12-01', '2026-12-01', '2026-12-01')").run(row.id, JSON.stringify(about), note);
+  failed({ look: 'code', ask: 'gaps' }, 'src/PRIVATE.js could not be read');
+  const first = await next(key, 'ann', true);
+  assert.deepEqual([first.lead_turn.web, first.last_attempt], [true, undefined]);
+  s.app.kanban.q('DELETE FROM lead_turns WHERE id = ?').run(first.lead_turn.id);
+  failed({ look: 'research', ask: 'gaps' }, 'The search gave nothing');
+  assert.match((await next(key, 'ann', true)).last_attempt, /The search gave nothing/);
+});
+
 test('findings whose check came to nothing twice hold up nobody for a day, and are then tried again', async () => {
   const key = await lead({ config: { look_turns: 1 } });
   meet(key);
@@ -371,7 +497,6 @@ const worker = (key, spec, repo, { deps = {}, opts = {} } = {}) => {
   const w = createWorker({ ...parseBridgeArgs([key, '--poll', '1', '--turn-timeout', '0.2'], {}), url: s.base, apiKey: '', waitSeconds: 0, once: true, repo: repo.dir, ...opts }, spec, { log: (m) => log.push(m), sleep: async () => {}, ...deps });
   return { log, work: () => w.work() };
 };
-const left = () => fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('ai-kanban-lead-'));
 
 test('whatever the agent of a look turn does in its folder, only its findings are left of it', async () => {
   const own = await startServer({ apiKey: 'board-key' });
@@ -398,7 +523,6 @@ test('whatever the agent of a look turn does in its folder, only its findings ar
       say({ looked_into: 'It', findings: [{ title: 'It is slow', claim: 'Nine seconds', affects: 'All', command: 'npm start', quote: '9012 ms' }], tasks: [{ title: 'Planted' }], update: [{ task: 'APART-1', status: 'done' }] });`,
       ['read', 'run'],
     );
-    const before = left();
     Object.assign(process.env, { KANBAN_API_KEY: 'k', KANBAN_RUNNER_KEY: 'k', KANBAN_GITHUB_TOKEN: 'k', API_KEY: 'k', DIRECTOR_KEY: 'k', GITHUB_TOKEN: 'k', GH_TOKEN: 'k', GITLAB_TOKEN: 'k', SSH_AUTH_SOCK: '/tmp/none' });
     const { log, work } = worker('APART', spec, repo, { opts: { url: own.base, apiKey: 'board-key' } });
     try {
@@ -418,7 +542,7 @@ test('whatever the agent of a look turn does in its folder, only its findings ar
     assert.equal(repo.git('rev-parse', 'main'), head);
     assert.equal(repo.git('status', '--porcelain'), '');
     assert.equal(repo.git('branch', '--list'), '* main');
-    assert.deepEqual(left().filter((f) => !before.includes(f)), [], 'its folder is gone');
+    assert.ok(!fs.existsSync(did.cwd), 'its folder is gone');
   } finally {
     own.close();
     fs.rmSync(repo.dir, { recursive: true, force: true });
@@ -588,7 +712,12 @@ test('a page that never closes its tags takes no longer than another', () => {
 test('a quote stands on a page whatever quotes, dashes and spaces it has, but not in other words', () => {
   const text = 'He said:\n“It’s   not—really—worth it.” Then more happened.';
   for (const yes of ["It's not - really - worth it", 'He said … worth it', '"not really worth it." [...] more happened']) assert.equal(quoteStands(text, yes), true, yes);
-  for (const no of ['It is not worth it', '', '…', 'worth i']) assert.equal(quoteStands(text, no), false, no);
+  for (const no of ['It is not worth it', '', '…', 'worth i', 'worth it … He said', 'happened … happened']) assert.equal(quoteStands(text, no), false, no);
+  // Its parts have to stand there in their order, or a quote can say the opposite of the page.
+  const page = 'We do not recommend it. Some users tried it. Others recommend it.';
+  assert.equal(quoteStands('We do not recommend it. Some users tried it.', 'Some users … recommend it.'), false);
+  assert.equal(quoteStands(page, 'Some users … recommend it.'), true);
+  assert.equal(quoteStands(page, 'recommend it … tried it … recommend it'), true);
 });
 
 // ------------------------------------------------------------------- what each CLI is held to

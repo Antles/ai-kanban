@@ -177,7 +177,7 @@ export class Findings {
   see(row, s, by, ts) {
     const known = this.q('SELECT at FROM sightings WHERE finding_id = ? AND place = ? AND source = ? AND quote = ? ORDER BY at DESC LIMIT 1').get(row.id, s.place, s.source, s.quote);
     if (known && (s.place !== 'command' || known.at.slice(0, 10) === ts.slice(0, 10))) return false;
-    this.q('INSERT INTO sightings (finding_id, place, source, commit_sha, quote, outside, by, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(row.id, s.place, s.source, s.commit, s.quote, s.outside ? 1 : 0, by, ts);
+    this.q('INSERT INTO sightings (finding_id, place, source, commit_sha, quote, outside, by, at, came_with) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(row.id, s.place, s.source, s.commit, s.quote, s.outside ? 1 : 0, by, ts, s.came_with ?? null);
     return true;
   }
 
@@ -221,6 +221,8 @@ export class Findings {
   insert(project, input, by, { person = false, ts }) {
     const problems = [];
     const s = this.sighting(input, project, problems);
+    const kind = given(input.kind) ? oneOf(input.kind, FINDING_KINDS, 'kind') : (PLACES[s?.place] ?? 'use');
+    if (s) s.came_with = kind;
     const into = given(input.same_as) && isFinding(input.same_as) ? this.standing(this.row(project.id, input.same_as)) : null;
     if (into) {
       if (problems.length) this.refuse(problems);
@@ -229,7 +231,6 @@ export class Findings {
       if (fresh) this.kanban.log(project.id, null, null, by, 'finding_seen', { finding: findingRef(into.number), ...(back && { back: true }) });
       return { id: into.id, number: into.number, added: false, note: fresh ? `Added as a sighting of ${findingRef(into.number)}${back ? ', which is back because of it' : ''}.` : `${findingRef(into.number)} has this sighting already.` };
     }
-    const kind = given(input.kind) ? oneOf(input.kind, FINDING_KINDS, 'kind') : (PLACES[s?.place] ?? 'use');
     // Reports are written by the product's users, unless a person on the board writes one down.
     const outside = Boolean(s?.outside) || (kind === 'report' && !person);
     const [title, affects] = [line(text(input.title, 'title', { max: 1000 }), 200), line(text(input.affects, 'affects', { max: 1000 }), 400)];
@@ -269,7 +270,7 @@ export class Findings {
     }
     const into = this.standing(row);
     const has = this.q('SELECT 1 FROM sightings WHERE finding_id = ? AND event = ?');
-    const insert = this.q("INSERT INTO sightings (finding_id, place, source, quote, by, at, event) VALUES (?, ?, ?, ?, 'system', ?, ?)");
+    const insert = this.q("INSERT INTO sightings (finding_id, place, source, quote, by, at, event, came_with) VALUES (?, ?, ?, ?, 'system', ?, ?, 'history')");
     let fresh = 0;
     for (const e of events) {
       if (has.get(into.id, e.id)) continue;

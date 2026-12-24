@@ -15,6 +15,9 @@ const DAY_MS = 24 * 60 * 60_000;
 // Below this there is no history worth an agent's time: work that was submitted in the last 30 days.
 const LEAST_HISTORY = 10;
 
+// What a research turn that may see the code says about it, inside its claim.
+const IN_PRODUCT = '\n\nIn this product today: ';
+
 const object = (value) => (value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {});
 const plural = (n, one) => `${n} ${n === 1 ? one : `${one}s`}`;
 
@@ -96,6 +99,8 @@ export const LOOK_TURNS = {
     role: 'review',
     doing: () => 'checking what was found',
     needs: ({ group, web }) => (group === 'research' ? (web ? 'web' : 'read') : group === 'history' ? 'read' : 'run'),
+    // The pages are strangers' words, also when the turn only reads them as files.
+    apart: ({ group }) => group === 'research',
     folder: ({ group, sees_code: code }) => (group === 'research' ? ['pages', ...(code ? ['code'] : [])] : group === 'history' ? ['code', 'history'] : ['code']),
     question: ({ refs }) => `Which of these findings are true? ${refs.join(', ')}`,
     guidance: ({ group, web, sees_code: code }) =>
@@ -303,8 +308,28 @@ export class Looks {
     if (row.kind === 'look_up') return {};
     const inOrder = row.kind === 'look' ? [...known.filter((f) => f.kind === about.look), ...known.filter((f) => f.kind !== about.look)] : known;
     return {
-      ...(about.findings && { findings: about.findings.map((fid) => this.kanban.bets.evidence(this.kanban.findings.standing(this.q('SELECT * FROM findings WHERE id = ?').get(fid)), { sightings: 5, words: 2000 })) }),
+      ...(about.findings && {
+        findings: about.group === 'research' ? about.findings.map((fid) => this.fromTheWeb(fid, about)).filter(Boolean) : about.findings.map((fid) => this.kanban.bets.evidence(this.kanban.findings.standing(this.q('SELECT * FROM findings WHERE id = ?').get(fid)), { sightings: 5, words: 2000 })),
+      }),
       known: inOrder.slice(0, MAX_KNOWN).map((f) => ({ ref: findingRef(f.number), kind: f.kind, state: f.state, title: f.outside ? quoted(f.title) : f.title, ...(f.outside && { outside: true }) })),
+    };
+  }
+
+  // A finding of research, for its check. That turn may have the web open, so it gets nothing but what came from there: no sighting in the
+  // code, the product or the board, which a joined finding or a later look can have brought, and no words of an earlier check. null: it was
+  // joined with another one meanwhile, and that one is checked by itself.
+  fromTheWeb(id, { sees_code: code }) {
+    const row = this.q('SELECT * FROM findings WHERE id = ?').get(id);
+    if (!row || row.same_as || row.kind !== 'research') return null;
+    const { ref, kind, state, title, claim, affects, outside } = this.kanban.findings.format(code ? row : { ...row, claim: row.claim.split(IN_PRODUCT)[0] });
+    const seen = this.q("SELECT source, quote, by, at FROM sightings WHERE finding_id = ? AND place = 'url' AND came_with = 'research' ORDER BY at DESC, id DESC").all(id);
+    return {
+      ref, kind, state, title, claim,
+      ...(affects && { affects }),
+      ...(outside && { outside: true }),
+      seen: seen.length,
+      last_seen: (seen[0]?.at ?? row.created_at).slice(0, 10),
+      sightings: seen.slice(0, 5).map((s) => ({ url: s.source, quote: quoted(s.quote), outside: true, by: s.by, at: s.at })),
     };
   }
 
@@ -334,7 +359,7 @@ export class Looks {
       const here = line(f.here, 800);
       if (about.sees_code && !here) problems.push(`${at}.here: what the product does about it today, or which words you searched the code for`);
       try {
-        const made = this.kanban.findings.insert(project, { ...f, kind: about.look, claim: about.sees_code && here ? `${f.claim ?? ''}\n\nIn this product today: ${here}` : f.claim }, turn.agent, { ts });
+        const made = this.kanban.findings.insert(project, { ...f, kind: about.look, claim: about.sees_code && here ? `${f.claim ?? ''}${IN_PRODUCT}${here}` : f.claim }, turn.agent, { ts });
         refs.push(findingRef(made.number));
       } catch (err) {
         if (!(err instanceof ApiError)) throw err;

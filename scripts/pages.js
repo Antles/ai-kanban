@@ -140,11 +140,17 @@ export function pageText(html) {
 
 // The same words, whatever kind of quotes, dashes and spaces a page or an agent uses.
 const plain = (s) => String(s ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-// Agents leave something out with "…": then every part has to stand there.
+// Agents leave something out with "…": then every part has to stand there, one after the other.
 export function quoteStands(text, quote) {
   const parts = String(quote ?? '').split(/\[?(?:…|\.{3})\]?/).map(plain).filter(Boolean);
   const words = ` ${plain(text)} `;
-  return parts.length > 0 && parts.every((p) => words.includes(` ${p} `));
+  let from = 0;
+  for (const p of parts) {
+    const at = words.indexOf(` ${p} `, from);
+    if (at < 0) return false;
+    from = at + p.length + 1;
+  }
+  return parts.length > 0;
 }
 
 // Opens a page: {url, status, text}, or throws with why not. offline: true on the error when nothing on the internet answered.
