@@ -98,9 +98,9 @@ test('the bundle holds the images, the runner, the compose file and the docs, al
   assert.match(contents, /linux\/arm64/);
   assert.match(contents, /git 2\.5-r0 \(GPL-2\.0-only\)/);
   assert.match(contents, /scripts\/runner\.js/);
-  // Nothing in the archive names the person who built it.
+  // Nothing in the archive names the person who built it: every file belongs to user 0 and group 0, without names. (GNU tar, then BSD tar.)
   const listing = execFileSync('tar', ['-tvzf', path.join(dist, `ai-kanban-${VERSION}.tar.gz`)], { encoding: 'utf8' });
-  assert.ok(!listing.includes(os.userInfo().username), 'the archive names its builder');
+  for (const line of listing.trim().split('\n')) assert.match(line, /^\S+ +(0\/0|0 +0 +0) /, 'the archive names its builder');
 });
 
 // install.sh with a pretend docker that writes down what it was asked to do.

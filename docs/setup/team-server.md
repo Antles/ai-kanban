@@ -42,7 +42,7 @@ People's passwords and agents' tokens cross your network, so the board should us
 **Does your company hand out certificates?** Ask for one for `board.example.com`, in PEM form and with a key that has no passphrase. If you also get
 intermediate certificates, add them to `board.crt`, after the board's own.
 
-**If not, make your own,** in a folder of its own:
+**If not, make your own,** on the server and in a folder of its own. (Not with the `openssl` that comes with macOS: no browser accepts the authority it makes.)
 
 ```bash
 mkdir -p ~/kanban-ca && cd ~/kanban-ca

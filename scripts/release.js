@@ -190,7 +190,7 @@ export function checkOffline({ dist, version = VERSION, log = console.log }) {
       inside(`wget -qO- --header 'content-type: application/json' --header 'x-role: director' --post-data '{"key":"KEPT","name":"Kept"}' http://127.0.0.1:8090/api/projects`);
     });
     step('the runner in the bundle works with it', () =>
-      expect(inside(`docker run --rm --network host -v /new/ai-kanban-${version}:/b:ro -w /b ai-kanban:${version} node scripts/runner.js --once --url http://127.0.0.1:8090 2>&1`), /serving every project on http:\/\/127\.0\.0\.1:8090/, "The runner didn't start")); // it exits 1, and this throws, when it can't reach the board
+      expect(inside(`docker run --rm --network host -v /new/ai-kanban-${version}:/b:ro -w /b ai-kanban:${version} node scripts/runner.js --once --url http://127.0.0.1:8090 2>&1`), /serving every project whose folder is on this machine, on http:\/\/127\.0\.0\.1:8090/, "The runner didn't start")); // it exits 1, and this throws, when it can't reach the board
     step('a second copy leaves the board alone unless told to upgrade it', () => expect(fails(`/new/ai-kanban-${version}/install.sh`), /already installed.*--upgrade/s, 'It replaced the board without being asked'));
     step('--upgrade keeps the data and the settings', () => {
       inside(`/new/ai-kanban-${version}/install.sh --upgrade 2>&1`);

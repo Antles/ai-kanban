@@ -27,11 +27,12 @@ const { get, work, review } = runnerKit(() => s);
 const GITLAB = { pull_requests: 'gitlab' };
 
 // An authority of a company's own, and a certificate from it for a name: {ca: file, key, cert}.
+// The two have different names: with the same one, a certificate made by macOS's own openssl (LibreSSL) counts as self-signed.
 const noOpenssl = spawnSync('openssl', ['version']).status !== 0 && 'openssl isn’t installed';
 function authority(name, san = 'IP:127.0.0.1') {
   const at = (f) => path.join(dir, `${name}-${f}`);
   const ssl = (...args) => execFileSync('openssl', args, { stdio: 'ignore' });
-  ssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', `/CN=${name}`, '-keyout', at('ca.key'), '-out', at('ca.pem'));
+  ssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', `/CN=${name} authority`, '-keyout', at('ca.key'), '-out', at('ca.pem'));
   ssl('req', '-newkey', 'rsa:2048', '-nodes', '-subj', `/CN=${name}`, '-keyout', at('key'), '-out', at('csr'));
   fs.writeFileSync(at('ext'), `subjectAltName=${san}\nbasicConstraints=CA:FALSE\n`);
   ssl('x509', '-req', '-in', at('csr'), '-CA', at('ca.pem'), '-CAkey', at('ca.key'), '-CAcreateserial', '-days', '2', '-extfile', at('ext'), '-out', at('cert'));
