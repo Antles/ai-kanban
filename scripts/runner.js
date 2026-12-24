@@ -404,8 +404,16 @@ async function homeOf(repo, branch) {
   return null;
 }
 
-// What lies where a merge puts a new file, or where one of its folders goes, and isn't in git. known: the files in git that the merge changes.
-async function inPlaceOf(home, file, known) {
+// Everything in a folder. A repo of its own in there counts as one thing.
+function filesIn(home, folder) {
+  const there = fs.readdirSync(path.join(home, folder), { withFileTypes: true });
+  if (there.some((e) => e.name === '.git')) return [folder];
+  return there.flatMap((e) => (e.isDirectory() ? filesIn(home, `${folder}/${e.name}`) : [`${folder}/${e.name}`]));
+}
+
+// What lies where a merge puts a new file, or where one of its folders goes, and doesn't go away with it. known: the files in git that the
+// merge changes. as: how this disk tells names apart.
+function inPlaceOf(home, file, known, as) {
   const look = (f) => fs.lstatSync(path.join(home, f), { throwIfNoEntry: false });
   const parts = file.split('/');
   for (let i = 1; i <= parts.length; i++) {
@@ -417,33 +425,45 @@ async function inPlaceOf(home, file, known) {
     const same = (f) => f.toLowerCase() === place.toLowerCase() && look(f)?.ino === there.ino;
     return known.some(same) ? [] : [place];
   }
-  // A folder is there. What git knows in it goes with the merge.
-  return (await git(home, ['--literal-pathspecs', 'ls-files', '-z', '--others', '--', file])).stdout.split('\0').filter(Boolean);
+  const gone = new Set(known.map(as));
+  return filesIn(home, file).filter((f) => !gone.has(as(f)));
 }
 
+const above = (file) => file.split('/').slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join('/'));
+
 // Why the merge can't be brought to where the base branch is checked out, as {message, fix}, or null: somebody is in the middle of something
-// there, or has work in a file that it would change. That is one that is changed and not committed, also when git was told to look away from
-// it, or one that git doesn't know, there or where the merge needs a folder. Git itself would write over one that is ignored.
+// there, or has work in a place that it would change. That is what is changed or staged and not committed, also when git was told to look away
+// from it, or what git doesn't know. A place is taken by a file, and by the folders above it. Git itself would drop some of that without a word.
 async function inTheWay(job, baseSha, mergedSha) {
   const home = await homeOf(job.repo_path, job.base_branch);
   if (!home) return null;
   if (home.doing) return { message: `Somebody is in the middle of a ${home.doing} of ${job.base_branch} in ${home.path}`, fix: `Finish it, or end it with git ${home.doing} --abort. The merge is tried again by itself.` };
   const list = async (...args) => (await git(home.path, args)).stdout.split('\0').filter(Boolean);
-  const [changed, added, theirs] = await Promise.all([
+  const [changed, added, edited, staged] = await Promise.all([
     list('diff', '-z', '--name-only', '--no-renames', baseSha, mergedSha),
     list('diff', '-z', '--name-only', '--no-renames', '--diff-filter=A', baseSha, mergedSha),
     list('diff', '-z', '--name-only', '--no-renames', 'HEAD'),
+    list('diff', '-z', '--cached', '--name-only', '--no-renames', 'HEAD'),
   ]);
+  // Most Macs take D and d for the same name, and an accent for the same in both of its spellings. git has looked which disk this is.
+  const disk = (await git(home.path, ['config', '--type=bool', '--get-regexp', '^core\\.(ignorecase|precomposeunicode)$'], { allowFail: true })).stdout;
+  const as = (f) => {
+    const name = /precomposeunicode true/.test(disk) ? f.normalize('NFC') : f;
+    return /ignorecase true/.test(disk) ? name.toLowerCase() : name;
+  };
+  const touched = new Set(changed.map(as));
+  const folders = new Set(changed.flatMap(above).map(as));
+  const theirs = [...edited, ...staged].filter((f) => touched.has(as(f)) || folders.has(as(f)) || above(f).some((d) => touched.has(as(d))));
   // "S": skip-worktree. A small letter: assume-unchanged.
-  const hidden = (await list('ls-files', '-z', '-v')).filter((l) => /^[Sa-z] /.test(l)).map((l) => l.slice(2)).filter((f) => changed.includes(f) && fs.existsSync(path.join(home.path, f)));
+  const hidden = (await list('ls-files', '-z', '-v')).filter((l) => /^[Sa-z] /.test(l)).map((l) => l.slice(2)).filter((f) => touched.has(as(f)) && fs.existsSync(path.join(home.path, f)));
   for (const f of hidden) {
     const [here, known] = await Promise.all([['hash-object', '--', f], ['rev-parse', `HEAD:${f}`]].map((args) => git(home.path, args, { allowFail: true })));
     if (here.stdout !== known.stdout) theirs.push(f);
   }
-  const known = changed.filter((f) => !added.includes(f));
-  const unknown = [];
-  for (const f of added) unknown.push(...(await inPlaceOf(home.path, f, known)));
-  const files = [...new Set([...changed.filter((f) => theirs.includes(f)), ...unknown])];
+  const made = new Set(added);
+  const known = changed.filter((f) => !made.has(f));
+  for (const f of added) theirs.push(...inPlaceOf(home.path, f, known, as));
+  const files = [...new Map(theirs.reverse().map((f) => [as(f), f])).values()].sort();
   if (files.length) {
     return {
       message: `${job.base_branch} is checked out in ${home.path}, and there is work in ${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''} that isn't committed`,
@@ -470,8 +490,9 @@ async function land(job, baseSha, mergedSha) {
   if (theirs) return { held: true, ...theirs };
   const home = await homeOf(job.repo_path, job.base_branch);
   if (home) {
-    // With autostash, git would put back what they had staged as if they hadn't.
-    const out = await git(home.path, ['-c', 'merge.autoStash=false', 'merge', '--ff-only', '--no-overwrite-ignore', mergedSha], { allowFail: true });
+    // Without their own settings for merges: with autostash, git would put back what they had staged as if they hadn't.
+    const plain = ['-c', 'merge.autoStash=false', '-c', `branch.${job.base_branch}.mergeOptions=`];
+    const out = await git(home.path, [...plain, 'merge', '--ff-only', '--no-overwrite-ignore', mergedSha], { allowFail: true });
     // Not foreseen, so the checks would run again each time.
     return out.ok ? null : { held: true, wait_seconds: 900, ...refused(job, home, out) };
   }

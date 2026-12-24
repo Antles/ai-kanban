@@ -362,6 +362,8 @@ export async function ensureProject(api, repo, { key: wanted, base: asked, repos
 // ------------------------------------------------------------------ the tests
 
 const lastLines = (text, n) => text.trimEnd().split('\n').slice(-n).join('\n');
+// Without the empty ones, and those that only say where in the code it was.
+const tellingLines = (text, n) => lastLines(stripVTControlCharacters(text).split('\n').filter((l) => l.trim() && !/^\s+at /.test(l)).join('\n'), n);
 
 // Tries the repo's own tests the way the runner will: on a clean checkout of the last commit. {passed: [{name, command, setup?}],
 // failed: [{command, why, output}]}
@@ -595,7 +597,7 @@ AI Kanban lead for ${short(repo.dir)}
     tried = await tryTests(repo, { test: opts.test, setup: opts.setup || project.setup_command || '', workDir: saved.workDir, timeoutMs: saved.checkTimeoutMinutes * 60_000, signal, say: (line) => say(`Tests: ${line}…`) });
     goOn();
     for (const t of tried.passed) say(`Tests: ${t.command} passes (${t.seconds} s). All work has to pass it.`);
-    for (const t of tried.failed) say(`Tests: ${t.command} ${t.why} in a clean copy of ${repo.base}, so it can't show yet whether a change is sound.${t.output ? ` The end of what it printed:\n${lastLines(stripVTControlCharacters(t.output), 8).replace(/^/gm, '    ')}` : ''}`);
+    for (const t of tried.failed) say(`Tests: ${t.command} ${t.why} in a clean copy of ${repo.base}, so it can't show yet whether a change is sound.${t.output ? ` The end of what it printed:\n${tellingLines(t.output, 8).replace(/^/gm, '    ')}` : ''}`);
     if (tried.failed.length) say('  If a clean copy only needs something first, or the tests run another way: stop this, and start it again with --setup "<command>" or --test "<command>".');
     if (!tried.passed.length) say(`Tests: ${tried.failed.length ? 'none that pass' : 'none found'}. So the first thing that gets built is a check, and nothing else is accepted before it is in.`);
     if (tried.passed.length) {

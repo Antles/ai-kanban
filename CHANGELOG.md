@@ -66,9 +66,9 @@ Each version says what changed and whether you need to do anything when you upgr
 - `npm run loop` runs a runner whenever none does, also later on. Started right after another one had stopped, it took that one to be still
   there, and nothing was checked or merged from then on.
 - Stopping `npm run loop` while an agent works no longer counts against the task. Three times used to send it back to be planned again.
-- A merge into a folder where you work could lose something of yours in two rare cases: what you had staged, if your git is set to
-  `merge.autoStash`, and an ignored file whose name the merge needs for a folder. Now the first stays as it is, and the second holds the
-  merge up and says so.
+- A merge into a folder where you work could lose something of yours in a few rare cases. What you had staged stays as it is now, also if your
+  git is set to `merge.autoStash` or has `mergeOptions` for the branch. An ignored or staged file whose name the merge needs for a folder, or
+  whose folder becomes a file, holds the merge up, and the board says so. On a Mac that includes names that differ only in upper and lower case.
 - On a Mac, a merge that only changes the case of a file's name (`Readme.md` to `README.md`) waited forever.
 - One Ctrl-C in `npm run runner` or `npm run loop` counted as two, since npm passes it on as well, and so it stopped at once.
 

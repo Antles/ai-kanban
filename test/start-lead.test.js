@@ -139,12 +139,14 @@ test('on a repo that the board has never seen, one command gets to the first loo
 test('a repo without tests gets a first check, made by one agent and accepted by another, before the lead looks for anything to build', { timeout: 120_000 }, async () => {
   const files = await home();
   const fakes = withClis({ codex: {} });
-  const repo = repoWith({ 'app.txt': 'hello\n', 'package.json': JSON.stringify({ scripts: { test: 'grep -q "good bye" app.txt' } }) });
+  const repo = repoWith({ 'app.txt': 'hello\n', 'package.json': JSON.stringify({ scripts: { test: 'grep -q "good bye" app.txt || node not-here.js' } }) });
   // An email account is set up on this machine, for another board so far.
   saveMail(path.join(files.data, 'mail.json'), { boards: [], to: 'ann@example.org', from: 'ann@example.com', password: 'x', host: '127.0.0.1', port: 465, at: '23:59' });
   const out = await start(repo.dir, { files, fakes });
   assert.match(out.said, /Codex, with two models: what m-2-astra builds, m-2-sol checks, and the other way round/);
   assert.match(out.said, /npm test fails in a clean copy of main[^\n]*The end of what it printed:\n(?: {4}[^\n]*\n)+ {2}If a clean copy only needs something first, .*--setup "<command>" or --test "<command>"/);
+  assert.match(out.said, /\n {4}Error: Cannot find module '[^\n]*not-here\.js'\n/, 'what is wrong is in those few lines');
+  assert.doesNotMatch(out.said, /\n {5,}at /);
   assert.match(out.said, /So the first thing that gets built is a check, and nothing else is accepted before it is in/);
   assert.doesNotMatch(out.said, /--email/);
   assert.equal((await boardOf(files)(`/api/projects/${out.key}/updates`)).emails[0].at, '23:59', 'its runner offers to send the daily update');

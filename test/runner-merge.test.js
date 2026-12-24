@@ -14,6 +14,8 @@ const { project, run, get, comments, work, commitOn, review } = runnerKit(() => 
 before(async () => {
   s = await startServer();
 });
+// Whether a.txt and A.txt are the same file here.
+const oneCase = (repo) => fs.existsSync(path.join(repo.dir, '.GIT'));
 after(async () => {
   await s.close();
   fs.rmSync(workDir, { recursive: true, force: true });
@@ -198,24 +200,45 @@ test('a file that git does not know about, ignored or not, is not written over e
 test('nothing that git does not know is lost where a folder and a file change places', async () => {
   const repo = await project('PLACES', { merge_queue: true });
   repo.commit({ 'old/a.js': '1\n' }, 'a folder');
+  // Ignored, only staged, and staged but gone from the disk. In both directions.
   const cases = [
-    ['notes', { 'notes/n.md': 'theirs\n' }, 'notes'],
-    ['old/x.log', { 'old/a.js': null, old: 'now a file\n' }, 'old/x\\.log'],
+    ['notes', { 'notes/n.md': 'theirs\n' }, 'ignored'],
+    ['old/x.log', { 'old/a.js': null, old: 'now a file\n' }, 'ignored'],
+    ['plan', { 'plan/deep/n.md': 'theirs\n' }, 'staged'],
+    ['plan', { 'plan/deep/n.md': 'theirs\n' }, 'only in the index'],
+    ['old/new.js', { 'old/a.js': null, old: 'now a file\n' }, 'staged'],
+    ['old/new.js', { 'old/a.js': null, old: 'now a file\n' }, 'only in the index'],
+    ['old/theirs/x.js', { 'old/a.js': null, old: 'now a file\n' }, 'in a repo of its own'],
+    // Where the disk takes both for one name. git has looked, as it does when a repo is made.
+    ...(oneCase(repo) ? [['Drafts/x.md', { drafts: 'a file\n' }, 'staged'], ['Drafts/x.md', { drafts: 'a file\n' }, 'ignored'], ['Plan', { 'plan/n.md': 'theirs\n' }, 'staged']] : []),
   ];
-  for (const [mine, files, named] of cases) {
+  for (const [mine, files, how] of cases) {
+    const start = repo.git('rev-parse', 'HEAD');
     const { key } = await work(repo, 'PLACES', files);
     await run('PLACES');
     await review(key, 'accept');
-    fs.appendFileSync(path.join(repo.dir, '.git', 'info', 'exclude'), `/${mine}\n`);
-    fs.writeFileSync(path.join(repo.dir, mine), 'mine\n');
+    const place = path.join(repo.dir, mine);
+    fs.mkdirSync(path.dirname(place), { recursive: true });
+    fs.writeFileSync(place, 'mine\n');
+    if (how === 'ignored') fs.appendFileSync(path.join(repo.dir, '.git', 'info', 'exclude'), `/${mine}\n`);
+    else if (how === 'in a repo of its own') repo.git('init', '-q', path.dirname(place));
+    else repo.git('add', mine);
+    if (how === 'only in the index') fs.rmSync(place);
     await run('PLACES');
     const held = await get(key);
-    assert.match(held.merge.problem, new RegExp(`there is work in ${named} that isn't committed`));
-    assert.equal(fs.readFileSync(path.join(repo.dir, mine), 'utf8'), 'mine\n');
-    fs.rmSync(path.join(repo.dir, mine));
+    assert.ok(held.merge.problem?.toLowerCase().includes(`there is work in ${(how === 'in a repo of its own' ? path.dirname(mine) : mine).toLowerCase()} that isn't committed`), `${mine}, ${how}: ${JSON.stringify(held.merge)}`);
+    if (how !== 'only in the index') assert.equal(fs.readFileSync(place, 'utf8'), 'mine\n');
+    if (['staged', 'only in the index'].includes(how)) {
+      assert.equal(repo.git('show', `:${mine}`), 'mine', 'and it is still staged');
+      repo.git('rm', '-q', '--cached', mine);
+    }
+    fs.rmSync(place, { force: true });
+    if (how === 'in a repo of its own') fs.rmSync(path.dirname(place), { recursive: true });
     s.app.kanban.q("UPDATE runner_jobs SET not_before = NULL WHERE status = 'queued'").run();
     await run('PLACES');
     assert.equal((await get(key)).status, 'done', `without ${mine} it lands`);
+    assert.equal(repo.git('status', '--porcelain'), '');
+    repo.git('reset', '-q', '--hard', start);
   }
 });
 
@@ -237,18 +260,41 @@ test('a file of which only the case of the name changes is not in its own way', 
   assert.ok(fs.readdirSync(repo.dir).includes('README.md'));
 });
 
+test('a folder that goes away for a file is not in its way, whatever way its name is spelled on the disk', async () => {
+  const repo = await project('SPELL', { merge_queue: true });
+  for (const [folder, file] of [['Entwu\u0308rfe', 'Entw\u00fcrfe'], ...(oneCase(repo) ? [['Notes', 'notes']] : [])]) {
+    fs.mkdirSync(path.join(repo.dir, folder));
+    fs.writeFileSync(path.join(repo.dir, folder, 'u\u0308 x.md'), 'x\n');
+    repo.git('add', '-A');
+    repo.git('commit', '-qm', folder);
+    const [known] = repo.git('-c', 'core.quotePath=false', 'ls-files', '*x.md').split('\n');
+    const name = oneCase(repo) ? file : path.dirname(known);
+    const { key } = await work(repo, 'SPELL', { [known]: null, [name]: 'a file\n' });
+    await run('SPELL');
+    await review(key, 'accept');
+    await run('SPELL');
+    const { status, merge } = await get(key);
+    assert.equal(status, 'done', `${folder}: ${JSON.stringify(merge)}`);
+    assert.equal(fs.readFileSync(path.join(repo.dir, name), 'utf8'), 'a file\n');
+  }
+});
+
 test('what a person has staged stays staged, whatever their git is set to do before a merge', async () => {
   const repo = await project('STAGED', { merge_queue: true });
-  repo.git('config', 'merge.autoStash', 'true');
-  const { key } = await work(repo, 'STAGED', { 'b.txt': 'b\n' });
-  await run('STAGED');
-  await review(key, 'accept');
   fs.writeFileSync(path.join(repo.dir, 'a.txt'), 'staged\n');
   repo.git('add', 'a.txt');
   fs.writeFileSync(path.join(repo.dir, 'a.txt'), 'newer\n');
-  await run('STAGED');
-  assert.equal((await get(key)).status, 'done');
-  assert.deepEqual([repo.git('status', '--porcelain'), repo.git('show', ':a.txt'), fs.readFileSync(path.join(repo.dir, 'a.txt'), 'utf8')], ['MM a.txt', 'staged', 'newer\n']);
+  for (const [i, [name, value]] of [['merge.autoStash', 'true'], ['branch.main.mergeOptions', '--autostash'], ['branch.main.mergeOptions', '--squash']].entries()) {
+    repo.git('config', name, value);
+    const { key } = await work(repo, 'STAGED', { [`${i}.txt`]: 'b\n' });
+    await run('STAGED');
+    await review(key, 'accept');
+    await run('STAGED');
+    const { status, merge } = await get(key);
+    assert.deepEqual([status, repo.git('rev-parse', 'main')], ['done', merge.sha], `${name} ${value}`);
+    assert.deepEqual([repo.git('status', '--porcelain'), repo.git('show', ':a.txt'), fs.readFileSync(path.join(repo.dir, 'a.txt'), 'utf8')], ['MM a.txt', 'staged', 'newer\n'], `${name} ${value}`);
+    repo.git('config', '--unset', name);
+  }
 });
 
 test('a base branch that broke gets one fix task, and other work waits for it instead of being blamed', async () => {
