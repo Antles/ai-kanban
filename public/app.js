@@ -236,7 +236,7 @@ async function api(path, { method = 'GET', body, raw } = {}) {
     if (path !== '/api/auth') await loadAuth();
     if (state.auth?.mode === 'team') askToSignIn();
     else openApiKeyModal();
-    throw new Error(state.auth?.mode === 'team' ? 'Sign in first' : 'An API key is required');
+    throw Object.assign(new Error(state.auth?.mode === 'team' ? 'Sign in first' : 'An API key is required'), { asked: true });
   }
   if (!res.ok) throw Object.assign(new Error(data?.error ?? `${res.status} ${res.statusText}`), { status: res.status });
   return data;
@@ -255,7 +255,7 @@ async function attempt(promise) {
   try {
     return await promise;
   } catch (err) {
-    toast(err.message, 'error');
+    if (!err.asked) toast(err.message, 'error'); // What asks for it is open already.
     return undefined;
   }
 }
@@ -4809,7 +4809,7 @@ function openApiKeyModal() {
       <div class="modal-head"><h2>API key required</h2></div>
       <div class="modal-body">
         <label class="field"><span>API key</span><input name="key" type="password" autofocus autocomplete="off">
-          <small>Whoever set up this board has it. You enter it once in each browser.</small></label>
+          <small>Whoever set up this board has it: <code>KANBAN_API_KEY</code> in the <code>.env</code> file of the board’s folder. You enter it once in each browser.</small></label>
         <div class="actions"><button class="btn btn-primary">Open board</button></div>
       </div>
     </form>`);
