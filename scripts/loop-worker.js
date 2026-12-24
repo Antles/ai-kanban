@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { agentCommand, agentEnv, apartEnv, cutOffBy, findUsageLimit, keyFor, limitPatterns, limitedCommand, limitsOf, parseOutput, resetAt, troubleIn } from './agents.js';
 import { afterAwake } from './awake.js';
 import { boardFetch, boardIsAway, rest as waitFor } from './board-fetch.js';
@@ -34,6 +35,11 @@ const CUT_OFF = {
 };
 // How long a finished turn waits for a board that isn't there. A claim lasts longer than this without a heartbeat.
 const OUTAGE_MS = 60 * 60_000;
+// The last line of what a CLI said about its own trouble.
+const lastWords = (...texts) => {
+  const said = texts.map((t) => stripVTControlCharacters(t).split('\n').map((l) => l.trim()).filter(Boolean).at(-1)).find(Boolean) ?? '';
+  return said && `: ${said.length > 200 ? `${said.slice(0, 199)}…` : said}`;
+};
 const LOOP_OVER = new Set(['completed', 'stopped', 'idle', 'paused']);
 // Checkouts for turns that only read.
 const READ_DIR = path.join(os.homedir(), '.cache', 'ai-kanban', 'loop');
@@ -397,10 +403,11 @@ export function createWorker(opts, spec, deps = {}) {
     const tail = `${parsed.text}\n${out.stderr}`.trim();
     if (out.error?.code === 'ENOENT') return { missing: `${spec.bin} isn't installed or isn't on the PATH` };
     const failed = out.code !== 0 || parsed.error;
-    const own = failed ? `${troubleIn(spec, out.stdout)}\n${out.stderr}`.trim().slice(-4000) : '';
+    const told = failed ? troubleIn(spec, out.stdout) : '';
+    const own = failed ? `${told}\n${out.stderr}`.trim().slice(-4000) : '';
     const limit = failed && !out.timedOut ? findUsageLimit(own, limitPatterns(spec)) : null;
     const cut = limit ? 'usage' : out.stopped ? 'stopped' : !failed || out.timedOut ? null : (cutOffBy(own) ?? (online() ? (out.slept > 0 ? 'asleep' : null) : 'offline'));
-    let why = cut ? CUT_OFF[cut] : out.timedOut ? `it ran longer than ${opts.turnTimeoutMinutes} minutes` : failed ? `its CLI failed (${out.signal ?? `status ${out.code}`})` : null;
+    let why = cut ? CUT_OFF[cut] : out.timedOut ? `it ran longer than ${opts.turnTimeoutMinutes} minutes` : failed ? `its CLI failed (${out.signal ?? `status ${out.code}`})${spec.output === 'text' ? lastWords(out.stderr, told) : lastWords(told, out.stderr)}` : null;
     if (text && !cut && !out.timedOut) {
       const reply = parseReply(parsed.text, prompt);
       try {

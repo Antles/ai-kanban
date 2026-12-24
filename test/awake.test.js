@@ -77,6 +77,7 @@ function later(ms, { nap = false } = {}) {
   back('lead_clock', 'started_at');
   for (const [id, at] of kanban.beats) kanban.beats.set(id, at - ms);
   for (const sleep of kanban.awake.naps) for (const end of ['from', 'to']) sleep[end] -= ms;
+  for (const row of kanban.q('SELECT id, naps FROM lead_clock').all()) kanban.q('UPDATE lead_clock SET naps = ? WHERE id = ?').run(JSON.stringify(JSON.parse(row.naps).map((n) => n.map((at) => at - ms))), row.id);
   if (nap) {
     kanban.awake.last -= ms;
     kanban.awake.look();
@@ -128,6 +129,90 @@ test('a turn of the lead, a run that seems stuck and a budget in minutes don\'t 
   assert.match(row().note, /Nothing was heard from ann for 30 minutes/);
 });
 
+test('a minute belongs to the day on which it was worked, also when the machine slept past midnight', async () => {
+  const key = await lead();
+  const { kanban } = s.app;
+  const { id } = kanban.projectRow(key);
+  const at = (day, time) => Date.parse(`2026-12-${day}T${time}:00Z`);
+  const [midnight, next24h] = [at(24, '00:00'), at(25, '00:00')].map((t) => new Date(t).toISOString());
+  // [started, naps, ended, minutes the day before, minutes on the day]
+  const cases = [
+    ['no sleep', at(23, '23:10'), [], at(24, '00:40'), 50, 40],
+    ['asleep past midnight', at(23, '23:00'), [[at(23, '23:50'), at(24, '07:00')]], at(24, '07:40'), 50, 40],
+    ['asleep soon', at(23, '22:55'), [[at(23, '23:00'), at(24, '07:00')]], at(24, '08:20'), 5, 80],
+    ['asleep twice', at(23, '23:00'), [[at(23, '23:10'), at(23, '23:40')], [at(24, '00:10'), at(24, '06:00')]], at(24, '06:30'), 30, 40],
+    ['one sleep noted twice, and one from before it began', at(23, '23:00'), [[at(23, '22:00'), at(23, '23:10')], [at(23, '23:30'), at(24, '02:00')], [at(23, '23:20'), at(24, '01:00')]], at(24, '02:15'), 10, 15],
+    ['one sleep within another', at(23, '23:00'), [[at(23, '23:20'), at(24, '02:00')], [at(23, '23:30'), at(24, '01:00')]], at(24, '02:15'), 20, 15],
+    ['four hours at most, from its start', at(23, '21:00'), [[at(23, '22:00'), at(23, '23:30')]], at(24, '12:00'), 90, 150],
+  ];
+  for (const [name, from, naps, to, before, on] of cases) {
+    kanban.q('DELETE FROM lead_clock WHERE project_id = ?').run(id);
+    kanban.q("INSERT INTO lead_clock (project_id, agent, action, started_at, ended_at, naps) VALUES (?, 'ann', 'look', ?, ?, ?)").run(id, new Date(from).toISOString(), new Date(to).toISOString(), JSON.stringify(naps));
+    const day = (a, b) => Math.round(kanban.rests.minutesOfTurns(id, a, b));
+    assert.deepEqual([day(new Date(at(23, '00:00')).toISOString(), midnight), day(midnight, next24h)], [before, on], name);
+  }
+  // How long an agent may still be at its turn: four hours awake, however long it slept.
+  kanban.q('UPDATE lead_clock SET started_at = ?, ended_at = NULL, naps = ? WHERE project_id = ?').run(new Date(at(23, '23:00')).toISOString(), JSON.stringify([[at(23, '23:30'), at(24, '07:00')]]), id);
+  assert.equal(kanban.rests.couldGoOnSince(kanban.projectRow(key), kanban.loopRow(id), [{ agent: 'ann' }]), at(24, '10:30'));
+  kanban.q('DELETE FROM lead_clock WHERE project_id = ?').run(id);
+});
+
+test('the time in which the board was off counts for no turn and no run, and is taken off once', async () => {
+  const dbPath = path.join(tmp, 'off.db');
+  let board = await startServer({ dbPath });
+  const again = async () => {
+    // As with a crash: nothing says when it ended.
+    board.app.kanban.end = () => board.app.kanban.awake.stop();
+    await board.close();
+    board = await startServer({ dbPath });
+    return board.app.kanban;
+  };
+  try {
+    await board.director('POST', '/api/projects', { key: 'OFF', name: 'Off', hands_off: true });
+    await board.director('PATCH', '/api/projects/OFF/brief', { users: '', value: '' });
+    assert.equal((await board.director('POST', '/api/projects/OFF/loop/start', { mode: 'lead', participants: PAIR, config: { max_minutes: 60, budget_minutes: 60 } })).status, 200);
+    const ask = async (agent) => (await board.call('POST', '/api/projects/OFF/loop/next', { wait_seconds: 0 }, agent)).body;
+    assert.ok((await ask('ann')).lead_turn);
+    // Ten minutes at work, then eight hours off.
+    const ago = (ms) => new Date(Date.now() - ms).toISOString();
+    const [began, seen] = [ago(8 * HOUR + 600_000), ago(8 * HOUR)];
+    const db = board.app.kanban.db;
+    for (const [table, column, value] of [['project_loops', 'resumed_at', began], ['lead_clock', 'started_at', began], ['lead_turns', 'started_at', began], ['lead_turns', 'seen_at', seen], ['activity', 'created_at', seen]]) {
+      db.prepare(`UPDATE ${table} SET ${column} = ?`).run(value);
+    }
+    const count = (kanban) => {
+      const loop = kanban.loopRow(kanban.projectRow('OFF').id);
+      return [kanban.runs.activeMs(loop) / 60_000, kanban.rests.minutesOfTurns(loop.project_id, ago(24 * HOUR))].map(Math.round);
+    };
+    assert.deepEqual(count(await again()), [10, 10]);
+    assert.notEqual((await ask('bob')).status, 'paused');
+    // It runs for ten more minutes and writes nothing down, and is off for two.
+    const { kanban } = board.app;
+    const row = kanban.q('SELECT id, naps FROM lead_clock').get();
+    const later = 12 * 60_000;
+    kanban.q('UPDATE lead_clock SET started_at = ?, naps = ? WHERE id = ?').run(ago(8 * HOUR + 600_000 + later), JSON.stringify(JSON.parse(row.naps).map((n) => n.map((at) => at - later))), row.id);
+    kanban.q('UPDATE project_loops SET resumed_at = ?').run(ago(8 * HOUR + 600_000 + later));
+    for (const sql of ['UPDATE activity SET created_at = ?', 'UPDATE lead_turns SET seen_at = ?']) kanban.q(sql).run(ago(8 * HOUR + later));
+    const { value } = kanban.q("SELECT value FROM board_settings WHERE key = 'awake_at'").get();
+    assert.ok(Date.now() - Date.parse(value) < 60_000, 'it knows until when it took time off');
+    kanban.q("UPDATE board_settings SET value = ? WHERE key = 'awake_at'").run(ago(later));
+    assert.deepEqual(count(await again()), [10, 10], 'the time since then, and not the night once more');
+  } finally {
+    await board.close();
+  }
+});
+
+test('a board that is stopped says when, however quiet it was before', async () => {
+  const dbPath = path.join(tmp, 'quiet.db');
+  let board = await startServer({ dbPath });
+  await board.director('POST', '/api/projects', { key: 'QUI', name: 'Quiet' });
+  board.app.kanban.db.prepare('UPDATE activity SET created_at = ?').run(new Date(Date.now() - 2 * HOUR).toISOString());
+  await board.close();
+  board = await startServer({ dbPath });
+  assert.deepEqual(board.app.kanban.awake.naps, []);
+  await board.close();
+});
+
 // ------------------------------------------------------------------ time limits
 
 test('a time limit counts the time awake, and says how long the machine slept', async () => {
@@ -155,6 +240,34 @@ test('a time limit counts the time awake, and says how long the machine slept', 
 test('what a CLI says about its login or the connection is told from trouble with the work', () => {
   for (const text of ['Not logged in · Please run /login', 'API Error: 401 {"type":"error","error":{"type":"authentication_error"}}', 'OAuth token has expired. Please obtain a new token', 'Error: Please sign in to continue', 'unexpected status 401 Unauthorized', 'Your session has expired', 'Your refresh token was revoked']) {
     assert.equal(cutOffBy(text), 'signed_out', text);
+  }
+  // As the installed ones say it (Codex 0.177.3, Claude Code 2.1.358).
+  for (const text of [
+    'Your access token could not be refreshed. Please log out and sign in again.',
+    'Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.',
+    'Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.',
+    'Your authentication session could not be refreshed automatically. Please log out and sign in again.',
+    'ChatGPT account ID not available, please re-run `codex login`',
+    'stored credentials could not be read. Fix auth storage access or run codex login again.',
+    'OAuth refresh token is no longer valid; run /login to re-authenticate',
+    'Your sign-in was not accepted. Run `claude auth login` (or /login in a local session), then try again.',
+    'Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again',
+    'Session expired. Please run /login to sign in again.',
+    'Sign in again to continue',
+    'Your sign-in was refused',
+    'Your sign-in was refused, so this session did not start. Sign in again, or ask an admin of your organization.',
+  ]) {
+    assert.equal(cutOffBy(text), 'signed_out', text);
+  }
+  // Another sign-in, or something else in the way.
+  for (const text of [
+    'MCP server github: OAuth token has expired. Run `codex mcp login github`',
+    'MCP OAuth refresh token was rejected; reauthorization required',
+    'OAuth access token could not be refreshed: the disk that holds the config directory is full; delete files you no longer need',
+    'Visitors have to sign in again after a week',
+    'please check the login page',
+  ]) {
+    assert.equal(cutOffBy(text), null, text);
   }
   for (const text of ['API Error: Connection error.', 'getaddrinfo ENOTFOUND api.example.com', 'TypeError: fetch failed', 'error sending request for url (https://example.com)', 'Unable to connect to the service', 'Network is unreachable']) {
     assert.equal(cutOffBy(text), 'offline', text);
@@ -214,6 +327,20 @@ async function worker(key, turns, { signIn = async () => 'ready', online = () =>
   return { out, log: log.join('\n'), waited: shift, taken };
 }
 const released = (key) => s.app.kanban.q("SELECT detail FROM activity WHERE action = 'released' AND task_id = ?").all(s.app.kanban.taskRow(key).id).map((a) => JSON.parse(a.detail).interrupted);
+
+test('a sign-in that is lost while the CLI still takes itself for signed in costs one turn, and is in the update', async () => {
+  const key = await lead();
+  const one = await task(key);
+  const said = 'Your access token could not be refreshed. Please log out and sign in again.';
+  const stdout = [{ type: 'thread.started' }, { type: 'error', message: said }, { type: 'turn.failed', error: { message: said } }].map((l) => JSON.stringify(l)).join('\n');
+  const { codex } = loadAgents({ env: {} });
+  const { log, taken } = await worker(key, [{ stdout }], { spec: { ...codex, agent: 'ann' } });
+  assert.equal(taken, 1);
+  assert.match(log, /To put that right: run codex login\. Trying again in 30 min\./);
+  assert.deepEqual(released(one), ['signed_out'], 'nothing against the task');
+  const { sections } = (await s.call('GET', `/api/projects/${key}/updates/latest`)).body;
+  assert.match(sections.find((x) => x.id === 'needs').items[0].text, /^ann can't work now, because it is signed out\. To put that right: run codex login\.$/);
+});
 
 test('an agent whose sign-in ran out is left out, says what to do, and is back soon after somebody signed in', async () => {
   const key = await lead();
@@ -599,7 +726,18 @@ test('an agent of a lead never leaves for good: when its turns come to nothing, 
   for (let i = 0; i < 3; i++) await task(key, `T${i}`);
   const { out, log } = await worker(key, Array.from({ length: 7 }, () => ({ stderr: 'boom' })));
   assert.equal(out.ended, 'asked');
-  assert.match(log, /5 turns in a row came to nothing; the last: its CLI failed \(status 1\)\. Trying again in 30 min\./);
+  assert.match(log, /5 turns in a row came to nothing; the last: its CLI failed \(status 1\): boom\. Trying again in 30 min\./);
+  // Nobody foresaw what it said, so whoever reads the update gets to see it.
+  const { sections } = (await s.call('GET', `/api/projects/${key}/updates/latest`)).body;
+  assert.match(sections.find((x) => x.id === 'needs').items[0].text, /^ann can't work now, and only tries again now and then: 5 turns in a row came to nothing; the last: its CLI failed \(status 1\): boom\.$/);
+  const view = (await s.call('GET', `/api/projects/${key}/lead`)).body;
+  const html = (await import('../public/lead.js')).leadHtml(view, { participants: '', ago: () => '', fullDate: (d) => d, taskLink: (k) => k });
+  assert.match(html, /<strong>ann can’t work now\.<\/strong> 5 turns in a row came to nothing; the last: its CLI failed \(status 1\): boom\. It tries again at about/);
+  // What a CLI says about itself goes before what its agent wrote or what else was printed.
+  const own = await lead();
+  for (let i = 0; i < 3; i++) await task(own, `T${i}`);
+  const said = JSON.stringify({ type: 'result', is_error: true, result: 'Something odd\nhappened' });
+  assert.match((await worker(own, [{ stdout: said, stderr: 'a warning' }])).log, /its CLI failed \(status 1\): happened/);
   const gone = await worker(await (async () => { const k = await lead(); await task(k); return k; })(), [{ error: { code: 'ENOENT' } }, { code: 0 }]);
   assert.match(gone.log, /isn't installed or isn't on the PATH\. To put that right: install Claude Code, or put claude on the PATH\. Trying again in 10 min/);
   assert.equal(gone.taken, 2);

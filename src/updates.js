@@ -356,7 +356,8 @@ export class Updates {
     const loop = this.kanban.loopRow(project.id);
     if (!loop) return [];
     const lead = { label: 'Lead view', view: 'lead' };
-    const items = this.kanban.rests.outOfUsage(loop).filter((o) => o.fix).map((o) => ({ text: `${o.agent} can't work now${o.why === 'signed_out' ? ', because it is signed out' : ''}. To put that right: ${stop(cut(o.fix, 160))}`, refs: [lead] }));
+    // One that is broken for a reason that nobody foresaw has only what it said to go by.
+    const items = this.kanban.rests.outOfUsage(loop).filter((o) => o.fix || o.why === 'broken').map((o) => ({ text: !o.fix ? `${o.agent} can't work now, and only tries again now and then: ${stop(cut(o.reason || 'it did not say why', 260))}` : `${o.agent} can't work now${o.why === 'signed_out' ? ', because it is signed out' : ''}. To put that right: ${stop(cut(o.fix, 160))}`, refs: [lead] }));
     if (loop.status === 'paused' && loop.stop_reason) items.unshift({ text: `The lead is paused: ${stop(cut(loop.stop_reason, 220))}`, refs: [lead] });
     const held = this.kanban.jobs.sayHeld(project.id).trim();
     if (held) items.push({ text: stop(cut(held, 260)), refs: this.kanban.jobs.heldMerges(project.id).slice(0, 3).map((m) => this.key(project, m.number)) });

@@ -421,6 +421,8 @@ async function askForCap(open, ask) {
 // What is remembered of each lead that was started here: {url, key, repo, base, ours, agents | chosen, pid?, started?, since?, log?}. ours:
 // whether this command started its board. One file each, since two of them can start in the same moment.
 const leadFile = (files, url, key) => path.join(files.data, 'leads', `${labelOf(key, url)}.json`);
+// Beside it: the program in the background that has no lead to run now, and what it waits for.
+const waitsFile = (files, url, key) => leadFile(files, url, key).replace(/json$/, 'waits');
 function leadsOf(files) {
   const dir = path.join(files.data, 'leads');
   const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort() : [];
@@ -695,6 +697,12 @@ export async function keepLead(opts, deps = {}) {
     if (line !== said) say(line);
     said = line;
   };
+  const waits = waitsFile(files, opts.url, opts.key);
+  const waitsFor = (why, more = {}) => {
+    once(why);
+    fs.mkdirSync(path.dirname(waits), { recursive: true });
+    writeJson(waits, { ...thisProcess(), why, ...more });
+  };
   while (!state.stopping && !signal?.aborted) {
     const from = Date.now();
     try {
@@ -703,14 +711,15 @@ export async function keepLead(opts, deps = {}) {
       if (out.waits || out.ended) {
         // Paused or stopped on the board. It goes on once somebody resumes it there.
         const loop = await out.api('GET', `/api/projects/${out.key}/loop`);
-        if (loop.status !== 'running') once(`The lead of ${out.key} is ${loop.status} on the board${loop.stop_reason ? ` (${loop.stop_reason})` : ''}. It goes on when somebody resumes it there.`);
+        if (loop.status !== 'running') waitsFor(`The lead of ${out.key} is ${loop.status} on the board${loop.stop_reason ? ` (${loop.stop_reason})` : ''}. It goes on when somebody resumes it there.`, { paused: true });
       }
     } catch (err) {
-      once(`${err instanceof Stop ? '' : 'It could not start: '}${err.message} It is tried again until it works.`);
+      waitsFor(`${err instanceof Stop ? '' : 'It could not start: '}${err.message} It is tried again until it works.`);
     }
     wait = Date.now() - from > 10 * LONGEST_MS ? FIRST_MS : Math.min(wait * 2, LONGEST_MS);
     if (!state.stopping) await rest(wait, signal);
   }
+  fs.rmSync(waits, { force: true });
   return 1; // For launchd: whoever wanted it gone for good took the job away first.
 }
 
@@ -730,16 +739,22 @@ export async function leadStatus({ say = console.log, exec = execChild, files = 
   for (const l of leads) {
     const alive = await isAlive(l);
     const atLogin = login.isOn(l.label);
-    all &&= alive;
     const board = await boardAs({ ...saved, url: l.url }, { timeout })('GET', `/api/projects/${l.key}/lead`).catch((err) => ({ trouble: err.status ? err.message : `The board at ${l.url} doesn't answer.` }));
     if (board.trouble) all = false;
-    const runs = alive ? `running since ${local(l.since)}` : atLogin ? 'not running, although it should be' : 'not running';
+    // In the background there is a program also while there is nothing to run: the lead is paused, or something isn't there yet.
+    const keeper = alive || !atLogin ? null : readJson(waitsFile(files, l.url, l.key));
+    const resumed = keeper?.paused && board.status === 'running';
+    const waits = keeper && (await isAlive(keeper)) ? (resumed ? 'It was resumed on the board, and goes on within a minute.' : inLocal(keeper.why)) : null;
+    const paused = Boolean(waits) && !board.trouble && board.status !== 'running';
+    const runs = alive ? `running since ${local(l.since)}` : paused ? board.status : waits ? 'waiting' : atLogin ? 'not running, although it should be' : 'not running';
     const lines = [`${l.key}  ${runs}${atLogin ? ', starts at login' : ''}`, `  ${short(l.repo)}, ${l.url}/#/${l.key}`];
+    all &&= alive || paused;
     if (board.trouble) lines.push(`  ${board.trouble}`);
-    else if (alive || board.status !== 'running') lines.push(`  ${board.status === 'running' ? inLocal(board.now) : `The lead is ${board.status} on the board.`}`);
+    if (waits) lines.push(`  ${waits}`);
+    else if (!board.trouble && (alive || board.status !== 'running')) lines.push(`  ${board.status === 'running' ? inLocal(board.now) : `The lead is ${board.status} on the board.`}`);
     for (const o of board.out_of_usage ?? []) lines.push(`  ${o.agent}: ${o.fix ? `${{ signed_out: 'is signed out', missing: "can't be started", uncapped: 'has no limit' }[o.why] ?? "can't work"}. ${o.fix}` : `${o.why === 'usage' ? 'out of usage' : o.reason || o.why} until about ${local(o.until)}`}`);
-    if (!alive && atLogin) lines.push(`  See the end of ${short(l.log ?? path.join(files.data, `lead-${l.key}.log`))}`);
-    if (!alive) lines.push(`  To go on: npm run lead -- ${typed(l.repo)}${atLogin ? ' --keep-running' : ''}`);
+    if (!alive && !waits && atLogin) lines.push(`  See the end of ${short(l.log ?? path.join(files.data, `lead-${l.key}.log`))}`);
+    if (!alive && !waits) lines.push(`  To go on: npm run lead -- ${typed(l.repo)}${atLogin ? ' --keep-running' : ''}`);
     say(lines.join('\n'));
   }
   const mail = mailOf(files);

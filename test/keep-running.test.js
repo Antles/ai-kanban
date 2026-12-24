@@ -198,6 +198,9 @@ test('it goes on without a window, after a crash and after a restart, and one co
   const projects = (await m.board('/api/projects')).length;
   m.crash();
   await sleep(300);
+  // What a program that is gone now was waiting for says nothing any more.
+  const leads = path.join(m.data, 'leads');
+  fs.writeFileSync(path.join(leads, fs.readdirSync(leads).find((f) => f.endsWith('.json')).replace(/json$/, 'waits')), JSON.stringify({ ...m.entry(), why: 'Something' }));
   assert.match((await m.lead('--status')).out, /not running, although it should be, starts at login[\s\S]*The board at .* doesn't answer/);
   const seen = looks(m);
   const at = m.entry().pid;
@@ -223,6 +226,10 @@ test('it goes on without a window, after a crash and after a restart, and one co
   const before = starts();
   await sleep(9000); // It looks again after 4 seconds.
   assert.deepEqual([(await m.board(`/api/projects/${key}/loop`)).status, starts()], ['paused', before]);
+  const waits = await m.lead('--status');
+  assert.match(waits.out, /paused, starts at login\n.*\n  The lead of \S+ is paused on the board.*It goes on when somebody resumes it there\./);
+  assert.doesNotMatch(waits.out, /although it should be|See the end of|To go on/);
+  assert.equal(waits.code, 0, 'as somebody wanted it');
   await m.board(`/api/projects/${key}/loop`, { method: 'PATCH', body: JSON.stringify({ status: 'running' }) });
   await until('that it goes on', () => starts() > before);
 
@@ -314,6 +321,9 @@ test('after a restart it waits until the board is there, as with Docker, and sta
   await sleep(300);
   m.login();
   await until('that it says what it waits for', () => /Nothing answers at .*Your board was there before.*It is tried again until it works/.test(m.log()));
+  const waits = await m.lead('--status');
+  assert.match(waits.out, /  waiting, starts at login\n[\s\S]*The board at .* doesn't answer[\s\S]*It is tried again until it works/);
+  assert.equal(waits.code, 1);
   assert.equal(m.boardPid(), 0, 'no board of its own');
   assert.equal(fs.existsSync(path.join(m.data, 'kanban.db')), false);
   const seen = looks(m);

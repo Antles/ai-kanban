@@ -68,7 +68,13 @@ for (const name of saved) {
     const s = await startServer({ dbPath, backups: { dir: backups, everyHours: 0, keep: 7 }, log: (line) => log.push(line) });
     t.after(() => s.close());
     assert.equal(versionOf(dbPath), MIGRATIONS.length);
-    assert.deepEqual(rows(dbPath, shape), before);
+    // A loop that runs has the time taken off in which the board wasn't there: days, for a saved one. The rest is as it was.
+    const apart = (all) => all.map(([table, list]) => [table, table === 'project_loops' ? list.map((r) => ({ ...r, active_ms: r.status === 'running' ? null : r.active_ms })) : list]);
+    assert.deepEqual(apart(rows(dbPath, shape)), apart(before));
+    for (const loop of before.find(([table]) => table === 'project_loops')?.[1].filter((l) => l.status === 'running') ?? []) {
+      const more = s.app.kanban.runs.activeMs(s.app.kanban.loopRow(loop.project_id)) - (loop.active_ms ?? 0);
+      assert.ok(more >= 0 && more < 3_600_000, `${more} ms`);
+    }
     const [copy] = copies(backups);
     if (version < MIGRATIONS.length) {
       assert.equal(versionOf(copy.file), version);

@@ -46,7 +46,7 @@ Each version says what changed and whether you need to do anything when you upgr
 - **The lead runs day after day.** `npm run lead -- ~/code/my-app --keep-running` has it go on in the background, and start again at login and after
   a crash (macOS). `--status` shows each lead and what needs you, `--stop` ends one for good, and `--stay-awake` keeps the Mac from going to sleep by itself.
 - **Time asleep doesn't count.** When the machine slept, no agent loses its claim or its turn for having been silent, and no time limit or budget in
-  minutes is used up. Work that sleep cut off starts again soon after the machine is awake.
+  minutes is used up. Nor does the time in which the board was off. Work that sleep cut off starts again soon after the machine is awake.
 - **An agent that can't work rests, and the others go on:** when its sign-in ran out, when there is no connection, or when its CLI is gone. The Lead view
   says what to do. Its work goes back without counting as a failed try, and it is back soon after somebody put it right.
 - **One update a day from the lead,** at the top of the Lead view and as one file: what changed, whether it helped, what went wrong, what needs you, what

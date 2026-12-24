@@ -666,6 +666,10 @@ export const MIGRATIONS = [
   INSERT INTO lesson_tasks_new (lesson_id, task_id, kind, at, by, edition) SELECT lesson_id, task_id, kind, at, by, CASE WHEN kind = 'shown' AND at IS NULL THEN 0 ELSE 1 END FROM lesson_tasks;
   DROP TABLE lesson_tasks;
   ALTER TABLE lesson_tasks_new RENAME TO lesson_tasks;`,
+
+  // KB-112: when the machine slept during a turn, as [[from, to]] in milliseconds. How long alone doesn't say which day a minute belongs to.
+  `ALTER TABLE lead_clock DROP COLUMN slept_ms;
+  ALTER TABLE lead_clock ADD COLUMN naps TEXT NOT NULL DEFAULT '[]';`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

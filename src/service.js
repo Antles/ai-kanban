@@ -1172,13 +1172,23 @@ export class Kanban {
 
   // When the board was last seen running, before it was started now: the latest thing written down that happens again and again.
   lastSign() {
-    const { at } = this.q('SELECT MAX(at) AS at FROM (SELECT MAX(created_at) AS at FROM activity UNION ALL SELECT MAX(last_seen_at) FROM runners UNION ALL SELECT MAX(seen_at) FROM lead_turns)').get();
+    const { at } = this.q("SELECT MAX(at) AS at FROM (SELECT MAX(created_at) AS at FROM activity UNION ALL SELECT MAX(last_seen_at) FROM runners UNION ALL SELECT MAX(seen_at) FROM lead_turns UNION ALL SELECT value FROM board_settings WHERE key = 'awake_at')").get();
     return at ? Date.parse(at) : null;
   }
 
   // The board starts serving. What was handed out before it stopped wasn't worked on by anybody that it could hear.
   begin() {
-    this.rests.slept(this.awake.naps[0]);
+    if (this.awake.naps[0]) this.slept(this.awake.naps[0]);
+  }
+
+  // The board stops serving, and says when, so that the next start knows from when on it was away.
+  end() {
+    this.awake.stop();
+    this.wasAwake(Date.now());
+  }
+
+  wasAwake(at) {
+    this.q("INSERT INTO board_settings (key, value) VALUES ('awake_at', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(new Date(at).toISOString());
   }
 
   // The machine slept: that time belongs to nobody's turn, and to no run.
@@ -1186,6 +1196,8 @@ export class Kanban {
     // from is when the board last looked, so something can have begun after it and before the sleep.
     this.q("UPDATE project_loops SET active_ms = active_ms - MAX(0, ? - MAX(?, unixepoch(resumed_at, 'subsec') * 1000)) WHERE status = 'running' AND resumed_at IS NOT NULL").run(to, from);
     this.rests.slept({ from, to });
+    // Otherwise a start soon after this would take the same time off once more.
+    this.wasAwake(to);
   }
 
   // ---------------------------------------------------------------- helpers

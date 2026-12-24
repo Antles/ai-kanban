@@ -31,7 +31,8 @@ const CANT = { signed_out: 'is signed out', offline: 'has no connection', missin
 // Why nothing is happening, until when, and what the lead has used of its budget.
 function restHtml({ rest, spent, out_of_usage: out, now }, { fullDate }) {
   const time = (at) => `<time datetime="${esc(at)}">${esc(fullDate(at))}</time>`;
-  const idle = (out ?? []).filter((o) => !o.fix);
+  const odd = (o) => o.why === 'broken' && !o.fix;
+  const idle = (out ?? []).filter((o) => !o.fix && !odd(o));
   const used = [
     spent?.minutes > 0 && `${Math.round(spent.minutes)} minutes of turns`,
     spent?.tokens > 0 && `${Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(spent.tokens)} tokens`,
@@ -46,6 +47,7 @@ function restHtml({ rest, spent, out_of_usage: out, now }, { fullDate }) {
     next && `<p class="muted small">${next}</p>`,
     // What a person can put right stands out. The rest is only good to know.
     ...(out ?? []).filter((o) => o.fix).map((o) => `<p class="small"><strong>${esc(o.agent)} ${CANT[o.why] ?? 'can’t work now'}.</strong> To put that right: ${esc(o.fix)}. The others go on meanwhile.</p>`),
+    ...(out ?? []).filter(odd).map((o) => `<p class="small"><strong>${esc(o.agent)} can’t work now.</strong> ${esc(o.reason)}. It tries again at about ${time(o.until)}, and the others go on meanwhile.</p>`),
     rest?.why !== 'usage' && idle.length && `<p class="muted small">${idle.map((o) => (['usage', undefined].includes(o.why) ? `${esc(o.agent)} is out of usage until about ${time(o.until)}` : `${esc(o.agent)} ${CANT[o.why] ?? `can’t work now${o.reason ? ` (${esc(o.reason)})` : ''}`}, and tries again at about ${time(o.until)}`)).join('. ')}.</p>`,
     used.length && `<p class="muted small">Used ${spent.period === 'day' ? 'today' : 'this week'}: ${used.join(', ')}.</p>`,
   ].filter(Boolean).join('');

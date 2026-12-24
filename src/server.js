@@ -499,7 +499,7 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
       clearInterval(outside);
       closing.abort();
       kanban.reads.stop();
-      kanban.awake.stop();
+      kanban.end();
       clearInterval(updates);
       hub.closeAll();
       await Promise.all([

@@ -18,6 +18,23 @@ const MAX_OUT_MS = 14 * 24 * HOUR;
 export const PERIODS = ['day', 'week'];
 export const BUDGET_FIELDS = ['budget_minutes', 'budget_tokens', 'budget_cost_usd', 'budget_period', 'time_zone'];
 export const clock = (value) => `${new Date(value).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+// The parts of a turn that count, as [from, to] in ms: while the machine was awake, up to the most that one turn can count for. A turn
+// that runs on has no end yet, and is given the end that it is looked at.
+function partsOf({ started_at: started, naps }, end) {
+  const parts = [];
+  let [at, left] = [Date.parse(started), MAX_TURN_MS];
+  const add = (to) => {
+    const ms = Math.min(to - at, left);
+    if (ms > 0) parts.push([at, at + ms]);
+    left -= Math.max(0, ms);
+  };
+  for (const [from, to] of JSON.parse(naps).sort((a, b) => a[0] - b[0])) {
+    add(Math.min(from, end));
+    at = Math.max(at, to);
+  }
+  add(end);
+  return parts;
+}
 const plural = (n, one) => `${n} ${n === 1 ? one : `${one}s`}`;
 
 // Why an agent can't work for now, in words.
@@ -170,14 +187,11 @@ export class Rests {
   // Minutes that the agents' turns took from one moment on, up to another one or now.
   minutesOfTurns(projectId, from, until = null) {
     const at = Date.now();
-    const ms = this.q('SELECT started_at, ended_at, slept_ms FROM lead_clock WHERE project_id = ? AND (ended_at IS NULL OR ended_at >= ?)')
+    const [first, last] = [Date.parse(from), until ? Date.parse(until) : at];
+    const ms = this.q('SELECT started_at, ended_at, naps FROM lead_clock WHERE project_id = ? AND (ended_at IS NULL OR ended_at >= ?)')
       .all(projectId, from)
-      .reduce((sum, t) => {
-        const [started, ended] = [Date.parse(t.started_at), t.ended_at ? Date.parse(t.ended_at) : at];
-        const used = Math.min(ended - started - t.slept_ms, MAX_TURN_MS);
-        const outside = Math.max(0, Date.parse(from) - started) + (until ? Math.max(0, ended - Date.parse(until)) : 0);
-        return sum + Math.max(0, used - outside);
-      }, 0);
+      .flatMap((t) => partsOf(t, t.ended_at ? Date.parse(t.ended_at) : at))
+      .reduce((sum, [a, b]) => sum + Math.max(0, Math.min(b, last) - Math.max(a, first)), 0);
     return ms / 60_000;
   }
 
@@ -216,7 +230,7 @@ export class Rests {
 
   // The machine slept, or the board wasn't running: no turn used that time.
   slept(nap) {
-    if (nap) this.q("UPDATE lead_clock SET slept_ms = slept_ms + MAX(0, ? - MAX(?, unixepoch(started_at, 'subsec') * 1000)) WHERE ended_at IS NULL").run(nap.to, nap.from);
+    this.q("UPDATE lead_clock SET naps = json_insert(naps, '$[#]', json_array(?, ?)) WHERE ended_at IS NULL").run(nap.from, nap.to);
   }
 
   stopClock(projectId, name, ts) {
@@ -229,8 +243,8 @@ export class Rests {
     const { rested } = this.q("SELECT MAX(COALESCE(ended_at, until)) AS rested FROM lead_rests WHERE project_id = ? AND why IN ('budget', 'usage')").get(project.id);
     const out = JSON.parse(loop.out_of_usage);
     const busy = planners.map((p) => {
-      const turn = this.q('SELECT started_at, ended_at FROM lead_clock WHERE project_id = ? AND LOWER(agent) = LOWER(?) ORDER BY id DESC LIMIT 1').get(project.id, p.agent);
-      return Math.max(Date.parse(out[p.agent.toLowerCase()]?.until ?? 0), turn ? (turn.ended_at ? Date.parse(turn.ended_at) : Date.parse(turn.started_at) + MAX_TURN_MS) : 0);
+      const turn = this.q('SELECT started_at, ended_at, naps FROM lead_clock WHERE project_id = ? AND LOWER(agent) = LOWER(?) ORDER BY id DESC LIMIT 1').get(project.id, p.agent);
+      return Math.max(Date.parse(out[p.agent.toLowerCase()]?.until ?? 0), turn ? (turn.ended_at ? Date.parse(turn.ended_at) : partsOf(turn, Infinity).at(-1)[1]) : 0);
     });
     return Math.max(Date.parse(rested ?? 0), ...busy);
   }

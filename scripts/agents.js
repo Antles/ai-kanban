@@ -169,7 +169,22 @@ export const USAGE_LIMIT_PATTERNS = [
 ];
 
 // What a CLI says when it ends because of its login or the connection, and not because of its work.
-const SIGNED_OUT = /not logged in|(please|must|need to) (run|use)[^.\n]{0,30}(\/login|log ?in|sign ?in)|please (log|sign) ?in|invalid (api key|authentication credentials|bearer token)|(oauth|access|refresh|session) ?(token|session)?[^.\n]{0,40}(has expired|expired|revoked)|\b401\b[^\n]{0,40}unauthori[sz]ed|unauthori[sz]ed[^\n]{0,20}\b401\b/i;
+const SIGNED_OUT = new RegExp(
+  [
+    'not logged in',
+    '(please|must|need to) (run|use)[^.\\n]{0,30}(/login|log ?in|sign ?in)',
+    'please (log ?out and )?(log|sign) ?in',
+    '(^|[.;:·!?]\\s*|, or )(log|sign) ?in again',
+    '\\b(re-?)?run (/login|(claude|codex|agy|gemini|opencode|aider) (auth )?login)\\b',
+    'sign-?in was (not accepted|refused)',
+    'invalid (api key|authentication credentials|bearer token)',
+    '(oauth|access|refresh|session) ?(token|session)?[^.\\n]{0,40}(has expired|expired|revoked|already used|no longer valid)',
+    '\\b401\\b[^\\n]{0,40}unauthori[sz]ed|unauthori[sz]ed[^\\n]{0,20}\\b401\\b',
+  ].join('|'),
+  'im',
+);
+// The sign-in to a server that the agent uses is another one, and the CLI works without it.
+const ABOUT_A_SERVER = /^.*\bmcp\b.*$/gim;
 const NO_CONNECTION = /\b(ENOTFOUND|EAI_AGAIN|ENETUNREACH|ENETDOWN|EHOSTUNREACH)\b|getaddrinfo|network is (down|unreachable)|(internet|network) connection|connection error|fetch failed|(could ?n[o']t|cannot|can't|unable to|failed to) (connect|resolve|reach)|dns error|error sending request|no route to host|stream disconnected/i;
 
 // What is quoted is about something else, except in an API's own answer: a page that says "Please log in", or an error in the product's log.
@@ -179,8 +194,9 @@ const QUOTED = /"[^"\n]*"|“[^”\n]*”|`[^`\n]*`|(?<![\w'])'[^'\n]+'(?!\w)/g;
 // Why a CLI's session ended early although nothing was wrong with its work: "signed_out", "offline" or null. text: what the CLI itself said
 // at the end (troubleIn), and not what its agent wrote about the product.
 export const cutOffBy = (text) => {
-  const own = text.replace(QUOTED, '');
-  return SIGNED_OUT.test(own) || API_REFUSED.test(text) ? 'signed_out' : NO_CONNECTION.test(own) ? 'offline' : null;
+  // A command is mostly quoted too, but a login command is about the CLI itself.
+  const own = text.replace(/`([\w-]+ (?:auth )?login|\/login)`/g, '$1').replace(QUOTED, '');
+  return SIGNED_OUT.test(own.replace(ABOUT_A_SERVER, '')) || API_REFUSED.test(text) ? 'signed_out' : NO_CONNECTION.test(own) ? 'offline' : null;
 };
 
 // "missing" | "signed_out" | "ready", from a command that asks about the login and costs no usage.
