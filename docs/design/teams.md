@@ -316,12 +316,16 @@ compares it with this section.
 | `POST /api/projects/:key/import` | member | yes | no | |
 | `GET /api/projects/:key/export.md` | viewer | yes | no | |
 | `GET /api/projects/:key/loop` | viewer | yes | yes | |
-| `POST /api/projects/:key/loop/start` | member | hands-off | no | Only an admin's start may switch hands-off on |
-| `PATCH /api/projects/:key/loop` | member | hands-off | no | |
+| `POST /api/projects/:key/loop/start` | member | hands-off | no | Only an admin's start may switch hands-off or lead mode on |
+| `PATCH /api/projects/:key/loop` | member | hands-off | no | Lead mode as above. Anyone here may pause or stop it |
 | `POST /api/projects/:key/loop/next` | no | yes | no | People don't take turns |
 | `POST /api/projects/:key/loop/swap` | member | hands-off | no | |
 | `POST /api/projects/:key/loop/complete` | no | yes | no | |
 | `POST /api/projects/:key/loop/verify` | member | yes | no | Never the one who proposed it |
+| `GET /api/projects/:key/lead` | viewer | yes | no | |
+| `PATCH /api/projects/:key/brief` | member | yes | no | An agent never replaces a person's words |
+| `POST /api/lead/turns/:id/answer` | no | own | no | Only the agent that got the turn |
+| `POST /api/lead/turns/:id/heartbeat` | no | own | no | |
 | `GET /api/projects/:key/loop/runs` | viewer | yes | no | |
 | `GET /api/projects/:key/loop/runs/:id` | viewer | yes | no | |
 | `GET /api/projects/:key/loop/runs/:id/report.html` | viewer | yes | no | |
@@ -449,6 +453,9 @@ compares it with this section.
 | `loop_swap_agent` | hands-off | |
 | `loop_next_turn` | yes | |
 | `loop_complete` | yes | Never verifies its own proposal |
+| `get_lead` | yes | |
+| `update_brief` | yes | |
+| `lead_answer` | own | |
 | `get_attachment` | yes | |
 | `list_epics` | yes | |
 | `create_epic` | yes | |

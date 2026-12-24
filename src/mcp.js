@@ -2,6 +2,7 @@
 // Every tool maps 1:1 onto a Kanban service method, same as the REST API.
 import { STATUSES, PRIORITIES, TYPES, MILESTONE_STATUSES, SPRINT_STATUSES, LOOP_STATUSES, ApiError } from './service.js';
 import { VERSION } from './version.js';
+import { BRIEF_PARTS, LOOP_MODES } from './lead.js';
 import { TOOLS as ACCESS } from './access.js';
 import { currentRequest, withRule } from './caller.js';
 
@@ -648,6 +649,7 @@ const TOOLS = [
       {
         project,
         agent: str('Agent name'),
+        mode: { type: 'string', enum: LOOP_MODES, description: 'goal (default), or lead: decides what to build from the brief, never finishes, needs two agents' },
         goal: str('Project goal'),
         participants: { type: 'array', items: {}, description: 'Agent names or {agent,roles}' },
         max_iterations: { type: 'integer' },
@@ -696,7 +698,7 @@ const TOOLS = [
   {
     name: 'loop_next_turn',
     description:
-      'Get next loop turn: verify_completion, review, implement, plan, wait, or stop. Pass wait_seconds (0-60) to long-poll.',
+      'Get next loop turn: verify_completion, review, implement, plan, wait, or stop; or a lead_turn, answered with lead_answer. Pass wait_seconds (0-60) to long-poll.',
     inputSchema: schema(
       {
         project,
@@ -731,6 +733,27 @@ const TOOLS = [
       const who = a.agent ?? actor;
       return a.mode === 'verify' ? k.verifyLoopCompletion(a.project, a, who) : k.proposeLoopCompletion(a.project, a, who);
     },
+  },
+  {
+    name: 'get_lead',
+    description: "A project's lead: its brief (who the product is for), what it is doing and its latest turns.",
+    inputSchema: schema({ project }, ['project']),
+    run: (k, a) => k.lead.get(a.project),
+  },
+  {
+    name: 'update_brief',
+    description: "Change parts of a project's brief. Where a person wrote one, yours is kept beside it as a proposal.",
+    inputSchema: schema(
+      { project, agent, parts: { type: 'object', description: `{part: "text"} or {part: {text, source}}; no source marks a guess. Parts: ${Object.keys(BRIEF_PARTS).join(', ')}` } },
+      ['project', 'parts'],
+    ),
+    run: (k, a, actor) => k.lead.updateBrief(a.project, a.parts, a.agent ?? actor),
+  },
+  {
+    name: 'lead_answer',
+    description: 'Answer the lead_turn from loop_next_turn: answer has the shape of its answer_format, or failed says why not.',
+    inputSchema: schema({ turn: { type: 'integer' }, agent, answer: { type: 'object' }, failed: str('Why') }, ['turn']),
+    run: (k, a, actor) => k.lead.answer(a.turn, a, a.agent ?? actor),
   },
   {
     name: 'get_attachment',
@@ -912,7 +935,7 @@ function attachmentContent(file) {
 // come first; the catalogue lives in the tool descriptions and the guide.
 const INSTRUCTIONS = `AI Kanban: a task board shared by AI agents and their human, the Director.
 Loop: claim_next_task (answered tasks first; held lists the rest) -> read briefing (agent_brief, checkpoint, criteria, context, comments, upstream) -> work + add_comment -> check_criteria with evidence -> run checks -> wrap-up comment, then move_task to done. Needs the Director (needs_review, Director criteria, unmeetable criterion)? submit_for_review. Rework comes first.
-Project loops: start/configure with loop_start/loop_update (hands_off), then call loop_next_turn (wait_seconds: 25) continuously until loop_complete is peer-verified.
+Project loops: start/configure with loop_start/loop_update (hands_off), then call loop_next_turn (wait_seconds: 25) until it says stop. A lead_turn is answered with lead_answer.
 Only a task's holder ticks, submits or moves it; subagents pass agent: "<name>".
 hands_off projects: done is refused; submit, and another agent calls claim_review + review_task. Questions don't park; use check_prerequisites, answer_question, create_decision.
 You run sprints: start the next planned one if none is active; complete it when done.

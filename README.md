@@ -445,6 +445,16 @@ finished goal. The run stops when a *different* agent than the one proposing it 
   single file you can share.
 - **Usage limits are waited out.** An agent that runs out hands its work back and rests while the others go on.
 
+### Let a lead decide what to build
+
+*In progress: this part isn't released yet.* A loop with a goal stops when the goal is met. A **lead** has no goal. It works out who
+your project is for, and goes on until you stop it. Start it in the **Lead** view, or with `mode: "lead"` on `loop/start`.
+
+It needs two agents, because another one checks what the first one writes. The first turn drafts a **brief** from your code and docs:
+who the users are, what better means for them, and what the lead must not touch. What it can't point to a source for is marked as a
+guess. You can change any part at any time, and agents can suggest other words for yours but never replace them. So far the lead then
+builds what is in To Do. The design, with what comes next, is in [docs/design/lead.md](docs/design/lead.md).
+
 ### Which agents
 
 | `--agents` name | CLI | Talks to the board | Status |
@@ -624,6 +634,8 @@ POST   /api/projects/:key/glossary/import
 GET    /api/projects/:key/loop             PATCH /api/projects/:key/loop
 POST   /api/projects/:key/loop/start       POST /api/projects/:key/loop/next   (the next turn; can wait)
 POST   /api/projects/:key/loop/complete    POST /api/projects/:key/loop/verify
+GET    /api/projects/:key/lead             PATCH /api/projects/:key/brief      (the project lead, and who the product is for)
+POST   /api/lead/turns/:id/answer          POST /api/lead/turns/:id/heartbeat
 GET    /api/projects/:key/loop/runs        GET  /api/projects/:key/loop/runs/:id[/report.html]
 GET    /api/projects/:key/scoreboard       POST /api/projects/:key/usage
 GET    /api/projects/:key/lessons          GET  /api/projects/:key/runner
@@ -686,6 +698,7 @@ src/glossary.js  glossary parse + lint
 src/backups.js   backups and restore    src/admin.js   the operator's commands
 src/runner-jobs.js   proof, merges and PRs        src/scores.js     scoreboard, budgets
 src/lessons.js   lessons from reviews src/loop-runs.js  run reports
+src/lead.js      the project lead: its brief and its turns
 src/upgrade.js   opens boards from other versions
 src/teams.js     teams, people, roles src/access.js    who may use each route and tool
 src/tokens.js    agents' and machines' tokens

@@ -462,6 +462,43 @@ export const MIGRATIONS = [
 
   // Requests a minute that an admin allows a token. Null: the default for its kind (src/limits.js).
   `ALTER TABLE tokens ADD COLUMN request_limit INTEGER;`,
+
+  // The project lead (docs/design/lead.md). briefs: who the product is for, one row per part. outside: the words come from the web.
+  // doubt: what the agent that checked it wrote. proposed: {text, by, at, ...} from an agent, where a person wrote the text.
+  // lead_turns: one question for one agent. about and answer are JSON. handed: how often it was given out. status: running, done,
+  // failed, or released (the agent ran out of usage, which says nothing about the question).
+  `CREATE TABLE briefs (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    part       TEXT NOT NULL,
+    text       TEXT NOT NULL,
+    guess      INTEGER NOT NULL DEFAULT 0,
+    source     TEXT,
+    outside    INTEGER NOT NULL DEFAULT 0,
+    written_by TEXT NOT NULL,
+    by_person  INTEGER NOT NULL DEFAULT 0,
+    doubt      TEXT,
+    checked_by TEXT,
+    proposed   TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, part)
+  );
+  CREATE TABLE lead_turns (
+    id         INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    cycle      INTEGER NOT NULL DEFAULT 0,
+    kind       TEXT NOT NULL,
+    question   TEXT NOT NULL,
+    about      TEXT NOT NULL DEFAULT '{}',
+    agent      TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'running',
+    handed     INTEGER NOT NULL DEFAULT 1,
+    answer     TEXT,
+    note       TEXT,
+    started_at TEXT NOT NULL,
+    seen_at    TEXT NOT NULL,
+    ended_at   TEXT
+  );
+  CREATE INDEX lead_turns_project ON lead_turns (project_id, id);`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

@@ -71,7 +71,7 @@ test('on a team board a project says which team it is in, and on a personal one 
 test('what the page hides from a role still exists under that name', () => {
   const css = read('styles.css');
   const rule = css.slice(css.indexOf("body:not([data-role='admin'])"), css.indexOf('{ display: none; }', css.indexOf("body[data-role='viewer'] button:is(")));
-  const page = read('app.js') + read('index.html');
+  const page = read('app.js') + read('lead.js') + read('index.html');
   const named = [...rule.matchAll(/\[data-action(\^|\$)?='([^']+)'\]/g)];
   assert.ok(named.length > 10);
   for (const [, how, name] of named) assert.match(page, new RegExp(`data-action="${{ '^': `${name}[\\w-]`, $: `[\\w-]+${name}"` }[how] ?? `${name}"`}`), name);

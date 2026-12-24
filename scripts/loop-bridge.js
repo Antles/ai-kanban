@@ -162,6 +162,19 @@ export function buildTurnPrompt(project, agentName, turn, boardUrl) {
       .filter(Boolean)
       .join('\n\n');
   }
+  if (turn.lead_turn) {
+    const { action, iteration, instructions, lead_turn: lead, repo_path: repo, guidance, question, ...material } = turn;
+    return [
+      header,
+      `ACTION: ${action.toUpperCase().replaceAll('_', ' ')} (lead turn ${lead.id})`,
+      repo ? `Repo: ${repo}` : '',
+      `What you have:\n${JSON.stringify(material, null, 2)}`,
+      `Instructions: ${instructions}`,
+      `Always pass agent: "${agentName}" on kanban MCP calls (or header X-Agent: ${agentName} on HTTP).`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  }
   return `${header}\nACTION: ${turn.action}\n${turn.instructions || ''}`;
 }
 

@@ -291,6 +291,38 @@ test('a board that stays away is given up on after an hour, and a refusal at onc
   }
 });
 
+test('a lead turn is asked and answered in text, in a throwaway checkout, by any agent', async () => {
+  const say = (body) => `console.log(${JSON.stringify('```json\n')} + JSON.stringify(${body}) + ${JSON.stringify('\n```')});`;
+  const parts = "Object.fromEntries(['users', 'value', 'different', 'signals', 'off_limits', 'in_hands_when'].map((p) => [p, p === 'in_hands_when' ? 'merged' : `The ${p}`]))";
+  const { agents, opts, repo, log } = await setup('LEADS', {
+    ann: `fs.writeFileSync('stray.txt', prompt); if (!fs.existsSync('ok.txt')) process.exit(1); if (!prompt.includes('Who is this product for')) process.exit(1); ${say(`{ parts: ${parts} }`)}`,
+    bob: `if (prompt.includes('What the Director wants')) process.exit(1); ${say("{ parts: Object.fromEntries(['users', 'value', 'different', 'signals', 'off_limits', 'in_hands_when'].map((p) => [p, { verdict: 'holds' }])) }")}`,
+  });
+  await s.director('POST', '/api/projects/LEADS/loop/start', { mode: 'lead', goal: 'Work on a phone' });
+  // One that could talk to the board itself answers in text, too.
+  for (const name of ['ann', 'bob']) {
+    const spec = { ...agents[name], protocol: name === 'bob' ? 'mcp' : 'text' };
+    await createWorker({ ...opts, once: true }, spec, { log: (m) => log.push(m), sleep: async () => {}, buildMcpPrompt: () => assert.fail('not asked through MCP') }).work();
+  }
+  const lead = (await s.call('GET', '/api/projects/LEADS/lead')).body;
+  assert.deepEqual(lead.turns.map((t) => [t.kind, t.agent, t.status]), [['check_brief', 'bob', 'done'], ['draft_brief', 'ann', 'done']], log.join('\n'));
+  assert.equal(lead.brief.parts[0].text, 'The users');
+  assert.equal(lead.brief.parts[0].checked_by, 'bob');
+  assert.equal(repo.git('status', '--porcelain'), '', 'what it wrote is thrown away');
+});
+
+test('a lead turn without a usable answer fails with the reason, and running out of usage gives it back', async () => {
+  const { worker } = await setup('LEADF', { ann: "console.log('I think it is for everyone');", bob: "console.error('You have hit your usage limit.'); process.exit(1);", cy: "console.log('```json\\n{\"parts\":{}}\\n```');" });
+  const turns = async () => (await s.call('GET', '/api/projects/LEADF/lead')).body.turns.map((t) => [t.agent, t.status, t.note]);
+  await s.director('POST', '/api/projects/LEADF/loop/start', { mode: 'lead' });
+  await worker('ann', { opts: { once: true } }).work();
+  assert.deepEqual(await turns(), [['ann', 'failed', 'it gave no JSON block']]);
+  await worker('bob', { opts: { once: true } }).work();
+  assert.deepEqual((await turns())[0], ['bob', 'released', 'it ran out of usage']);
+  await worker('cy', { opts: { once: true } }).work();
+  assert.match((await turns())[0][2], /^the board refused its answer: The answer isn't complete, so nothing was saved: parts\.users is required/);
+});
+
 test('an agent out of usage rests, and its task goes back without counting against it', async () => {
   const { worker, log } = await setup('LIMIT', { ann: "fs.writeFileSync('wip.txt', 'x'); console.error('You have hit your usage limit. Resets at 5pm.'); process.exit(1);", bob: '' });
   const { key } = (await s.call('POST', '/api/tasks', { project: 'LIMIT', title: 'T', status: 'todo' })).body;

@@ -14,6 +14,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   ApiError,
 } from './service.js';
+import { LOOP_MODES } from './lead.js';
 import { MAX_ANSWER_BYTES } from './repo-reads.js';
 import { VERSION } from './version.js';
 
@@ -51,6 +52,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
     review_verdicts: REVIEW_VERDICTS,
     loop_statuses: LOOP_STATUSES,
     loop_roles: LOOP_ROLES,
+    loop_modes: LOOP_MODES,
     criterion_owners: CRITERION_OWNERS,
     requirable_fields: REQUIRABLE_FIELDS,
     attachment_types: ATTACHMENT_TYPES,
@@ -114,6 +116,12 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   router.post('/api/projects/:key/loop/verify', (ctx) =>
     kanban.verifyLoopCompletion(ctx.params.key, ctx.body, as(ctx), { role: ctx.role }),
   );
+
+  // The project lead: its brief, its turns and their answers
+  router.get('/api/projects/:key/lead', (ctx) => kanban.lead.get(ctx.params.key));
+  router.patch('/api/projects/:key/brief', (ctx) => kanban.lead.updateBrief(ctx.params.key, ctx.body, as(ctx), { role: ctx.role }));
+  router.post('/api/lead/turns/:id/answer', (ctx) => kanban.lead.answer(ctx.params.id, ctx.body, as(ctx)));
+  router.post('/api/lead/turns/:id/heartbeat', (ctx) => kanban.lead.heartbeat(ctx.params.id, as(ctx)));
 
   // Runs of the loop, each with a report: as data, or as one page that can be shared as a file. The page
   // shows text agents wrote, so it runs without this origin's privileges and can't make requests.

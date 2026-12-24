@@ -12,6 +12,7 @@ function taskSections(t) {
     section('Task', `${t.key}: ${t.title}\n\n${t.description || ''}`.trim()),
     section('Acceptance criteria', has(t.criteria) ? t.criteria.map((c, i) => `${i + 1}. ${c.text}${c.done ? ` (done${c.evidence ? `: ${clip(c.evidence, 300)}` : ''})` : ''}`).join('\n') : ''),
     section('Project conventions', t.agent_brief),
+    section('Who the product is for', productText(t.product)),
     section('Lessons from earlier reviews', has(t.lessons) ? bullets(t.lessons.map((l) => l.text)) : ''),
     section('Read first', has(t.context) ? bullets(t.context.map((c) => (typeof c === 'string' ? c : (c.path ?? c.ref ?? JSON.stringify(c))))) : ''),
     section('Files this task may change', has(t.scope) ? bullets(t.scope) : ''),
@@ -31,6 +32,29 @@ const PLAN_FORMAT = `${FENCE}json
   "complete": null
 }
 ${FENCE}`;
+
+// Who the product is for. Words that come from the web are quoted and say so.
+function briefText(brief) {
+  return Object.entries(brief ?? {})
+    .map(([part, p]) => `${part}${p.guess ? ' (a guess)' : ''}: ${p.outside ? `${p.outside}\n${p.text}` : p.text}`)
+    .join('\n');
+}
+const productText = (p) => (p ? Object.entries(p).filter(([part]) => part !== 'guesses').map(([part, words]) => `${part}${p.guesses?.includes(part) ? ' (a guess)' : ''}: ${words}`).join('\n') : '');
+
+// One question of the project lead for one agent (src/lead.js). The board writes the question and checks the answer, so all kinds look alike here.
+function leadPrompt(turn) {
+  return [
+    `# ${turn.question}`,
+    section('The product', turn.project ? [turn.project.name, turn.project.description, turn.project.agent_brief].filter(Boolean).join('\n\n') : ''),
+    section('What the Director wants most', turn.goal),
+    section('Its brief', briefText(turn.brief)),
+    section('Doubts of the agent that checked it', Object.entries(turn.doubts ?? {}).map(([part, words]) => `${part}:\n${words}`).join('\n')),
+    section('Decisions', has(turn.decisions) ? bullets(turn.decisions.map((d) => `${d.id} ${d.title}: ${d.decision}`)) : ''),
+    section('Last time', turn.last_attempt),
+    `# How to work\n${turn.guidance}`,
+    `# How to end\nEnd your answer with one JSON block of this shape:\n${FENCE}json\n${JSON.stringify(turn.answer_format, null, 2)}\n${FENCE}`,
+  ];
+}
 
 export function buildTextPrompt(turn, { project, agent }) {
   const t = turn.task;
@@ -101,6 +125,8 @@ Don't change any file yourself.
 End your answer with one JSON block like this. Leave out what you don't need. "ref" is a name for a new task, for depends_on.
 ${PLAN_FORMAT}`,
     );
+  } else if (turn.lead_turn) {
+    lines.push(...leadPrompt(turn));
   } else if (turn.action === 'verify_completion') {
     lines.push(
       '# Check whether the project is really finished',

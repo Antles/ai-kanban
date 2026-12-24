@@ -105,8 +105,9 @@ test('create_epic is compact too', async () => {
   assert.ok((await s.rpc('create_epic', { project: 'CW', title: 'Theme 2', verbose: true })).progress);
 });
 
-// The cap was 80% of the old 46.9 KB (37.5 KB); review_task added 0.9 KB; loop + hands-off tools added ~6.4 KB.
-test('update_project is gone and tools/list stays under 46 KB (it was 46.9 KB)', async () => {
+// The cap was 80% of the old 46.9 KB (37.5 KB); review_task added 0.9 KB; loop + hands-off tools added ~6.4 KB;
+// the project lead's three tools 1.5 KB.
+test('update_project is gone and tools/list stays under 47.5 KB (it was 46.9 KB)', async () => {
   const res = await fetch(`${s.base}/mcp`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-agent': 'mcp-agent' },
@@ -114,5 +115,5 @@ test('update_project is gone and tools/list stays under 46 KB (it was 46.9 KB)',
   });
   const body = await res.text();
   assert.ok(!JSON.parse(body).result.tools.some((t) => t.name === 'update_project'));
-  assert.ok(body.length <= 46 * 1000, `tools/list is ${body.length} bytes`);
+  assert.ok(body.length <= 47.5 * 1000, `tools/list is ${body.length} bytes`);
 });

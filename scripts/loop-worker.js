@@ -153,6 +153,7 @@ export function createWorker(opts, spec, deps = {}) {
   const { log = console.log, run = runCli, sleep = realSleep, now = Date.now, api: ask = boardApi(opts, spec.agent), buildMcpPrompt } = deps;
   const me = spec.agent;
   const mine = (name) => String(name ?? '').toLowerCase() === me.toLowerCase();
+  const leadUrl = (turn) => `/api/lead/turns/${turn.lead_turn.id}`;
   const taskUrl = (key) => `/api/tasks/${encodeURIComponent(key)}`;
   const projectUrl = `/api/projects/${encodeURIComponent(opts.project)}`;
   const quietly = (promise) => promise.catch((err) => log(`(${err.message})`));
@@ -173,6 +174,13 @@ export function createWorker(opts, spec, deps = {}) {
   // Gives back whatever of this turn the agent still holds, with a note for whoever is next. Returns
   // whether there was anything, which means the turn came to nothing.
   async function settle(turn, { reason, dir, outOfUsage = false, tail = '' }) {
+    if (turn.lead_turn) {
+      // Without an answer by now, there won't be one. If there is, the board says that the turn is over.
+      return api('POST', `${leadUrl(turn)}/answer`, { failed: reason.slice(0, 1000), ...(outOfUsage && { out_of_usage: true }) }).then(() => true, (err) => {
+        if (err.status === 409) return false;
+        throw err;
+      });
+    }
     if (!turn.task || !['implement', 'review'].includes(turn.action)) return false;
     const task = await api('GET', taskUrl(turn.task.key));
     if (turn.action === 'review') {
@@ -198,6 +206,11 @@ export function createWorker(opts, spec, deps = {}) {
   // The board's side of a turn, for an agent that only answers in text. Returns why nothing came of it, or null.
   async function applyReply(turn, reply, dir) {
     const { task } = turn;
+    if (turn.lead_turn) {
+      if (reply.plan_error || !reply.plan) return reply.plan_error ?? 'it gave no JSON block';
+      await api('POST', `${leadUrl(turn)}/answer`, { answer: reply.plan });
+      return null;
+    }
     if (turn.action === 'implement') {
       if (reply.blocked && !reply.summary) return `blocked: ${reply.blocked}`;
       const before = (await git(dir, ['merge-base', 'HEAD', task.repo.base_branch], { allowFail: true })).stdout;
@@ -243,7 +256,8 @@ export function createWorker(opts, spec, deps = {}) {
 
   // Runs one turn. Returns {limit, why}: the usage-limit message if it hit one, and why nothing came of it.
   async function turnIn(turn, dir, repo) {
-    const text = spec.protocol === 'text';
+    // The board checks what a lead turn finds, so every agent answers those in text, also one that could talk to the board.
+    const text = spec.protocol === 'text' || Boolean(turn.lead_turn);
     const prompt = text ? buildTextPrompt(turn, { project: opts.project, agent: me }) : buildMcpPrompt(turn, dir);
     const command = agentCommand(spec, 'headless', { prompt, repo, project: opts.project, board: opts.url, apiKey: opts.apiKey });
     if (opts.dryRun) {
@@ -251,7 +265,8 @@ export function createWorker(opts, spec, deps = {}) {
       return {};
     }
     const wasClean = turn.action === 'review' && turn.task.workspace ? !(await dirty(dir)) : false;
-    const beat = turn.task ? setInterval(() => ask('POST', `${taskUrl(turn.task.key)}/heartbeat`, {}).catch(() => {}), BEAT_MS) : null;
+    const held = turn.lead_turn ? leadUrl(turn) : turn.task && taskUrl(turn.task.key);
+    const beat = held ? setInterval(() => ask('POST', `${held}/heartbeat`, {}).catch(() => {}), BEAT_MS) : null;
     const startedAt = now();
     let out;
     try {
@@ -301,7 +316,7 @@ export function createWorker(opts, spec, deps = {}) {
     // An agent that talks to the board itself works in the clone as it is. It is told to look at this branch, and may have no login to fetch it.
     if (host) await freshBase(repo, host, base, opts, log);
     // Planning and audits read the base branch as it is, in a checkout where a stray edit does no harm.
-    if (spec.protocol === 'text' && !opts.dryRun) {
+    if ((spec.protocol === 'text' || turn.lead_turn) && !opts.dryRun) {
       if (turn.action === 'implement') {
         await api('POST', `${taskUrl(task.key)}/release`, { checkpoint: '', out_of_usage: true });
         return { missing: `${spec.label} needs the project's merge queue, so each task has a folder of its own (npm run loop -- ${opts.project} --enable)` };
@@ -347,7 +362,7 @@ export function createWorker(opts, spec, deps = {}) {
         await sleep(Math.min(turn.retry_after_seconds ?? 2, opts.pollSeconds) * 1000);
         continue;
       }
-      log(`${turn.action.replace('_', ' ')}${turn.task ? ` ${turn.task.key}: ${turn.task.title}` : ''}`);
+      log(`${turn.action.replaceAll('_', ' ')}${turn.task ? ` ${turn.task.key}: ${turn.task.title}` : ''}`);
       const startedAt = now();
       let outcome;
       try {

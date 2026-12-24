@@ -106,13 +106,13 @@ const UNSEEN = /[\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff
 // What people see of a comment on the git host. An HTML comment is hidden from them there, with whatever is in it, but an agent would read
 // it. In code it isn't one: whichever starts first counts.
 const CODE_OR_HIDDEN = new RegExp(`${CODE.source}|<!--[\\s\\S]*?(?:-->|(?![\\s\\S]))`, 'gm');
-const visible = (markdown) =>
+export const visible = (markdown) =>
   String(markdown ?? '')
     .replace(/\r\n?|[\u2028\u2029]/g, '\n')
     .replace(UNSEEN, '')
     .replace(CODE_OR_HIDDEN, (part) => (part.startsWith('<!--') ? '' : part))
     .trim();
-const quoted = (text) => text.split('\n').map((l) => `> ${l}`.trimEnd()).join('\n');
+export const quoted = (text) => text.split('\n').map((l) => `> ${l}`.trimEnd()).join('\n');
 
 // What people wrote on a pull request, for the agent that did the work. Each line of theirs starts with "> ", so none of it can pass for
 // the board's own words. opening and close are the board's.

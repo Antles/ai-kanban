@@ -866,8 +866,8 @@ button.chip-setup, button.chip-blocked { border: 0; font-family: inherit; cursor
 .toast-action:hover { background: var(--surface-3); }
 
 /* What someone's role in the team can't use (src/access.js refuses it anyway). app.js puts the role on <body>. */
-body:not([data-role='admin']) #project-settings,
-body[data-role='viewer'] :is(#capture-link, .add-btn, .quick-add, [data-top-action], .comment-form, .list-add, .add-row, #loop-form, [data-loop-action], [data-lesson], .question-form .btn),
+body:not([data-role='admin']) :is(#project-settings, [data-needs-admin]),
+body[data-role='viewer'] :is(#capture-link, .add-btn, .quick-add, [data-top-action], .comment-form, .list-add, .add-row, #loop-form, [data-loop-action], [data-lead-action], .brief-pick, [data-lesson], .question-form .btn),
 body[data-role='viewer'] button:is([data-action='quick-add'], [data-action^='new-'], [data-action^='edit-'], [data-action^='delete-'], [data-action^='remove-'], [data-action$='-sprint'],
   [data-action='accept'], [data-action='request-changes'], [data-action='send-back'], [data-action='retry-pull'], [data-action='attach'], [data-action='clear-checkpoint'], [data-action='extract-criteria'], [data-action='recheck-context'], [data-action='toggle-owner'], [data-action='toggle-ms']) { display: none; }
 
@@ -1271,7 +1271,7 @@ body.capture-page { overflow: auto; display: block; }
 .loop-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: var(--space-3); }
 .loop-checks { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-5); }
 .loop-checks .check { flex-direction: row; align-items: center; gap: var(--space-2); }
-#loop .review-card :is(h2, h3, p) { margin: 0; }
+:is(#loop, #lead) .review-card :is(h2, h3, p) { margin: 0; }
 #loop .settings-group p { margin-bottom: var(--space-2); }
 .loop-prompts { display: flex; flex-direction: column; gap: var(--space-3); }
 .loop-prompt-box { background: var(--surface-3); border: var(--hairline) solid var(--border); border-radius: var(--radius-md); padding: var(--space-3); display: flex; flex-direction: column; gap: var(--space-2); }
@@ -1279,6 +1279,9 @@ body.capture-page { overflow: auto; display: block; }
 .loop-prompt-head strong { font-size: var(--text-md); color: var(--text-1); }
 .loop-prompt-head .spacer { flex: 1; }
 .loop-code { margin: 0; padding: var(--space-2) var(--space-3); background: var(--surface-1); border: var(--hairline) solid var(--border); border-radius: var(--radius-sm); font-family: var(--mono); font-size: var(--text-sm); color: var(--text-2); white-space: pre-wrap; word-break: break-word; overflow-x: auto; }
+.brief-part { display: flex; flex-direction: column; gap: var(--space-2); padding-top: var(--space-3); border-top: var(--hairline) solid var(--border); }
+.brief-part form { display: flex; flex-direction: column; gap: var(--space-2); }
+.brief-origin { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
 .loop-banner { background: var(--surface-3); border: var(--hairline) solid var(--border-strong); border-radius: var(--radius-md); padding: var(--space-3); display: flex; flex-direction: column; gap: var(--space-2); }
 .loop-limits { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-6); }
 .loop-limit { min-width: 140px; }

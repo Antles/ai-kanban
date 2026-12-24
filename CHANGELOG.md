@@ -3,6 +3,19 @@
 Each version says what changed and whether you need to do anything when you upgrade. Versions follow
 [semantic versioning](https://semver.org): only a new first number can need work from you.
 
+## Not released yet
+
+### New
+
+- **The project lead, first steps.** A loop can run as a lead: without a goal, from a brief that says who the product is for. An agent
+  drafts the brief from the code and docs, another one checks it, and you can change any part in the new Lead view. Agents never
+  replace what you wrote. It needs two agents. Loops with a goal work as before.
+- Briefings say who a task is for, in projects that have a brief.
+
+### Upgrading
+
+Nothing to do.
+
 ## 1.0.0
 
 The first release.

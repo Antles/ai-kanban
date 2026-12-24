@@ -1,3 +1,4 @@
+import { BRIEF_PARTS } from './lead.js';
 import { VERSION } from './version.js';
 import {
   STATUSES,
@@ -867,11 +868,11 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/loop/start': {
         parameters: [projectKey],
-        post: { summary: 'Configure and start a continuous autonomous project loop', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Configure and start a continuous autonomous project loop. mode "goal" (the default) ends when the goal is met. mode "lead" works from the project\'s brief and never ends by itself; it needs two agents, and on a team board an admin', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/loop/next': {
         parameters: [projectKey],
-        post: { summary: 'Claim next loop turn (implement, review, plan, verify_completion, wait, or stop); supports wait_seconds long-poll', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Claim next loop turn (implement, review, plan, verify_completion, wait, or stop; in lead mode also a lead turn, with lead_turn: {id, kind}); supports wait_seconds long-poll', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/loop/swap': {
         parameters: [projectKey],
@@ -888,6 +889,37 @@ export function buildOpenApi(baseUrl) {
       '/api/projects/{key}/loop/verify': {
         parameters: [projectKey],
         post: { summary: 'Peer-verify (accept or reject) a pending project loop completion proposal', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/projects/{key}/lead': {
+        parameters: [projectKey],
+        get: { summary: 'The project lead: its mode and status, what it is doing (now), the brief with who wrote each part, and its latest turns', responses: { 200: json({ type: 'object' }), ...errors } },
+      },
+      '/api/projects/{key}/brief': {
+        parameters: [projectKey],
+        patch: {
+          summary: 'Change parts of the brief: who the product is for. Where a person wrote a part, an agent\'s text is kept beside it as a proposal, which a person can take or leave',
+          requestBody: body({
+            type: 'object',
+            properties: {
+              ...Object.fromEntries(Object.entries(BRIEF_PARTS).map(([part, { ask }]) => [part, { description: `${ask}. A text, or {text, source}. An agent's text without a source is marked as a guess. Empty clears it (people only)` }])),
+              take: { type: 'array', items: { type: 'string', enum: Object.keys(BRIEF_PARTS) }, description: 'Parts whose proposal replaces the text (people only)' },
+              leave: { type: 'array', items: { type: 'string', enum: Object.keys(BRIEF_PARTS) }, description: 'Parts whose proposal is dropped (people only)' },
+            },
+          }),
+          responses: { 200: json({ type: 'object' }), ...errors },
+        },
+      },
+      '/api/lead/turns/{id}/answer': {
+        parameters: [pathParam('id', 'lead_turn.id of the turn')],
+        post: {
+          summary: 'Answer a lead turn, once, by the agent that got it. An incomplete answer is a 400 that lists what is missing, and saves nothing',
+          requestBody: body({ type: 'object', properties: { answer: { type: 'object', description: "In the shape of the turn's answer_format" }, failed: { type: 'string', description: 'Instead of an answer: why there is none' }, out_of_usage: { type: 'boolean', description: "With failed: the agent ran out of usage, so it doesn't count as a failure" } } }),
+          responses: { 200: json({ type: 'object' }), ...errors },
+        },
+      },
+      '/api/lead/turns/{id}/heartbeat': {
+        parameters: [pathParam('id', 'lead_turn.id of the turn')],
+        post: { summary: 'The agent is still working on its lead turn', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/loop/runs': {
         parameters: [projectKey],

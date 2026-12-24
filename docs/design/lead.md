@@ -21,7 +21,7 @@ How a loop goes from building what somebody asked for to deciding what is worth 
 | Step | Who (role) | What comes out |
 |---|---|---|
 | 1. Draft the brief, once | `plan` | A brief from the code and its docs, with its guesses marked |
-| 2. Check the draft | `review`, another agent | Corrections, and the alternatives with their addresses |
+| 2. Check the draft | `review`, another agent | What it doubts, and the alternatives with their addresses |
 | 3. Look, 3 turns by default, 2 of them research | `plan` | Findings |
 | 4. Check the findings | `review`, another agent | Each one holds, holds partly (with a narrower wording) or is wrong |
 | 5. Choose | `plan` | One to three bets, up to three fixes, or nothing, with the reason |
@@ -30,7 +30,7 @@ How a loop goes from building what somebody asked for to deciding what is worth 
 | 8. Build, review, prove, land | as today | Merged work |
 | 9. Check the result, when it is due | `review`, an agent that built no part of it if there is one (section 7) | Helped, not enough, didn't help or can't tell |
 
-Steps 1 and 2 only run when the brief is empty. "Change" in step 6 sends the bet back once: a `choose` turn about that bet alone, which may rewrite it or withdraw it. After a second "change" it is dropped for this cycle.
+Steps 1 and 2 only run when the brief is empty, and come before everything else, because every other step needs the brief. "Change" in step 6 sends the bet back once: a `choose` turn about that bet alone, which may rewrite it or withdraw it. After a second "change" it is dropped for this cycle.
 
 **The order of turns.** An agent that asks for its next turn gets the first of these that it may take:
 
@@ -72,10 +72,12 @@ So work that exists is always finished before the lead looks for more. Revising 
 
 All of these are new tables, added as migrations. Nothing is added to `tasks`.
 
-**`briefs`** (KB-94): one row per project and part. `project_id`, `part`, `text`, `guess`, `written_by`, `by_person`, `updated_at`, `proposed`. The parts are `users`, `value`, `alternatives`, `different`, `signals`, `off_limits` and `in_hands_when`.
+**`briefs`** (KB-94): one row per project and part. `project_id`, `part`, `text`, `guess`, `source`, `outside`, `written_by`, `by_person`, `doubt`, `checked_by`, `proposed`, `updated_at`. The parts are `users`, `value`, `alternatives`, `different`, `signals`, `off_limits` and `in_hands_when`.
 
 - A part that a person wrote is never overwritten by an agent. The agent's version is kept in `proposed` and shown beside it, and a person takes it or leaves it. The lead goes on with what the person wrote.
 - `in_hands_when` is `merged` (the default), `tagged` or `delivered`.
+- A part that names no `source` (a file, a decision) is marked as a guess by the board, whatever the agent says.
+- **The checker doesn't rewrite the brief,** because its turn reads the web and builders are told what the brief says. It says which parts it doubts and why, as outside text, and an agent without the web looks at those once more. Only the alternatives are the checker's own words. They are marked `outside`, and stay out of the briefings of tasks.
 
 **`findings`** and **`sightings`** (KB-95):
 
@@ -93,14 +95,14 @@ A sighting is one place where it was seen: a web address, a file at a commit, a 
 
 **`lead_cycles`** (KB-98): `number`, `started_at`, `ended_at`, `outcome`, `rest_until`, `rest_why`.
 
-**`lead_turns`** (KB-97, KB-98): the lead's work, one row per question. `cycle`, `kind`, `question`, `about` (which findings or bets), `agent`, `status` (`running`, `done` or `failed`), `started_at`, `ended_at`, `note`.
+**`lead_turns`** (KB-97, KB-98): the lead's work, one row per question. `cycle`, `kind`, `question`, `about` (which findings or bets), `agent`, `status` (`running`, `done`, `failed`, or `released` when the agent ran out of usage), `handed`, `answer`, `note`, `started_at`, `seen_at`, `ended_at`.
 
 **One door for answers.** An agent hands in a lead turn with `POST /api/lead/turns/:id/answer`, or the MCP tool `lead_answer`. The board checks the answer, writes all of it or nothing, and says what is missing.
 
 - **Why:** only the agent that got the turn can answer it, so nobody can accept a bet they weren't asked about. The rules are in one place. It takes one MCP tool instead of eight, which matters because every agent reads the tool list on every turn.
 - **Turned down:** a tool for each action (`propose_bet`, `challenge_bet`, `check_finding` and so on).
 
-**The cycle survives a restart,** because the step isn't kept in memory. It follows from the rows. An agent that asks again gets its own unfinished turn again. A turn whose agent hasn't been heard from for the claim limit goes to the next one.
+**The cycle survives a restart,** because the step isn't kept in memory. It follows from the rows. An agent that asks again gets its own unfinished turn again, three times at most. A turn whose agent hasn't been heard from for the claim limit goes to the next one.
 
 ## 5. Findings
 
@@ -263,10 +265,11 @@ Loop agents run commands unattended. Text from strangers can try to give them or
 - **"Web: no" means no web tools.** A turn that may run commands could still reach the network with one, unless its CLI's sandbox prevents that. That is why such a turn gets the text it needs and never the history files. KB-97 finds out what each CLI prevents.
 - **One set of findings to check is of one kind,** so a turn never needs two rows of this table.
 - **A turn that reads the web can't run commands or write.** It can read the copy of the code. For a private project that means a page could try to get code into a web address or a search. So the setting `research_sees_code` is off for a project unless somebody turns it on, and the turn works from the brief alone. That is also why drafting the brief and looking up its alternatives are two turns.
+- **The folder holds the copy of the code** in every turn except research and its checks, where this setting decides, and checking the draft brief. Every turn that has the copy can read it, also the choosing turn, which runs no commands.
 - **What that setting costs.** With it off, neither research nor its checker can say "this exists here already", which was the checker's most useful line in the trial. The question isn't dropped. Such a finding is marked "not compared with the code", and the choosing turn, which can read the code, has to answer it before using the finding. For public code there is nothing to protect, so the Lead view and the guide say to turn it on.
 - **What comes out of these turns** is stored as outside text: quoted, cleaned and marked, as with pull request comments. Later turns see it as evidence. KB-114, a hole in that cleaning, is fixed first.
 - **How a CLI is held to this** is written down per CLI in `scripts/agents.js`, as arguments for `web`, `read` and `run`. A CLI without them doesn't get those turns.
-- **A turn that ends with nothing usable** counts as failed, and is recorded. After two failures the step is skipped for this cycle. What a vendor's safety filter refuses isn't reworded to get past it.
+- **A turn that ends with nothing usable** counts as failed, and is recorded. After two failures the step is skipped for this cycle. Only drafting the brief is tried again an hour later, because there is no lead without one. What a vendor's safety filter refuses isn't reworded to get past it.
 - **Without internet,** the research turns are skipped, and the board says so.
 
 **What this doesn't protect against:** an agent CLI that ignores its own restrictions, and a finding that is simply false. The second is why another agent opens every source.

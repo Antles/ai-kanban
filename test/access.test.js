@@ -101,6 +101,10 @@ before(async () => {
     c.sprint = (await ann('POST', `/api/projects/${key}/sprints`, { name: `${SECRET} ${key} sprint`, tasks: [c.held] })).id;
     await ann('POST', `/api/projects/${key}/decisions`, { title: SECRET, decision: SECRET });
     await ann('POST', `/api/projects/${key}/lessons`, { text: `${SECRET} rule` });
+    await ann('PATCH', `/api/projects/${key}/brief`, { users: SECRET, value: SECRET });
+    c.turn = Number(
+      s.app.kanban.q("INSERT INTO lead_turns (project_id, kind, question, about, agent, started_at, seen_at) SELECT id, 'check_brief', ?, '{\"parts\":[]}', 'max-bot', '2026', '2026' FROM projects WHERE key = ?").run(SECRET, key).lastInsertRowid,
+    );
     ids[key] = c;
   }
   for (const key of ['OPEN', 'DONE', 'SIGN']) {
@@ -156,6 +160,9 @@ const REQUESTS = {
   'POST /api/projects/:key/loop/swap': () => ({ body: { from: 'max-peer', to: 'other' } }),
   'POST /api/projects/:key/loop/complete': (r) => ({ ...at('DONE')(r), body: { summary: 'All done' } }),
   'POST /api/projects/:key/loop/verify': (r) => ({ ...at('SIGN')(r), body: { verdict: 'accept' }, agent: 'max-peer' }),
+  'PATCH /api/projects/:key/brief': () => ({ body: { signals: 'Fewer bugs' } }),
+  'POST /api/lead/turns/:id/answer': ({ c }) => ({ id: c.turn, body: { answer: {} } }),
+  'POST /api/lead/turns/:id/heartbeat': ({ c }) => ({ id: c.turn }),
   'GET /api/projects/:key/loop/runs/:id': () => ({ id: 'latest' }),
   'GET /api/projects/:key/loop/runs/:id/report.html': () => ({ id: 'latest' }),
   'POST /api/projects/:key/usage': () => ({ body: { input_tokens: 5 } }),
@@ -221,7 +228,7 @@ const REQUESTS = {
   'DELETE /api/tokens/:id': (r) => ({ id: r.c.token ?? ownToken(r) }),
 };
 const ours = (key) => ({ ...ids[key], team: 1 });
-const missing = () => ({ missing: true, key: 'NOPE', team: 99, token: 99, ...Object.fromEntries(['epic', 'free', 'held', 'plain', 'gated', 'review'].map((k) => [k, 'NOPE-1'])), attachment: 99999, question: 99999, milestone: 99999, sprint: 99999 });
+const missing = () => ({ missing: true, key: 'NOPE', team: 99, token: 99, ...Object.fromEntries(['epic', 'free', 'held', 'plain', 'gated', 'review'].map((k) => [k, 'NOPE-1'])), attachment: 99999, question: 99999, turn: 99999, milestone: 99999, sprint: 99999 });
 
 // The request for a route, made from its pattern. A route this test has no request for fails it.
 function make(route, me, c) {
@@ -473,6 +480,8 @@ const CALLS = {
   loop_swap_agent: () => ({ from: 'max-peer', to: 'other' }),
   loop_next_turn: () => ({ wait_seconds: 0 }),
   loop_complete: ({ c }) => ({ project: c.missing ? c.key : 'DONE', mode: 'propose', summary: 'All done' }),
+  update_brief: () => ({ parts: { signals: 'Fewer bugs' } }),
+  lead_answer: ({ c }) => ({ turn: c.turn, answer: {} }),
   get_attachment: ({ c }) => ({ id: c.attachment }),
   create_epic: () => ({ title: 'E' }),
   update_sprint: ({ c }) => ({ sprint: String(c.sprint), goal: 'x', project: undefined }),
@@ -598,6 +607,30 @@ test('hands-off is a project setting: a member’s start of a loop can’t switc
     assert.equal((await s.ask('ann', { url: `/api/projects/SHUT/repo?path=${repo.dir}` })).body.ok, true);
     assert.equal((await start('ann')).body.hands_off, true);
     assert.equal((await resume('max')).status, 200, 'now that it is on, a member runs loops');
+  } finally {
+    await s.close();
+  }
+});
+
+test('only an admin turns on lead mode; a member may pause, resume and stop it', async () => {
+  const s = await board();
+  try {
+    const loop = (me, method, body) => s.ask(me, { method, url: `/api/projects/OPEN/loop${method === 'POST' ? '/start' : ''}`, body });
+    const lead = { mode: 'lead', participants: ['max-bot', 'max-peer'] };
+    const refused = async (res) => {
+      assert.equal(res.status, 403);
+      assert.match(res.body.error, /Only an admin can turn on lead mode/);
+    };
+    for (const me of ['max', 'max-bot']) for (const method of ['POST', 'PATCH']) await refused(await loop(me, method, lead));
+    // Nor in two steps, while the loop isn't running.
+    await loop('max', 'PATCH', { status: 'paused' });
+    await refused(await loop('max', 'PATCH', { mode: 'lead' }));
+
+    assert.equal((await loop('ann', 'POST', lead)).body.config.mode, 'lead');
+    for (const status of ['paused', 'running', 'stopped']) assert.equal((await loop('max', 'PATCH', { status })).status, 200, status);
+    await refused(await loop('max', 'PATCH', { status: 'running' }));
+    await refused(await loop('max', 'POST', {}));
+    assert.equal((await loop('max', 'POST', { mode: 'goal', goal: 'Go' })).status, 200);
   } finally {
     await s.close();
   }

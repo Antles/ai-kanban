@@ -1,0 +1,191 @@
+// The Lead view: what the project lead is doing, and the brief it works from. app.js hands over its helpers, as it does to team.js.
+// The words of the brief can come from an agent or the web, so everything here is escaped or goes through markdown().
+import { esc, markdown } from './markdown.js';
+import { menuButton } from './menu.js';
+
+const TURN_NAMES = { draft_brief: 'Drafted the brief', check_brief: 'Checked the brief' };
+const NOW_NAMES = { draft_brief: 'Drafting the brief', check_brief: 'Checking the brief' };
+const TURN_STATE = { running: ['chip-waiting', 'now'], done: ['chip-proven', 'done'], failed: ['chip-blocked', 'failed'], released: ['chip-pending', 'given back'] };
+const IN_HANDS = [
+  { value: 'merged', label: 'Merged', hint: 'They use the base branch' },
+  { value: 'tagged', label: 'Tagged', hint: 'A version is tagged' },
+  { value: 'delivered', label: 'Delivered', hint: 'Somebody says so' },
+];
+
+function headHtml(lead, { participants }) {
+  const on = lead.mode === 'lead' && ['running', 'paused'].includes(lead.status);
+  const button = (action, label, kind = '') => `<button type="button" class="btn${kind}" data-lead-action="${action}">${label}</button>`;
+  if (on) {
+    const running = lead.status === 'running';
+    return `<div class="review-card">
+      <div class="loop-head-row"><h2>Project lead</h2><span class="loop-status loop-status-${esc(lead.status)}">${esc(lead.status)}</span><span class="spacer"></span>
+        ${running ? button('pause', 'Pause') : button('resume', 'Resume', ' btn-primary')}${button('stop', 'Stop', ' btn-danger')}</div>
+      <p>${esc(running ? lead.now : (lead.stop_reason ?? 'Paused.'))}</p>
+    </div>`;
+  }
+  const busy = lead.mode === 'goal' && ['running', 'paused'].includes(lead.status);
+  return `<form class="review-card" data-form="lead">
+    <h2>Project lead</h2>
+    <p>A lead works without a goal. It works out who this project is for, and goes on until you stop it. One agent plans and builds, and another
+      checks what it writes and does. You can change the brief below at any time.</p>
+    <p class="muted small">This version writes the brief and builds what is in To Do. It doesn't look for work by itself yet.</p>
+    <div class="loop-grid" data-needs-admin>
+      <label class="field"><span>Agents, at least two</span>
+        <input name="participants" value="${esc(participants)}" placeholder="claude, codex" spellcheck="false" />
+        <small>Optional roles, e.g. claude:plan+implement, codex:review</small></label>
+    </div>
+    ${busy ? '<p class="small">This project has a loop with a goal. Starting the lead ends it.</p>' : ''}
+    <div class="actions" data-needs-admin><button type="submit" class="btn btn-primary">Start the lead</button></div>
+  </form>`;
+}
+
+// Who wrote a part, and how sure it is.
+function originHtml(p, { ago, fullDate }) {
+  if (!p.text) return '';
+  const chips = [
+    p.guess && '<span class="chip-rework" title="The agent that wrote it named no source for this">a guess</span>',
+    p.outside && '<span class="chip-outside" title="These words come from web pages">from the web</span>',
+  ].filter(Boolean);
+  const by = p.by_person ? `Written by ${esc(p.written_by)}` : `${esc(p.written_by)}${p.source ? `, from ${esc(p.source)}` : ''}`;
+  const checked = p.by_person || p.outside ? '' : p.checked_by ? ` · checked by ${esc(p.checked_by)}` : ' · not checked by another agent yet';
+  return `<p class="muted small brief-origin">${chips.join(' ')}<span>${by}${checked} · <time title="${fullDate(p.updated_at)}">${ago(p.updated_at)}</time></span></p>`;
+}
+
+function editHtml(p, draft) {
+  return `<form data-form="brief" data-part="${p.part}"><textarea name="text" rows="4" maxlength="1500" aria-label="${esc(p.title)}">${esc(draft)}</textarea>
+    <div class="actions"><button type="button" class="btn" data-lead-action="cancel">Cancel</button><button type="submit" class="btn btn-primary">Save</button></div></form>`;
+}
+
+function partHtml(p, view) {
+  const open = view.editing === p.part;
+  const picked = p.part === 'in_hands_when';
+  const words = picked ? esc(IN_HANDS.find((o) => o.value === p.text)?.label ?? p.text) : markdown(p.text);
+  const change = picked
+    ? `<span class="brief-pick">${menuButton('in-hands-when', { label: p.title, options: IN_HANDS, value: p.text, placeholder: 'Choose', variant: 'compact', onChange: view.onPick })}</span>`
+    : `<button type="button" class="btn btn-ghost" data-lead-action="edit" aria-label="Edit ${esc(p.title)}">Edit</button>`;
+  return `<section class="brief-part" data-part="${p.part}">
+    <div class="loop-head-row"><h3>${esc(p.title)}</h3><span class="spacer"></span>
+      ${open ? '' : change}</div>
+    <p class="muted small">${esc(p.about)}</p>
+    ${open ? editHtml(p, view.draft) : p.text ? `<div class="markdown">${words}</div>` : '<p class="muted">Nothing yet.</p>'}
+    ${open ? '' : originHtml(p, view)}
+    ${p.doubt ? `<p class="small"><strong>${esc(p.checked_by)} doubts this:</strong> ${esc(p.doubt)}</p>` : ''}
+    ${
+      p.proposed
+        ? `<div class="loop-banner"><span class="small"><strong>${esc(p.proposed.by)} suggests:</strong></span><div class="markdown">${markdown(p.proposed.text)}</div>
+          <div class="actions"><button type="button" class="btn" data-lead-action="leave">Keep mine</button><button type="button" class="btn btn-primary" data-lead-action="take">Use this</button></div></div>`
+        : ''
+    }
+  </section>`;
+}
+
+function turnsHtml(turns, { ago, fullDate }) {
+  if (!turns.length) return '';
+  return `<div class="review-card"><h3>What the lead did</h3>
+    <ul class="run-list">${turns
+      .map((t) => {
+        const [cls, label] = TURN_STATE[t.status];
+        const name = (t.status === 'running' ? NOW_NAMES : TURN_NAMES)[t.kind] ?? t.kind;
+        const at = t.ended_at ?? t.started_at;
+        return `<li><span class="${cls}">${label}</span><span class="lesson-text">${esc(name)}${t.note ? ` <span class="muted small">${esc(t.note)}</span>` : ''}</span>
+          <span class="muted small">${esc(t.agent)} · <time title="${fullDate(at)}">${ago(at)}</time></span></li>`;
+      })
+      .join('')}</ul></div>`;
+}
+
+// The whole view as HTML. view: {participants, editing, draft, onPick, ago, fullDate}
+export function leadHtml(lead, view) {
+  return `<div class="review-main">${headHtml(lead, view)}
+    <div class="review-card"><h2>The brief</h2>
+      <p class="muted small">Who the product is for and what counts as better for them. The lead judges every idea by this. What you write here stays: agents can suggest
+        something else, but not replace it.</p>
+      ${lead.brief.parts.map((p) => partHtml(p, view)).join('')}</div>
+    ${turnsHtml(lead.turns, view)}</div>`;
+}
+
+export function createLeadView({ root, api, attempt, toast, ago, fullDate, projectKey, participants, parseParticipants, onLoop, placeholder }) {
+  let lead = null;
+  let editing = null;
+  let draft = '';
+  let agents = null; // What is typed in the start form, so that a live update doesn't undo it.
+  const url = (path) => `/api/projects/${projectKey()}/${path}`;
+
+  function render() {
+    if (!projectKey()) return;
+    if (lead?.project !== projectKey()) {
+      root.innerHTML = placeholder();
+      return;
+    }
+    root.innerHTML = leadHtml(lead, { participants: agents ?? participants(), editing, draft, onPick: (value) => patchBrief({ in_hands_when: value }, 'Saved'), ago, fullDate });
+  }
+
+  async function load({ force = false } = {}) {
+    const key = projectKey();
+    if (!key) return;
+    if (lead?.project !== key) {
+      [lead, editing, draft, agents] = [null, null, '', null];
+      render();
+    }
+    const fresh = await api(url('lead')).catch(() => null);
+    if (!fresh || key !== projectKey()) return;
+    lead = fresh;
+    const typing = root.contains(document.activeElement) && document.activeElement.matches('input, textarea');
+    if (!typing || force) render();
+  }
+
+  async function change(request, done) {
+    const res = await attempt(request);
+    if (!res) return false;
+    toast(done);
+    await load({ force: true });
+    return true;
+  }
+  const patchBrief = (body, done) => change(api(url('brief'), { method: 'PATCH', body }), done);
+
+  root.addEventListener('input', (e) => {
+    if (e.target.closest('[data-form="brief"]')) draft = e.target.value;
+    else if (e.target.name === 'participants') agents = e.target.value;
+  });
+
+  root.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = e.target;
+    if (form.dataset.form === 'lead') {
+      const body = { mode: 'lead', participants: parseParticipants(form.elements.participants.value) };
+      if (await change(api(url('loop/start'), { method: 'POST', body }), 'Started the lead')) onLoop();
+      return;
+    }
+    const { part } = form.dataset;
+    const text = form.elements.text.value;
+    const was = editing;
+    editing = null;
+    if (!(await patchBrief({ [part]: text }, 'Saved'))) {
+      editing = was;
+      draft = text;
+      render();
+    }
+  });
+
+  root.addEventListener('click', async (e) => {
+    const action = e.target.closest('[data-lead-action]')?.dataset.leadAction;
+    if (!action) return;
+    const part = e.target.closest('[data-part]')?.dataset.part;
+    if (action === 'edit') {
+      editing = part;
+      draft = lead.brief.parts.find((p) => p.part === part).text;
+      render();
+      root.querySelector('[data-form="brief"] [name="text"]')?.focus();
+    } else if (action === 'cancel') {
+      editing = null;
+      render();
+    } else if (action === 'take' || action === 'leave') {
+      await patchBrief({ [action]: [part] }, action === 'take' ? 'Using the suggestion' : 'Kept yours');
+    } else {
+      const status = { pause: 'paused', resume: 'running', stop: 'stopped' }[action];
+      const body = { status, ...(status !== 'running' && { stop_reason: `${status === 'paused' ? 'Paused' : 'Stopped'} from the board` }) };
+      if (await change(api(url('loop'), { method: 'PATCH', body }), { pause: 'Lead paused', resume: 'Lead resumed', stop: 'Lead stopped' }[action])) onLoop();
+    }
+  });
+
+  return { load, render };
+}

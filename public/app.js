@@ -9,6 +9,7 @@ import { fuzzyRank } from './fuzzy.js';
 import { fileChip, imageHtml } from './media.js';
 import { createTeamUi, joinSecret } from './team.js';
 import { createTeamSettings } from './team-settings.js';
+import { createLeadView } from './lead.js';
 import { sendKey, tradeSavedKey } from './key.js';
 
 const STATUS_NAMES = { backlog: 'Backlog', todo: 'To Do', in_progress: 'In Progress', review: 'Review', done: 'Done' };
@@ -16,7 +17,7 @@ const STATUSES = Object.keys(STATUS_NAMES);
 const PRIORITIES = ['urgent', 'high', 'medium', 'low'];
 const TYPES = ['task', 'feature', 'bug', 'chore', 'spike'];
 const TASK_KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/;
-const VIEWS = ['inbox', 'board', 'plan', 'review', 'loop'];
+const VIEWS = ['inbox', 'board', 'plan', 'review', 'loop', 'lead'];
 
 const store = {
   get(key, fallback) {
@@ -104,6 +105,7 @@ const els = {
   review: $('#review'),
   reviewCount: $('#review-count'),
   loop: $('#loop'),
+  lead: $('#lead'),
   loopBadge: $('#loop-badge'),
   inbox: $('#inbox'),
   inboxCount: $('#inbox-count'),
@@ -293,7 +295,7 @@ async function loadProjects() {
 // A project's mark in the sidebar: its first letter on its own hue.
 const projectMark = (p) => `<span class="project-mark" style="--hue:${hue(p.key)}" aria-hidden="true">${esc(p.key[0])}</span>`;
 
-const VIEW_NAMES = { inbox: 'Inbox', board: 'Board', plan: 'Plan', review: 'Review', loop: 'Loop' };
+const VIEW_NAMES = { inbox: 'Inbox', board: 'Board', plan: 'Plan', review: 'Review', loop: 'Loop', lead: 'Lead' };
 
 // The sidebar's project list; the current project carries its views (Board, Plan, Review) under it.
 function renderProjectPicker() {
@@ -849,6 +851,7 @@ async function loadBoard() {
   await loadLoop();
   if (state.view === 'plan') await loadPlan();
   if (state.view === 'review') await loadReview();
+  if (state.view === 'lead') await leadView.load();
 }
 
 const refreshBoard = debounce(loadBoard, 120);
@@ -967,6 +970,7 @@ function renderView() {
   if (state.view === 'plan') renderPlan();
   else if (state.view === 'review') renderReview();
   else if (state.view === 'loop') renderLoop();
+  else if (state.view === 'lead') leadView.render();
   else if (state.view === 'inbox') renderInbox();
   else renderBoard();
 }
@@ -980,12 +984,14 @@ function setView(view) {
   els.plan.hidden = view !== 'plan';
   els.review.hidden = view !== 'review';
   els.loop.hidden = view !== 'loop';
+  els.lead.hidden = view !== 'lead';
   els.inbox.hidden = view !== 'inbox';
   renderFilters();
   updateFilterVisibility();
   if (view === 'plan') loadPlan();
   else if (view === 'review') loadReview();
   else if (view === 'loop') loadLoop();
+  else if (view === 'lead') leadView.load();
   else if (view === 'inbox') loadInbox();
   else renderBoard();
 }
@@ -1647,7 +1653,10 @@ const keptOpen = (id) => `data-open-id="${id}"${state.changesOpen.has(id) ? ' op
 // On a team board: whose agent did it.
 const ownerHtml = (a) => (a.owner ? ` <span class="muted">(${esc(a.owner)}'s agent)</span>` : '');
 
+const BRIEF_NAMES = { users: 'users', value: 'value', alternatives: 'alternatives', different: 'what makes it different', signals: 'signals', off_limits: 'off limits', in_hands_when: "in users' hands when" };
+
 function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
+  const parts = (list) => (list?.length === Object.keys(BRIEF_NAMES).length ? 'all parts' : (list ?? []).map((p) => BRIEF_NAMES[p] ?? esc(p)).join(', ') || 'nothing');
   const task = withTask && a.task ? ` ${taskLink(a.task)}` : '';
   const on = (d) => (d.owner ? ` <span class="muted">on ${esc(machineOf(d))}</span>` : '');
   switch (a.action) {
@@ -1729,7 +1738,21 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
     case 'lesson_retired':
       return `retired lesson ${esc(a.detail.id)}: “${esc(a.detail.text)}”${a.detail.reason ? ` (${esc(a.detail.reason)})` : ''}`;
     case 'loop_started':
-      return 'started the loop';
+      return a.detail.mode === 'lead' ? 'started the project lead' : 'started the loop';
+    case 'brief_drafted':
+      return `wrote ${parts(a.detail.written)} of the brief${a.detail.guesses?.length ? `; ${parts(a.detail.guesses)} ${a.detail.guesses.length === 1 ? 'is a guess' : 'are guesses'}` : ''}`;
+    case 'brief_revised':
+      return `rewrote ${parts([...(a.detail.written ?? []), ...(a.detail.proposed ?? [])])} of the brief after another agent's doubts`;
+    case 'brief_checked':
+      return `checked the brief${a.detail.doubts.length ? ` and doubts ${parts(a.detail.doubts)}` : ''}${a.detail.alternatives !== undefined ? `; found ${a.detail.alternatives} ${a.detail.alternatives === 1 ? 'alternative' : 'alternatives'}` : ''}`;
+    case 'brief_changed':
+      return [
+        a.detail.written && `changed ${parts(a.detail.written)} in the brief`,
+        a.detail.cleared && `cleared ${parts(a.detail.cleared)} in the brief`,
+        a.detail.proposed && `suggested other words for ${parts(a.detail.proposed)} in the brief`,
+        a.detail.taken && `took the suggestion for ${parts(a.detail.taken)} in the brief`,
+        a.detail.left && `turned down the suggestion for ${parts(a.detail.left)} in the brief`,
+      ].filter(Boolean).join(', ');
     case 'loop_updated':
       return `set the loop to ${esc(a.detail.status)}${a.detail.stop_reason ? `: ${esc(a.detail.stop_reason)}` : ''}`;
     case 'loop_paused':
@@ -2766,7 +2789,7 @@ function paletteCommands() {
       group: 'Go to',
       label: `Go to ${VIEW_NAMES[view]}`,
       shortcut: `G ${GO_KEYS[view].toUpperCase()}`,
-      icon: icon({ inbox: 'inbox', board: 'square-kanban', plan: 'calendar-range', review: 'eye', loop: 'bot' }[view], { size: 14 }),
+      icon: icon({ inbox: 'inbox', board: 'square-kanban', plan: 'calendar-range', review: 'eye', loop: 'bot', lead: 'compass' }[view], { size: 14 }),
       run: () => {
         closeModal();
         setView(view);
@@ -2836,7 +2859,7 @@ function openCommandPalette() {
 // ------------------------------------------------------------- shortcuts
 
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
-const GO_KEYS = { inbox: 'i', board: 'b', plan: 'p', review: 'r', loop: 'l' };
+const GO_KEYS = { inbox: 'i', board: 'b', plan: 'p', review: 'r', loop: 'l', lead: 'e' };
 const FIELD_KEYS = { s: 'status', p: 'priority', a: 'assignee' };
 
 // Every shortcut, for the ? sheet. Keys in one entry are pressed together (⌘ K) or in turn (G then B).
@@ -4705,6 +4728,14 @@ function openApiKeyModal() {
 
 const teamUi = createTeamUi({ $, api, esc, toast, attempt, openModal, modalRoot: els.modalRoot, auth: () => state.auth, onSignedIn });
 const teamSettings = createTeamSettings({ $, $$, api, menuButton, icon, esc, avatar, ago, fullDate, toast, attempt, confirmClick, openModal, modalRoot: els.modalRoot, auth: () => state.auth, projects: () => state.projects, openAccount: teamUi.openAccount });
+const leadView = createLeadView({
+  root: els.lead, api, attempt, toast, ago, fullDate,
+  projectKey: () => state.projectKey,
+  participants: () => (state.loop?.participants?.length ? formatParticipantsInput(state.loop.participants) : 'claude, codex'),
+  parseParticipants: parseParticipantsInput,
+  onLoop: loadLoop,
+  placeholder: () => skeleton('review'),
+});
 const needsSignIn = () => state.auth?.mode === 'team' && !state.auth.user;
 
 // Someone's role in the current project's team. On a personal board they may do everything. The server decides (src/access.js); the

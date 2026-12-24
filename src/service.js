@@ -11,6 +11,7 @@ import { PullFollower } from './pull-follow.js';
 import { GIT_HOSTS, gitHost, landsLater, taskBranch } from './pull-request.js';
 import { RunnerJobs } from './runner-jobs.js';
 import { Scores, normProvider } from './scores.js';
+import { Lead, LOOP_MODES } from './lead.js';
 import { Lessons } from './lessons.js';
 import { LoopRuns } from './loop-runs.js';
 import { Teams } from './teams.js';
@@ -967,6 +968,8 @@ function formatActivity(row) {
 }
 
 const DEFAULT_LOOP_CONFIG = {
+  // goal: work toward the goal, then stop. lead: work from the project's brief, and never stop by itself (lead.js).
+  mode: 'goal',
   max_iterations: 100,
   max_review_rounds: 3,
   auto_triage_backlog: true,
@@ -1030,6 +1033,7 @@ function normParticipants(value) {
 function normLoopConfig(input = {}, current = DEFAULT_LOOP_CONFIG) {
   const next = { ...DEFAULT_LOOP_CONFIG, ...current };
   for (const [field, limits] of Object.entries(LOOP_LIMITS)) next[field] = num(input[field], field, { ...limits, fallback: next[field] });
+  if (input.mode !== undefined) next.mode = oneOf(input.mode, LOOP_MODES, 'mode');
   for (const field of ['auto_triage_backlog', 'allow_task_generation', 'require_completion_signoff', 'routing']) {
     if (input[field] !== undefined) next[field] = input[field] === true || input[field] === 'true';
   }
@@ -1090,6 +1094,7 @@ export class Kanban {
     this.pulls = new PullFollower(this);
     this.scores = new Scores(this);
     this.lessons = new Lessons(this);
+    this.lead = new Lead(this);
     this.runs = new LoopRuns(this);
     this.teams = new Teams(this);
     this.tokens = new Tokens(this);
@@ -2633,6 +2638,7 @@ export class Kanban {
     const lessons = this.lessons.forTask(this.taskRow(task.key));
     const epicTitle = task.epic ? this.taskRow(task.epic).title : null;
     const matched = sections.filter((sec) => sectionMatches(sec, task, epicTitle));
+    const product = this.lead.forTask(project.id);
     const brief = [project.agent_brief, ...matched.map((sec) => `## ${sectionTitle(sec)}\n\n${sec.body}`)].filter(Boolean).join('\n\n');
     // The resume note goes right after the title, so it's read before the description.
     const { id, key, project: projectKey, number, external_id: externalId, title, checkpoint, ...rest } = task;
@@ -2649,6 +2655,7 @@ export class Kanban {
       agent_brief: brief,
       ...(matched.length && { brief_sections: matched.map(sectionTitle) }),
       ...(lessons.length && { lessons }),
+      ...(product && { product }),
       ...(checks.length && { checks }),
       ...(decisions.length && { decisions }),
     };
@@ -4686,6 +4693,16 @@ export class Kanban {
     this.q('UPDATE projects SET settings = ?, updated_at = ? WHERE id = ?').run(JSON.stringify({ ...JSON.parse(project.settings ?? '{}'), hands_off: true }), ts, project.id);
   }
 
+  // A lead works for weeks on people's machines, so on a team board an admin turns it on. Anyone who works there can stop it.
+  // In a tx, after the loop's row is written.
+  assertLeadMode(project, before, status, config, participants) {
+    if (config.mode !== 'lead') return;
+    const wasOn = before && JSON.parse(before.config || '{}').mode === 'lead';
+    const goesOn = wasOn && (status !== 'running' || ['running', 'paused'].includes(before.status));
+    if (!goesOn && !this.access.isAdmin(project.team_id)) throw new ApiError(403, `Only an admin can turn on lead mode in ${project.key}: it decides what is built there for as long as it runs`);
+    if (status === 'running') this.lead.assertCanLead(project, participants);
+  }
+
   startLoop(projectKey, input = {}, actor, { role = 'agent' } = {}) {
     const loop = this.tx(() => {
       const project = this.projectRow(projectKey);
@@ -4698,8 +4715,6 @@ export class Kanban {
         this.switchHandsOff(project);
       }
       const existing = this.loopRow(project.id);
-      const goal =
-        input.goal !== undefined ? (text(input.goal, 'goal', { max: 20000 }) ?? '') : (existing?.goal ?? project.description ?? '');
       const participants =
         input.participants !== undefined
           ? normParticipants(input.participants)
@@ -4707,7 +4722,11 @@ export class Kanban {
             ? JSON.parse(existing.participants || '[]')
             : [];
       const mergedInput = { ...(input.config ?? {}), ...input };
-      const config = normLoopConfig(mergedInput, existing ? JSON.parse(existing.config || '{}') : DEFAULT_LOOP_CONFIG);
+      const before = existing ? JSON.parse(existing.config || '{}') : DEFAULT_LOOP_CONFIG;
+      const config = normLoopConfig(mergedInput, before);
+      // A lead works from its brief. The goal of a loop that ran here earlier isn't what somebody wants from it now.
+      const lastGoal = config.mode === 'lead' && before.mode !== 'lead' ? '' : (existing?.goal ?? project.description ?? '');
+      const goal = input.goal !== undefined ? (text(input.goal, 'goal', { max: 20000 }) ?? '') : lastGoal;
       const resetIterations =
         input.reset_iterations !== undefined
           ? input.reset_iterations === true || input.reset_iterations === 'true'
@@ -4729,12 +4748,14 @@ export class Kanban {
            VALUES (?, 'running', ?, ?, ?, ?, ?, ?)`,
         ).run(project.id, goal, JSON.stringify(participants), JSON.stringify(config), iteration, startedAt, ts);
       }
+      this.assertLeadMode(project, existing, 'running', config, participants);
       this.runs.sync(project.id, { restart: resetIterations });
       this.q("UPDATE project_loops SET plan_state = NULL, seen = '{}' WHERE project_id = ?").run(project.id);
       this.log(project.id, null, null, actor, 'loop_started', {
         goal: goal.slice(0, 300),
         participants: participants.map((p) => p.agent),
         max_iterations: config.max_iterations,
+        ...(config.mode === 'lead' && { mode: 'lead' }),
       });
       return this.formatLoop(this.projectRow(project.key), this.loopRow(project.id));
     });
@@ -4756,11 +4777,13 @@ export class Kanban {
           throw new ApiError(409, `${project.key} must have hands_off enabled to run a loop`);
         }
       }
-      const goal = patch.goal === undefined ? (existing?.goal ?? '') : (text(patch.goal, 'goal', { max: 20000 }) ?? '');
       const participants =
         patch.participants === undefined ? (existing ? JSON.parse(existing.participants || '[]') : []) : normParticipants(patch.participants);
       const cfgPatch = { ...(patch.config ?? {}), ...patch };
-      const config = normLoopConfig(cfgPatch, existing ? JSON.parse(existing.config || '{}') : DEFAULT_LOOP_CONFIG);
+      const before = existing ? JSON.parse(existing.config || '{}') : DEFAULT_LOOP_CONFIG;
+      const config = normLoopConfig(cfgPatch, before);
+      const lastGoal = config.mode === 'lead' && before.mode !== 'lead' ? '' : (existing?.goal ?? '');
+      const goal = patch.goal === undefined ? lastGoal : (text(patch.goal, 'goal', { max: 20000 }) ?? '');
       const stopReason =
         patch.stop_reason !== undefined
           ? (text(patch.stop_reason, 'stop_reason', { max: 2000 }) || null)
@@ -4770,7 +4793,9 @@ export class Kanban {
       const clearPlan = patch.clear_plan_lock === true || ['idle', 'stopped', 'completed'].includes(nextStatus);
       const activePlanAgent = clearPlan ? null : (existing?.active_plan_agent ?? null);
       const activePlanAt = clearPlan ? null : (existing?.active_plan_at ?? null);
-      const proposal = nextStatus === 'idle' || nextStatus === 'stopped' ? null : (existing?.completion_proposal ?? null);
+      const leading = config.mode === 'lead';
+      if (leading && nextStatus === 'completed') throw new ApiError(409, this.lead.noFinish(project.key));
+      const proposal = nextStatus === 'idle' || nextStatus === 'stopped' || leading ? null : (existing?.completion_proposal ?? null);
       const iteration = patch.reset_iterations === true ? 0 : (existing?.iteration ?? 0);
       const startedAt = nextStatus === 'running' && !existing?.started_at ? ts : (existing?.started_at ?? null);
       const completedAt = nextStatus === 'completed' ? (existing?.completed_at ?? ts) : nextStatus === 'running' ? null : (existing?.completed_at ?? null);
@@ -4816,6 +4841,7 @@ export class Kanban {
           completedAt,
         );
       }
+      this.assertLeadMode(project, existing, nextStatus, config, participants);
       this.runs.sync(project.id);
       if (nextStatus === 'running' && existing?.status !== 'running') this.q('UPDATE project_loops SET plan_state = NULL WHERE project_id = ?').run(project.id);
       this.log(project.id, null, null, actor, 'loop_updated', { status: nextStatus, ...(stopReason && { stop_reason: stopReason }) });
@@ -4854,6 +4880,7 @@ export class Kanban {
         throw new ApiError(409, `Loop for ${project.key} is not running (status: ${row?.status ?? 'idle'})`);
       }
       const config = normLoopConfig({}, JSON.parse(row.config || '{}'));
+      if (config.mode === 'lead') throw new ApiError(409, this.lead.noFinish(project.key));
       const openStatuses = config.auto_triage_backlog ? ['backlog', 'todo', 'in_progress', 'review'] : ['todo', 'in_progress', 'review'];
       const remaining = this.q(
         `${TASK_SELECT} WHERE t.project_id = ? AND ${NOT_EPIC_SQL} AND t.shelved = 0 AND t.status IN (${openStatuses.map(() => '?').join(', ')}) ORDER BY ${BOARD_ORDER_SQL}`,
@@ -5246,7 +5273,8 @@ export class Kanban {
           this.setEscalations(project.id, 'planning', 'cleared');
         } else if (!fresh.active_plan_agent) this.setEscalations(project.id, 'planning', 'open');
 
-        if (fresh.iteration >= config.max_iterations) {
+        const leading = config.mode === 'lead';
+        if (!leading && fresh.iteration >= config.max_iterations) {
           return pause(`Reached max_iterations (${config.max_iterations}). Review progress and resume or increase max_iterations.`);
         }
         const over = this.overBudget(project, fresh, config);
@@ -5270,6 +5298,12 @@ export class Kanban {
           this.q('UPDATE project_loops SET iteration = ?, updated_at = ? WHERE project_id = ?').run(nextIter, ts, project.id);
           return nextIter;
         };
+
+        // A lead's own turns: what this agent still has to answer, then the brief, which every other step needs
+        if (leading) {
+          const turn = this.lead.next(project, { name, roles, participants, web: options.isolated === true, ttlMinutes: config.claim_ttl_minutes, ts });
+          if (turn) return { _kind: 'lead', projectKey: project.key, turnId: turn.id, iteration: turn.again ? fresh.iteration : bump() };
+        }
 
         // 1. Verify pending completion proposal from another agent (once the runner has passed the base branch)
         const proposal = fresh.completion_proposal ? JSON.parse(fresh.completion_proposal) : null;
@@ -5374,7 +5408,7 @@ export class Kanban {
         const summary = this.boardSummary(project.id);
         const needTriage = summary.todo === 0 && summary.backlog > summary.shelved && config.auto_triage_backlog;
         const allActiveDrained = summary.todo === 0 && summary.in_progress === 0 && summary.review === 0;
-        if (canPlan && (needTriage || allActiveDrained)) return plan(needTriage ? 'triage' : 'next');
+        if (canPlan && !leading && (needTriage || allActiveDrained)) return plan(needTriage ? 'triage' : 'next');
         const stuck = fresh.active_plan_agent ? null : this.stallReasons(project, participants, proposal);
         if (canPlan && stuck?.some((r) => r.fixable)) return plan('unblock', { stuck });
 
@@ -5401,6 +5435,8 @@ export class Kanban {
           reason = `Waiting for ${summary.in_progress} in-progress task(s) to be submitted.`;
         } else if (summary.blocked_todo > 0) {
           reason = `${summary.blocked_todo} task(s) in To Do are blocked by dependencies or prerequisites.`;
+        } else if (leading && allActiveDrained) {
+          reason = this.lead.waiting(project.id);
         }
         return { _kind: 'wait', projectKey: project.key, reason };
       });
@@ -5438,6 +5474,12 @@ export class Kanban {
             (this.getProject(step.projectKey).verification ? 'Pass the commit: a runner checks exactly that commit in a clean checkout, and sends it straight back if a check fails. ' : '') +
             'Then call loop_next_turn again.',
         };
+      }
+
+      if (step._kind === 'lead') {
+        const turn = this.lead.turn(step.turnId, step.iteration);
+        this.emit('loop.turn', step.projectKey, null, { action: turn.action, actor: name });
+        return turn;
       }
 
       if (step._kind === 'plan') {
