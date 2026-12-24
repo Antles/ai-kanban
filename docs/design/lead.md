@@ -195,7 +195,7 @@ In the trial, everything that was built came from the board's history. That is o
 | `not_enough`, the bet's first | At once | `accepted`, stage `follow_up`: at most three tasks, then a second check, which is final |
 | `helped`, and it is a big bet whose rest isn't built | At once | `accepted`, stage `rest` |
 
-**A big bet** gets at most three tasks until its smallest version has helped. A task that was given up on isn't counted, so it needs room again to come back, whether it is moved, edited, claimed or released. Nothing of a bet that is over is worked on as part of it. The daily update announces it, and the Director can object. Nothing waits for that. What follows depends on the result of the smallest version:
+**A big bet** gets at most three tasks until its smallest version has helped. Neither a task that was given up on nor, in a follow-up, one that was finished before the last result takes up a place. So every change of status asks one question: did this task take up a place before, and does it after? If it would take a new one, it needs room, also on its way to the backlog or to done. While a bet is over, what it built stays as it is; a task can be taken out of its epic and worked on apart. A test makes thousands of random calls and checks these rules after each one. The only way past them is a merge on the git host: what has landed counts. The daily update announces it, and the Director can object. Nothing waits for that. What follows depends on the result of the smallest version:
 
 - **`helped`:** the lead plans the rest (step 7) and builds it, and the whole is checked once more. If that check says `no_help`, only the rest is undone.
 - **`not_enough`:** one follow-up on the smallest version. If that helps, the rest follows.

@@ -2331,7 +2331,7 @@ export class Kanban {
       assertAgentStatusChange(row, status, actor, role, this.settingsFor(row.project_id).hands_off);
       this.assertClosable(row, status, actor, role);
       if (status !== row.status) {
-        this.bets.assertMayStart({ ...row, ...('epic_id' in sets && { epic_id: sets.epic_id }) }, status);
+        this.bets.assertMayMove({ ...row, ...('epic_id' in sets && { epic_id: sets.epic_id }) }, status);
         Object.assign(
           sets,
           {
@@ -2395,7 +2395,7 @@ export class Kanban {
       assertAgentStatusChange(row, status, actor, role, this.settingsFor(row.project_id).hands_off);
       this.assertClosable(row, status, actor, role);
       if (status !== row.status) this.assertReady({ ...row, status }, role);
-      this.bets.assertMayStart(row, status);
+      this.bets.assertMayMove(row, status);
       const changes = {};
       let priority = row.priority;
       if (input.index !== undefined && input.index !== null) {
@@ -2744,7 +2744,7 @@ export class Kanban {
       if (row.status === 'backlog') this.assertReady({ ...row, status: 'todo' }, role, 'be claimed');
     }
     const status = 'in_progress';
-    this.bets.assertMayStart(row, status);
+    this.bets.assertMayMove(row, status);
     const ts = now();
     const stamps = statusTimestamps(row, status, ts);
     this.q(
@@ -2934,7 +2934,7 @@ export class Kanban {
       assertAgentStatusChange({ ...row, assignee: name }, next, name, role, this.settingsFor(row.project_id).hands_off);
       this.assertClosable(row, next, name, role);
       if (next !== row.status) this.assertReady({ ...row, status: next }, role);
-      this.bets.assertMayStart(row, next);
+      this.bets.assertMayMove(row, next);
       const ts = now();
       const stamps = statusTimestamps(row, next, ts);
       this.q(
@@ -3094,7 +3094,7 @@ export class Kanban {
     const task = this.tx(() => {
       const row = this.taskRow(before.id);
       const key = submittable(row);
-      this.bets.assertMayStart(row, 'review');
+      this.bets.assertMayMove(row, 'review');
       // Files attached by repo path become attachments; the handoff keeps their URLs in place.
       for (const file of repoMedia) {
         const { url } = this.insertAttachment(row, file, actor);
@@ -4490,7 +4490,6 @@ export class Kanban {
     if (task.type === 'epic') throw new ApiError(400, `${taskKey(task)} is an epic; epics can't be nested`);
     if (task.project_id !== epic.project_id) throw new ApiError(400, `${taskKey(task)} is in another project`);
     if (task.epic_id === epic.id) return;
-    this.bets.assertTakesTask(epic.id);
     this.q('UPDATE tasks SET epic_id = ?, updated_at = ? WHERE id = ?').run(epic.id, now(), task.id);
     this.log(task.project_id, task.id, taskKey(task), actor, 'updated', { changes: { epic: [task.epic_key, taskKey(epic)] } });
   }

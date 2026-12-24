@@ -150,9 +150,14 @@ export class Bets {
     return this.q('SELECT f.*, b.here FROM bet_findings b JOIN findings f ON f.id = b.finding_id WHERE b.bet_id = ? ORDER BY f.number').all(bet.id);
   }
 
+  // Whether one of its tasks takes up room in a bet now: not while it lies in the backlog as given up on, and not what was finished before the bet
+  // went on after a result.
+  takesUp(bet, { status, shelved, completed_at: at }) {
+    return status === 'done' ? at >= (bet.stage_since ?? '') : !(status === 'backlog' && shelved);
+  }
+
   tasksOf(bet) {
-    // Once it goes on after a result, only what is built since then counts.
-    const rows = bet.epic_id ? this.q("SELECT status, shelved FROM tasks WHERE epic_id = ? AND NOT (status = 'done' AND completed_at < ?)").all(bet.epic_id, bet.stage_since ?? '') : [];
+    const rows = bet.epic_id ? this.q('SELECT status, shelved, completed_at FROM tasks WHERE epic_id = ?').all(bet.epic_id).filter((t) => t.shelved || this.takesUp(bet, t)) : [];
     const n = (f) => rows.filter(f).length;
     return {
       total: rows.length,
@@ -799,17 +804,19 @@ export class Bets {
     return Boolean(bet) && bet.state !== 'accepted';
   }
 
-  // Called wherever a task's status changes, with the epic that it will have. From the backlog or from done it can only go on while its bet
-  // takes work. One that was given up on, or that belongs to what a bet built before, isn't counted while it lies there, so it needs room
-  // like a new one, also when somebody calls it done. The one way past this is a merge: what has landed has landed (finishMerged).
-  assertMayStart(row, status) {
-    if (!row.epic_id || row.status === status || status === 'backlog' || !['backlog', 'done'].includes(row.status)) return;
-    const bet = this.ofEpic(row.epic_id);
-    if (bet) this.assertTakesTask(row.epic_id, { key: `${row.project_key}-${row.number}`, counted: row.status === 'done' ? row.completed_at >= (bet.stage_since ?? '') : !row.shelved });
+  // Called wherever a task's status changes, with the epic that it will have. A task that the bet didn't count and now would needs room like a
+  // new one. In a bet that is over, nothing changes any more: its result is about what is there. The one way past this is a merge: what has
+  // landed has landed (finishMerged).
+  assertMayMove(row, status) {
+    const bet = row.epic_id && status !== row.status ? this.ofEpic(row.epic_id) : null;
+    if (!bet) return;
+    const counted = this.takesUp(bet, row);
+    if (bet.state !== 'accepted' ? !['backlog', 'done'].includes(row.status) : counted || !this.takesUp(bet, { status, shelved: status === 'backlog' && row.shelved, completed_at: '9' })) return;
+    this.assertTakesTask(row.epic_id, `${row.project_key}-${row.number}`);
   }
 
-  // Refuses another task for a bet that takes none. key: of a task that is there already, and counted: whether it is one of those counted.
-  assertTakesTask(epicId, { key, counted = false } = {}) {
+  // Refuses another task for a bet that takes none. key: of a task that is there already.
+  assertTakesTask(epicId, key) {
     const bet = this.ofEpic(epicId);
     if (!bet) return;
     const apart = key ? `. To work on ${key} apart from the bet, take it out of its epic (epic: null)` : '';
@@ -818,7 +825,7 @@ export class Bets {
       const more = bet.state === 'built' ? `is built and waits for its result${bet.big ? '. Its rest is planned once its smallest version has helped' : ''}` : bet.state === 'stopped' ? `was stopped${JSON.parse(bet.ended)?.by_person ? ` by ${JSON.parse(bet.ended).by}` : ''}` : `is over (${bet.state})`;
       throw new ApiError(409, `${ref} ${more}, so it takes no more tasks${apart}`);
     }
-    if (counted || !['smallest', 'follow_up'].includes(bet.stage)) return;
+    if (!['smallest', 'follow_up'].includes(bet.stage)) return;
     const { total, shelved } = this.tasksOf(bet);
     if (total - shelved < MAX_FIRST_TASKS) return;
     throw new ApiError(409, `${bet.stage === 'smallest' ? `${ref} is a big bet, and has the ${MAX_FIRST_TASKS} tasks that its smallest version may take. The rest is planned once that has helped` : `${ref} has the ${MAX_FIRST_TASKS} tasks that a follow-up may take`}${apart}`);

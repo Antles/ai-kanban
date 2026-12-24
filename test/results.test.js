@@ -268,7 +268,7 @@ test('a bet is offered last to an agent that built nothing of it, but nobody sit
 
 test('not enough gets one follow-up of at most three tasks, and the second result is final', async () => {
   const { key, epic } = await accepted();
-  await built(key, epic);
+  const before = await built(key, epic);
   const first = await next(key, 'bob');
   assert.match((await send(first, 'bob', { ...NOT_ENOUGH, follow_up: '' })).body.error, /follow_up: what one small follow-up should change/);
   assert.equal((await answer(first, 'bob', NOT_ENOUGH)).state, 'accepted');
@@ -280,6 +280,11 @@ test('not enough gets one follow-up of at most three tasks, and the second resul
   assert.match(buildTextPrompt(plan, { project: key, agent: 'ann' }), /At most 3, about what follow_up in its last result says[\s\S]*/);
   for (let i = 0; i < 3; i++) await built(key, epic);
   assert.match((await post('/api/tasks', { project: key, title: 'A fourth', epic, status: 'todo' }, 'ann')).body.error, /3 tasks that a follow-up may take/);
+  // What was built before the result isn't a way in either, not even through the backlog.
+  for (const status of ['backlog', 'todo']) {
+    const back = await s.call('PATCH', `/api/tasks/${before}`, { status }, 'ann');
+    assert.deepEqual([back.status, /3 tasks that a follow-up may take/.test(back.body.error), (await get(`/api/tasks/${before}`)).status], [409, true, 'done'], status);
+  }
   await next(key, 'ann');
   const second = await next(key, 'bob');
   assert.deepEqual([second.action, second.bet.results.length], ['check_result', 1]);
