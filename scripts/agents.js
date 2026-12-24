@@ -389,15 +389,14 @@ export function limitedCommand(spec, limits, { prompt, dir, model, local = false
   return { bin: spec.bin, args: args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))), env: { ...spec.env }, apart: true };
 }
 
-// The environment of such a turn: nothing in it opens the board, a git host, a machine or the session that started the bridge, and git finds no
+// The environment of such a turn, with what agents.json adds for its CLI: nothing in it opens the board, a git host, a machine or the session that started the bridge, and git finds no
 // login of the user.
 const KEYS = /^(KANBAN_|(API|DIRECTOR|RUNNER)_KEY$|GH_|GITHUB_|GITLAB_|GLAB_|BITBUCKET_|HOMEBREW_GITHUB_|CI_JOB_TOKEN$|SSH_|GIT_|NPM_TOKEN$|NODE_AUTH_TOKEN$|CLAUDECODE$|CLAUDE_CODE_(MESSAGING|SESSION|BRIDGE|CHILD)_)/;
 export const apartEnv = (env = {}, from = process.env) => ({
-  ...Object.fromEntries(Object.entries(from).filter(([name]) => !KEYS.test(name))),
+  ...Object.fromEntries(Object.entries({ ...from, ...env }).filter(([name]) => !KEYS.test(name))),
   GIT_CONFIG_GLOBAL: os.devNull,
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_TERMINAL_PROMPT: '0',
-  ...env,
 });
 
 // Registers the kanban MCP server in the agent's own config, for CLIs that need that (mcp_add) and don't

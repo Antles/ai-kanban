@@ -78,6 +78,7 @@ export class Findings {
       title: say(row.title),
       claim: say(row.claim),
       ...(row.affects && { affects: say(row.affects) }),
+      ...(row.here && { here_today: say(row.here) }),
       ...(row.outside && { outside: OUTSIDE }),
       by: row.by,
       ...(row.by_person && { by_person: true }),
@@ -217,8 +218,9 @@ export class Findings {
     };
   }
 
+  // here: what the product does about it today. That is from inside, so it is kept apart from the claim, which a turn that has the web may get.
   // In a tx. {id, number, added, title, claim, note}
-  insert(project, input, by, { person = false, ts }) {
+  insert(project, input, by, { person = false, here = null, ts }) {
     const problems = [];
     const s = this.sighting(input, project, problems);
     const kind = given(input.kind) ? oneOf(input.kind, FINDING_KINDS, 'kind') : (PLACES[s?.place] ?? 'use');
@@ -247,8 +249,8 @@ export class Findings {
     const task = given(input.same_as) ? this.ownTask(project, input.same_as) : null;
     const number = this.q('SELECT COALESCE(MAX(number), 0) + 1 AS n FROM findings WHERE project_id = ?').get(project.id).n;
     const { lastInsertRowid } = this.q(
-      'INSERT INTO findings (project_id, number, kind, title, claim, affects, outside, by, by_person, task_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ).run(project.id, number, kind, title, claim, affects || null, outside ? 1 : 0, by, person ? 1 : 0, task?.id ?? null, ts, ts);
+      'INSERT INTO findings (project_id, number, kind, title, claim, affects, here, outside, by, by_person, task_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(project.id, number, kind, title, claim, affects || null, here || null, outside ? 1 : 0, by, person ? 1 : 0, task?.id ?? null, ts, ts);
     const id = Number(lastInsertRowid);
     this.see({ id }, s, by, ts);
     // Only the number goes into the feed: the title can be a stranger's words.

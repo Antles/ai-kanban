@@ -358,7 +358,7 @@ export class Bets {
       claim: clip(f.checked?.narrower ?? f.claim, words),
       ...(f.affects && { affects: clip(f.affects, 200) }),
       ...(f.checked?.found && { check_found: clip(f.checked.found, sightings ? words : 200) }),
-      ...(f.checked?.here && { here_today: clip(f.checked.here, sightings ? words : 200) }),
+      ...((f.checked?.here ?? f.here_today) && { here_today: clip(f.checked?.here ?? f.here_today, sightings ? words : 200) }),
       ...(f.checked?.caused_by && { caused_by: f.checked.caused_by }),
       ...(f.outside && { outside: true }),
       ...(this.mustCompare(row) && { compare: true }),

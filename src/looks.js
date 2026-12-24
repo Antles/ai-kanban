@@ -15,9 +15,6 @@ const DAY_MS = 24 * 60 * 60_000;
 // Below this there is no history worth an agent's time: work that was submitted in the last 30 days.
 const LEAST_HISTORY = 10;
 
-// What a research turn that may see the code says about it, inside its claim.
-const IN_PRODUCT = '\n\nIn this product today: ';
-
 const object = (value) => (value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {});
 const plural = (n, one) => `${n} ${n === 1 ? one : `${one}s`}`;
 
@@ -321,11 +318,12 @@ export class Looks {
   fromTheWeb(id, { sees_code: code }) {
     const row = this.q('SELECT * FROM findings WHERE id = ?').get(id);
     if (!row || row.same_as || row.kind !== 'research') return null;
-    const { ref, kind, state, title, claim, affects, outside } = this.kanban.findings.format(code ? row : { ...row, claim: row.claim.split(IN_PRODUCT)[0] });
+    const { ref, kind, state, title, claim, affects, here_today: here, outside } = this.kanban.findings.format(row);
     const seen = this.q("SELECT source, quote, by, at FROM sightings WHERE finding_id = ? AND place = 'url' AND came_with = 'research' ORDER BY at DESC, id DESC").all(id);
     return {
       ref, kind, state, title, claim,
       ...(affects && { affects }),
+      ...(code && here && { here_today: here }),
       ...(outside && { outside: true }),
       seen: seen.length,
       last_seen: (seen[0]?.at ?? row.created_at).slice(0, 10),
@@ -359,7 +357,7 @@ export class Looks {
       const here = line(f.here, 800);
       if (about.sees_code && !here) problems.push(`${at}.here: what the product does about it today, or which words you searched the code for`);
       try {
-        const made = this.kanban.findings.insert(project, { ...f, kind: about.look, claim: about.sees_code && here ? `${f.claim ?? ''}${IN_PRODUCT}${here}` : f.claim }, turn.agent, { ts });
+        const made = this.kanban.findings.insert(project, { ...f, kind: about.look }, turn.agent, { here: about.sees_code && here, ts });
         refs.push(findingRef(made.number));
       } catch (err) {
         if (!(err instanceof ApiError)) throw err;

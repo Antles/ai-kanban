@@ -622,6 +622,14 @@ export const MIGRATIONS = [
   `ALTER TABLE sightings ADD COLUMN came_with TEXT;
   UPDATE sightings SET came_with = (SELECT kind FROM findings f WHERE f.id = finding_id)
     WHERE id IN (SELECT MIN(s.id) FROM sightings s JOIN findings f ON f.id = s.finding_id WHERE s.place = 'url' AND s.at = f.created_at AND s.by = f.by GROUP BY s.finding_id);`,
+
+  // What the product does today about a finding of research, from a turn that could see the code (KB-97). It was written at the end of the
+  // claim before. Where nothing stood in front of it, the title is all that is left of the claim.
+  `ALTER TABLE findings ADD COLUMN here TEXT;
+  UPDATE findings SET here = substr(claim, instr(claim, char(10, 10) || 'In this product today: ') + 25), claim = substr(claim, 1, instr(claim, char(10, 10) || 'In this product today: ') - 1)
+    WHERE kind = 'research' AND instr(claim, char(10, 10) || 'In this product today: ') > 1;
+  UPDATE findings SET here = substr(ltrim(claim, char(9, 10, 13, 32)), 24), claim = title
+    WHERE kind = 'research' AND ltrim(claim, char(9, 10, 13, 32)) LIKE 'In this product today: %';`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

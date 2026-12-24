@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { agentCommand, agentSpec, apartEnv, limitedCommand, limitsOf, loadAgents } from '../scripts/agents.js';
 import { withFolder } from '../scripts/lead-folder.js';
 import { parseBridgeArgs } from '../scripts/loop-bridge.js';
-import { createWorker } from '../scripts/loop-worker.js';
+import { createWorker, runCli } from '../scripts/loop-worker.js';
 import { isPublic, openPage, pageText, pagesOf, quoteStands } from '../scripts/pages.js';
 import { buildTextPrompt } from '../scripts/text-protocol.js';
 import { leadHtml } from '../public/lead.js';
@@ -417,7 +417,7 @@ test('after an upgrade, pages of which nobody wrote down where they came from ar
   await ask('PATCH', `/api/projects/${key}/findings/${joined}`, { same_as: first }, 'ann');
   own.close();
   const db = new DatabaseSync(file);
-  db.exec(`ALTER TABLE sightings DROP COLUMN came_with; PRAGMA user_version = ${MIGRATIONS.findIndex((m) => m.includes('came_with'))}`);
+  db.exec(`ALTER TABLE sightings DROP COLUMN came_with; ALTER TABLE findings DROP COLUMN here; PRAGMA user_version = ${MIGRATIONS.findIndex((m) => m.includes('came_with'))}`);
   db.close();
   own = await startServer({ dbPath: file });
   try {
@@ -450,8 +450,8 @@ test('whoever checks research gets nothing that did not come from the web, howev
   assert.equal((await s.call('PATCH', `/api/projects/${key}/findings/${joined}`, { same_as: ref }, 'ann')).status, 200);
   assert.equal((await findingOf(key, ref)).sightings.length, 6);
   // It was checked before by somebody who had the code, and what they wrote stays with it.
-  s.app.kanban.q('UPDATE findings SET checked = ?, claim = claim || ? WHERE project_id = ? AND number = ?').run(
-    JSON.stringify({ verdict: 'partly', narrower: secret(6), found: secret(7), here: secret(8), compared: true, caused_by: secret(9), by: 'bob', at: '2026-12-01' }), `\n\nIn this product today: ${secret(10)}`, project.id, Number(ref.slice(2)));
+  s.app.kanban.q('UPDATE findings SET checked = ?, here = ? WHERE project_id = ? AND number = ?').run(
+    JSON.stringify({ verdict: 'partly', narrower: secret(6), found: secret(7), here: secret(8), compared: true, caused_by: secret(9), by: 'bob', at: '2026-12-01' }), secret(10), project.id, Number(ref.slice(2)));
   // A look inside failed, and says why.
   const task = (await s.call('POST', '/api/tasks', { project: key, title: secret(11) }, 'ann')).body.key;
   await s.call('PATCH', `/api/projects/${key}/findings/${ref}`, { same_as: task }, 'ann');
@@ -905,8 +905,89 @@ test('limits in agents.json are checked', () => {
   assert.deepEqual(limitsOf(agentSpec('mine', load({ read: ['{prompt}'], files: { 'a.md': 'x' } })())), ['read']);
 });
 
+test('what the product does today is kept apart from the claim, whatever the claim is', async () => {
+  const key = await lead({ settings: { research_sees_code: true } });
+  meet(key);
+  const turn = await next(key, 'ann', true);
+  assert.deepEqual(turn.lead_turn.folder, ['code']);
+  // The claim is checked by itself: no comparison makes up for one that is missing, or that nobody would see.
+  for (const claim of [undefined, null, '', '   ', '\n\n', '<!-- hidden -->']) {
+    const res = await send(turn, 'ann', { answer: look(web({ claim, here: 'PRIVATE_COMPARISON' })) });
+    assert.equal(res.status, 400, JSON.stringify(claim));
+    assert.match(res.body.error, /claim: what was seen/);
+  }
+  assert.equal((await leadOf(key)).findings.counts.new, 0, 'nothing of it was saved');
+  const { findings: [ref] } = await answer(turn, 'ann', look(web({ here: 'PRIVATE_COMPARISON' })));
+  const kept = await findingOf(key, ref);
+  assert.doesNotMatch(kept.claim, /PRIVATE/);
+  assert.match(kept.here_today, /PRIVATE_COMPARISON/);
+
+  // While the setting is on, whoever checks it gets it too. Once it is off, not any more.
+  const seeing = await next(key, 'bob', true);
+  assert.equal(seeing.action, 'check_findings');
+  assert.match(buildTextPrompt(seeing, { project: key, agent: 'bob', dir: '/tmp/x' }), /here_today: \n?> ?PRIVATE_COMPARISON/);
+  await s.director('PATCH', `/api/projects/${key}`, { research_sees_code: false });
+  const without = await next(key, 'bob', true);
+  assert.deepEqual([without.action, without.lead_turn.web, without.lead_turn.folder], ['check_findings', true, ['pages']]);
+  assert.match(without.findings[0].claim, /Three people in the thread/);
+  assert.doesNotMatch(buildTextPrompt(without, { project: key, agent: 'bob', dir: '/tmp/x' }) + JSON.stringify(without.findings), /PRIVATE/);
+
+  // It is of use where the code may be seen: to whoever chooses, and to a person.
+  await answer(without, 'bob', { checks: [{ finding: ref, verdict: 'holds', found: 'It says so' }] });
+  const row = s.app.kanban.findings.row(s.app.kanban.projectRow(key).id, ref);
+  assert.match(s.app.kanban.bets.evidence(row).here_today, /PRIVATE_COMPARISON/);
+  // Nobody can write it from outside such a turn.
+  const added = await s.call('POST', `/api/projects/${key}/findings`, { kind: 'research', ...web({ title: 'Another', here: 'x' }) }, 'ann');
+  assert.equal(added.body.finding.here_today, undefined);
+});
+
+test('an upgrade takes what the product does today out of the claims that are there', async () => {
+  const file = path.join(tmp, 'joined-claims.db');
+  let own = await startServer({ dbPath: file });
+  const key = 'JOINED';
+  await own.director('POST', '/api/projects', { key, name: key, hands_off: true });
+  const M = 'In this product today: ';
+  const claims = [['It breaks', `It breaks\n\n${M}PRIVATE 1`], ['T1', `${M}PRIVATE 2`], ['T2', `\n\n${M}PRIVATE 3`], ['One\n\ntwo', `One\n\ntwo\n\n${M}PRIVATE 4, and ${M}PRIVATE`], ['As it is', 'As it is']];
+  for (const [i] of claims.entries()) await own.call('POST', `/api/projects/${key}/findings`, { kind: 'research', ...web({ title: `T${i}`, quote: `q${i}` }) }, 'ann');
+  own.close();
+  const db = new DatabaseSync(file);
+  const at = MIGRATIONS.findIndex((m) => /ALTER TABLE findings ADD COLUMN here/.test(m));
+  db.exec(`ALTER TABLE findings DROP COLUMN here; PRAGMA user_version = ${at}`);
+  for (const [i, [, stored]] of claims.entries()) db.prepare('UPDATE findings SET claim = ? WHERE number = ?').run(stored, i + 1);
+  db.close();
+  own = await startServer({ dbPath: file });
+  try {
+    const rows = own.app.kanban.q('SELECT claim, here FROM findings ORDER BY number').all();
+    assert.deepEqual(rows.map((r) => r.claim), claims.map(([claim]) => claim));
+    assert.deepEqual(rows.map((r) => r.here), ['PRIVATE 1', 'PRIVATE 2', 'PRIVATE 3', `PRIVATE 4, and ${M}PRIVATE`, null]);
+  } finally {
+    own.close();
+  }
+});
+
 test('the environment of a lead turn opens no board, no git host and no machine', () => {
   const env = apartEnv({ MINE: '1' }, { PATH: '/bin', KANBAN_TOKEN_ANN: 'x', KANBAN_URL: 'x', KANBAN_API_KEY: 'x', RUNNER_KEY: 'x', GITHUB_TOKEN: 'x', GH_TOKEN: 'x', GITLAB_PRIVATE_TOKEN: 'x', SSH_AUTH_SOCK: 'x', GIT_ASKPASS: 'x', CLAUDE_CODE_MESSAGING_TOKEN: 'x', ANTHROPIC_API_KEY: 'its own' });
   assert.deepEqual(Object.keys(env).sort(), ['ANTHROPIC_API_KEY', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_TERMINAL_PROMPT', 'MINE', 'PATH']);
   assert.equal(execFileSync('git', ['config', '--list', '--global'], { env: { ...env, PATH: process.env.PATH }, encoding: 'utf8' }), '');
+
+  // What agents.json adds goes through the same door, and can't switch the safeguards of git off.
+  const both = apartEnv({ KANBAN_API_KEY: 'x', RUNNER_KEY: 'x', GH_TOKEN: 'x', GIT_CONFIG_GLOBAL: '/home/me/.gitconfig', GIT_TERMINAL_PROMPT: '1', OLLAMA_API_BASE: 'http://127.0.0.1:11434' }, { PATH: '/bin' });
+  assert.deepEqual(both, { PATH: '/bin', OLLAMA_API_BASE: 'http://127.0.0.1:11434', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' });
+});
+
+test('a CLI of a lead turn starts without the keys that agents.json gives it, and with the rest', async () => {
+  const names = { KANBAN_API_KEY: 'x', KANBAN_URL: 'x', RUNNER_KEY: 'x', GH_TOKEN: 'x', GITLAB_TOKEN: 'x', SSH_AUTH_SOCK: 'x', GIT_CONFIG_GLOBAL: 'x', BENIGN: 'yes', ANTHROPIC_API_KEY: 'its own' };
+  const spec = agentSpec('mine', loadAgents({ file: agentsFile({ mine: { extends: 'claude', env: names } }) }));
+  const list = "console.log(JSON.stringify(Object.fromEntries(Object.entries(process.env).filter(([k]) => /KANBAN|RUNNER|^GH_|GITLAB|SSH|GIT_|BENIGN|ANTHROPIC_API_KEY|INHERITED/.test(k)))))";
+  process.env.KANBAN_TOKEN_INHERITED = 'x';
+  try {
+    for (const limits of ['web', 'read', 'run']) {
+      const command = { ...limitedCommand(spec, limits, { prompt: 'x', dir: tmp }), bin: process.execPath, args: ['-e', list] };
+      const { code, stdout } = await runCli(command, { cwd: tmp, timeoutMs: 10_000 });
+      assert.equal(code, 0);
+      assert.deepEqual(JSON.parse(stdout), { BENIGN: 'yes', ANTHROPIC_API_KEY: 'its own', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' }, limits);
+    }
+  } finally {
+    delete process.env.KANBAN_TOKEN_INHERITED;
+  }
 });
