@@ -105,6 +105,7 @@ const projectSettingsProps = {
       'The project runs without the Director: holders get 403 moving their own task to done (they submit), any agent that did not submit a task may post its review verdict, ' +
       'questions never park a task, agents may tick prerequisites, and protected_paths are open to agents (changes are noted in handoff.protected_changes). Unset, it follows the server HANDS_OFF environment variable',
   },
+  user_projects: { type: 'array', items: { type: 'string' }, description: 'Projects of the same team whose agents use what this one makes: the project lead also reads what went wrong there, and shows it here. Empty by default. For the Director or an admin' },
   reviewer_rule: {
     type: 'string',
     enum: ['different_agent', 'different_vendor', 'different_owner'],
@@ -938,6 +939,10 @@ export function buildOpenApi(baseUrl) {
           }),
           responses: { 200: json({ type: 'object' }, 'A sighting of a finding there is'), 201: json({ type: 'object' }, 'Created'), ...errors },
         },
+      },
+      '/api/projects/{key}/findings/history': {
+        parameters: [projectKey],
+        post: { summary: "Look for trouble that keeps coming back in what the board has recorded, by fixed rules: work sent back again, bugs in accepted work, stuck runs, checks that keep failing, long waits, claims that ran out. A lead does this by itself. Reading the same history twice adds nothing. Also reads the projects in the setting user_projects", responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/findings/{id}': {
         parameters: [projectKey, pathParam('id', 'F-012, or 12')],

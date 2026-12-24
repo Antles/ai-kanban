@@ -94,6 +94,7 @@ export class Findings {
         ...(s.place === 'file' ? { file: s.source, ...(s.commit_sha && { commit: s.commit_sha }) } : { [s.place]: s.source }),
         quote: s.outside ? quoted(s.quote) : s.quote,
         ...(s.outside && { outside: true }),
+        ...(s.event && { event: s.event }),
         by: s.by,
         at: s.at,
       })),
@@ -253,6 +254,39 @@ export class Findings {
     return { id, number, added: true, title, claim };
   }
 
+  // A finding that a fixed rule counted (history.js): made once, then given the events that are new. The rule's count is its check.
+  // Put away by somebody, it comes back once the rule's minimum has happened again since. In a tx. {ref, what: added, seen, back or null}
+  counted(project, { rule, title, claim, affects, found, events, least }, ts) {
+    let row = this.q('SELECT * FROM findings WHERE project_id = ? AND rule = ?').get(project.id, rule);
+    const added = !row;
+    if (added) {
+      const number = this.q('SELECT COALESCE(MAX(number), 0) + 1 AS n FROM findings WHERE project_id = ?').get(project.id).n;
+      this.q(
+        "INSERT INTO findings (project_id, number, kind, title, claim, affects, by, rule, state, checked, created_at, updated_at) VALUES (?, ?, 'history', ?, ?, ?, 'system', ?, 'holds', ?, ?, ?)",
+      ).run(project.id, number, title, claim, affects, rule, JSON.stringify({ verdict: 'holds', found, by: 'system', at: ts }), ts, ts);
+      row = this.q('SELECT * FROM findings WHERE project_id = ? AND number = ?').get(project.id, number);
+    }
+    const into = this.standing(row);
+    const has = this.q('SELECT 1 FROM sightings WHERE finding_id = ? AND event = ?');
+    const insert = this.q("INSERT INTO sightings (finding_id, place, source, quote, by, at, event) VALUES (?, ?, ?, ?, 'system', ?, ?)");
+    let fresh = 0;
+    for (const e of events) {
+      if (has.get(into.id, e.id)) continue;
+      insert.run(into.id, e.task ? 'task' : 'run', e.task ?? e.run, e.quote, e.at, e.id);
+      fresh += 1;
+    }
+    const ref = findingRef(into.number);
+    if (added) return { ref, what: 'added' };
+    if (!fresh) return { ref, what: null };
+    this.q('UPDATE findings SET title = ?, claim = ?, affects = ?, updated_at = ? WHERE id = ?').run(title, claim, affects, ts, row.id);
+    if (OPEN.includes(into.state)) return { ref, what: 'seen' };
+    const away = into.state === 'dismissed' ? JSON.parse(into.dismissed).at : JSON.parse(into.checked).at;
+    if (events.filter((e) => e.at > away).length < least) return { ref, what: null };
+    this.bringBack(into, 'system', ts);
+    if (into.rule) this.q("UPDATE findings SET state = 'holds', checked = ? WHERE id = ?").run(JSON.stringify({ verdict: 'holds', found, by: 'system', at: ts }), into.id);
+    return { ref, what: 'back' };
+  }
+
   refuse(problems) {
     throw new ApiError(400, `This isn't a finding yet, so nothing was saved. Missing: ${problems.join('; ')}`, { missing: problems });
   }
@@ -337,7 +371,10 @@ export class Findings {
     if (!person) this.assertNotAPersons(row, by);
     let fresh = 0;
     for (const s of this.q('SELECT * FROM sightings WHERE finding_id = ? ORDER BY id').all(row.id)) {
-      if (this.see(into, { ...s, commit: s.commit_sha }, s.by, s.at)) fresh += 1;
+      // What a rule counted goes over as it is, or the rule would count it again.
+      const known = s.event && this.q('SELECT 1 FROM sightings WHERE finding_id = ? AND event = ?').get(into.id, s.event);
+      if (s.event && !known) this.q('UPDATE sightings SET finding_id = ? WHERE id = ?').run(into.id, s.id);
+      if (s.event ? !known : this.see(into, { ...s, commit: s.commit_sha }, s.by, s.at)) fresh += 1;
     }
     this.q('DELETE FROM sightings WHERE finding_id = ?').run(row.id);
     this.q('UPDATE findings SET same_as = ? WHERE id = ?').run(into.id, row.id);

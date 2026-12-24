@@ -430,6 +430,7 @@ test("lists, search, activity and links hold nothing of another team's", async (
       post('/api/projects/THEIRS/epics', { title: 'E', tasks: [ids.OPEN.held] }),
       post('/api/projects/THEIRS/decisions', { title: 'T', decision: 'D', source_task: ids.OPEN.held }),
       post('/api/projects/THEIRS/findings', { title: 'T', claim: 'C', task: ids.OPEN.held, quote: 'Q' }),
+      post('/api/projects/THEIRS', { user_projects: ['OPEN'] }, 'PATCH'),
       post('/api/projects/THEIRS/findings', { title: 'T', claim: 'C', command: 'x', quote: 'Q', same_as: ids.OPEN.held }),
     ];
     for (const req of hidden) {

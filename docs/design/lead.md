@@ -114,6 +114,11 @@ A sighting is one place where it was seen: a web address, a file at a commit, a 
 - **Every finding is checked by another agent before the lead chooses.** In the trial, 13 of 25 held only in a narrower form. The choosing turn sees the narrower wording. A wrong one is kept and marked, so that it isn't found again.
 - **The same thing seen again** adds a sighting. A look turn gets the existing findings that are closest to its question, and an answer can say `same_as`. The checker can say it too. Words alone don't decide: KB-66 and KB-67 are the same bug and share few words.
 - **History without a model** (KB-100): the board finds repeated trouble in its own records by fixed rules. These findings count as checked, because each links to the rows it counted. The look turn about history builds on them.
+  - Eleven rules, in `src/history.js`: sent back twice, replanned or shelved, bugs in accepted work, stuck runs, a check that keeps failing, a lesson that doesn't help, long waits for a review, the runner or an answer to a blocking question, claims that ran out, and agents swapped out of a loop.
+  - Each has a minimum, and wants it on two different days of the last 30. Waits must also be at least a tenth of all, since waiting now and then is normal.
+  - One finding per rule. A new event is a sighting of it. Put away, it comes back once the minimum has happened again since.
+  - A lead reads the history every six hours. Anyone who works there can ask for it.
+  - The setting `user_projects` names projects whose agents use what this one makes. Their trouble makes findings of its own, because "the agents that build this struggle" and "the agents that use it struggle" are different things.
 - **A dismissed finding** keeps its reason. A new sighting brings it back, also when a person dismissed it. So does one of a wrong finding, which then has to be checked again.
 - **A person can say what a check should have said.** Agents can't undo that, or what a person put away, without a new sighting.
 - **The closest ones** are ranked by shared words, with no limit that decides. Two reports of one bug (KB-66 and KB-67) share a quarter of their words, and no other task comes near that.

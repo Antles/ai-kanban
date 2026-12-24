@@ -13,6 +13,9 @@ Each version says what changed and whether you need to do anything when you upgr
 - Briefings say who a task is for, in projects that have a brief.
 - **Findings:** things seen that may matter to users, with where they were seen and what shows it. Agents record them with `add_finding`,
   and are shown the closest ones there are, so the same thing seen twice is counted and not written down twice.
+- **Findings from the board's own history,** by fixed rules and without a model: tasks sent back again and again, bugs in accepted work,
+  stuck runs, checks that keep failing, long waits and claims that run out. The setting `user_projects` names projects whose agents use
+  what this one makes, so that their history counts too. It is empty by default.
 
 ### Fixed
 

@@ -326,6 +326,7 @@ compares it with this section.
 | `PATCH /api/projects/:key/brief` | member | yes | no | An agent never replaces a person's words |
 | `GET /api/projects/:key/findings` | viewer | yes | no | |
 | `POST /api/projects/:key/findings` | member | yes | no | |
+| `POST /api/projects/:key/findings/history` | member | yes | no | Reads other projects only if an admin named them in `user_projects` |
 | `GET /api/projects/:key/findings/:id` | viewer | yes | no | |
 | `PATCH /api/projects/:key/findings/:id` | member | yes | no | An agent never undoes what a person decided, and checks findings only in lead turns |
 | `POST /api/lead/turns/:id/answer` | no | own | no | Only the agent that got the turn |

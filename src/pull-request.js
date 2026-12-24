@@ -114,6 +114,7 @@ export const visible = (markdown) =>
     .replace(/\r\n?|[\u2028\u2029]/g, '\n')
     .replace(UNSEEN, '')
     .replace(CODE_OR_HIDDEN, (part) => (part.startsWith('<!--') ? '' : part.replace(FENCE_LINE, fenceLine)))
+    .replace(/[ \t]+$/gm, '')
     .trim();
 export const quoted = (text) => text.split('\n').map((l) => `> ${l}`.trimEnd()).join('\n');
 

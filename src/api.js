@@ -125,6 +125,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
     const out = kanban.findings.add(ctx.params.key, ctx.body, as(ctx), { role: ctx.role });
     return out.added ? created(ctx, out) : out;
   });
+  router.post('/api/projects/:key/findings/history', (ctx) => kanban.history.readNow(ctx.params.key, as(ctx)));
   router.get('/api/projects/:key/findings/:id', (ctx) => kanban.findings.get(ctx.params.key, ctx.params.id));
   router.patch('/api/projects/:key/findings/:id', (ctx) => kanban.findings.update(ctx.params.key, ctx.params.id, ctx.body, as(ctx), { role: ctx.role }));
   router.post('/api/lead/turns/:id/answer', (ctx) => kanban.lead.answer(ctx.params.id, ctx.body, as(ctx)));

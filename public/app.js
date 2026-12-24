@@ -592,6 +592,10 @@ function reviewRulesHtml(project) {
       <label class="field"><span>Claim TTL (minutes, 0 = off)</span><input name="claim_ttl_minutes" type="number" min="0" step="1" value="${esc(project.claim_ttl_minutes ?? 0)}"></label>
       <label class="field"><span>Max review rounds (0 = unlimited)</span><input name="max_review_rounds" type="number" min="0" max="50" step="1" value="${esc(project.max_review_rounds ?? 0)}"></label>
     </div>
+    <div class="setting-row">
+      <label class="field"><span>Projects that use what this one makes</span><input name="user_projects" value="${esc((project.user_projects ?? []).join(', '))}" placeholder="APP, WEB" spellcheck="false">
+        <small>The project lead also reads what went wrong there. It shows here, so name only projects whose history may be seen in this one.</small></label>
+    </div>
   </details>`;
 }
 
@@ -784,6 +788,8 @@ function openProjectModal(project) {
               claim_ttl_minutes: data.claim_ttl_minutes === '' ? 0 : Number(data.claim_ttl_minutes),
               max_review_rounds: data.max_review_rounds === '' ? 0 : Number(data.max_review_rounds),
               capture_label: data.capture_label.trim() || null,
+              // Only when changed: one that was deleted since would get in the way of other edits.
+              ...(splitList(data.user_projects).join() !== (project.user_projects ?? []).join() && { user_projects: splitList(data.user_projects) }),
               hands_off: form.elements.hands_off.checked,
               ...(data.reviewer_rule !== (project.reviewer_rule ?? 'different_agent') && { reviewer_rule: data.reviewer_rule }),
               // Only when changed: they need a repo and a required check, which other edits shouldn't trip over.
@@ -1739,6 +1745,8 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `retired lesson ${esc(a.detail.id)}: “${esc(a.detail.text)}”${a.detail.reason ? ` (${esc(a.detail.reason)})` : ''}`;
     case 'loop_started':
       return a.detail.mode === 'lead' ? 'started the project lead' : 'started the loop';
+    case 'history_read':
+      return `read the history: ${[['added', 'found'], ['seen', 'saw again'], ['back', 'brought back']].filter(([k]) => a.detail[k]?.length).map(([k, v]) => `${v} ${a.detail[k].map(esc).join(', ')}`).join('; ')}`;
     case 'finding_added':
       return `found ${esc(a.detail.finding)}, from ${{ research: 'research', use: 'using the product', code: 'the code', history: 'the history', report: 'a report' }[a.detail.kind]}`;
     case 'finding_seen':

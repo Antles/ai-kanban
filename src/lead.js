@@ -265,6 +265,7 @@ export class Lead {
 
   // The lead turn that `name` takes now, or null. In a tx.
   next(project, { name, roles, participants, web, ttlMinutes, ts }) {
+    this.kanban.history.readNowAndThen(project, ts);
     for (const row of this.q("SELECT * FROM lead_turns WHERE project_id = ? AND status = 'running'").all(project.id)) {
       if (this.kanban.oneAgent(row.agent, name)) {
         // It asks again without having answered: it lost the turn on the way, so it gets it again.

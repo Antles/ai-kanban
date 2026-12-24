@@ -48,6 +48,7 @@ export const ROUTES = {
   'PATCH /api/projects/:key/brief': row('member', 'yes', 'no'),
   'GET /api/projects/:key/findings': row('viewer', 'yes', 'no'),
   'POST /api/projects/:key/findings': row('member', 'yes', 'no'),
+  'POST /api/projects/:key/findings/history': row('member', 'yes', 'no'),
   'GET /api/projects/:key/findings/:id': row('viewer', 'yes', 'no'),
   'PATCH /api/projects/:key/findings/:id': row('member', 'yes', 'no'),
   'POST /api/lead/turns/:id/answer': row('no', 'own', 'no'),

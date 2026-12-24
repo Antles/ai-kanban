@@ -33,14 +33,18 @@ export function placeOf(text) {
   return /^[^\s]*[^\s/][./][^\s]*$/.test(s) ? { file: s } : { command: s };
 }
 
+// The board counts some findings itself, by a fixed rule.
+const who = (name) => (name === 'system' ? 'the board' : esc(name));
+
 function placeHtml(s, taskLink) {
   if (s.url) return `<a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer nofollow">${esc(s.url.replace(/^https?:\/\//, ''))}</a>`;
   if (s.task) return taskLink(s.task);
+  if (s.run) return `the loop of ${esc(s.run)}`;
   return `<code>${esc(s.file ?? s.command)}</code>${s.commit ? ` at <code>${esc(s.commit.slice(0, 7))}</code>` : ''}`;
 }
 
 function sightingHtml(s, { ago, fullDate, taskLink }) {
-  return `<li><div class="small sighting-place">${placeHtml(s, taskLink)}<span class="muted">${esc(s.by)} · <time title="${fullDate(s.at)}">${ago(s.at)}</time></span></div>
+  return `<li><div class="small sighting-place">${placeHtml(s, taskLink)}<span class="muted">${s.event ? '' : `${esc(s.by)} · `}<time title="${fullDate(s.at)}">${ago(s.at)}</time></span></div>
     ${s.outside ? words(s.quote, true) : `<pre class="sighting-quote">${esc(s.quote)}</pre>`}</li>`;
 }
 
@@ -62,10 +66,10 @@ function findingHtml(f, view) {
       ${words(f.claim, outside)}
       ${f.affects ? `<p class="small"><strong>Matters to:</strong> ${esc(unquoted(f.affects))}</p>` : ''}
       ${c?.narrower ? `<p class="small"><strong>Holds only as:</strong> ${esc(unquoted(c.narrower))}</p>` : ''}
-      ${c ? `<p class="small"><strong>${esc(c.by)} checked it${c.back_at ? ' before it came back' : ''}: ${STATES[c.verdict][1]}.</strong> ${esc(unquoted(c.found))}</p>` : ''}
+      ${c ? `<p class="small"><strong>${who(c.by)} checked it${c.back_at ? ' before it came back' : ''}: ${STATES[c.verdict][1]}.</strong> ${esc(unquoted(c.found))}</p>` : ''}
       ${d ? `<p class="small"><strong>${esc(d.by)} put it away${d.back_at ? ' before it came back' : ''}:</strong> ${esc(unquoted(d.reason))}</p>` : ''}
       ${f.task ? `<p class="small">On the board as ${view.taskLink(f.task.key)}</p>` : ''}
-      <p class="muted small">Found by ${esc(f.by)} from ${KIND_NAMES[f.kind]}</p>
+      <p class="muted small">Found by ${who(f.by)} from ${KIND_NAMES[f.kind]}</p>
       <ul class="sightings">${f.sightings.map((s) => sightingHtml(s, view)).join('')}</ul>
       ${f.seen > f.sightings.length ? `<p class="muted small">and ${f.seen - f.sightings.length} more</p>` : ''}
       ${
@@ -100,6 +104,7 @@ export function findingsHtml(data, view) {
   const none = any ? `None that are ${label}.` : 'Nothing yet.';
   return `<div class="review-card"><div class="loop-head-row"><h2>What was found</h2><span class="spacer"></span>
       ${any ? menuButton('findings-filter', { label: 'Show', options, value: view.filter, variant: 'compact', onChange: view.onFilter }) : ''}
+      <button type="button" class="btn" data-lead-action="history" title="Look for trouble that keeps coming back in what the board has recorded">Read the history</button>
       ${view.adding ? '' : '<button type="button" class="btn" data-lead-action="add">Add</button>'}</div>
     <p class="muted small">Things seen that may matter to users, each with where it was seen. Another agent checks them before anything is built on them. Most lead to nothing.</p>
     ${addHtml(view)}

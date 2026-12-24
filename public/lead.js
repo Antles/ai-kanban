@@ -222,6 +222,12 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
       Object.assign(found, { dismissing: action === 'dismiss' ? ref : null, reason: '' });
       render();
       root.querySelector('[data-form="dismiss"] [name="reason"]')?.focus();
+    } else if (action === 'history') {
+      const res = await attempt(api(url('findings/history'), { method: 'POST' }));
+      if (!res) return;
+      const say = [res.added.length && `${res.added.length} found`, res.seen.length && `${res.seen.length} seen again`, res.back.length && `${res.back.length} back`].filter(Boolean);
+      toast(say.length ? `Read the history: ${say.join(', ')}` : 'Nothing new in the history');
+      await load({ force: true });
     } else if (action === 'bring-back') {
       await patchFinding(ref, { state: 'new' }, 'It is back');
     } else if (action === 'take' || action === 'leave') {

@@ -1,0 +1,263 @@
+// Findings from the board's own records, by fixed rules and without a model (KB-100, docs/design/lead.md section 5). Each rule counts one
+// kind of trouble. What it counts becomes one finding, with a sighting for every event. One bad day isn't a pattern, so each rule has a
+// minimum and wants it on two days. Reading the same history again adds nothing.
+import { line } from './findings.js';
+import { now } from './validate.js';
+
+const DAYS = 30;
+const HOUR = 3_600_000;
+// A lead looks this often by itself.
+const EVERY_MS = 6 * HOUR;
+const LONG_REVIEW = HOUR;
+const LONG_RUNNER = HOUR;
+const LONG_ANSWER = 8 * HOUR;
+// Waiting is only trouble if it isn't rare.
+const WAIT_SHARE = 0.1;
+
+const per = (rows, of) => {
+  const out = new Map();
+  for (const r of rows) out.set(of(r), [...(out.get(of(r)) ?? []), r]);
+  return out;
+};
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const lasted = (ms) => (ms < 2 * HOUR ? plural(Math.round(ms / 60_000), 'minute') : ms < 48 * HOUR ? plural(Math.round(ms / HOUR), 'hour') : plural(Math.round(ms / (24 * HOUR)), 'day'));
+const tasksIn = (events) => new Set(events.map((e) => e.task)).size;
+const median = (list) => [...list].sort((a, b) => a - b)[Math.floor((list.length - 1) / 2)];
+
+// Each rule: least (how many it takes), of (what is counted), and find(h), which gives [{key?, title, claim, events}]. An event is
+// {id, at, task?, quote, counts?}. counts: what it counts as, if several events are one case.
+const RULES = {
+  sent_back: {
+    least: 3,
+    of: 'tasks that were sent back twice or more',
+    find(h) {
+      const back = h.events('reviewed', 'verify_failed', 'merge_failed', 'pull_request_changes').filter((e) => e.action !== 'reviewed' || e.detail.verdict === 'changes_requested');
+      const again = [...per(back, (e) => e.task_key).values()].filter((list) => list.length > 1).flat();
+      const events = again.map((e) => {
+        // On a git host, people wrote the reason. It stays out: this finding is in the board's own words.
+        const why = e.action === 'reviewed' && !e.detail.host ? e.detail.feedback : e.action === 'reviewed' || e.action === 'pull_request_changes' ? '' : (e.detail.message ?? (e.detail.failed?.length ? `${e.detail.failed.join(', ')} failed` : ''));
+        return h.event(e, `Sent back by ${e.actor}${e.detail.round ? ` in round ${e.detail.round}` : ''}${why ? `: ${line(why, 240)}` : ''}`, e.task_key);
+      });
+      const submitted = new Set(h.events('submitted').map((e) => e.task_key)).size;
+      return [{ title: 'Tasks are sent back more than once', claim: `${tasksIn(events)} of ${plural(submitted, 'submitted task')} came back twice or more, ${events.length} times in all.`, events }];
+    },
+  },
+  replanned: {
+    least: 3,
+    of: 'tasks that needed a new plan or were given up on',
+    find(h) {
+      const list = h.events('escalated', 'shelved');
+      const shelved = new Set(list.filter((e) => e.action === 'shelved').map((e) => e.task_key)).size;
+      const events = list.map((e) => h.event(e, `${e.action === 'shelved' ? 'Shelved' : 'Given a new plan'}: ${line(e.detail.reason, 240)}`, e.task_key));
+      return [{ title: 'Tasks need a new plan, or are given up on', claim: `${plural(tasksIn(events), 'task')} went back to planning because agents could not finish them. ${shelved} of them ${shelved === 1 ? 'was' : 'were'} shelved.`, events }];
+    },
+  },
+  bugs: {
+    least: 3,
+    of: 'bugs that came from finished tasks',
+    find(h) {
+      const events = h
+        .q('SELECT t.id, t.number, t.title, t.created_at, c.number AS cause FROM tasks t JOIN tasks c ON c.id = t.caused_by_id WHERE t.project_id = ? AND t.created_at >= ? ORDER BY t.id')
+        .all(h.project.id, h.since)
+        .map((t) => ({ id: `task:${t.id}`, at: t.created_at, task: `${h.project.key}-${t.number}`, quote: `Caused by ${h.project.key}-${t.cause}, which was accepted: ${line(t.title, 200)}` }));
+      const done = h.q("SELECT COUNT(*) AS n FROM tasks WHERE project_id = ? AND status = 'done' AND completed_at >= ?").get(h.project.id, h.since).n;
+      return [{ title: 'Accepted work turns out to have bugs', claim: `${plural(events.length, 'bug')} came from work that had been accepted, while ${plural(done, 'task')} were finished.`, events }];
+    },
+  },
+  stuck: {
+    least: 2,
+    of: 'runs that paused because nothing moved',
+    find(h) {
+      const list = h.events('loop_paused').filter((e) => /^(Stuck for|Planned \d+ times)/.test(e.detail.reason ?? ''));
+      const events = list.map((e) => h.event(e, `Paused: ${line(e.detail.reason, 400)}`));
+      return [{ title: 'Runs get stuck and pause', claim: `${plural(events.length, 'run')} paused because nothing moved any more.`, events }];
+    },
+  },
+  check: {
+    least: 3,
+    of: 'tasks on which the same check failed',
+    find(h) {
+      const failed = h.events('verify_failed', 'merge_failed').flatMap((e) => (e.detail.failed ?? []).map((name) => ({ name, e })));
+      return [...per(failed, (f) => f.name)].map(([name, list]) => {
+        const events = list.map(({ e }) => h.event(e, `"${line(name, 100)}" failed${e.detail.claimed_passed?.includes(name) ? ', and the agent had said that it passed' : ''}${e.action === 'merge_failed' ? ' when the work was merged' : ''}.`, e.task_key));
+        return { key: name, title: `The check "${line(name, 100)}" keeps failing`, claim: `It failed ${plural(events.length, 'time')} on ${plural(tasksIn(events), 'task')}.`, events };
+      });
+    },
+  },
+  lesson: {
+    least: 3,
+    of: 'tasks on which a lesson came up again, although it was in their briefing',
+    find(h) {
+      return h
+        .q("SELECT * FROM lessons WHERE project_id = ? AND recurred > 0 AND status <> 'candidate'")
+        .all(h.project.id)
+        .map((l) => {
+          const events = h
+            .q("SELECT t.id, t.number, t.updated_at, (SELECT MAX(a.created_at) FROM activity a WHERE a.task_id = t.id AND a.action = 'reviewed' AND a.detail LIKE '%changes_requested%') AS at FROM lesson_tasks s JOIN lesson_tasks shown ON shown.lesson_id = s.lesson_id AND shown.task_id = s.task_id AND shown.kind = 'shown' JOIN tasks t ON t.id = s.task_id WHERE s.lesson_id = ? AND s.kind = 'seen'")
+            .all(l.id)
+            .map((t) => ({ id: `lesson:${l.id}:${t.id}`, at: t.at ?? t.updated_at, task: `${h.project.key}-${t.number}`, quote: `Lesson L-${l.number} was in the briefing, and a reviewer raised it again.` }))
+            .filter((e) => e.at >= h.since);
+          return { key: String(l.number), title: `A lesson doesn't help: ${line(l.text, 120)}`, claim: `Lesson L-${l.number} was shown for ${plural(l.shown, 'task')} and came up again on ${l.recurred} of them: ${line(l.text, 400)}`, events };
+        });
+    },
+  },
+  review_wait: {
+    least: 5,
+    share: WAIT_SHARE,
+    of: 'submissions that waited more than an hour for a review',
+    find(h) {
+      const answers = per(h.events('reviewed'), (e) => e.task_key);
+      const waits = h.events('submitted').map((e) => ({ e, ms: Date.parse(answers.get(e.task_key)?.find((r) => r.id > e.id)?.created_at ?? h.ts) - Date.parse(e.created_at) }));
+      // What is taken back or tested by the runner first has no review to wait for.
+      const long = waits.filter((w) => w.ms > LONG_REVIEW && (answers.get(w.e.task_key)?.some((r) => r.id > w.e.id) || h.waitsForReview(w.e)));
+      const events = long.map(({ e, ms }) => h.event(e, `${e.actor} submitted it, and the review came ${lasted(ms)} later.`, e.task_key));
+      return [{ title: 'Finished work waits long for a review', claim: `${events.length} of ${plural(waits.length, 'submission')} waited more than an hour for a review, half of them more than ${lasted(median(long.map((w) => w.ms)) ?? 0)}.`, events, base: waits.length }];
+    },
+  },
+  runner_wait: {
+    least: 5,
+    share: WAIT_SHARE,
+    of: 'checks and merges that took the runner more than an hour',
+    find(h) {
+      const jobs = h.q('SELECT j.*, t.number FROM runner_jobs j LEFT JOIN tasks t ON t.id = j.task_id WHERE j.project_id = ? AND j.created_at >= ? ORDER BY j.id').all(h.project.id, h.since);
+      const took = jobs.map((j) => ({ j, ms: Date.parse(j.finished_at ?? h.ts) - Date.parse(j.created_at) })).filter(({ j, ms }) => ms > LONG_RUNNER && j.status !== 'cancelled');
+      const events = took.map(({ j, ms }) => ({ id: `job:${j.id}`, at: j.created_at, ...(j.number && { task: `${h.project.key}-${j.number}` }), quote: `${j.finished_at ? `The runner was done with it ${lasted(ms)} after it was asked` : `The runner was asked ${lasted(ms)} ago and isn't done`} (${j.kind}).` }));
+      return [{ title: 'Agents wait long for the runner', claim: `${events.length} of ${plural(jobs.length, 'check or merge', 'checks and merges')} were done more than an hour after they were asked for.`, events, base: jobs.length }];
+    },
+  },
+  answer_wait: {
+    least: 3,
+    of: 'questions that an agent could not go on without, and that waited more than eight hours',
+    find(h) {
+      // A question that isn't blocking is often a note, and holds nobody up.
+      const asked = h.q('SELECT q.*, t.number FROM questions q JOIN tasks t ON t.id = q.task_id WHERE t.project_id = ? AND q.blocking = 1 AND q.asked_at >= ? ORDER BY q.id').all(h.project.id, h.since);
+      const long = asked.map((q) => ({ q, ms: Date.parse(q.answered_at ?? h.ts) - Date.parse(q.asked_at) })).filter((x) => x.ms > LONG_ANSWER);
+      const events = long.map(({ q, ms }) => ({ id: `question:${q.id}`, at: q.asked_at, task: `${h.project.key}-${q.number}`, quote: `${q.asked_by} asked: ${line(q.question, 200)}. ${q.answered_at ? `The answer came ${lasted(ms)} later` : 'There was no answer yet when this was counted'}.` }));
+      const open = long.filter((x) => !x.q.answered_at).length;
+      return [{ title: 'Questions wait long for an answer', claim: `${events.length} of ${plural(asked.length, 'blocking question')} waited more than eight hours. ${open} of them had no answer yet.`, events }];
+    },
+  },
+  claim_expired: {
+    least: 5,
+    of: 'claims that ran out',
+    find(h) {
+      const next = per(h.events('claimed'), (e) => e.task_key);
+      const list = h.events('claim_expired').map((e) => ({ e, was: e.detail.previous_assignee, then: next.get(e.task_key)?.find((c) => c.id > e.id) }));
+      const same = list.filter((x) => x.then?.actor === x.was).length;
+      const events = list.map(({ e, was, then }) =>
+        h.event(e, `${was}'s claim ran out after ${plural(e.detail.ttl_minutes, 'minute')} without a word. ${then ? `${then.actor === was ? 'It' : then.actor} took the task again ${lasted(Date.parse(then.created_at) - Date.parse(e.created_at))} later` : 'Nobody has taken the task since'}.`, e.task_key));
+      return [{ title: 'Claims run out while agents work', claim: `${plural(events.length, 'claim')} on ${plural(tasksIn(events), 'task')} ran out. ${same} of them went back to the agent that had lost the task.`, events }];
+    },
+  },
+  swapped: {
+    least: 5,
+    of: 'times an agent was swapped out of a loop for the same reason',
+    find(h) {
+      // The reason can end in what a CLI printed. Only what the supervisor says about it is used.
+      const list = h.events('loop_agent_swapped').map((e) => ({ e, why: line(String(e.detail.reason ?? '').split(':')[0], 120).replace(/\d+/g, 'N') }));
+      return [...per(list.filter((x) => x.why && !/^replaced by/i.test(x.why)), (x) => x.why)].map(([why, some]) => {
+        const events = some.map(({ e }) => h.event(e, `${e.detail.to} took ${e.detail.from}'s place: ${line(String(e.detail.reason).split(':')[0], 120)}.`));
+        return { key: why, title: `Agents are swapped out of the loop: ${why}`, claim: `It happened ${plural(events.length, 'time')}. ${[...per(some, ({ e }) => e.detail.from)].map(([who, x]) => `${who} lost its place ${plural(x.length, 'time')}`).join(', ')}.`, events };
+      });
+    },
+  },
+};
+
+export const HISTORY_RULES = Object.fromEntries(Object.entries(RULES).map(([name, r]) => [name, { least: r.least, of: r.of }]));
+
+export class History {
+  constructor(kanban) {
+    this.kanban = kanban;
+    this.lookedAt = new Map(); // Project id -> when. After a restart it looks once more, which adds nothing.
+  }
+
+  q(sql) {
+    return this.kanban.q(sql);
+  }
+
+  // What the rules read of one project, since a moment.
+  records(project, ts) {
+    const since = new Date(Date.parse(ts) - DAYS * 24 * HOUR).toISOString();
+    const q = (sql) => this.q(sql);
+    const runs = q('SELECT id, first_activity_id, last_activity_id FROM loop_runs WHERE project_id = ?').all(project.id);
+    return {
+      project,
+      ts,
+      since,
+      q,
+      events: (...actions) =>
+        q(`SELECT id, task_key, actor, action, detail, created_at FROM activity WHERE project_id = ? AND created_at >= ? AND action IN (${actions.map(() => '?')}) ORDER BY id`)
+          .all(project.id, since, ...actions)
+          .map((e) => ({ ...e, detail: JSON.parse(e.detail) })),
+      event: (e, quote, task = null) => {
+        const run = task ? null : runs.find((r) => e.id > r.first_activity_id && e.id <= (r.last_activity_id ?? Infinity));
+        return { id: `activity:${e.id}`, at: e.created_at, ...(task ? { task } : { run: `${project.key}${run ? ` run ${run.id}` : ''}` }), quote };
+      },
+      waitsForReview: (e) => Boolean(q("SELECT 1 FROM tasks t JOIN activity a ON a.task_id = t.id WHERE a.id = ? AND t.status = 'review' AND NOT EXISTS (SELECT 1 FROM activity s WHERE s.task_id = t.id AND s.action = 'submitted' AND s.id > a.id)").get(e.id)),
+    };
+  }
+
+  // The projects whose agents use what this one makes: named in its settings, and still in its team.
+  users(project) {
+    const names = this.kanban.settingsFor(project.id).user_projects;
+    return names.map((key) => this.q('SELECT * FROM projects WHERE key = ? AND team_id = ? AND id <> ?').get(key, project.team_id, project.id)).filter(Boolean);
+  }
+
+  // What the rules find now: this project's own trouble, and apart from it that of the projects that use it.
+  count(project, ts) {
+    const users = this.users(project);
+    const scopes = [
+      { scope: 'own', from: [project], affects: `The agents that build ${project.key}` },
+      ...(users.length ? [{ scope: 'users', from: users, affects: `Agents in ${users.map((p) => p.key).join(', ')}, who use what this project makes` }] : []),
+    ];
+    const out = [];
+    for (const { scope, from, affects } of scopes) {
+      const records = from.map((p) => this.records(p, ts));
+      for (const [rule, { least, share = 0, of, find }] of Object.entries(RULES)) {
+        const cases = new Map();
+        for (const h of records) {
+          for (const c of find(h)) {
+            if (!c.events.length || (share && c.events.length / c.base < share)) continue;
+            const one = cases.get(c.key ?? '') ?? { ...c, claims: [], events: [] };
+            one.claims.push(scope === 'users' ? `${h.project.key}: ${c.claim}` : c.claim);
+            one.events.push(...c.events);
+            cases.set(c.key ?? '', one);
+          }
+        }
+        for (const [key, c] of cases) {
+          const n = new Set(c.events.map((e) => (rule === 'sent_back' || rule === 'check' || rule === 'replanned' ? e.task : e.id))).size;
+          const days = new Set(c.events.map((e) => e.at.slice(0, 10))).size;
+          if (n < least || days < 2) continue;
+          out.push({ rule: [rule, scope, ...(key ? [key] : [])].join(':'), title: c.title, claim: `${c.claims.join('\n')}\nCounted over the last ${DAYS} days.`, affects, found: `Counted by a fixed rule: ${of}. It takes at least ${least}, on two days or more.`, events: c.events, least });
+        }
+      }
+    }
+    return out;
+  }
+
+  // Reads the history and writes down what is new in it. In a tx. {added, seen, back}: refs
+  read(project, ts = now()) {
+    this.lookedAt.set(project.id, Date.parse(ts));
+    const out = { added: [], seen: [], back: [] };
+    for (const c of this.count(project, ts)) {
+      const { ref, what } = this.kanban.findings.counted(project, c, ts);
+      if (what) out[what].push(ref);
+    }
+    if (out.added.length + out.seen.length + out.back.length) this.kanban.log(project.id, null, null, 'system', 'history_read', out);
+    return out;
+  }
+
+  // For a lead: now and then, by itself. In a tx.
+  readNowAndThen(project, ts) {
+    if (Date.parse(ts) - (this.lookedAt.get(project.id) ?? 0) >= EVERY_MS) this.read(project, ts);
+  }
+
+  readNow(projectKey, actor) {
+    const { key, out } = this.kanban.tx(() => {
+      const project = this.kanban.projectRow(projectKey);
+      return { key: project.key, out: this.read(project) };
+    });
+    this.kanban.emit('lead.updated', key, null, { actor });
+    return { project: key, ...out, rules: HISTORY_RULES };
+  }
+}

@@ -503,7 +503,8 @@ export const MIGRATIONS = [
   // Findings: something seen that may matter to the product's users. number: F-012. outside: its words come from the web or from
   // users. checked: {verdict, narrower, found, by, at} and dismissed: {reason, by, at}, both with back_at once something new was
   // seen. same_as: it turned out to be this other finding, which has its sightings. task_id: the task about the same thing.
-  // sightings: place is url, file, task or command, and source is which. quote: what is there.
+  // rule: the fixed rule that counted it in the board's records (history.js), as sent_back:own.
+  // sightings: place is url, file, task, command or run, and source is which. quote: what is there. event: the row that a rule counted.
   `CREATE TABLE findings (
     id         INTEGER PRIMARY KEY,
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -518,6 +519,7 @@ export const MIGRATIONS = [
     state      TEXT NOT NULL DEFAULT 'new',
     checked    TEXT,
     dismissed  TEXT,
+    rule       TEXT,
     same_as    INTEGER REFERENCES findings(id) ON DELETE SET NULL,
     task_id    INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL,
@@ -533,9 +535,12 @@ export const MIGRATIONS = [
     quote      TEXT NOT NULL,
     outside    INTEGER NOT NULL DEFAULT 0,
     by         TEXT NOT NULL,
-    at         TEXT NOT NULL
+    at         TEXT NOT NULL,
+    event      TEXT
   );
-  CREATE INDEX sightings_finding ON sightings (finding_id, at);`,
+  CREATE INDEX sightings_finding ON sightings (finding_id, at);
+  CREATE UNIQUE INDEX sightings_event ON sightings (finding_id, event) WHERE event IS NOT NULL;
+  CREATE UNIQUE INDEX findings_rule ON findings (project_id, rule) WHERE rule IS NOT NULL;`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

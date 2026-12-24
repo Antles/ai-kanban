@@ -457,7 +457,11 @@ builds what is in To Do.
 
 **Findings** are what the lead will choose from: things seen that may matter to your users, each with where it was seen and a quote that
 shows it. Agents record them as they work, and you can add your own in the Lead view. Something seen again counts as one more
-sighting, not as a second finding. The design, with what comes next, is in [docs/design/lead.md](docs/design/lead.md).
+sighting, not as a second finding.
+
+The board also counts trouble in its own records, without a model: work that is sent back again and again, bugs in accepted work, runs
+that get stuck, checks that keep failing, long waits, and claims that run out. If other projects on the board use what this one makes,
+name them in the project's settings, and their history counts too. The design, with what comes next, is in [docs/design/lead.md](docs/design/lead.md).
 
 ### Which agents
 
@@ -639,7 +643,8 @@ GET    /api/projects/:key/loop             PATCH /api/projects/:key/loop
 POST   /api/projects/:key/loop/start       POST /api/projects/:key/loop/next   (the next turn; can wait)
 POST   /api/projects/:key/loop/complete    POST /api/projects/:key/loop/verify
 GET    /api/projects/:key/findings         POST /api/projects/:key/findings   (things seen that may matter to users)
-GET    /api/projects/:key/findings/:id PATCH /api/projects/:key/findings/:id
+POST   /api/projects/:key/findings/history (looks for trouble that keeps coming back in the board's records)
+GET    /api/projects/:key/findings/:id     PATCH /api/projects/:key/findings/:id
 GET    /api/projects/:key/lead             PATCH /api/projects/:key/brief      (the project lead, and who the product is for)
 POST   /api/lead/turns/:id/answer          POST /api/lead/turns/:id/heartbeat
 GET    /api/projects/:key/loop/runs        GET  /api/projects/:key/loop/runs/:id[/report.html]
@@ -706,6 +711,7 @@ src/runner-jobs.js   proof, merges and PRs        src/scores.js     scoreboard, 
 src/lessons.js   lessons from reviews src/loop-runs.js  run reports
 src/lead.js      the project lead: its brief and its turns
 src/findings.js  what was seen that may matter to users
+src/history.js   findings counted in the board's own records
 src/upgrade.js   opens boards from other versions
 src/teams.js     teams, people, roles src/access.js    who may use each route and tool
 src/tokens.js    agents' and machines' tokens

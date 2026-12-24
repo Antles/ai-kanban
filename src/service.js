@@ -12,6 +12,7 @@ import { GIT_HOSTS, gitHost, landsLater, taskBranch } from './pull-request.js';
 import { RunnerJobs } from './runner-jobs.js';
 import { Scores, normProvider } from './scores.js';
 import { Findings } from './findings.js';
+import { History } from './history.js';
 import { Lead, LOOP_MODES } from './lead.js';
 import { Lessons } from './lessons.js';
 import { LoopRuns } from './loop-runs.js';
@@ -541,6 +542,19 @@ SETTINGS.hands_off = {
   },
 };
 
+SETTINGS.user_projects = {
+  // Projects whose agents use what this one makes: the lead reads what went wrong there too (history.js). It opens their history to
+  // this one, so only the Director or an admin names them, and only within the team.
+  default: [],
+  norm(value, { row, kanban }) {
+    return [...new Set(list(value, 'user_projects', 20).map((v) => String(v).trim().toUpperCase()))].map((key) => {
+      const other = kanban.projectRow(key);
+      if (row && other.id === row.id) throw new ApiError(400, `${key} is this project. user_projects names others that use what it makes`);
+      if (row && other.team_id !== row.team_id) throw new ApiError(400, `${key} belongs to another team`);
+      return key;
+    });
+  },
+};
 SETTINGS.reviewer_rule = {
   // How different a reviewer must be from whoever did the work (reviewers.js).
   default: 'different_agent',
@@ -1097,6 +1111,7 @@ export class Kanban {
     this.lessons = new Lessons(this);
     this.lead = new Lead(this);
     this.findings = new Findings(this);
+    this.history = new History(this);
     this.runs = new LoopRuns(this);
     this.teams = new Teams(this);
     this.tokens = new Tokens(this);
