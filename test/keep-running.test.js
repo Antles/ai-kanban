@@ -119,9 +119,11 @@ async function machine({ url } = {}) {
     new Promise((resolve) => {
       execFile(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(kanban, 'scripts', 'lead.js'), ...args], { cwd: home, env, timeout: 90_000 }, (err, stdout, stderr) => resolve({ code: err?.code ?? 0, out: `${stdout}\n${stderr}` }));
     });
-  // As in a window that stays open: {child, out(), done}.
+  // As in a window that stays open: {child, out(), done}. A test that fails leaves none behind.
+  const windows = [];
   const open = (...args) => {
     const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(kanban, 'scripts', 'lead.js'), ...args], { cwd: home, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    windows.push(child);
     let said = '';
     for (const stream of [child.stdout, child.stderr]) stream.on('data', (d) => (said += d));
     return { child, out: () => said, done: new Promise((r) => child.on('exit', (code) => r(code))) };
@@ -146,6 +148,7 @@ async function machine({ url } = {}) {
   };
   const login = () => execFileSync(path.join(bin, 'launchctl'), ['bootstrap', 'gui/501', plist()], { env });
   ends.push(async () => {
+    for (const child of windows) child.kill('SIGKILL');
     if (plist()) await lead('--stop');
     await lead('--stop-board');
   });
