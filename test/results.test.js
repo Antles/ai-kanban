@@ -339,6 +339,17 @@ test('a big bet goes on to its rest once its smallest version helped, and only t
   assert.match(undo.title, /Take back the rest of B-001/);
 });
 
+test('what was built before a result stays that, also when the clock was put back a little in between', async () => {
+  const { key, epic } = await accepted({ bet: { big: true, smallest: 'One line' } });
+  const small = await built(key, epic, 'ann', { days: -2 / 86_400 });
+  assert.equal((await answer(await next(key, 'bob'), 'bob', RESULT)).state, 'accepted');
+  const plan = await next(key, 'ann');
+  assert.deepEqual([plan.why, plan.bet?.stage], ['bet', 'rest']);
+  const rest = await built(key, epic, 'ann', { days: -4 / 86_400 });
+  await next(key, 'ann');
+  assert.deepEqual((await next(key, 'bob')).built, [rest], `without ${small}`);
+});
+
 test('the rest of a big bet is never planned when nobody can tell, or when it did not help', async () => {
   for (const [said, state] of [[{ ...RESULT, result: 'cant_tell', why: 'The script is gone', after: {} }, 'cant_tell'], [NO_HELP, 'no_help']]) {
     const { key, epic } = await accepted({ bet: { big: true, smallest: 'One line' } });

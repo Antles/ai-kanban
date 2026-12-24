@@ -731,7 +731,10 @@ export class Bets {
   // A result says that there is more to build: a follow-up, or the rest of a big bet. What wasn't finished before leaves it. In a tx.
   goOn(project, bet, stage, note, by, ts) {
     this.kanban.letGoOfTasks(bet.epic_id, { note: `**Left ${betRef(bet.number)}**, which goes on without it.`, madeSince: bet.accepted_at, by, ts });
-    this.q("UPDATE bets SET state = 'accepted', awaits = NULL, stage = ?, stage_since = ?, in_hands = NULL, built_at = NULL, ended = NULL, planned = 0, updated_at = ? WHERE id = ?").run(stage, ts, ts, bet.id);
+    // Strictly after what is finished, whatever the clock says: that must not count as part of what comes now.
+    const { last } = this.q("SELECT MAX(completed_at) AS last FROM tasks WHERE epic_id = ? AND status = 'done'").get(bet.epic_id);
+    const since = last && last >= ts ? new Date(Date.parse(last) + 1).toISOString() : ts;
+    this.q("UPDATE bets SET state = 'accepted', awaits = NULL, stage = ?, stage_since = ?, in_hands = NULL, built_at = NULL, ended = NULL, planned = 0, updated_at = ? WHERE id = ?").run(stage, since, ts, bet.id);
     this.kanban.reopenBetEpic(bet.epic_id, { note, by, ts });
   }
 
