@@ -13,6 +13,7 @@ const OPEN = ['proposed', 'accepted'];
 const CAN_STOP = [...OPEN, 'built'];
 const NOT_PAST = CAN_STOP;
 const HOLDS = ['holds', 'partly'];
+const NO_LONGER = { new: 'nobody has checked it', wrong: 'it was wrong', dismissed: 'it was put away' };
 const MAX_OPEN = 3;
 const MAX_FIXES = 3;
 // What a big bet may build before its smallest version has helped, and what one follow-up may take.
@@ -86,7 +87,7 @@ export const BET_TURNS = {
           'If other loops use the same agents, keep it small. Another agent challenges each bet before anything is built. You change no files and run no commands.',
     format: ({ revise }) =>
       revise
-        ? { bet: BET_FORMAT, withdraw: null }
+        ? { bet: BET_FORMAT, no_research: 'Only if no bet of this choice rests on a research finding after your change: why', withdraw: null }
         : {
             ranking: 'What would help these users most, best first, and why',
             bets: [BET_FORMAT],
@@ -514,7 +515,7 @@ export class Bets {
       const row = isFindingRef(ref) ? this.finding(project, ref) : null;
       const name = line(ref, 40) || '(empty)';
       if (!row) problems.push(`${at}evidence: there is no finding ${name}`);
-      else if (!HOLDS.includes(row.state)) problems.push(`${at}evidence: ${name} doesn't hold (${{ new: 'nobody has checked it', wrong: 'it was wrong', dismissed: 'it was put away' }[row.state]})`);
+      else if (!HOLDS.includes(row.state)) problems.push(`${at}evidence: ${name} doesn't hold (${NO_LONGER[row.state]})`);
       else {
         const here = this.say(problems, object(e).here, `${at}evidence.${name}.here`, 800, this.mustCompare(row) ? 'what the product does about this today. Nobody has compared this finding with the code yet' : undefined);
         out.set(row.id, { row, here });
@@ -531,7 +532,7 @@ export class Bets {
     if (fix.task) {
       const name = line(fix.task, 40);
       const row = this.q('SELECT t.* FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.project_id = ? AND p.key || \'-\' || t.number = ?').get(project.id, name.toUpperCase());
-      const no = !row ? `there is no task ${name} in ${project.key}` : row.type !== 'bug' ? `${name} is a ${row.type}, not a bug. Work that isn't a fix needs a bet` : row.shelved ? `${name} was given up on after repeated failures` : row.status !== 'backlog' ? `${name} is in ${row.status} already` : null;
+      const no = !row ? `there is no task ${name} in ${project.key}` : row.type !== 'bug' ? `${name} is a ${row.type}, not a bug. Work that isn't a fix needs a bet` : row.shelved ? `${name} was given up on after repeated failures` : row.status !== 'backlog' ? `${name} is in ${row.status} already` : this.over(row.epic_id) ? `${name} was part of ${betRef(this.ofEpic(row.epic_id).number)}, which takes no more work` : null;
       if (no) problems.push(`${at}: ${no}`);
       return { row, patch, cause: this.causeOf(project, fix.caused_by, row?.caused_by_id && 'known', at, problems) };
     }
@@ -641,7 +642,14 @@ export class Bets {
     }
     if (!answer.bet) problems.push('bet: the whole bet again, or withdraw: why it is given up');
     const next = answer.bet ? this.read(project, answer.bet, 'bet.', problems) : null;
+    // The rule of a choice holds after the change too: either something in it rests on research, or it says why nothing does.
+    const others = this.q("SELECT * FROM bets WHERE turn_id = ? AND id <> ? AND state <> 'dropped'").all(bet.turn_id, bet.id);
+    const researched = [...(next?.evidence ?? []).map((e) => e.row), ...others.flatMap((b) => this.evidenceOf(b)).map((f) => this.kanban.findings.standing(f))].some((f) => f.kind === 'research');
+    const before = this.q("SELECT json_extract(answer, '$.no_research') AS why FROM lead_turns WHERE id = ?").get(bet.turn_id)?.why;
+    const noResearch = next && !researched ? this.say(problems, answer.no_research ?? before, 'no_research', 1000, 'after this change no bet of this choice rests on a research finding, so say why') : null;
     if (problems.length) return {};
+    // It is kept with the choice, where everybody looks for it. json_patch takes it out when it is null.
+    this.q('UPDATE lead_turns SET answer = json_patch(answer, ?) WHERE id = ? AND answer IS NOT NULL').run(JSON.stringify({ no_research: noResearch }), bet.turn_id);
     const authors = JSON.parse(bet.authors).filter((a) => !same(a, turn.agent));
     const { not_picked: notPicked } = JSON.parse(bet.terms);
     this.q("UPDATE bets SET kind = ?, title = ?, terms = ?, big = ?, awaits = 'challenge', authors = ?, updated_at = ? WHERE id = ?").run(
@@ -674,6 +682,9 @@ export class Bets {
       how: this.say(problems, start.how, 'starting_point.how', 1000, required && 'the command, or what was counted, so that somebody can repeat it'),
       printed: this.say(problems, start.printed, 'starting_point.printed', 4000),
     };
+    // A finding may have been put away, or turned out wrong, since the bet was proposed.
+    const gone = verdict === 'accept' ? this.evidenceOf(bet).map((f) => this.kanban.findings.standing(f)).filter((f) => !HOLDS.includes(f.state)) : [];
+    for (const f of gone) problems.push(`verdict: the bet rests on ${findingRef(f.number)}, which doesn't hold any more (${NO_LONGER[f.state]}), so it can't be accepted as it is. Send it back with change, or drop it`);
     if (problems.length) return {};
 
     const { counted_by: rule } = JSON.parse(bet.terms);
@@ -782,19 +793,34 @@ export class Bets {
     return bet.epic_id;
   }
 
-  // Refuses another task for a bet that takes none.
-  assertTakesTask(epicId) {
+  // Whether the epic is that of a bet on which nothing is built any more.
+  over(epicId) {
+    const bet = epicId && this.ofEpic(epicId);
+    return Boolean(bet) && bet.state !== 'accepted';
+  }
+
+  // A task goes from the backlog, or from done, to where it is worked on. One that was given up on, or that belongs to what a bet built
+  // before, isn't counted while it lies there. So it needs room like a new one. row: with the epic that it will have.
+  assertMayStart(row, status) {
+    if (!row.epic_id || !['backlog', 'done'].includes(row.status) || ['backlog', 'done'].includes(status)) return;
+    const bet = this.ofEpic(row.epic_id);
+    if (bet) this.assertTakesTask(row.epic_id, { key: `${row.project_key}-${row.number}`, counted: row.status === 'done' ? row.completed_at >= (bet.stage_since ?? '') : !row.shelved });
+  }
+
+  // Refuses another task for a bet that takes none. key: of a task that is there already, and counted: whether it is one of those counted.
+  assertTakesTask(epicId, { key, counted = false } = {}) {
     const bet = this.ofEpic(epicId);
     if (!bet) return;
+    const apart = key ? `. To work on ${key} apart from the bet, take it out of its epic (epic: null)` : '';
     const ref = betRef(bet.number);
     if (bet.state !== 'accepted') {
       const more = bet.state === 'built' ? `is built and waits for its result${bet.big ? '. Its rest is planned once its smallest version has helped' : ''}` : bet.state === 'stopped' ? `was stopped${JSON.parse(bet.ended)?.by_person ? ` by ${JSON.parse(bet.ended).by}` : ''}` : `is over (${bet.state})`;
-      throw new ApiError(409, `${ref} ${more}, so it takes no more tasks`);
+      throw new ApiError(409, `${ref} ${more}, so it takes no more tasks${apart}`);
     }
-    if (!['smallest', 'follow_up'].includes(bet.stage)) return;
+    if (counted || !['smallest', 'follow_up'].includes(bet.stage)) return;
     const { total, shelved } = this.tasksOf(bet);
     if (total - shelved < MAX_FIRST_TASKS) return;
-    throw new ApiError(409, bet.stage === 'smallest' ? `${ref} is a big bet, and has the ${MAX_FIRST_TASKS} tasks that its smallest version may take. The rest is planned once that has helped` : `${ref} has the ${MAX_FIRST_TASKS} tasks that a follow-up may take`);
+    throw new ApiError(409, `${bet.stage === 'smallest' ? `${ref} is a big bet, and has the ${MAX_FIRST_TASKS} tasks that its smallest version may take. The rest is planned once that has helped` : `${ref} has the ${MAX_FIRST_TASKS} tasks that a follow-up may take`}${apart}`);
   }
 
   // A person objects. Work on the bet stops at once; what is merged stays.

@@ -166,7 +166,7 @@ A sighting is one place where it was seen: a web address, a file at a commit, a 
 
 - **Most look turns are research,** two of three by default.
 - **Between ideas of similar value, the one from research goes first,** then users' reports, then what the board or the code shows.
-- **A cycle in which no bet rests on research says why,** in the lead's reason for its choice.
+- **A cycle in which no bet rests on research says why,** in the lead's reason for its choice. A rework that takes the last research away needs that reason too, and it is kept with the choice.
 - **Bugs found in the code or the history go in as fixes,** so they don't take a bet's place.
 
 In the trial, everything that was built came from the board's history. That is one project and two cycles, and its research asked too little about users, so it doesn't overrule D-009. The lead counts results by kind of evidence (section 7). If they keep saying that research doesn't pay, the daily update tells the Director, who can change D-009. The lead can't.
@@ -179,7 +179,7 @@ In the trial, everything that was built came from the board's history. That is o
 - **At most three open bets,** counted from proposed to built. Bets that wait for their result don't count, or a project that rarely releases would block its lead.
 - **Nothing** is a good answer. It is recorded with its reason, and the lead rests.
 
-**The challenge** comes before anything is built. The other agent gets the bet, its findings and the code. It asks: does the evidence carry this? Is there a smaller version? Is it on the board already? Does it only copy? What did the lead turn down too quickly? The first four have a yes or no, and the board refuses to accept a bet against them. So a bet that only copies can't be accepted by mistake. The challenge also measures the starting point, since it is there anyway and didn't propose the bet, and a bet isn't accepted without one. The project's reviewer rule applies, against everyone who wrote a version of the bet.
+**The challenge** comes before anything is built. A bet can only be accepted while every finding that it rests on still holds. The other agent gets the bet, its findings and the code. It asks: does the evidence carry this? Is there a smaller version? Is it on the board already? Does it only copy? What did the lead turn down too quickly? The first four have a yes or no, and the board refuses to accept a bet against them. So a bet that only copies can't be accepted by mistake. The challenge also measures the starting point, since it is there anyway and didn't propose the bet, and a bet isn't accepted without one. The project's reviewer rule applies, against everyone who wrote a version of the bet.
 
 **From one state to the next.** Every state has a way out, and none needs a person:
 
@@ -195,7 +195,7 @@ In the trial, everything that was built came from the board's history. That is o
 | `not_enough`, the bet's first | At once | `accepted`, stage `follow_up`: at most three tasks, then a second check, which is final |
 | `helped`, and it is a big bet whose rest isn't built | At once | `accepted`, stage `rest` |
 
-**A big bet** gets at most three tasks until its smallest version has helped. The daily update announces it, and the Director can object. Nothing waits for that. What follows depends on the result of the smallest version:
+**A big bet** gets at most three tasks until its smallest version has helped. A task that was given up on isn't counted, so it needs room again to come back, whether it is moved, edited, claimed or released. Nothing of a bet that is over is worked on as part of it. The daily update announces it, and the Director can object. Nothing waits for that. What follows depends on the result of the smallest version:
 
 - **`helped`:** the lead plans the rest (step 7) and builds it, and the whole is checked once more. If that check says `no_help`, only the rest is undone.
 - **`not_enough`:** one follow-up on the smallest version. If that helps, the rest follows.

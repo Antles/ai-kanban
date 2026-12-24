@@ -2330,6 +2330,7 @@ export class Kanban {
       assertAgentStatusChange(row, status, actor, role, this.settingsFor(row.project_id).hands_off);
       this.assertClosable(row, status, actor, role);
       if (status !== row.status) {
+        this.bets.assertMayStart({ ...row, ...('epic_id' in sets && { epic_id: sets.epic_id }) }, status);
         Object.assign(
           sets,
           {
@@ -2380,9 +2381,9 @@ export class Kanban {
     this.assertProven(row);
   }
 
-  // Putting a shelved task back in To Do gives it another go; the Director's go starts from scratch.
+  // Taking a shelved task out of the backlog gives it another go; the Director's go starts from scratch.
   unshelve(row, status, role) {
-    if (!row.shelved || status !== 'todo') return;
+    if (!row.shelved || status === 'backlog') return;
     this.q(`UPDATE tasks SET shelved = 0${role === 'director' ? ', escalation = NULL' : ''} WHERE id = ?`).run(row.id);
   }
 
@@ -2393,6 +2394,7 @@ export class Kanban {
       assertAgentStatusChange(row, status, actor, role, this.settingsFor(row.project_id).hands_off);
       this.assertClosable(row, status, actor, role);
       if (status !== row.status) this.assertReady({ ...row, status }, role);
+      this.bets.assertMayStart(row, status);
       const changes = {};
       let priority = row.priority;
       if (input.index !== undefined && input.index !== null) {
@@ -2741,6 +2743,7 @@ export class Kanban {
       if (row.status === 'backlog') this.assertReady({ ...row, status: 'todo' }, role, 'be claimed');
     }
     const status = 'in_progress';
+    this.bets.assertMayStart(row, status);
     const ts = now();
     const stamps = statusTimestamps(row, status, ts);
     this.q(
@@ -2930,6 +2933,7 @@ export class Kanban {
       assertAgentStatusChange({ ...row, assignee: name }, next, name, role, this.settingsFor(row.project_id).hands_off);
       this.assertClosable(row, next, name, role);
       if (next !== row.status) this.assertReady({ ...row, status: next }, role);
+      this.bets.assertMayStart(row, next);
       const ts = now();
       const stamps = statusTimestamps(row, next, ts);
       this.q(
@@ -2937,6 +2941,7 @@ export class Kanban {
         `UPDATE tasks SET assignee = NULL, review_assignee = NULL, review_claimed_at = NULL, status = ?, started_at = ?, completed_at = ?, updated_at = ?${note === undefined ? '' : ', checkpoint = ?'} WHERE id = ?`,
       ).run(next, stamps.started_at, stamps.completed_at, ts, ...(note === undefined ? [] : [note]), row.id);
       if (next !== row.status) this.placeInColumn(row.project_id, next, row.id);
+      this.unshelve(row, next, role);
       this.log(row.project_id, row.id, key, name ?? 'anonymous', 'released', {
         changes: { status: [row.status, next], assignee: [row.assignee, null] },
         ...(note && { checkpoint: JSON.parse(note).body.slice(0, 300) }),

@@ -234,6 +234,82 @@ test('a bet that only copies a competitor is sent back, reworked once, and dropp
   assert.equal(over.epic, undefined);
 });
 
+test('a bet is only accepted while everything it rests on still holds', async () => {
+  const judge = (key, ref, state) => s.director('PATCH', `/api/projects/${key}/findings/${ref}`, { state, reason: 'I looked again', narrower: 'Only on Mondays' });
+  for (const [state, why] of [['wrong', /F-001, which doesn't hold any more \(it was wrong\)/], ['dismissed', /F-001, which doesn't hold any more \(it was put away\)/]]) {
+    for (const [then, after] of [['change', 'proposed'], ['drop', 'dropped']]) {
+      const { key, refs } = await proposed();
+      const turn = await next(key, 'bob');
+      assert.equal((await judge(key, refs[0], state)).status, 200);
+      const res = await answer(turn, 'bob', verdict('accept'));
+      assert.equal(res.status, 400);
+      assert.match(res.body.error, why);
+      assert.match(res.body.error, /Send it back with change, or drop it/);
+      const same = await betOf(key, 'B-001');
+      assert.deepEqual([same.state, same.epic, same.challenge, same.starting_point], ['proposed', undefined, undefined, undefined], 'nothing was saved');
+      assert.equal((await s.call('GET', `/api/projects/${key}/epics`)).body.length, 0);
+      assert.equal((await answer(turn, 'bob', verdict(then))).body.state, after, 'the turn still takes the other answers');
+    }
+  }
+  // One of two is enough: the bet was argued with both.
+  const { key, refs } = await proposed({ kinds: ['research', 'use'] });
+  const turn = await next(key, 'bob');
+  await judge(key, refs[1], 'wrong');
+  assert.match((await answer(turn, 'bob', verdict('accept'))).body.error, new RegExp(`rests on ${refs[1]}`));
+  // Narrower, or joined with another one that holds, it still carries the bet.
+  await judge(key, refs[1], 'partly');
+  const other = await finding(key, { kind: 'use' });
+  assert.equal((await s.director('PATCH', `/api/projects/${key}/findings/${refs[1]}`, { same_as: other })).status, 200);
+  assert.equal((await answer(turn, 'bob', verdict('accept'))).body.state, 'accepted');
+});
+
+test('a rework that leaves a choice without research says why, and the reason stays with the choice', async () => {
+  const { key, refs } = await lead({ kinds: ['research', 'use'] });
+  await answer(await next(key, 'ann'), 'ann', choice([bet(refs)]));
+  assert.equal((await leadOf(key)).bets.last_choice.no_research, undefined);
+  await answer(await next(key, 'bob'), 'bob', verdict('change'));
+  const turn = await next(key, 'ann');
+  assert.match(turn.answer_format.no_research, /Only if no bet of this choice rests on a research finding after your change/);
+  const res = await answer(turn, 'ann', { bet: bet(refs[1]) });
+  assert.equal(res.status, 400);
+  assert.match(res.body.error, /no_research: after this change no bet of this choice rests on a research finding, so say why/);
+  assert.equal((await betOf(key, 'B-001')).evidence.length, 2, 'nothing was saved');
+  assert.equal((await answer(turn, 'ann', { bet: bet(refs[1]), no_research: 'The page was about another kind of user' })).status, 200);
+  const choiceNow = async () => (await leadOf(key)).bets.last_choice;
+  assert.equal((await choiceNow()).no_research, 'The page was about another kind of user');
+  assert.deepEqual((await choiceNow()).bets, ['B-001'], 'the rest of the choice is as it was');
+  assert.equal((await answer(await next(key, 'bob'), 'bob', verdict('accept'))).body.state, 'accepted');
+  assert.equal((await choiceNow()).no_research, 'The page was about another kind of user');
+});
+
+test('a rework needs no reason while something in the choice rests on research, and an earlier reason goes when it no longer fits', async () => {
+  const two = await lead({ kinds: ['research', 'use'] });
+  await answer(await next(two.key, 'ann'), 'ann', choice([bet(two.refs, { title: 'First' }), bet(two.refs[0], { title: 'Second' })]));
+  await answer(await next(two.key, 'bob'), 'bob', verdict('change'));
+  assert.equal((await answer(await next(two.key, 'ann'), 'ann', { bet: bet(two.refs[1]) })).status, 200, 'B-002 rests on research');
+
+  // That one is dropped, and the first is reworked again: now nothing is left.
+  const one = await lead({ kinds: ['research', 'use'] });
+  await answer(await next(one.key, 'ann'), 'ann', choice([bet(one.refs[0], { title: 'First' }), bet(one.refs[1], { title: 'Second' })]));
+  await answer(await next(one.key, 'bob'), 'bob', verdict('drop'));
+  await answer(await next(one.key, 'bob'), 'bob', verdict('change'));
+  const turn = await next(one.key, 'ann');
+  assert.match((await answer(turn, 'ann', { bet: bet(one.refs[1]) })).body.error, /no_research:/);
+  assert.equal((await answer(turn, 'ann', { withdraw: 'Nothing is left of it' })).status, 200);
+
+  const found = await lead({ kinds: ['use', 'research'] });
+  await answer(await next(found.key, 'ann'), 'ann', choice([bet(found.refs[0])], { no_research: 'Nobody has compared the page yet' }));
+  await answer(await next(found.key, 'bob'), 'bob', verdict('change'));
+  assert.equal((await answer(await next(found.key, 'ann'), 'ann', { bet: bet(found.refs) })).status, 200);
+  assert.equal((await leadOf(found.key)).bets.last_choice.no_research, undefined);
+
+  const kept = await lead({ kinds: ['use'] });
+  await answer(await next(kept.key, 'ann'), 'ann', choice([bet(kept.refs[0])], { no_research: 'There is no web here' }));
+  await answer(await next(kept.key, 'bob'), 'bob', verdict('change'));
+  assert.equal((await answer(await next(kept.key, 'ann'), 'ann', { bet: bet(kept.refs[0], { title: 'Smaller' }) })).status, 200, 'the reason that is there still holds');
+  assert.equal((await leadOf(kept.key)).bets.last_choice.no_research, 'There is no web here');
+});
+
 test('work that is ready comes before reworking a bet, and the author can withdraw it', async () => {
   const { key } = await proposed();
   const ready = await task(key);
@@ -329,6 +405,57 @@ test('a big bet gets three tasks and no more until its smallest version has been
   assert.equal((await taskOf(epic)).status, 'done');
   const late = await post('/api/tasks', { project: key, title: 'The rest', epic }, 'ann');
   assert.match(late.body.error, /B-001 is built and waits for its result\. Its rest is planned once its smallest version has helped/);
+});
+
+// Every way in which a task goes back to where it is worked on.
+const START_AGAIN = {
+  move: (ref) => s.call('POST', `/api/tasks/${ref}/move`, { status: 'todo' }, 'ann'),
+  edit: (ref) => s.call('PATCH', `/api/tasks/${ref}`, { status: 'todo' }, 'ann'),
+  claim: (ref) => s.call('POST', `/api/tasks/${ref}/claim`, { agent: 'ann' }, 'ann'),
+  release: (ref) => s.call('POST', `/api/tasks/${ref}/release`, { agent: 'ann', status: 'todo' }, 'ann'),
+  'claim by force': (ref) => s.director('POST', `/api/tasks/${ref}/claim`, { agent: 'ann', force: true }),
+  'move by a person': (ref) => s.director('POST', `/api/tasks/${ref}/move`, { status: 'in_progress' }),
+};
+const shelve = (ref) => sql("UPDATE tasks SET status = 'backlog', shelved = 1, assignee = NULL WHERE id = ?", s.app.kanban.taskRow(ref).id);
+
+test('a task that was given up on comes back only while its bet has room for it', async () => {
+  for (const [way, start] of Object.entries(START_AGAIN)) {
+    const { key, epic } = await accepted({}, { big: true, smallest: 'One line in the report' });
+    const made = [];
+    for (let i = 0; i < 3; i++) made.push((await task(key, epic)).key);
+    shelve(made[0]);
+    const instead = await task(key, epic);
+    assert.ok(instead.key, 'the one that was given up on leaves room');
+    const res = await start(made[0]);
+    assert.equal(res.status, 409, way);
+    assert.match(res.body.error, new RegExp(`has the 3 tasks that its smallest version may take.*To work on ${made[0]} apart from the bet, take it out of its epic`), way);
+    const still = await taskOf(made[0]);
+    assert.deepEqual([still.status, still.shelved, still.assignee], ['backlog', true, null], way);
+    // One that lies in the backlog without having been given up on is counted already.
+    sql("UPDATE tasks SET status = 'backlog' WHERE id = ?", s.app.kanban.taskRow(made[1]).id);
+    assert.equal((await start(made[1])).status, 200, way);
+    shelve(instead.key);
+    const back = await start(made[0]);
+    assert.equal(back.status, 200, `${way}: ${JSON.stringify(back.body.error)}`);
+    assert.equal((await taskOf(made[0])).shelved, undefined, way);
+  }
+});
+
+test('nothing of a bet that is over is worked on again as part of it', async () => {
+  for (const [way, start] of Object.entries(START_AGAIN)) {
+    const { key, epic } = await accepted();
+    const [done, given] = [(await task(key, epic)).key, (await task(key, epic)).key];
+    await finish(done);
+    shelve(given);
+    await next(key, 'ann');
+    assert.equal((await betOf(key, 'B-001')).state, 'built');
+    const res = await start(given);
+    assert.equal(res.status, 409, way);
+    assert.match(res.body.error, /B-001 is built and waits for its result, so it takes no more tasks\. To work on/, way);
+    assert.equal((await taskOf(given)).status, 'backlog');
+    assert.equal((await s.director('POST', `/api/tasks/${done}/move`, { status: 'todo' })).status, 409, 'nor one that was finished');
+    assert.equal((await s.call('PATCH', `/api/tasks/${given}`, { epic: null, status: 'todo' }, 'ann')).status, 200, 'apart from the bet it may');
+  }
 });
 
 test('a bet whose other tasks were given up on is built if something was finished, and stopped if nothing was', async () => {
