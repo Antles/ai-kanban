@@ -79,7 +79,7 @@ All of these are new tables, added as migrations. Nothing is added to `tasks`.
 **`briefs`** (KB-94): one row per project and part. `project_id`, `part`, `text`, `guess`, `source`, `outside`, `written_by`, `by_person`, `doubt`, `checked_by`, `proposed`, `updated_at`. The parts are `users`, `value`, `alternatives`, `different`, `signals`, `off_limits` and `in_hands_when`.
 
 - A part that a person wrote is never overwritten by an agent. The agent's version is kept in `proposed` and shown beside it, and a person takes it or leaves it. The lead goes on with what the person wrote.
-- `in_hands_when` is `merged` (the default), `tagged` or `delivered`.
+- `in_hands_when` is `merged` (the default), `tagged` or `delivered`. An agent can write the last two only with a source that shows how that happens. In a real run the checker doubted `merged`, since colleagues still had to update, and the brief became `delivered`. Nothing would have been checked any more until a person said so each time, in a project where nobody would.
 - A part that names no `source` (a file, a decision) is marked as a guess by the board, whatever the agent says.
 - **The checker doesn't rewrite the brief,** because its turn reads the web and builders are told what the brief says. It says which parts it doubts and why, as outside text, and an agent without the web looks at those once more. Only the alternatives are the checker's own words. They are marked `outside`, and stay out of the briefings of tasks.
 

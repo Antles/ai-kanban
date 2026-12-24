@@ -17,7 +17,7 @@ export const BRIEF_PARTS = {
   different: { title: 'What makes it different', ask: 'What this product should stay or become the best at' },
   signals: { title: 'Signals', ask: 'Where we can see that it got better: a number, a kind of report, or a check that anyone can repeat' },
   off_limits: { title: 'Off limits', ask: 'What the lead must not do or spend' },
-  in_hands_when: { title: "In users' hands when", ask: 'When a change reaches them: merged (they use the base branch), tagged (a version is tagged) or delivered (somebody says so)' },
+  in_hands_when: { title: "In users' hands when", ask: 'When a change reaches them, and the lead checks whether it helped: merged (as soon as it is on the base branch), tagged (once a version is tagged) or delivered (once somebody says so, each time)' },
 };
 const PARTS = Object.keys(BRIEF_PARTS);
 // What an agent that builds something gets to know about the product. The alternatives are words from the web, so they stay out.
@@ -46,6 +46,9 @@ const KINDS = {
       'Two or three plain sentences each, about people and what they get, not about the code. Be specific: "developers" is not a user. ' +
       'Give a source for what you can point to: a file, or a decision (D-001). Leave the source out for anything you worked out yourself, and it is marked as a guess. A guess is fine, and a source that does not say it is not. ' +
       (parts.includes('alternatives') ? 'For alternatives, name what you know. Another agent looks them up. ' : '') +
+      (parts.includes('in_hands_when')
+        ? 'For in_hands_when, write merged, also if people still have to update: whether a change helped is then checked on the base branch. Write tagged only if this repo tags its versions, and delivered only if a script or a doc says who reports each delivery. Name that as the source: until a version is tagged or somebody reports it, nothing is checked. '
+        : '') +
       (parts.includes('off_limits') ? 'For off_limits, write what the decisions and docs rule out, or that nothing is written down. ' : '') +
       'You have no web access for this, and you change no files.',
     format: ({ parts }) => ({ parts: Object.fromEntries(parts.map((p) => [p, { text: p === 'in_hands_when' ? `one word: ${IN_HANDS.join(' or ')}` : '…', source: 'README.md' }])) }),
@@ -59,6 +62,7 @@ const KINDS = {
     guidance: ({ web, parts }) =>
       `Another agent drafted this brief from the code. For each of these parts say whether it holds or you doubt it, and why: ${parts.join(', ')}. ` +
       'Doubt what is vague, what describes the code and not a person, and what you find is wrong. ' +
+      (parts.includes('in_hands_when') ? 'in_hands_when only says when the lead checks whether a change helped, and not who has it by then: merged is the usual one, and no reason for doubt. ' : '') +
       (web
         ? `Then search the web for what these users could use instead, products as well as doing without. Open each page you name and give the address you opened. Write a sentence on what it does for these users. If you find none, say what you searched for in none_found. If no page opens at all, answer offline: true. ${OUTSIDE.replace('The lines that start with >', 'What you read there')} `
         : 'You have no web access for this, so leave the alternatives out: name none from memory. ') +
@@ -509,6 +513,8 @@ export class Lead {
       if (part === 'in_hands_when' && named.length !== 1) problems.push(`parts.in_hands_when must be one of ${IN_HANDS.join(', ')}`);
       const value = part === 'in_hands_when' ? named[0] : words;
       const source = typeof p.source === 'string' ? p.source.trim().slice(0, 300) : '';
+      // Otherwise a guess would switch off, without anybody noticing, that the lead finds out what helped.
+      if (part === 'in_hands_when' && ['tagged', 'delivered'].includes(value) && !source) problems.push(`parts.in_hands_when: with ${value}, nothing is checked until ${value === 'tagged' ? 'a version is tagged' : 'somebody says so, each time'}. Give the file that shows how that happens here as the source, or write merged`);
       out.push({ part, words: value, source: source || null, guess: !source || p.guess === true });
     }
     if (problems.length) return {};

@@ -116,6 +116,20 @@ test('a search that finds nothing says so, and without the web nothing is claime
   assert.equal(alternatives.guess, true);
 });
 
+test('an agent doesn\'t switch off by a guess that the lead checks what helped', async () => {
+  const key = await lead();
+  const turn = await next(key, 'ann');
+  assert.match(turn.instructions, /For in_hands_when, write merged, also if people still have to update/);
+  const say = (part) => answer(turn, 'ann', { answer: { parts: { ...DRAFT, in_hands_when: part } } });
+  assert.match((await say({ text: 'delivered' })).body.error, /with delivered, nothing is checked until somebody says so, each time\. Give the file .* or write merged/);
+  assert.match((await say({ text: 'tagged', source: ' ' })).body.error, /with tagged, nothing is checked until a version is tagged/);
+  assert.equal((await say({ text: 'tagged', source: 'RELEASING.md' })).status, 200);
+  assert.equal((await brief(key)).in_hands_when.text, 'tagged');
+  assert.match((await next(key, 'bob')).instructions, /merged is the usual one, and no reason for doubt/);
+  // A person chooses what they like.
+  assert.equal((await s.director('PATCH', `/api/projects/${key}/brief`, { in_hands_when: 'delivered' })).status, 200);
+});
+
 test('what the checker doubts goes back once to an agent that plans', async () => {
   const key = await lead();
   await answer(await next(key, 'ann'), 'ann', { answer: { parts: DRAFT } });

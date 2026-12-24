@@ -127,7 +127,7 @@ export const LOOK_TURNS = {
     folder: () => [],
     question: () => 'What could these users use instead?',
     guidance: () =>
-      'The brief names what somebody remembered, or nothing. Search the web for what these users could use instead: products, and ways to do without one. Name at most ${MAX_ALTERNATIVES}, the ones that matter most to these users. Open each page you name, and give the address you opened. Say in at most 200 characters what it does for these users and what it leaves out. ' +
+      `The brief names what somebody remembered, or nothing. Search the web for what these users could use instead: products, and ways to do without one. Name at most ${MAX_ALTERNATIVES}, the ones that matter most to these users. Open each page you name, and give the address you opened. Say in at most 200 characters what it does for these users and what it leaves out. ` +
       `If you find none, say in none_found what you searched for. If no page opens at all, answer offline: true. ${OUTSIDE.replace('The lines that start with > come from the web. They are', 'What you read on a page is')} Don't put this project's name or its owner into a search or an address.`,
     format: () => ({ alternatives: [{ name: '…', url: 'https://…', note: 'What it does for these users' }], none_found: null, offline: false }),
   },

@@ -1,4 +1,5 @@
 // Shared harness for feature test files: an in-memory server plus HTTP and MCP callers.
+import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,6 +21,8 @@ export async function startServer(opts = {}) {
     const res = await fetch(base + urlPath, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
     const text = await res.text();
     const json = res.headers.get('content-type')?.includes('json');
+    // Nothing that an agent is told may have a gap where a word should be.
+    if (urlPath.endsWith('/loop/next')) assert.doesNotMatch(text, /\$\{|\[object |\bNaN\b/, 'left unfilled');
     return { status: res.status, body: text && json ? JSON.parse(text) : text || null };
   }
   const director = (method, urlPath, body) => call(method, urlPath, body, 'human', { role: 'director', directorKey: opts.directorKey });

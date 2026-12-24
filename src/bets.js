@@ -45,6 +45,8 @@ const QUESTIONS = {
   only_copies: { good: 'no', ask: 'Does it rest only on a competitor having it?' },
 };
 
+// Longer ones are refused, and asking once more costs a turn.
+const SHORT = 'Keep each text under 600 characters.';
 const BET_FORMAT = {
   title: 'Short and plain, about what users get',
   kind: 'change, or experiment if nobody knows whether it would work',
@@ -74,7 +76,7 @@ export const BET_TURNS = {
     guidance: ({ revise, room }) =>
       revise
         ? 'You get the bet, its findings and what the challenge said. Answer each reason: change the bet, or withdraw it if the reason is right and nothing smaller is left. A second time it is dropped. ' +
-          'Send the whole bet again, not only what changed. You change no files and run no commands.'
+          `Send the whole bet again, not only what changed. ${SHORT} You change no files and run no commands.`
         : 'Go in this order. ' +
           '1. What would help these users most? Rank what the findings and the open work point to by that alone, and write the ranking down before you think about effort. Between ideas of similar value, the one from research goes first, then what users report. ' +
           `2. What is the smallest version of it? If nobody knows whether it would work, make it an experiment: at most ${MAX_EXPERIMENT_TURNS} agent turns, and it says what we do for each outcome. If it is big (a major feature, or a change of direction), say what the smallest version is that shows whether the idea works. Only that is built first. ` +
@@ -84,7 +86,7 @@ export const BET_TURNS = {
           'Learn from "earlier_bets" and "results_by_evidence": what helped, what didn\'t, and what an experiment said would follow. Where it says that there are too few results, conclude nothing from them. ' +
           `Known bugs are not bets: name up to ${MAX_FIXES} as fixes, by their task or by a finding that has none yet, and they go to To Do. ` +
           `There is room for ${plural(room, 'bet')}, and one good bet is better than three. No bet is a good answer when the evidence is thin: say why in "nothing". ` +
-          'If other loops use the same agents, keep it small. Another agent challenges each bet before anything is built. You change no files and run no commands.',
+          `If other loops use the same agents, keep it small. ${SHORT} Another agent challenges each bet before anything is built. You change no files and run no commands.`,
     format: ({ revise }) =>
       revise
         ? { bet: BET_FORMAT, no_research: 'Only if no bet of this choice rests on a research finding after your change: why', withdraw: null }
