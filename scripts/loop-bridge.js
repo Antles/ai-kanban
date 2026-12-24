@@ -21,6 +21,7 @@ import { pathToFileURL } from 'node:url';
 import { agentEnv, askSignIn, capsFor, ensureMcp, howItPays, keyFor, loadAgents, parseAgentList } from './agents.js';
 import { boardFetch, rest } from './board-fetch.js';
 import { boardApi, createWorker, killRunning, newShared } from './loop-worker.js';
+import { outliveReader } from './processes.js';
 import { loadRepos } from './repos.js';
 import { enabledMessage, hasRunnerHere, parseRunnerArgs, runRunner, runnerClient } from './runner.js';
 
@@ -586,6 +587,7 @@ Without --agents: Claude Code and Antigravity, as before.
 }
 
 async function main() {
+  outliveReader();
   const opts = parseBridgeArgs();
   if (opts.help || !opts.project) {
     usage();

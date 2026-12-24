@@ -525,7 +525,7 @@ test('a worker that ends after a turn tells the board, so that the turn doesn\'t
   assert.ok(s.app.kanban.q('SELECT ended_at FROM lead_clock WHERE project_id = ?').get(idOf(key)).ended_at);
 });
 
-test('closing the window of the bridge ends the turn at once, and hands its work back', async () => {
+test('closing the window of the bridge ends the turn at once, and hands its work back, also when nothing reads its output any more', async () => {
   const key = await lead({ config: { look_turns: 0 } });
   const repo = tempRepo();
   repo.commit({ 'a.txt': 'a' }, 'Start');
@@ -543,8 +543,10 @@ test('closing the window of the bridge ends the turn at once, and hands its work
       assert.ok(i < 200, said);
       await new Promise((r) => setTimeout(r, 50));
     }
+    // With the window, whatever read what it prints is gone too.
+    for (const out of [child.stdout, child.stderr]) out.destroy();
     child.kill('SIGHUP');
-    await gone;
+    assert.equal(await gone, 0, 'not an error of its own');
     assert.equal(await statusOf(), 'todo', said);
     assert.ok(s.app.kanban.q('SELECT ended_at FROM lead_clock WHERE project_id = ?').get(idOf(key)).ended_at, said);
   } finally {

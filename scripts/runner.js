@@ -29,7 +29,7 @@ import { boardFetch, boardIsAway, rest } from './board-fetch.js';
 import { readJson, readText } from './files.js';
 import { CERT_FIX, HOSTS, HostTrouble } from './git-hosts.js';
 import { sendUpdates } from './mailer.js';
-import { isStill, newProcess, thisProcess } from './processes.js';
+import { isStill, newProcess, outliveReader, thisProcess } from './processes.js';
 import { loadRepos, parseRepo } from './repos.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -1043,6 +1043,7 @@ your company's own authority.
 }
 
 async function main() {
+  outliveReader();
   const opts = parseRunnerArgs();
   if (opts.help) return usage();
   const stop = new AbortController();

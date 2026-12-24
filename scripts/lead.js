@@ -22,7 +22,7 @@ import { readJson, writeJson } from './files.js';
 import { findChecks, ranNothing } from './find-checks.js';
 import { execChild, hereZone, parseBridgeArgs, participantsOf, runAgents, stopNow, uncapped } from './loop-bridge.js';
 import { NotSetUp, addBoard, readMail, setUpMail } from './mailer.js';
-import { isStill, newProcess, thisProcess } from './processes.js';
+import { isStill, newProcess, outliveReader, thisProcess } from './processes.js';
 import { loadRepos } from './repos.js';
 import { git, parseRunnerArgs, readEnvFile, runCommand, runnerClient, withCheckout } from './runner.js';
 
@@ -839,6 +839,7 @@ npm run lead -- --email             Send the daily update to you, through your o
 }
 
 async function main() {
+  outliveReader();
   const opts = parseLeadArgs();
   if (opts.stopBoard) {
     console.log((await stopBoard()) ? 'The board is stopped. Everything on it is kept.' : 'This command has no board running.');

@@ -31,3 +31,8 @@ export async function isStill({ pid, started } = {}) {
   const at = await startOf(pid);
   return at === null || Math.abs(at - started) <= NEAR_MS;
 }
+
+// Whatever read this program's output can go before it: a window that is closed, or "tee" at Ctrl-C. It still has work to hand back then.
+export function outliveReader() {
+  for (const out of [process.stdout, process.stderr]) out.on('error', () => {});
+}
