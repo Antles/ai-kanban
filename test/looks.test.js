@@ -14,8 +14,7 @@ import { createWorker, runCli } from '../scripts/loop-worker.js';
 import { isPublic, openPage, pageText, pagesOf, quoteStands } from '../scripts/pages.js';
 import { buildTextPrompt } from '../scripts/text-protocol.js';
 import { leadHtml } from '../public/lead.js';
-import { MIGRATIONS } from '../src/db.js';
-import { startServer, tempRepo } from './helpers.js';
+import { asBefore, startServer, tempRepo } from './helpers.js';
 
 let s;
 let n = 0;
@@ -416,9 +415,7 @@ test('after an upgrade, pages of which nobody wrote down where they came from ar
   const joined = (await ask('POST', `/api/projects/${key}/findings`, { kind: 'use', title: 'x', claim: 'y', url: 'https://example.org/joined', quote: 'PRIVATE_JOINED' }, 'ann')).body.finding.ref;
   await ask('PATCH', `/api/projects/${key}/findings/${joined}`, { same_as: first }, 'ann');
   own.close();
-  const db = new DatabaseSync(file);
-  db.exec(`ALTER TABLE sightings DROP COLUMN came_with; ALTER TABLE findings DROP COLUMN here; PRAGMA user_version = ${MIGRATIONS.findIndex((m) => m.includes('came_with'))}`);
-  db.close();
+  asBefore(file, 'ADD COLUMN came_with');
   own = await startServer({ dbPath: file });
   try {
     const check = await next(key, 'bob', true, own);
@@ -950,9 +947,8 @@ test('an upgrade takes what the product does today out of the claims that are th
   const claims = [['It breaks', `It breaks\n\n${M}PRIVATE 1`], ['T1', `${M}PRIVATE 2`], ['T2', `\n\n${M}PRIVATE 3`], ['One\n\ntwo', `One\n\ntwo\n\n${M}PRIVATE 4, and ${M}PRIVATE`], ['As it is', 'As it is']];
   for (const [i] of claims.entries()) await own.call('POST', `/api/projects/${key}/findings`, { kind: 'research', ...web({ title: `T${i}`, quote: `q${i}` }) }, 'ann');
   own.close();
+  asBefore(file, 'ALTER TABLE findings ADD COLUMN here');
   const db = new DatabaseSync(file);
-  const at = MIGRATIONS.findIndex((m) => /ALTER TABLE findings ADD COLUMN here/.test(m));
-  db.exec(`ALTER TABLE findings DROP COLUMN here; PRAGMA user_version = ${at}`);
   for (const [i, [, stored]] of claims.entries()) db.prepare('UPDATE findings SET claim = ? WHERE number = ?').run(stored, i + 1);
   db.close();
   own = await startServer({ dbPath: file });

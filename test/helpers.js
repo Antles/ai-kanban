@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { MIGRATIONS, openDb } from '../src/db.js';
 import { createApp } from '../src/server.js';
 
 // opts go to createApp (e.g. {directorKey}).
@@ -71,4 +72,24 @@ export function tempRepo() {
     return git('rev-parse', 'HEAD');
   };
   return { dir, git, commit, remove: () => fs.rmSync(dir, { recursive: true, force: true }) };
+}
+
+// Puts what is in a board file into the version from before a migration, named by words in it: every row, with the columns there were.
+export function asBefore(file, words) {
+  const at = MIGRATIONS.findIndex((m) => m.includes(words));
+  if (at < 0) throw new Error(`No migration says ${words}`);
+  const before = `${file}.before`;
+  const db = openDb(before, { migrations: MIGRATIONS.slice(0, at) });
+  db.exec('PRAGMA foreign_keys = OFF');
+  db.prepare('ATTACH ? AS later').run(file);
+  const tables = (of) => db.prepare(`SELECT name FROM ${of}.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`).all().map((t) => t.name);
+  const columns = (of, table) => db.prepare(`SELECT name FROM pragma_table_info(?, ?)`).all(table, of).map((c) => c.name);
+  for (const table of tables('main').filter((t) => tables('later').includes(t))) {
+    const shared = columns('main', table).filter((c) => columns('later', table).includes(c)).map((c) => `"${c}"`).join(', ');
+    db.exec(`DELETE FROM main."${table}"; INSERT INTO main."${table}" (${shared}) SELECT ${shared} FROM later."${table}"`);
+  }
+  db.exec('DETACH later');
+  db.close();
+  for (const end of ['', '-wal', '-shm']) fs.rmSync(file + end, { force: true });
+  fs.renameSync(before, file);
 }

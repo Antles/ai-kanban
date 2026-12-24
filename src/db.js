@@ -630,6 +630,11 @@ export const MIGRATIONS = [
     WHERE kind = 'research' AND instr(claim, char(10, 10) || 'In this product today: ') > 1;
   UPDATE findings SET here = substr(ltrim(claim, char(9, 10, 13, 32)), 24), claim = title
     WHERE kind = 'research' AND ltrim(claim, char(9, 10, 13, 32)) LIKE 'In this product today: %';`,
+
+  // When a lesson was shown or seen on a task, and who said so (KB-100). A third kind, recurred: it was seen although it had been shown.
+  // For what is there already nobody wrote that down, so it has no such row.
+  `ALTER TABLE lesson_tasks ADD COLUMN at TEXT;
+  ALTER TABLE lesson_tasks ADD COLUMN by TEXT;`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

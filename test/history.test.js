@@ -70,7 +70,7 @@ const CASES = {
     lessons.mark(lesson, row, 'shown');
     s.app.kanban.q('UPDATE lessons SET shown = shown + 1 WHERE id = ?').run(lesson);
     lessons.saw(id(key), rule, { taskId: row, by: 'bob' });
-    log(key, 'reviewed', ago(day), { task: t, actor: 'bob', verdict: 'changes_requested', round: 1, feedback: rule });
+    s.app.kanban.q("UPDATE lesson_tasks SET at = ? WHERE lesson_id = ? AND task_id = ? AND kind = 'recurred'").run(ago(day), lesson, row);
     return t;
   },
   review_wait: async (key, day) => {
@@ -99,11 +99,11 @@ const CASES = {
 };
 const SAYS = {
   sent_back: [/^3 of 3 submitted tasks came back twice or more, 6 times/, /^Sent back by bob in round [12]: The test is missing$/],
-  replanned: [/^3 tasks got a new plan or were given up on, because agents could not finish them\. 0 of them were given up on\./, /^Given a new plan: handed back 4 times/],
-  bugs: [/^3 bugs came from work that had been accepted, while 3 tasks were finished/, /^Caused by HI\w+-\d+, which was accepted: It crashes$/],
-  stuck: [/^2 runs paused/, /^Paused: Stuck for 30 minutes/],
+  replanned: [/^3 tasks needed a new plan or were given up on, because agents could not finish them\. 0 of them were given up on\./, /^It needed a new plan: handed back 4 times/],
+  bugs: [/^3 bugs came from work that had been finished, while 3 tasks were finished/, /^Caused by HI\w+-\d+, which was finished: It crashes$/],
+  stuck: [/^A run paused 2 times because/, /^Paused: Stuck for 30 minutes/],
   check: [/^It failed 3 times on 3 tasks/, /^"npm test" failed, and the agent had said that it passed/],
-  lesson: [/^Lesson L-1 came up again on 3 tasks that had it in the briefing: Test the empty list too/, /^Lesson L-1 was in the briefing/],
+  lesson: [/^Lesson L-1 came up again on 3 tasks that had it in the briefing: Test the empty list too\n/, /^Lesson L-1 was in the briefing, and bob raised it again\.$/],
   review_wait: [/^5 of 5 submissions waited more than an hour for a review, about 5 hours in the middle case\. 0 of them had no review yet\./, /the review came 5 hours later/],
   runner_wait: [/^5 of 5 jobs for the runner took more than an hour from when it was asked\. 0 of them weren't done yet\./, /done with it 4 hours after/],
   answer_wait: [/^3 of 3 blocking questions waited more than eight hours\. 0 of them/, /^ann asked: Which colour\?\. The answer came 20 hours later/],
@@ -144,6 +144,174 @@ for (const [rule, { least }] of Object.entries(HISTORY_RULES)) {
     assert.notEqual(more.claim, f.claim, 'the count is the new one');
   });
 }
+
+// The same questions to every rule (the answers are in section 5 of docs/design/lead.md).
+test('every rule: what happened long ago stays there, whatever happens to its tasks today', async () => {
+  for (const [rule, { least }] of Object.entries(HISTORY_RULES)) {
+    const key = await project();
+    const tasks = [];
+    for (let i = 0; i < least * 2; i++) tasks.push((await CASES[rule](key, 45 + i)) ?? (await task(key)));
+    // One of everything that is no trouble by itself, on each of its tasks.
+    for (const [i, t] of tasks.entries()) {
+      const day = 1 + (i % 3);
+      log(key, 'commented', ago(day, 2), { task: t });
+      log(key, 'claimed', ago(day, 2), { task: t });
+      log(key, 'submitted', ago(day, 1.5), { task: t });
+      log(key, 'reviewed', ago(day, 1), { task: t, actor: 'bob', verdict: 'changes_requested', round: 1, feedback: 'Something else' });
+      s.app.kanban.q('UPDATE tasks SET updated_at = ? WHERE id = ?').run(ago(day), s.app.kanban.taskRow(t).id);
+    }
+    s.app.kanban.q('UPDATE lessons SET updated_at = ? WHERE project_id = ?').run(ago(1), id(key));
+    assert.deepEqual((await read(key)).added, [], `${rule}: ${JSON.stringify((await found(key)).map((f) => f.claim))}`);
+    for (let i = 0; i < least; i++) await CASES[rule](key, 1 + i);
+    const f = await only(key);
+    assert.equal(new Set(f.sightings.map((x) => x.task ?? x.at)).size, least, `${rule} counts only what is new`);
+  }
+});
+
+test('every rule: cases of two projects are added up only where they are the same trouble', async () => {
+  for (const [rule, { least }] of Object.entries(HISTORY_RULES)) {
+    const [a, b, quiet, key] = [await project(), await project(), await project(), await project()];
+    await s.director('PATCH', `/api/projects/${key}`, { user_projects: [a, b, quiet] });
+    for (let i = 0; i < least - 1; i++) await CASES[rule](a, 1 + i);
+    await CASES[rule](b, 5);
+    const { added } = await read(key);
+    // A check or a lesson is one project's own, also when another has one of the same name or number.
+    const own = ['check', 'lesson'].includes(rule);
+    assert.equal(added.length, own ? 0 : 1, rule);
+    if (own) await CASES[rule](a, 4);
+    const f = own ? await only(key) : (await found(key))[0];
+    assert.equal(f.affects, `Agents in ${own ? a : `${a}, ${b}`}, who use what this project makes`, 'only those that have the trouble');
+    assert.deepEqual(f.claim.match(/^HI\w+(?=: )/gm), own ? [a] : [a, b], rule);
+    assert.equal(f.title.endsWith(` (in ${a})`), own, f.title);
+    if (!own) continue;
+    // Compared over time, it is that project's work that counts.
+    log(a, 'submitted', ago(2), { task: await task(a) });
+    for (let i = 0; i < 3; i++) log(b, 'submitted', ago(2), { task: await task(b) });
+    const { rule: name } = s.app.kanban.findings.row(id(key), f.ref);
+    const { after: now } = s.app.kanban.history.compare(s.app.kanban.projectRow(key), name, { after: { from: ago(20), to: ago(0) } });
+    assert.deepEqual([now.count, now.submitted], [3, 1], name);
+    assert.equal(s.app.kanban.history.tally(s.app.kanban.projectRow(key), name).count, 3);
+  }
+});
+
+test('every rule about tasks: one task again and again is one case', async () => {
+  const again = {
+    sent_back: (key, t, day) => log(key, 'reviewed', ago(day), { task: t, actor: 'bob', verdict: 'changes_requested', round: day, feedback: 'The test is missing' }),
+    replanned: (key, t, day) => log(key, 'escalated', ago(day), { task: t, actor: 'system', reason: 'handed back 4 times' }),
+    check: (key, t, day) => log(key, 'verify_failed', ago(day), { task: t, actor: 'runner', failed: ['npm test'] }),
+    lesson: (key, t) => s.app.kanban.lessons.saw(id(key), 'Test the empty list too', { taskId: s.app.kanban.taskRow(t).id, by: 'bob' }),
+  };
+  for (const [rule, more] of Object.entries(again)) {
+    const key = await project();
+    const t = await CASES[rule](key, 8);
+    for (let day = 1; day <= 7; day++) more(key, t, day);
+    assert.deepEqual((await read(key)).added, [], rule);
+  }
+  // What pauses twice may be one run.
+  const key = await project();
+  s.app.kanban.q("INSERT INTO loop_runs (project_id, status, started_at) VALUES (?, 'running', ?)").run(id(key), ago(9));
+  for (const day of [2, 1]) await CASES.stuck(key, day);
+  assert.match((await only(key)).claim, /^A run paused 2 times/);
+});
+
+test('a lesson that came up again is told with when that was and who said so', async () => {
+  const key = await project({ checks: [{ name: 'unit', command: 'npm test' }] });
+  const { lessons } = s.app.kanban;
+  const rowOf = async () => s.app.kanban.taskRow(await task(key));
+  // The board's own way: the runner fails the check on three tasks, which makes the lesson. Then it is in the briefing of three more.
+  for (let i = 0; i < 3; i++) lessons.sawCheckFail(await rowOf(), 'unit');
+  const told = [];
+  for (let i = 0; i < 3; i++) {
+    const row = await rowOf();
+    assert.equal(lessons.forTask(row, { claim: true }).length, 1);
+    lessons.sawCheckFail(row, 'unit');
+    lessons.sawCheckFail(row, 'unit');
+    told.push(row.id);
+  }
+  assert.deepEqual((await read(key)).added, [], 'all of it today');
+  const rows = () => s.app.kanban.q("SELECT task_id, at, by FROM lesson_tasks WHERE kind = 'recurred' AND task_id IN (SELECT id FROM tasks WHERE project_id = ?) ORDER BY task_id").all(id(key));
+  assert.deepEqual(rows().map((r) => [r.task_id, r.by]), told.map((t) => [t, 'runner']));
+  assert.ok(rows().every((r) => Date.now() - Date.parse(r.at) < 60_000));
+  s.app.kanban.q("UPDATE lesson_tasks SET at = ? WHERE kind = 'recurred' AND task_id = ?").run(ago(3), told[0]);
+  const f = await only(key);
+  assert.ok(f.sightings.every((x) => x.quote === 'Lesson L-1 was in the briefing, and the runner found the same again.'), JSON.stringify(f.sightings));
+
+  // From before this was written down, nobody can say when it was.
+  const old = await project();
+  for (let i = 0; i < 4; i++) await CASES.lesson(old, 1 + i);
+  s.app.kanban.q("DELETE FROM lesson_tasks WHERE kind = 'recurred' AND task_id IN (SELECT id FROM tasks WHERE project_id = ?)").run(id(old));
+  assert.deepEqual((await read(old)).added, []);
+
+  // Raised on a task before it was in its briefing, that is no failure of the lesson.
+  const early = await project();
+  for (let i = 0; i < 4; i++) {
+    const t = await task(early);
+    lessons.saw(id(early), 'Name the file', { taskId: s.app.kanban.taskRow(t).id, by: 'bob' });
+    lessons.forTask(s.app.kanban.taskRow(t), { claim: true });
+    lessons.saw(id(early), 'Name the file', { taskId: s.app.kanban.taskRow(t).id, by: 'bob' });
+  }
+  assert.equal(s.app.kanban.q("SELECT COUNT(*) AS n FROM lesson_tasks WHERE kind = 'recurred' AND task_id IN (SELECT id FROM tasks WHERE project_id = ?)").get(id(early)).n, 0);
+
+  // With other words it is another lesson. Retired, it says so.
+  const changed = await project();
+  for (let i = 0; i < 3; i++) await CASES.lesson(changed, 1 + i);
+  const same = await s.director('PATCH', `/api/projects/${changed}/lessons/L-1`, { status: 'retired', text: 'Test the empty list too' });
+  assert.equal(same.status, 200, JSON.stringify(same.body));
+  assert.match((await only(changed)).claim, /^Lesson L-1 came up again on 3 tasks .*\nIt has been retired since, so no briefing has it any more\./);
+  const other = await project();
+  for (let i = 0; i < 3; i++) await CASES.lesson(other, 1 + i);
+  await s.director('PATCH', `/api/projects/${other}/lessons/L-1`, { text: 'Test a list with nothing in it, and one with a single item' });
+  assert.deepEqual((await read(other)).added, []);
+});
+
+test('waiting ends when nobody waits any more, and begins when it is for that', async () => {
+  // Five questions nobody answered, whose tasks were done two hours later. And three that held a task up for a day until it was done without.
+  const key = await project();
+  const ask = async (day, hours, answered) => {
+    const row = s.app.kanban.taskRow(await task(key));
+    s.app.kanban.q("INSERT INTO questions (task_id, question, asked_by, asked_at, answer, answered_at) VALUES (?, 'Which?', 'ann', ?, ?, ?)").run(row.id, ago(day, hours), answered && 'Blue', answered);
+    s.app.kanban.q("UPDATE tasks SET status = 'done', completed_at = ? WHERE id = ?").run(ago(day), row.id);
+  };
+  for (let day = 1; day <= 5; day++) await ask(day, 2, day === 5 ? ago(1) : null);
+  assert.deepEqual((await read(key)).added, []);
+  for (let day = 1; day <= 3; day++) await ask(day, 24, null);
+  const f = await only(key);
+  assert.match(f.claim, /^3 of 8 blocking questions waited more than eight hours\. 0 of them had no answer yet\./);
+  assert.ok(f.sightings.every((x) => /The task was done 24 hours later without an answer\.$/.test(x.quote)), JSON.stringify(f.sightings));
+
+  // Jobs that waited a day for the base branch to be repaired, and then ten minutes for the runner.
+  const jobs = await project();
+  const wait = async (day, minutes, { status = 'done', shelved = 0 } = {}) => {
+    const repair = s.app.kanban.taskRow(await task(jobs, 'Repair'));
+    s.app.kanban.q('UPDATE tasks SET status = ?, shelved = ?, completed_at = ? WHERE id = ?').run(status, shelved, status === 'done' ? ago(day, minutes / 60) : null, repair.id);
+    s.app.kanban.q("INSERT INTO runner_jobs (project_id, kind, status, created_at, finished_at, waits_for_id) VALUES (?, 'verify', ?, ?, ?, ?)").run(id(jobs), status === 'done' ? 'passed' : 'queued', ago(day, 24), status === 'done' ? ago(day) : null, repair.id);
+  };
+  for (let day = 1; day <= 6; day++) await wait(day, 10);
+  for (let day = 1; day <= 6; day++) await wait(day, 0, { status: day % 2 ? 'todo' : 'backlog', shelved: day % 2 ? 0 : 1 });
+  assert.deepEqual((await read(jobs)).added, []);
+  for (let day = 1; day <= 5; day++) await wait(day, 180);
+  const g = await only(jobs);
+  assert.match(g.claim, /^5 of 11 jobs for the runner took more than an hour from when it was asked, or from when the base branch was repaired\. 0 of them/);
+  assert.ok(g.sightings.every((x) => /^The runner was done with it 3 hours after the base branch was repaired/.test(x.quote)), JSON.stringify(g.sightings));
+});
+
+test('a bug counts when it is one, and its cause was finished before it', async () => {
+  const key = await project();
+  const made = [];
+  for (let day = 1; day <= 4; day++) made.push(await CASES.bugs(key, day));
+  const causeOf = (ref) => s.app.kanban.q('SELECT caused_by_id AS id FROM tasks WHERE id = ?').get(s.app.kanban.taskRow(ref).id).id;
+  // Two of the four: one is a feature, and the cause of one was never finished, or only after it.
+  s.app.kanban.q("UPDATE tasks SET type = 'feature' WHERE id = ?").run(s.app.kanban.taskRow(made[0]).id);
+  s.app.kanban.q("UPDATE tasks SET status = 'in_progress', completed_at = NULL WHERE id = ?").run(causeOf(made[1]));
+  assert.deepEqual((await read(key)).added, []);
+  s.app.kanban.q("UPDATE tasks SET status = 'done', completed_at = ? WHERE id = ?").run(ago(0), causeOf(made[1]));
+  assert.deepEqual((await read(key)).added, []);
+  // It had been finished, and was opened again because of the bug.
+  s.app.kanban.q("UPDATE tasks SET status = 'in_progress', completed_at = NULL WHERE id = ?").run(causeOf(made[1]));
+  const cause = s.app.kanban.q("SELECT p.key || '-' || t.number AS ref FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.id = ?").get(causeOf(made[1])).ref;
+  log(key, 'reviewed', ago(9), { task: cause, actor: 'bob', verdict: 'accepted', changes: { status: ['review', 'done'] } });
+  assert.match((await only(key)).claim, /^3 bugs came from/);
+});
 
 test('what is older than 30 days is left alone, and waiting that is rare is no finding', async () => {
   const old = await project();
@@ -324,7 +492,7 @@ test('what a rule claims is what its rows say, also when some of it is not over 
   const lessons = await project();
   const old = [];
   for (let day = 1; day <= 5; day++) old.push(await CASES.lesson(lessons, day));
-  for (const t of old.slice(3)) s.app.kanban.q("UPDATE activity SET created_at = ? WHERE task_key = ? AND action = 'reviewed'").run(ago(50), t);
+  for (const t of old.slice(3)) s.app.kanban.q("UPDATE lesson_tasks SET at = ? WHERE task_id = ? AND kind = 'recurred'").run(ago(50), s.app.kanban.taskRow(t).id);
   assert.match((await only(lessons)).claim, /^Lesson L-1 came up again on 3 tasks that had it/);
   const bugs = await project();
   for (let day = 1; day <= 3; day++) await CASES.bugs(bugs, day);

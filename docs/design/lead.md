@@ -118,7 +118,23 @@ A sighting is one place where it was seen: a web address, a file at a commit, a 
 - **Every finding is checked by another agent before the lead chooses.** Up to six at a time, all of one kind. If a finding from research can't be checked by anybody here, the choice doesn't wait for it, and it can't be used. When two checks in a row couldn't open the source, the finding is put away with that reason. In the trial, 13 of 25 held only in a narrower form. The choosing turn sees the narrower wording. A wrong one is kept and marked, so that it isn't found again.
 - **The same thing seen again** adds a sighting. A look turn gets the existing findings that are closest to its question, and an answer can say `same_as`. The checker can say it too. Words alone don't decide: KB-66 and KB-67 are the same bug and share few words.
 - **History without a model** (KB-100): the board finds repeated trouble in its own records by fixed rules. These findings count as checked, because each links to the rows it counted. The look turn about history builds on them.
-  - Eleven rules, in `src/history.js`: sent back twice, replanned or shelved, bugs in accepted work, stuck runs, a check that keeps failing, a lesson that doesn't help, long waits for a review, the runner or an answer to a blocking question, claims that ran out, and agents swapped out of a loop.
+  - Eleven rules, in `src/history.js`. Each had to answer the same questions, and the same tests ask them of all eleven:
+
+    | Rule | One case is | It happened when | Who says so | It is over, or not counted, when |
+    |---|---|---|---|---|
+    | `sent_back` | a task that came back twice or more | each time it came back | the reviewer, the runner or the git host | |
+    | `replanned` | a task that needed a new plan or was given up on | the board noticed it | the board | |
+    | `bugs` | a task of type bug with a cause | the bug was written down | whoever named the cause | the cause wasn't finished before it |
+    | `stuck` | one pause; two may be the same run | the run paused | the board | |
+    | `check` | a task that failed this check, **in one project** | each failure | the runner | |
+    | `lesson` | a task on which it was raised although it was in the briefing, **in one project** | it was raised again, which is written down since KB-100 | the reviewer or the runner, by name | nobody wrote down when; or the lesson has other words now |
+    | `review_wait` | one submission | it was handed in | the board | it left review without a verdict |
+    | `runner_wait` | one job | the runner was asked | the board | it was cancelled. While it waits for a repair of the base branch, it doesn't wait for the runner |
+    | `answer_wait` | one blocking question | it was asked | the agent that asked | the task is done, with or without an answer |
+    | `claim_expired` | one claim | it ran out | the board | |
+    | `swapped` | one swap, per reason | the agent was swapped | the supervisor, only its own words | |
+
+  - Cases of several projects in `user_projects` are added up, because the trouble is of one kind and what they share is this product. A check and a lesson aren't: `test` or `L-1` in one has nothing to do with that in another. The finding names only the projects that have the trouble.
   - Each has a minimum, and wants it on two different days of the last 30. Waits (for a review, the runner or an answer) must also be at least a tenth of all, since waiting now and then is normal.
   - A submission waits for its own review: from when a reviewer could begin, which is after the runner's checks if there are any, until that review. What the runner sent back, or was taken back or handed in again, has had none and isn't counted.
   - A look turn, or whoever measures a bet in the history, gets the records of the last 90 days as files: tasks, events and comments, one JSON object per line. Of the projects in `user_projects` it gets what happened and when, without their words.
