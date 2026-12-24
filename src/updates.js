@@ -17,19 +17,22 @@ const MAIL_WAIT_MS = 24 * 3_600_000;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 // After this many updates that should have named a big bet and didn't, it goes on all the same.
 const MAX_UNNAMED = 3;
-const SAYS = { helped: (it) => `${it} helped`, not_enough: (it) => `${it} helped, but not enough`, no_help: (it) => `${it} didn't help`, cant_tell: (it) => `Nobody can tell whether ${it[0].toLowerCase()}${it.slice(1)} helped` };
-// A big bet has a result for each of its parts, and only the part that didn't help is taken back.
+const SAYS = { helped: (it) => `${it} helped`, not_enough: (it) => `${it} helped, but not enough`, no_help: (it) => `${it} didn't help`, cant_tell: (it) => `Nobody can tell whether ${lower(it)} helped` };
+// A big bet is built, used, checked and taken back in parts, so every line about one says which part it means.
 const PARTS = { smallest: 'Its smallest version', rest: 'The rest of it' };
 const HOLDS = { holds: 'checked, and it holds', partly: 'checked, and it holds only in part', wrong: 'checked, and it is wrong', new: 'not checked yet' };
-// What a decided big bet does next, before "unless you stop it".
+// What a decided big bet does next, before "unless you stop it": by its part, with a + for the follow-up of that.
 const BIG = {
   'smallest accepted': 'Its smallest version comes first. If that helps, the rest follows,',
   'smallest built': 'Its smallest version is built. If that helped, the rest follows,',
-  'follow_up accepted': 'Its smallest version helped, but not enough, and gets a follow-up. If that helps, the rest follows,',
-  'follow_up built': 'The follow-up of its smallest version is built. If that helped, the rest follows,',
-  rest: 'Its smallest version helped. The rest is built next,',
+  'smallest+ accepted': 'Its smallest version helped, but not enough, and gets a follow-up. If that helps, the rest follows,',
+  'smallest+ built': 'The follow-up of its smallest version is built. If that helped, the rest follows,',
+  'rest accepted': 'Its smallest version helped. The rest is built next,',
+  'rest+ accepted': 'The rest of it helped, but not enough, and gets a follow-up,',
 };
 const MOST_LEARNED = 3;
+// Why the lead is paused, in letters, however full the day is: the board's own reasons end with what to do.
+const LONGEST_REASON = 600;
 // So many lines of each part stay, whatever else there is. What needs a person and what went wrong stay whole: both are a few lines at most.
 const KEEP = { needs: Infinity, changed: 3, results: 2, wrong: Infinity, learned: 1, next: 2, untested: 1 };
 
@@ -70,6 +73,7 @@ const first = (words, max) => {
   return clip(all, max);
 };
 const names = (list) => (list.length > 4 ? `${list.slice(0, 3).join(', ')} and ${list.length - 3} more` : list.join(', ').replace(/, ([^,]*)$/, ' and $1'));
+const lower = (words) => `${words[0].toLowerCase()}${words.slice(1)}`;
 const stop = (words) => (/[.!?…。！？]$/.test(words) ? words : `${words}.`);
 const segments = new Intl.Segmenter('en', { granularity: 'word' });
 // What there is to read: a very long word takes longer than a short one, and not every language has spaces.
@@ -270,6 +274,14 @@ export class Updates {
     return { headline: `${say(` in ${project.name.length > 80 ? `${project.name.slice(0, 80).trim()}…` : project.name}`)}${outcome}`, short: say('').replace(/\..*$/, '') };
   }
 
+  // The part of a bet that is at hand. It: how a sentence about it begins, or null where that is the whole bet. of(title): its name.
+  partOf(bet) {
+    const { stage } = this.kanban.results.about(bet);
+    const follows = bet.stage === 'follow_up';
+    const [It, name] = follows ? [stage ? `The follow-up of ${lower(PARTS[stage])}` : 'Its follow-up', 'the follow-up of '] : [PARTS[stage] ?? null, { smallest: 'the smallest version of ', rest: 'the rest of ' }[stage] ?? ''];
+    return { stage, follows, It, of: (title) => `${name}${title}` };
+  }
+
   // Finished work: once for each bet, with what came of it if that is known by now, and each other task by itself.
   changed(at, tasks, bets, results, told) {
     const { project, cut } = at;
@@ -280,19 +292,25 @@ export class Updates {
       const reached = this.reachedIn(at, bet);
       if (!mine.length && !reached) continue;
       const { done, total } = this.kanban.bets.tasksOf(bet);
-      const where = reached ? ` Users have it now${reached.tag ? ` (${reached.tag})` : ''}.` : bet.state === 'accepted' && total > done ? ` ${done} of ${plural(total, 'task')} done.` : how !== 'merged' && !bet.in_hands ? " Users don't have it yet." : '';
+      const { It, follows } = this.partOf(bet);
+      const built = bet.state === 'accepted' ? ` ${It ? `${It}: ` : ''}${done} of ${plural(total, 'task')} done.` : bet.state === 'built' && It ? ` ${It} is built.` : bet.state === 'stopped' ? ` ${plural(mine.length, 'task')} of it ${mine.length === 1 ? 'is' : 'are'} done. Then it was stopped.` : '';
+      const hands = reached ? ` Users have ${It && !built ? lower(It) : 'it'} now${reached.tag ? ` (${reached.tag})` : ''}.` : how !== 'merged' && bet.state === 'built' && !bet.in_hands ? " Users don't have it yet." : '';
       const result = results.findLast((r) => r.bet.id === bet.id);
       if (result) {
         told.add(result);
-        items.unshift(this.resultOf(at, result, mine));
+        const line = this.resultOf(at, result, mine);
+        // What was finished for the next part since then.
+        const since = mine.filter((t) => t.completed_at > result.at).length;
+        const next = !since ? '' : bet.state === 'built' ? ` Since then ${lower(It)} was built.${hands}` : ['accepted', 'stopped'].includes(bet.state) ? ` Since then ${plural(since, 'task')} of ${follows ? 'its follow-up' : 'the rest'} ${since === 1 ? 'is' : 'are'} done.` : '';
+        items.unshift({ ...line, text: `${line.text}${next}` });
         continue;
       }
-      items.push({ text: `${stop(cut(bet.title, 110))}${where}`, refs: [{ label: betRef(bet.number), bet: betRef(bet.number) }, ...mine.slice(0, 3).map((t) => this.key(project, t.number))] });
+      items.push({ text: `${stop(cut(bet.title, 110))}${built}${hands}`, refs: [{ label: betRef(bet.number), bet: betRef(bet.number) }, ...mine.slice(0, 3).map((t) => this.key(project, t.number))] });
     }
     for (const t of tasks.filter((t) => !bets.some((b) => t.epic_id && t.epic_id === b.epic_id))) {
       const handoff = handoffOf(t);
       const undone = bets.find((b) => b.undo_id === t.id);
-      const rest = undone && this.kanban.results.about(undone).stage === 'rest';
+      const rest = undone && this.partOf(undone).stage === 'rest';
       items.push({ text: `${undone ? `Taken back: ${rest ? 'the rest of ' : ''}` : ''}${stop(cut((undone ?? t).title, 110))}${rest ? ' Its smallest version stays.' : ''}${handoff.no_code ? ' It changed no code.' : ''}`, refs: [this.key(project, t.number)] });
     }
     return items;
@@ -317,9 +335,13 @@ export class Updates {
   results(at, results, bets) {
     const { from, until, cut } = at;
     const said = results.map((r) => this.resultOf(at, r));
-    // Stopped before there was a result. What was only an idea when it was dropped is no news.
-    const stopped = bets.filter((b) => b.state === 'stopped').map((b) => ({ b, ended: JSON.parse(b.ended ?? '{}') })).filter(({ ended }) => ended.at >= from && ended.at < until);
-    return [...said, ...stopped.map(({ b, ended }) => ({ text: `Stopped: ${stop(cut(b.title, 90))} ${stop(cut(ended.why, 120))}`, refs: [{ label: betRef(b.number), bet: betRef(b.number) }], bad: true }))];
+    // Stopped before there was a result, or never built. What was only an idea when it was dropped is no news. With its smallest version the
+    // whole of a big bet is stopped, and later only what was still to come.
+    const over = bets.map((b) => ({ b, ended: JSON.parse(b.ended ?? '{}') })).filter(({ b, ended }) => (b.state === 'stopped' || ended.never_built) && ended.at >= from && ended.at < until);
+    const what = (b) => { const part = this.partOf(b); return part.stage === 'smallest' && b.state === 'stopped' ? b.title : part.of(b.title); };
+    const noRest = (b) => (b.state !== 'stopped' && this.partOf(b).stage === 'smallest' ? " So its rest doesn't follow." : '');
+    const stays = (b) => (this.kanban.results.landed(b).length ? ' What is built of it stays.' : '');
+    return [...said, ...over.map(({ b, ended }) => ({ text: `${b.state === 'stopped' ? 'Stopped' : 'Never built'}: ${stop(cut(what(b), 90))} ${stop(cut(ended.never_built ?? ended.why, 120))}${noRest(b)}${stays(b)}`, refs: [{ label: betRef(b.number), bet: betRef(b.number) }], bad: true }))];
   }
 
   // Research first, and of that what a bet rests on.
@@ -381,14 +403,15 @@ export class Updates {
   next({ project, cut, first: opening }, bets) {
     const items = [];
     const about = (b) => this.kanban.bets.nowOf(b, JSON.parse(b.authors), this.kanban.bets.tasksOf(b));
-    const open = bets.filter((b) => ['proposed', 'accepted'].includes(b.state) || (b.state === 'built' && b.big && ['smallest', 'follow_up'].includes(b.stage)));
+    const open = bets.filter((b) => ['proposed', 'accepted'].includes(b.state) || (b.state === 'built' && this.partOf(b).stage === 'smallest'));
     for (const b of open.sort((a, z) => z.big - a.big)) {
       const terms = JSON.parse(b.terms);
       const ref = betRef(b.number);
       // Only what is decided counts as named: until then the challenge can still make something else of it.
       const named = b.big && b.state !== 'proposed';
-      const waits = b.stage === 'rest' && this.kanban.bets.unannounced(b);
-      const state = !named || (b.stage === 'rest' && !waits) ? stop(cut(about(b), 120)) : `${(waits ? BIG.rest : BIG[`${b.stage} ${b.state}`]) ?? ''} unless you stop it.`;
+      const { stage, follows } = this.partOf(b);
+      const goesOn = b.stage === 'rest' && !this.kanban.bets.unannounced(b);
+      const state = !named || goesOn ? stop(cut(about(b), 120)) : `${BIG[`${stage}${follows ? '+' : ''} ${b.state}`]} unless you stop it.`;
       items.push({ text: `${b.big ? 'Something big: ' : ''}${stop(cut(b.title, 110))} For: ${stop(opening(terms.helps, 120))} ${state}`, refs: [{ label: ref, bet: ref }], stop: ref, ...(b.big && { big: true }), ...(named && { named: true }) });
     }
     const epics = new Set(bets.map((b) => b.epic_id).filter(Boolean));
@@ -415,12 +438,12 @@ export class Updates {
       const [they, only] = all.length > 1 ? ['they are', 'only try'] : ['it is', 'only tries'];
       return { text: fix ? `${who}${why === 'signed_out' ? `, because ${they} signed out` : ''}. To put that right: ${stop(flat(fix))}` : `${who}, and ${only} again now and then: ${stop(cut(reason || 'nobody said why', 260))}`, refs: [lead] };
     });
-    if (loop.status === 'paused' && loop.stop_reason) items.unshift({ text: `The lead is paused: ${stop(cut(loop.stop_reason, 220))}`, refs: [lead] });
+    if (loop.status === 'paused' && loop.stop_reason) items.unshift({ text: `The lead is paused: ${stop(clip(loop.stop_reason, LONGEST_REASON))}`, refs: [lead] });
     const held = this.kanban.jobs.sayHeld(project.id, (problem) => cut(problem, 160)).trim();
     if (held) items.push({ text: stop(flat(held)), refs: this.kanban.jobs.heldMerges(project.id).slice(0, 3).map((m) => this.key(project, m.number)) });
     if (this.kanban.results.inHandsWhen(project.id) === 'delivered') {
       const mine = bets.filter((b) => b.state === 'built' && !b.in_hands);
-      if (mine.length) items.push({ text: `Built, and waiting for you to say that users have it: ${stop(cut(mine.map((b) => b.title).join('; '), 160))}`, refs: mine.slice(0, 3).map((b) => ({ label: betRef(b.number), bet: betRef(b.number) })) });
+      if (mine.length) items.push({ text: `Built, and waiting for you to say that users have it: ${stop(cut(mine.map((b) => this.partOf(b).of(b.title)).join('; '), 160))}`, refs: mine.slice(0, 3).map((b) => ({ label: betRef(b.number), bet: betRef(b.number) })) });
     }
     const proposed = this.q('SELECT COUNT(*) AS n FROM briefs WHERE project_id = ? AND proposed IS NOT NULL').get(project.id).n;
     if (proposed) items.push({ text: `An agent suggests other words for ${plural(proposed, 'part')} of the brief that you wrote. Until you choose, yours count.`, refs: [lead] });

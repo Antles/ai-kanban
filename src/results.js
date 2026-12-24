@@ -699,7 +699,7 @@ export class Results {
   // A follow-up or a rest of which nothing was built: what was found before stands. In a tx.
   asItWas(project, bet, why, ts) {
     const last = this.of(bet).at(-1);
-    this.kanban.bets.finish(project, bet, last.result, `${SAYS[last.result]}. ${bet.stage === 'rest' ? 'Its rest' : 'Its follow-up'} was never built: ${why}`, 'system', ts);
+    this.kanban.bets.finish(project, bet, last.result, `${SAYS[last.result]}. ${bet.stage === 'rest' ? 'Its rest' : 'Its follow-up'} was never built: ${why}`, 'system', ts, { neverBuilt: why });
   }
 
   // ------------------------------------------------------------- what the lead learns

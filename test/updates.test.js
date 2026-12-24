@@ -374,37 +374,166 @@ test('three big bets on a busy day are all named, and only a bet that is decided
   assert.match((await post('/api/tasks', { project: other, title: 'More friends', epic: 'B-001', status: 'todo' }, 'ann')).body.error, /once a daily update has named it/);
 });
 
-test('when only the rest of a big bet is taken back, the update says so, also after a follow-up of the rest', async () => {
-  for (const followUp of [false, true]) {
-    const key = await lead();
-    const b = await bet(key, 'A calendar', { big: true, smallest: 'One month' });
-    const part = async (title, result, extra) => {
-      await done(key, title, { epic: b.epic });
-      await next(key, 'ann');
-      return check(key, result, extra);
-    };
-    const later = { before: undefined }; // What the part before it came to stands.
-    const lines = async () => section(await update(key, TODAY()), 'changed').map((i) => i.text);
-    await part('One month', 'helped');
-    assert.match((await lines())[0], /^A calendar\. Its smallest version helped\. /);
-    midnight();
-    sql('DELETE FROM lead_days WHERE project_id = ? AND day = ?', idOf(key), TODAY());
+test('on every way that a bet can go, each line names the part that it is about and says only what is so', async () => {
+  const PART = { smallest: 'Its smallest version', rest: 'The rest of it' };
+  const small = (words) => `${words[0].toLowerCase()}${words.slice(1)}`;
+  const SAID = { helped: (it) => `${it} helped.`, not_enough: (it) => `${it} helped, but not enough.`, no_help: (it) => `${it} didn't help.`, cant_tell: (it) => `Nobody can tell whether ${small(it)} helped.` };
+  // at: the part at hand, whether it is the follow-up of that, and whether there was no follow-up yet, since a bet gets only one.
+  const goesTo = (at, r) => (r === 'helped' && at.part === 'smallest' ? { ...at, part: 'rest', follow: false } : r === 'not_enough' && at.left ? { ...at, follow: true, left: false } : null);
+  const ways = (at) => Object.keys(SAID).flatMap((r) => (goesTo(at, r) ? ways(goesTo(at, r)).map((w) => [r, ...w]) : [[r]]));
+  const follows = 'If that helps, the rest follows, unless you stop it.';
+  const followed = 'If that helped, the rest follows, unless you stop it.';
+  const NEXT = {
+    smallest: { accepted: `Its smallest version comes first. ${follows}`, built: `Its smallest version is built. ${followed}` },
+    'smallest+': { accepted: `Its smallest version helped, but not enough, and gets a follow-up. ${follows}`, built: `The follow-up of its smallest version is built. ${followed}` },
+    rest: { accepted: 'Its smallest version helped. The rest is planned next.', done: 'Its smallest version helped. The rest is being built: 1 of 1 task done.' },
+    'rest+': { accepted: 'The rest of it helped, but not enough, and gets a follow-up, unless you stop it.' },
+    undefined: { accepted: 'Accepted. Its tasks are planned next.', done: 'Being built: 1 of 1 task done.' },
+    'undefined+': { accepted: 'It helped, but not enough. Its follow-up is planned next.', done: 'It helped, but not enough. Its follow-up is being built: 1 of 1 task done.' },
+  };
+  let walked = 0;
+  const walk = async (start, way, inHands) => {
+    walked++;
+    const key = await lead({}, { in_hands_when: inHands });
+    const b = await bet(key, 'A calendar', start.part ? { big: true, smallest: 'One month' } : {});
+    // An update has named it, so the rest goes on.
     sql("INSERT INTO lead_days (project_id, day, data, made_at) VALUES (?, '2026-01-01', ?, ?)", idOf(key), JSON.stringify({ sections: [], announced: [`${key}/${b.ref}`] }), new Date().toISOString());
-    await next(key, 'ann');
-    if (followUp) {
-      await part('All months', 'not_enough', { ...later, after: { is: '14 commands', how: 'counted' }, follow_up: 'Show the weeks too' });
-      assert.match((await lines())[0], /^A calendar\. The rest of it helped, but not enough\. /);
-      await part('The weeks', 'no_help', later);
-    } else await part('All months', 'no_help', later);
-    assert.match((await lines())[0], /^A calendar\. The rest of it didn't help\. .* That part is being taken back, and its smallest version stays\.$/);
+    const plain = (words) => words.replace(/ Before: .*? commands\. After: .*? commands\.| I counted them again\./g, '').replace(' For: People who mistype.', '');
+    let [at, said, name] = [start, '', ''];
+    const reads = async (state, changed, { needs } = {}) => {
+      const where = `${start.part ?? 'plain'} ${inHands}: ${way.join(', ')} at ${name} ${state}`;
+      const u = await update(key, TODAY());
+      const lines = (id) => section(u, id).map((i) => plain(i.text));
+      assert.equal(lines('changed')[0], changed === undefined ? undefined : `A calendar. ${changed}`.trim(), where);
+      const next = NEXT[name]?.[state] ?? (state === 'done' ? NEXT[name]?.accepted : undefined);
+      assert.deepEqual(lines('next').filter((l) => l.includes('A calendar. ')), next ? [`${start.part ? 'Something big: ' : ''}A calendar. ${next}`] : [], where);
+      assert.deepEqual(lines('needs'), needs ? [`Built, and waiting for you to say that users have it: ${needs}.`] : [], where);
+      return lines('changed');
+    };
+    for (const [i, r] of way.entries()) {
+      name = `${at.part}${at.follow ? '+' : ''}`;
+      const it = PART[at.part] ?? 'It';
+      const part = at.follow ? (at.part ? `The follow-up of ${small(it)}` : 'Its follow-up') : PART[at.part];
+      if (i) await next(key, 'ann');
+      await reads('accepted', said || undefined);
+      await done(key, `Part ${i}`, { epic: b.epic });
+      await reads('done', said ? `${said} Since then 1 task of ${at.follow ? 'its follow-up' : 'the rest'} is done.` : `${part ? `${part}: ` : ''}1 of 1 task done.`);
+      await next(key, 'ann');
+      const isBuilt = said ? `${said} Since then ${small(part)} was built.` : part ? `${part} is built.` : '';
+      if (inHands === 'merged') await reads('built', isBuilt);
+      else {
+        const named = `${at.follow ? 'the follow-up of ' : ''}${at.follow ? '' : { smallest: 'the smallest version of ', rest: 'the rest of ' }[at.part] ?? ''}A calendar`;
+        await reads('built', `${isBuilt} Users don't have it yet.`.trim(), { needs: named });
+        await ok(s.director('POST', `/api/projects/${key}/bets/${b.ref}/delivered`, {}));
+        await reads('built', `${isBuilt} Users have it now.`.trim());
+      }
+      await check(key, r, { ...(i && { before: undefined }), after: r === 'cant_tell' ? undefined : { is: `${20 - i} commands`, how: 'counted' }, ...(r === 'not_enough' && { follow_up: 'More' }) });
+      said = SAID[r](it);
+      at = goesTo(at, r) ?? { over: true, part: at.part };
+    }
+    name = 'over';
+    if (way.at(-1) !== 'no_help') return reads('over', said);
+    const rest = at.part === 'rest';
+    const [that, stays] = rest ? ['That part', ', and its smallest version stays'] : ['It', ''];
+    await reads('over', `${said} ${that} is being taken back${stays}.`);
     const undo = (await ok(s.call('GET', `/api/projects/${key}/bets/${b.ref}`))).undo.key;
     const move = (status) => ok(s.director('POST', `/api/tasks/${undo}/move`, { status }));
     await move('backlog');
-    assert.match((await lines())[0], / Taking that part back waits in the backlog, so it is still in\.$/);
+    await reads('over', `${said} Taking ${small(that)} back waits in the backlog, so it is still in.`);
     await move('done');
-    assert.match((await lines())[0], / That part was taken back, and its smallest version stays\.$/);
-    assert.ok((await lines()).includes('Taken back: the rest of A calendar. Its smallest version stays.'), JSON.stringify(await lines()));
+    const lines = await reads('over', `${said} ${that} was taken back${stays}.`);
+    assert.equal(lines[1], rest ? 'Taken back: the rest of A calendar. Its smallest version stays.' : 'Taken back: A calendar.');
+  };
+  for (const start of [{ part: 'smallest', left: true }, { left: true }]) for (const way of ways(start)) for (const inHands of ['merged', 'delivered']) await walk(start, way, inHands);
+  assert.equal(walked, 2 * (16 + 7));
+});
+
+test('a bet that is stopped, or never built further, says which part that is and that the rest stays', async () => {
+  const start = async (big) => {
+    const key = await lead();
+    const b = await bet(key, 'A calendar', big ? { big: true, smallest: 'One month' } : {});
+    sql("INSERT INTO lead_days (project_id, day, data, made_at) VALUES (?, '2026-01-01', ?, ?)", idOf(key), JSON.stringify({ sections: [], announced: [`${key}/${b.ref}`] }), new Date().toISOString());
+    const part = async (result, extra) => {
+      await done(key, 'Part', { epic: b.epic });
+      await next(key, 'ann');
+      await check(key, result, extra);
+    };
+    const reads = async (...expected) => {
+      const u = await update(key, TODAY());
+      const lines = (id) => section(u, id).map((i) => i.text.replace(/ Before: .*? commands\. After: .*? commands\./, '').replace(/^A calendar\. ?/, ''));
+      assert.deepEqual([lines('changed'), lines('results')], expected);
+      assert.doesNotMatch(section(u, 'next').map((i) => i.text).join(), /A calendar/);
+    };
+    const stop = () => ok(s.director('POST', `/api/projects/${key}/bets/${b.ref}/stop`, { reason: 'Too much' }));
+    const task = () => done(key, 'One more', { epic: b.epic });
+    // Its planning turns come to nothing.
+    const neverPlanned = async () => {
+      await next(key, 'ann');
+      sql('UPDATE bets SET planned = 9 WHERE project_id = ?', idOf(key));
+      sql("UPDATE project_loops SET active_plan_agent = NULL, active_plan_at = NULL WHERE project_id = ?", idOf(key));
+      await next(key, 'ann');
+    };
+    return { key, part, reads, stop, task, neverPlanned };
+  };
+  const by = /^(.*Stopped by )\S+?: Too much\./;
+  const why = async (it) => by.exec(section(await update(it.key, TODAY()), 'results')[0].text)[0].replace(/^.*? Stopped by/, 'Stopped by');
+
+  let it = await start(true);
+  await it.stop();
+  await it.reads([], [`Stopped: A calendar. ${await why(it)}`]);
+
+  it = await start(true);
+  await it.task();
+  await it.stop();
+  await it.reads(['1 task of it is done. Then it was stopped.'], [`Stopped: A calendar. ${await why(it)} What is built of it stays.`]);
+
+  it = await start(true);
+  await it.part('helped');
+  await it.task();
+  await it.stop();
+  await it.reads(['Its smallest version helped. Since then 1 task of the rest is done.'], [`Stopped: the rest of A calendar. ${await why(it)} What is built of it stays.`]);
+
+  it = await start(true);
+  await it.part('helped');
+  await it.neverPlanned();
+  await it.reads(['Its smallest version helped.'], ['Never built: the rest of A calendar. 2 planning turns made no task for it. What is built of it stays.']);
+
+  for (const [big, says] of [[true, 'Its smallest version'], [false, 'It']]) {
+    it = await start(big);
+    await it.part('not_enough', { after: { is: '14 commands', how: 'counted' }, follow_up: 'More' });
+    await it.neverPlanned();
+    await it.reads([`${says} helped, but not enough.`], [`Never built: the follow-up of A calendar. 2 planning turns made no task for it.${big ? " So its rest doesn't follow." : ''} What is built of it stays.`]);
   }
+});
+
+test('a part that is built on a later day than the last result, and a result from before a later one, keep their names', async () => {
+  const key = await lead();
+  const b = await bet(key, 'A calendar', { big: true, smallest: 'One month' });
+  sql("INSERT INTO lead_days (project_id, day, data, made_at) VALUES (?, '2026-01-01', ?, ?)", idOf(key), JSON.stringify({ sections: [], announced: [`${key}/${b.ref}`] }), new Date().toISOString());
+  const { updates } = s.app.kanban;
+  const row = () => s.app.kanban.q('SELECT * FROM bets WHERE project_id = ?').get(idOf(key));
+  for (const [i, r] of ['not_enough', 'helped', 'no_help'].entries()) {
+    if (i) await next(key, 'ann');
+    await done(key, `Part ${i}`, { epic: b.epic });
+    const was = row().results;
+    const says = async () => {
+      sql('UPDATE bets SET results = ? WHERE project_id = ?', JSON.stringify(JSON.parse(was).map((x) => ({ ...x, at: new Date(Date.now() - 48 * HOUR).toISOString() }))), idOf(key));
+      const [{ text }] = section(await update(key, TODAY()), 'changed');
+      sql('UPDATE bets SET results = ? WHERE project_id = ?', was, idOf(key));
+      return text;
+    };
+    const part = ['Its smallest version', 'The follow-up of its smallest version', 'The rest of it'][i];
+    assert.equal(await says(), `A calendar. ${part}: 1 of 1 task done.`);
+    await next(key, 'ann');
+    assert.equal(await says(), `A calendar. ${part} is built.`);
+    await check(key, r, { ...(i && { before: undefined }), after: { is: `${20 - i} commands`, how: 'counted' }, ...(r === 'not_enough' && { follow_up: 'More' }) });
+  }
+  const at = { project: s.app.kanban.projectRow(key), cut: (words) => words, first: (words) => words };
+  assert.deepEqual(JSON.parse(row().results).map((r) => /^A calendar\. (.*?)\./.exec(updates.resultOf(at, { bet: row(), ...r }).text)[1]), ['Its smallest version helped, but not enough', 'Its smallest version helped', "The rest of it didn't help"]);
+  // A page for the day on which users got it, which was before anybody checked it.
+  await ok(s.director('PATCH', `/api/projects/${key}/brief`, { in_hands_when: 'delivered' }));
+  const day = updates.span(idOf(key), TODAY());
+  assert.deepEqual(updates.changed({ ...at, ...day }, [], [row()], [], new Set()).map((i) => i.text), ['A calendar. Users have the rest of it now.']);
 });
 
 test('a big bet says where it is, also in a follow-up, and is not held up for good by updates that cannot be made', async () => {
@@ -561,14 +690,16 @@ test('a day starts where the one before ended, so another time zone loses no wor
   assert.deepEqual(s.app.kanban.updates.span(idOf(key), '2026-01-06'), { from: '2026-01-06T11:00:00.000Z', until: '2026-01-06T11:00:00.000Z' });
 });
 
-test('what needs a person and what went wrong are never left out, and agents that need the same thing share a line', async () => {
+test('what needs a person and what went wrong are never left out, and agents that need the same thing share a line', async (t) => {
   const key = await lead();
   const id = idOf(key);
   const long = 'which is a long story that goes on for as long as anybody lets it'.repeat(3);
   for (let i = 0; i < 15; i++) await done(key, `Change ${i} ${long}`.slice(0, 190), { handoff: { untested: `Not ${i}: ${long}` } });
   for (let i = 0; i < 5; i++) await finding(key, `Finding ${i} ${long}`.slice(0, 190));
+  const reason = "Nothing can be built: APP has no check that has to pass, and APP-1, which makes the first one, failed too often. Add a required check in the project's settings (the command that runs its tests), or move APP-1 to To Do. Then resume.";
+  const fix = 'Check that the project exists and that the login has at least the Developer role in it. Make a token with the scope "api" in GitLab under Preferences, Access tokens, and put it into the environment of the runner as KANBAN_GITLAB_TOKEN. The merge is tried again by itself.';
   const agents = ['ann', 'bob', 'cat', 'dan', 'eve', 'fay', 'gus', 'hal'];
-  await ok(s.director('PATCH', `/api/projects/${key}/loop`, { participants: agents.map((agent) => ({ agent, roles: ['plan', 'implement', 'review'] })), status: 'paused', stop_reason: `Somebody stopped it. ${long}` }));
+  await ok(s.director('PATCH', `/api/projects/${key}/loop`, { participants: agents.map((agent) => ({ agent, roles: ['plan', 'implement', 'review'] })), status: 'paused', stop_reason: `Somebody stopped it. ${long}`.slice(0, 200) }));
   const out = (agent, body) => ok(post(`/api/projects/${key}/loop/resting`, { agent, until: new Date(Date.now() + 100 * HOUR).toISOString(), ...body }, agent));
   for (const agent of agents.slice(0, 5)) await out(agent, { why: 'signed_out', reason: 'x', fix: 'run ann and sign in' });
   await out('fay', { why: 'broken', reason: `The disk is full. ${long}` });
@@ -578,9 +709,9 @@ test('what needs a person and what went wrong are never left out, and agents tha
   const at = new Date(Date.now() - 1000).toISOString();
   sql(LOOKED, id, '{"look":"research"}', '{"offline":true}', at);
   sql("INSERT INTO lead_turns (project_id, kind, question, about, agent, status, note, started_at, seen_at, ended_at) VALUES (?, 'look', 'q', '{}', 'ann', 'failed', ?, ?, ?, ?)", id, long, at, at, at);
-  const t = await ok(post('/api/tasks', { project: key, title: long.slice(0, 190), status: 'todo' }, 'ann'));
-  sql("UPDATE tasks SET status = 'backlog', shelved = 1 WHERE project_id = ? AND number = ?", id, t.number);
-  sql("INSERT INTO activity (project_id, task_id, task_key, actor, action, detail, created_at) SELECT project_id, id, ?, 'system', 'shelved', '{}', ? FROM tasks WHERE project_id = ? AND number = ?", t.key, at, id, t.number);
+  const given = await ok(post('/api/tasks', { project: key, title: long.slice(0, 190), status: 'todo' }, 'ann'));
+  sql("UPDATE tasks SET status = 'backlog', shelved = 1 WHERE project_id = ? AND number = ?", id, given.number);
+  sql("INSERT INTO activity (project_id, task_id, task_key, actor, action, detail, created_at) SELECT project_id, id, ?, 'system', 'shelved', '{}', ? FROM tasks WHERE project_id = ? AND number = ?", given.key, at, id, given.number);
   const u = await update(key);
   assert.ok(wordsToRead(u) <= MAX_WORDS, `${wordsToRead(u)}`);
   const part = (name) => u.sections.find((x) => x.id === name);
@@ -591,6 +722,16 @@ test('what needs a person and what went wrong are never left out, and agents tha
   assert.match(broken, /^fay can't work now, and only tries again now and then: The disk is full\./);
   assert.deepEqual(others.map((o) => o.split('To put that right: ')[1]), fixes.map((f) => `${f}.`), 'what to do is said in full');
   assert.ok(part('changed').items.length >= 3 && part('changed').more, 'other parts are shorter for it');
+
+  // With the longest texts of the board itself, which end with what to do, only these can make it longer.
+  t.mock.method(s.app.kanban.jobs, 'heldMerges', () => [{ number: 1, problem: `This login may not do that. ${long}`, fix }]);
+  await ok(s.director('PATCH', `/api/projects/${key}/loop`, { stop_reason: reason }));
+  const full = await update(key);
+  const needs = section(full, 'needs').map((i) => i.text);
+  assert.equal(needs.length, 6);
+  assert.equal(needs[0], `The lead is paused: ${reason}`);
+  assert.ok(needs[5].startsWith('One accepted task waits for you: This login may') && needs[5].endsWith(`… ${fix}`), needs[5]);
+  assert.ok(wordsToRead({ ...full, sections: full.sections.filter((x) => x.id !== 'needs') }) <= MAX_WORDS / 2);
 });
 
 test('a merge that waits for a person has a short reason and the whole of what to do', async (t) => {

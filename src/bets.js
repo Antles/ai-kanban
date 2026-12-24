@@ -208,7 +208,9 @@ export class Bets {
     if (row.state === 'proposed') return row.awaits === 'revise' ? `Sent back. It waits for ${authors.at(-1)} to rework it.` : `It waits for another agent than ${authors.join(' and ')} to challenge it.`;
     const stage = { follow_up: 'It helped, but not enough. Its follow-up is', rest: 'Its smallest version helped. The rest is' }[row.stage];
     if (this.unannounced(row)) return `Its smallest version helped. The rest is planned once a daily update has named it, ${this.kanban.updates.goesOut(row.project_id)}, so that you can object first.`;
-    if (row.state === 'accepted') return tasks.moving ? `${stage ?? 'Being'}${stage ? ' being' : ''} built: ${tasks.done} of ${plural(tasks.total, 'task')} done.` : stage ? `${stage} planned next.` : 'Accepted. Its tasks are planned next.';
+    // All of its tasks may be finished before anybody asks for work again, which is when it counts as built.
+    const begun = row.state === 'accepted' && (tasks.moving || this.kanban.results.landed(row, row.stage_since ?? row.accepted_at).length);
+    if (row.state === 'accepted') return begun ? `${stage ?? 'Being'}${stage ? ' being' : ''} built: ${tasks.done} of ${plural(tasks.total, 'task')} done.` : stage ? `${stage} planned next.` : 'Accepted. Its tasks are planned next.';
     if (row.state === 'built') return this.kanban.results.nowOf(row);
     return JSON.parse(row.ended ?? '{}').why ?? '';
   }
@@ -748,9 +750,10 @@ export class Bets {
   }
 
   // Ends a bet, or calls it built. In a tx.
-  finish(project, bet, state, why, by, ts, { person = false } = {}) {
+  // neverBuilt: why nothing was built of the part that was to come, for a bet that ends with the result it had.
+  finish(project, bet, state, why, by, ts, { person = false, neverBuilt = '' } = {}) {
     const ref = betRef(bet.number);
-    const ended = why || person ? JSON.stringify({ why: why ?? '', by, ...(person && { by_person: true }), at: ts }) : null;
+    const ended = why || person ? JSON.stringify({ why: why ?? '', by, ...(person && { by_person: true }), ...(neverBuilt && { never_built: neverBuilt }), at: ts }) : null;
     this.q('UPDATE bets SET state = ?, awaits = NULL, ended = ?, built_at = COALESCE(built_at, ?), updated_at = ? WHERE id = ?').run(state, ended, state === 'built' ? ts : null, ts, bet.id);
     this.kanban.log(project.id, null, null, by, `bet_${state}`, { bet: ref, title: bet.title, ...(why && { why: why.slice(0, 300) }) });
     if (!bet.epic_id) return;
