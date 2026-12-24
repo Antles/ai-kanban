@@ -6,14 +6,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { agentCommand, agentEnv, findUsageLimit, keyFor, limitPatterns, parseOutput } from './agents.js';
-import { boardFetch } from './board-fetch.js';
+import { boardFetch, boardIsAway } from './board-fetch.js';
 import { restAfter } from './loop-agent-runner.js';
-import { git, withCheckout } from './runner.js';
+import { fromHost, git, withCheckout } from './runner.js';
 import { applyPlan, buildTextPrompt, parseReply } from './text-protocol.js';
 
 const OUTPUT_KEEP = 4 * 1024 * 1024;
 const BEAT_MS = 60_000;
 const MAX_FRUITLESS = 5;
+// How long a finished turn waits for a board that isn't there. A claim lasts longer than this without a heartbeat.
+const OUTAGE_MS = 60 * 60_000;
 const LOOP_OVER = new Set(['completed', 'stopped', 'idle', 'paused']);
 const realSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -103,6 +105,37 @@ export async function ensureWorkspace(repo, base, { path: inside, branch }) {
   return dir;
 }
 
+// Merged work is on the project's git host, and nobody has to have pulled. Brings the base branch here as it is there.
+async function freshBase(repo, kind, branch, opts, log) {
+  const base = branch.replace(/^origin\//, '');
+  await fromHost({ repo_path: repo, git_host: kind }, [`+refs/heads/${base}:refs/remotes/origin/${base}`], opts).catch((err) => log(`${base} may be out of date here: ${err.message}`));
+}
+
+// Others on the team push to the project's git host. Brings what a turn builds on to this machine: the base branch as it is there, and the
+// submitted commit that is reviewed or reworked, which it returns. A review of other code would be worse than none, so without it that throws.
+export async function catchUp(repo, { action, task }, opts = {}, log = () => {}) {
+  const { git_host: kind, branch } = task.workspace;
+  const { commit_sha: sha, commit: named } = task.handoff ?? {};
+  const commit = [sha, named].find((c) => /^[0-9a-f]{7,64}$/i.test(c ?? '')) ?? null; // What an agent wrote isn't always one.
+  const has = async () => (await git(repo, ['rev-parse', '--verify', '--quiet', `${commit}^{commit}`], { allowFail: true })).ok;
+  if (kind) {
+    await freshBase(repo, kind, task.repo.base_branch, opts, log);
+    if (commit && !(await has())) await fromHost({ repo_path: repo, git_host: kind }, [`refs/heads/${branch}`], opts).catch((err) => log(`couldn't fetch ${branch}: ${err.message}`));
+  }
+  if (!commit || (await has())) return commit;
+  if (action === 'review') throw new Error(`Commit ${commit.slice(0, 10)} of ${task.key} isn't on this machine${kind ? ', and its git host doesn’t have it either' : ''}`);
+  return null;
+}
+
+// Puts a task's folder at a submitted commit. What is newer here, or not committed, stays: that is the author's own machine.
+export async function putAt(dir, branch, commit, log = () => {}) {
+  const at = (await git(dir, ['rev-parse', 'HEAD'])).stdout;
+  const within = async (a, b) => (await git(dir, ['merge-base', '--is-ancestor', a, b], { allowFail: true })).ok;
+  if ((await within(commit, at)) || (await dirty(dir))) return;
+  if (!(await within(at, commit))) log(`${branch} was at ${at.slice(0, 10)} here, and is now at the submitted ${commit.slice(0, 10)}`);
+  await git(dir, ['checkout', '-q', '-B', branch, commit]);
+}
+
 // Commits whatever an agent left behind in its worktree, and returns the head.
 export async function commitAll(dir, message, agent) {
   if (await dirty(dir)) {
@@ -117,12 +150,25 @@ export async function commitAll(dir, message, agent) {
 // ------------------------------------------------------------------- turns
 
 export function createWorker(opts, spec, deps = {}) {
-  const { log = console.log, run = runCli, sleep = realSleep, now = Date.now, api = boardApi(opts, spec.agent), buildMcpPrompt } = deps;
+  const { log = console.log, run = runCli, sleep = realSleep, now = Date.now, api: ask = boardApi(opts, spec.agent), buildMcpPrompt } = deps;
   const me = spec.agent;
   const mine = (name) => String(name ?? '').toLowerCase() === me.toLowerCase();
   const taskUrl = (key) => `/api/tasks/${encodeURIComponent(key)}`;
   const projectUrl = `/api/projects/${encodeURIComponent(opts.project)}`;
   const quietly = (promise) => promise.catch((err) => log(`(${err.message})`));
+  // A turn can take an hour and cost money, so what came of it isn't thrown away because the board is restarting just then.
+  async function api(method, at, body) {
+    const until = now() + OUTAGE_MS;
+    for (let tries = 0; ; tries++) {
+      try {
+        return await ask(method, at, body);
+      } catch (err) {
+        if (!boardIsAway(err) || now() >= until) throw err;
+        if (!tries) log(`Can't reach the board (${err.message}); keeping what this turn did until it is back`);
+        await sleep(opts.pollSeconds * 1000);
+      }
+    }
+  }
 
   // Gives back whatever of this turn the agent still holds, with a note for whoever is next. Returns
   // whether there was anything, which means the turn came to nothing.
@@ -205,7 +251,7 @@ export function createWorker(opts, spec, deps = {}) {
       return {};
     }
     const wasClean = turn.action === 'review' && turn.task.workspace ? !(await dirty(dir)) : false;
-    const beat = turn.task ? setInterval(() => api('POST', `${taskUrl(turn.task.key)}/heartbeat`, {}).catch(() => {}), BEAT_MS) : null;
+    const beat = turn.task ? setInterval(() => ask('POST', `${taskUrl(turn.task.key)}/heartbeat`, {}).catch(() => {}), BEAT_MS) : null;
     const startedAt = now();
     let out;
     try {
@@ -244,14 +290,22 @@ export function createWorker(opts, spec, deps = {}) {
   async function runTurn(turn) {
     const { task } = turn;
     const repo = opts.repo ?? task?.repo?.path ?? turn.repo_path ?? opts.cwd ?? process.cwd();
-    if (task?.workspace && !opts.dryRun) return turnIn(turn, await ensureWorkspace(repo, task.repo.base_branch, task.workspace), repo);
+    if (task?.workspace && !opts.dryRun) {
+      const commit = await catchUp(repo, turn, opts, log);
+      const dir = await ensureWorkspace(repo, task.repo.base_branch, task.workspace);
+      if (commit) await putAt(dir, task.workspace.branch, commit, log);
+      return turnIn(turn, dir, repo);
+    }
+    const plain = !task && !opts.dryRun;
+    const { base = 'HEAD', git_host: host } = (plain && (await api('GET', `${projectUrl}/repo`).catch(() => null))) || {};
+    // An agent that talks to the board itself works in the clone as it is. It is told to look at this branch, and may have no login to fetch it.
+    if (host) await freshBase(repo, host, base, opts, log);
     // Planning and audits read the base branch as it is, in a checkout where a stray edit does no harm.
     if (spec.protocol === 'text' && !opts.dryRun) {
       if (turn.action === 'implement') {
         await api('POST', `${taskUrl(task.key)}/release`, { checkpoint: '', out_of_usage: true });
         return { missing: `${spec.label} needs the project's merge queue, so each task has a folder of its own (npm run loop -- ${opts.project} --enable)` };
       }
-      const base = (await api('GET', `${projectUrl}/repo`).catch(() => null))?.base ?? 'HEAD';
       return withCheckout(repo, base, path.join(os.homedir(), '.cache', 'ai-kanban', 'loop'), 'read', (dir) => turnIn(turn, dir, repo));
     }
     return turnIn(turn, opts.cwd && !task ? opts.cwd : repo, repo);
@@ -261,7 +315,7 @@ export function createWorker(opts, spec, deps = {}) {
   async function rest(ms, state) {
     const until = now() + ms;
     while (now() < until && !state.stopping) {
-      const loop = await api('GET', `${projectUrl}/loop`).catch(() => null);
+      const loop = await ask('GET', `${projectUrl}/loop`).catch(() => null);
       if (loop && LOOP_OVER.has(loop.status)) return loop.status !== 'paused' ? 'over' : 'paused';
       await sleep(Math.min(60_000, Math.max(0, until - now())));
     }
@@ -275,7 +329,7 @@ export function createWorker(opts, spec, deps = {}) {
     while (!state.stopping) {
       let turn;
       try {
-        turn = await api('POST', `${projectUrl}/loop/next`, { agent: me, wait_seconds: opts.once ? 0 : opts.waitSeconds });
+        turn = await ask('POST', `${projectUrl}/loop/next`, { agent: me, wait_seconds: opts.once ? 0 : opts.waitSeconds });
       } catch (err) {
         if (err.status >= 400 && err.status < 500) return { ended: 'refused', reason: err.message };
         log(`Board error: ${err.message}; retrying in ${opts.pollSeconds}s`);

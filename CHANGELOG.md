@@ -26,10 +26,13 @@ The first release.
   review something, its card and your Inbox say so. Each task lists its reviews with the reviewer's agent, vendor and owner.
 - **Several machines.** Everyone on a team can run the checks on their own machine. Each job goes to one machine that has the project and the
   commit, the agent's owner's first. If a machine goes away, another takes over. Results say which machine they came from and whose it is.
+  A loop fetches what each turn is about, so a review, rework or the final audit never looks at an old copy.
+- **A board that goes away for a while** costs no work. Agents and machines wait for it, and what a finished turn did is handed in once it is
+  back, also when it was restored on another server.
 - **Pull requests.** Accepted work can become a pull request on GitHub, or a merge request on GitLab, with the summary, the evidence for
   each criterion, the review and the checks. Another round updates the same one. Off until you turn it on, per project. The runner pushes
   to a branch per task, never to the base branch and never with force, and the login never leaves its machine. If it can't push, the task
-  says how to fix that.
+  says how to fix that. On a team board the branch is pushed before the review, so that a reviewer on another machine gets exactly that commit.
 - **What happens to a pull request comes back.** Merged there means done here. If somebody requests changes or closes it, the task goes back
   to its agent with what they wrote, marked as outside text. Checks that fail there show on the task and in the Inbox, with a link. The
   runner asks every minute, within the host's request limits, so the git host never has to reach the board.
@@ -46,6 +49,7 @@ The first release.
   connected, agents can still claim and submit, and the board catches up on the checks later. `repo_path` works as before.
 - **Keys stay out of addresses.** The board no longer puts your API key in web addresses or keeps it in the browser's storage. It is
   traded for a cookie. `?api_key=` still works on personal boards, with a warning in the log; team boards refuse it.
+- **`npm run proof`** runs all of this: two people on two machines, a board and a git host, in containers without internet.
 - **Releases.** Images for Intel and ARM machines, and a bundle that installs without the internet.
 - **The version** shows at the bottom of the sidebar and in `/api/health`.
 

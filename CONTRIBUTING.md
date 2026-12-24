@@ -6,7 +6,20 @@ Thanks for helping. You need Node 22.13 or newer and git. There is nothing to in
 npm test                 # everything, about half a minute
 npm run demo             # a whole loop with pretend agents, no API keys; watch it on the board
 npm run demo -- --exit   # the same at full speed, checked, as CI runs it
+npm run proof            # a team of two on two machines, in containers; needs Docker and openssl, about five minutes
 DB_PATH=/tmp/dev.db PORT=8081 npm run dev   # a board of your own, restarted when you save
+```
+
+`npm run proof` is version 1 in one run: the board's image, two people's machines, somebody from another team and a git host, each in a
+container, on a network with no way out. On the way it revokes an agent, kills a runner and the board, and moves the board to a fresh
+machine. It prints what it checked and removes its containers. `-- --keep` leaves them, to look around. CI runs it too.
+
+Its git host is a small stand-in that speaks GitLab's API. To use a real GitLab, put it on an *internal* Docker network with an empty
+project and two people who may merge there, and pass a file about it with `-- --git-host gitlab.json`:
+
+```json
+{ "network": "gitlab-net", "url": "https://gitlab.test", "origin": "https://gitlab.test/acme/app.git", "ca": "/path/to/its-ca.pem",
+  "tokens": { "ann": "glpat-…", "bob": "glpat-…" } }
 ```
 
 ## Ground rules

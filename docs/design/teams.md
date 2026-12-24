@@ -265,8 +265,10 @@ thing team mode exists to stop.
   one machine and the base branch on another, the work stays accepted, and the task and the Inbox say what to do.
 - **Pushing is off** until an admin turns it on for a project (`pull_requests`). The board says whether; the machine says where: the
   runner pushes to the `origin` its owner set, to the task's own branch only (`kanban/app-12`), never with force. The git host's
-  login stays on the runner's machine and is sent to that host only. Its certificate is always checked; a company's own authority is
-  named on that machine (KB-79).
+  login stays on the runner's machine and is sent to that host only. On a team board the push is before the review, once the checks have passed
+  (KB-87): the reviewer's agent may be on another machine, and a review of anything but that commit is worthless. Until it is pushed the
+  task isn't up for review. What is rejected stays on its branch there, and the next round goes on top. The host's certificate is
+  always checked; a company's own authority is named on that machine (KB-79).
 - **The runner asks the git host what became of pull requests** (KB-80); the host never calls the board, which may be on a private network.
   A look asks how things are and not what is new, so nothing is missed while something was away. One machine at a time looks at a project;
   if it can't, another is asked. Only people with a role in the repository can send work back or be quoted to an agent, always as

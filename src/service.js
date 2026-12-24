@@ -715,6 +715,7 @@ function taskWorkspace(repo, base, key, host = null) {
       ...(host ? [`{ GIT_TERMINAL_PROMPT=0 ${git} fetch -q origin 2>/dev/null || true; }`] : []),
       `{ [ -e ${at(`/${inside}/.git`)} ] || ${git} worktree add ${at(`/${inside}`)} ${shellQuote(branch)} 2>/dev/null || ${git} worktree add ${host ? '--no-track ' : ''}-b ${shellQuote(branch)} ${at(`/${inside}`)} ${shellQuote(base)}; }`,
     ].join(' && '),
+    ...(host && { git_host: host }),
     rule: `Work only in ${dir}${repo ? '' : ' of your own clone of the repo'}, on ${branch}: run create${repo ? '' : ' anywhere in the clone'} (safe to repeat; then setup, if there is one), edit and commit there, and submit that branch and commit. ${host ? `Never push, and never commit to ${base}: once your work is accepted, the runner pushes it and opens a ${gitHost(host).pull} on ${gitHost(host).label}` : `Never commit to ${base} or merge into it; the runner merges your work once it is accepted`}.`,
   };
 }
@@ -1047,12 +1048,20 @@ const LOOP_VERIFY_VERDICTS = {
 };
 
 // What a reviewer is asked to do, given what the runner has already settled.
+// Where merged work is, for turns that look at all of it. With pull requests nobody has to have pulled.
+function mergedWork({ pull_requests: host, base_branch: base }) {
+  if (!host) return '';
+  const branch = base ? `\`origin/${base.replace(/^origin\//, '')}\`` : "origin's base branch";
+  return `Merged work is on ${branch}, as it is on ${gitHost(host).label}: run \`git fetch origin\` if your clone is behind, and judge that, not what happens to be checked out. `;
+}
+
 function reviewInstructions(task) {
   const h = task.handoff ?? {};
   const ran = h.proof?.checks?.map((c) => c.name) ?? [];
   const thinner = (h.test_changes ?? []).filter((t) => t.deleted || t.removed > t.added).map((t) => t.file);
   return (
     `Review ${task.key} (submitted by ${h.submitted_by ?? task.assignee}). ` +
+    (h.pushed ? `If your clone lacks its commit, run \`git fetch origin ${h.pushed.branch}\` first. Read and test ${h.pushed.commit.slice(0, 10)}. ` : '') +
     (ran.length
       ? `The runner already passed ${ran.join(', ')} on ${h.proof.commit.slice(0, 10)} in a clean checkout, so don't rerun the checks. Judge what they can't: does the diff meet every criterion, is it the right change, and would the tests fail if it broke? `
       : h.proof
@@ -1565,13 +1574,15 @@ export class Kanban {
     if (candidate !== undefined && role !== 'director') throw new ApiError(403, 'Only the Director can check a path before saving it');
     const project = this.projectRow(key);
     if (candidate !== undefined && !this.access.isAdmin(project.team_id)) throw new ApiError(403, 'Only an admin can check a path before saving it');
-    const { repo_path: saved, base_branch: base, repo_source: source } = readSettings(project);
+    const settings = readSettings(project);
+    const { repo_path: saved, repo_source: source, pull_requests: host } = settings;
+    const onHost = host ? { git_host: host } : {};
     if (source === 'runner' && candidate === undefined) {
       const git = this.repoFor(project.id);
       try {
         await git.validate();
-        const baseRef = await git.baseRef(base);
-        return { repo_path: null, repo_source: source, ok: true, head: await git.head(), base: baseRef, base_head: await git.head(baseRef) };
+        const baseRef = await this.baseOf(git, settings);
+        return { repo_path: null, repo_source: source, ok: true, head: await git.head(), base: baseRef, base_head: await git.head(baseRef), ...onHost };
       } catch (err) {
         if (!(err instanceof RepoUnavailable)) throw err;
         return { repo_path: null, repo_source: source, ok: false, error: err.message };
@@ -1582,8 +1593,8 @@ export class Kanban {
     const git = new GitReader(repoPath);
     try {
       const toplevel = await git.validate();
-      const baseRef = await git.baseRef(base);
-      return { repo_path: repoPath, ok: true, toplevel, head: await git.head(), base: baseRef, base_head: await git.head(baseRef) };
+      const baseRef = await this.baseOf(git, settings);
+      return { repo_path: repoPath, ok: true, toplevel, head: await git.head(), base: baseRef, base_head: await git.head(baseRef), ...onHost };
     } catch (err) {
       if (!(err instanceof GitError)) throw err;
       return { repo_path: repoPath, ok: false, error: err.message };
@@ -1639,6 +1650,7 @@ export class Kanban {
       idle > staleHours * 3600000;
     const proof = this.jobs.proofOf(row, rules);
     const merge = this.jobs.mergeOf(row);
+    const sharing = merge ? null : this.jobs.sharingOf(row);
     const pull = this.jobs.pullOf(row.id);
     const nobody = merge ? null : this.reviewers.nobody(row, rules);
     const escalation = readEscalation(row);
@@ -1646,6 +1658,7 @@ export class Kanban {
       ...task,
       ...(proof && { verification: proof }),
       ...(merge && { merge }),
+      ...(sharing && { sharing }),
       ...(pull && { pull_request: pull }),
       ...(nobody && { no_reviewer: nobody }),
       ...(row.caused_by_key && { caused_by: row.caused_by_key }),
@@ -2542,7 +2555,7 @@ export class Kanban {
       if (row.needs_review) throw new ApiError(403, `The Director asked to review ${key} themselves. Leave it for them.`);
       this.reviewers.assertAgent(key, row.project_id, this.latestSubmitter(row), agent);
       if (!this.jobs.reviewable(row, settings)) {
-        throw new ApiError(409, this.jobs.landingNote(row, key) ?? `The runner is still verifying ${key}: it comes up for review once it passes.`);
+        throw new ApiError(409, this.jobs.landingNote(row, key) ?? `The runner ${this.jobs.sharingOf(row) ? `is about to push ${key} to where you can get it` : `is still verifying ${key}`}: it comes up for review after that.`);
       }
     }
     if (!force && row.review_assignee && row.review_assignee.toLowerCase() !== agent.toLowerCase()) {
@@ -3251,13 +3264,17 @@ export class Kanban {
 
   // Asks the runner to run the checks on submitted work, where the project wants that. In a tx.
   requestProof(row, handoff, actor) {
-    if (!this.settingsFor(row.project_id).verification || !handoff.commit_sha) return this.jobs.cancel(row.id);
+    if (!this.settingsFor(row.project_id).verification || !handoff.commit_sha) {
+      this.jobs.cancel(row.id);
+      return this.jobs.requestShare(row, handoff, actor);
+    }
     const jobId = this.jobs.requestVerify(row, handoff, actor);
     const known = this.q("SELECT * FROM runner_jobs WHERE id = ? AND status = 'passed'").get(jobId);
     if (!known) return;
     const { checks: ran, signed, machine, owner } = JSON.parse(known.result);
     handoff.proof = { job_id: known.id, commit: known.commit_sha, at: known.finished_at, signed: signed === true, ...(machine && { machine }), ...(owner && { owner }), checks: ran.map(({ name, passed, duration_ms }) => ({ name, passed, duration_ms })) };
     this.q('UPDATE tasks SET handoff = ? WHERE id = ?').run(JSON.stringify(handoff), row.id);
+    this.jobs.requestShare(row, handoff, actor);
   }
 
   // The verdict on a task in review. "accept" moves it to done. "changes" sends it
@@ -3519,6 +3536,9 @@ export class Kanban {
       }
       if (t.merge?.problem) {
         items.push({ kind: t.merge.via ?? 'merge', ...(t.merge.host && { host: t.merge.host }), since: t.updated_at, task: t.key, title: t.title, problem: t.merge.problem, fix: t.merge.fix ?? null, retry_at: t.merge.retry_at ?? null });
+      } else if (t.sharing?.problem) {
+        const { host, problem, fix = null, retry_at = null } = t.sharing;
+        items.push({ kind: 'pull_request', sharing: true, host, since: t.updated_at, task: t.key, title: t.title, problem, fix, retry_at });
       } else if (t.status === 'review' && !t.merge && (!peer || row.needs_review || t.no_reviewer)) {
         items.push({
           kind: 'review',
@@ -5107,13 +5127,14 @@ export class Kanban {
         add(key, 'is waiting for the Director to answer a question');
       } else if (row.status === 'review') {
         const settings = readSettings(project);
-        const job = this.jobs.mergeOf(row) ?? this.jobs.proofOf(row, settings);
+        const sharing = this.jobs.sharingOf(row);
+        const job = this.jobs.mergeOf(row) ?? sharing ?? this.jobs.proofOf(row, settings);
         if (job?.state === 'open') add(key, `is waiting for its ${gitHost(job.host).pull} to be merged (${job.url})`);
         else if (['queued', 'running'].includes(job?.state) || this.jobs.unseen(row, settings)) {
           if (job?.waits_for) continue; // The task it waits for speaks for itself.
           if (!offline && !job?.problem && !job?.waits_for_machines) return null;
           if (offline) add(key, noRunner);
-          else if (job.problem) add(key, `is accepted, but ${job.via ? `has no ${gitHost(job.host).pull}` : "isn't merged"} yet: ${job.problem}`);
+          else if (job.problem) add(key, sharing ? `can't be reviewed yet, because it isn't on ${gitHost(job.host).label}: ${job.problem}` : `is accepted, but ${job.via ? `has no ${gitHost(job.host).pull}` : "isn't merged"} yet: ${job.problem}`);
           else add(key, `waits for ${job.waits_for_machines.join(' or ')}: no machine that is connected has its commit`);
         } else if (row.needs_review) add(key, 'is waiting for the Director to review it');
         else {
@@ -5442,6 +5463,7 @@ export class Kanban {
             `${step.proposal.proposed_by} proposed completing ${step.projectKey}. Independently verify that the project goal is fully satisfied${
               step.proposal.proof ? `. The runner has already passed the checks on ${step.proposal.proof.commit?.slice(0, 10) ?? 'the base branch'}, so look for what's missing from the goal, not for failing tests` : ' and all checks/tests pass'
             }. ` +
+            mergedWork(projectObj) +
             (shelved.length ? 'shelved_tasks were given up on: reject if the goal needs any of them, and say what to try instead. ' : '') +
             'If anything is missing or broken, create follow-up task(s) in "todo" and call loop_complete (mode: "verify", verdict: "reject", feedback: "..."). ' +
             'If everything is genuinely complete, call loop_complete (mode: "verify", verdict: "accept", feedback: "..."). ' +
@@ -5530,6 +5552,7 @@ export class Kanban {
         : (backlogTasks.length && config.auto_triage_backlog
             ? `Triage the ${backlogTasks.length} backlog task(s): refine criteria/context and move valid ones to "todo" (or delete/close duplicates). `
             : '') +
+          mergedWork(projectObj) +
           (config.allow_task_generation
             ? 'Compare the codebase and completed tasks against the project goal. If work remains, create focused tasks in status "todo" (with acceptance criteria, context, priority, and depends_on) via create_tasks. For a bug in finished work, set caused_by to the task it came from. '
             : '') +

@@ -122,7 +122,7 @@ const projectSettingsProps = {
     nullable: true,
     enum: ['github', 'gitlab', null],
     default: null,
-    description: "The runner pushes accepted work to kanban/<key> on the repo's origin and opens a pull request (on GitLab, a merge request) there, or updates the task's. Never with force, never to the base branch. The task stays in review until it is merged. 400 together with merge_queue, or without repo_path. The host's login stays on the runner's machine",
+    description: "The runner pushes accepted work to kanban/<key> on the repo's origin and opens a pull request (on GitLab, a merge request) there, or updates the task's. On a team board it pushes the branch before the review, once the checks have passed, so that a reviewer on another machine can fetch it. Never with force, never to the base branch. The task stays in review until it is merged. 400 together with merge_queue, or without repo_path. The host's login stays on the runner's machine",
   },
   setup_command: { type: 'string', nullable: true, description: 'Run by the runner in each clean checkout before the checks, e.g. npm ci' },
   stale_claim_hours: { type: 'number', default: 24, description: 'Flag in_progress tasks idle this long (0 = off); the claim is kept' },
@@ -289,6 +289,20 @@ export function buildOpenApi(baseUrl) {
                 waits_for_machines: { type: 'array', items: { type: 'string' }, description: 'No machine that is connected has the commit; these may' },
                 machine: { type: 'string', description: 'The runner the result is from' },
                 owner: { type: 'string', description: 'Whose machine that is, on a team board' },
+              },
+            },
+            sharing: {
+              type: 'object',
+              description: "Only on a team board with pull_requests, while the submitted commit isn't on the project's git host yet. It comes up for review after that",
+              properties: {
+                state: { type: 'string', enum: ['queued', 'running'] },
+                commit: { type: 'string' },
+                host: { type: 'string', enum: ['github', 'gitlab'] },
+                branch: { type: 'string', example: 'kanban/app-12' },
+                waits_for_machines: { type: 'array', items: { type: 'string' } },
+                problem: { type: 'string', description: 'Why it is not there yet: the login, the network or the host. Nothing for the agents to do' },
+                fix: { type: 'string', description: 'What to do about it, in Markdown' },
+                retry_at: { type: 'string', format: 'date-time' },
               },
             },
             merge: {
@@ -798,7 +812,7 @@ export function buildOpenApi(baseUrl) {
       '/api/projects/{key}/repo': {
         parameters: [projectKey],
         get: {
-          summary: 'Check the project repo (or ?path= before saving it): ok, toplevel, head, base branch',
+          summary: 'Check the project repo (or ?path= before saving it): ok, toplevel, head, base branch. With pull_requests, the base is the copy of the git host\'s (origin/main), and git_host says which host',
           parameters: [queryParam('path', 'A candidate repo_path to check instead of the saved one (Director only)')],
           responses: { 200: json({ type: 'object' }), ...errors },
         },
@@ -861,7 +875,11 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/loop/swap': {
         parameters: [projectKey],
-        post: { summary: 'Swap a loop participant for another agent (e.g. one that ran out of usage) and hand its claims back to the board', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: {
+          summary: 'Swap a loop participant for another agent (e.g. one that ran out of usage) and hand its claims back to the board',
+          requestBody: body({ type: 'object', required: ['from', 'to'], properties: { from: { type: 'string', description: 'The participant that leaves' }, to: { type: 'string', description: 'The agent that takes its place' }, reason: { type: 'string' } } }),
+          responses: { 200: json({ type: 'object' }), ...errors },
+        },
       },
       '/api/projects/{key}/loop/complete': {
         parameters: [projectKey],

@@ -24,7 +24,7 @@ import { GitReader } from '../src/git.js';
 import { ReadRefused, answerRead } from '../src/repo-reads.js';
 import { gitHost } from '../src/pull-request.js';
 import { signedHeaders } from '../src/runner-auth.js';
-import { boardFetch } from './board-fetch.js';
+import { boardFetch, boardIsAway } from './board-fetch.js';
 import { CERT_FIX, HOSTS, HostTrouble } from './git-hosts.js';
 import { loadRepos, parseRepo } from './repos.js';
 
@@ -292,7 +292,8 @@ async function lacking(job, opts, log) {
   return null;
 }
 
-async function fromHost(job, refs, opts) {
+// Gets refs or commits from the project's git host: {repo_path, git_host}.
+export async function fromHost(job, refs, opts = {}) {
   const remote = await git(job.repo_path, ['remote', 'get-url', 'origin'], { allowFail: true });
   if (!remote.ok || !Object.hasOwn(HOSTS, job.git_host)) throw new Error('there is no git host to fetch from');
   const host = await HOSTS[job.git_host].connect(remote.stdout, { ...opts.hosts?.[job.git_host], dir: job.repo_path });
@@ -475,9 +476,12 @@ export function updatedBody(now, ours) {
   return from === -1 || to < from ? null : `${now.slice(0, from)}${ours}${now.slice(to + end.length)}`;
 }
 
-async function pullRequest(job, opts, log) {
+// Pushes a task's commit to its own branch. {done}: what to report when there is nothing to push or it can't be, else {host, base, baseTip, head}.
+async function pushTask(job, opts, log) {
   const repo = job.repo_path;
-  const { host: kind, branch, title, body, ours } = job.pull_request;
+  const { host: kind, branch, ours } = job.pull_request;
+  const review = job.kind === 'share';
+  const but = review ? 'Submitted' : 'Accepted';
   const host = await hostOf(repo, kind, opts);
   const net = overNetwork(repo, host);
 
@@ -492,35 +496,46 @@ async function pullRequest(job, opts, log) {
   await net(['fetch', '-q', '--no-tags', '--no-recurse-submodules', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`, ...(tip ? [`refs/heads/${branch}`] : [])]);
   if (await isAncestor(repo, job.commit, baseTip)) {
     log(`already on ${base}`);
-    return { status: 'passed', checks: [], merged_sha: baseTip, base_sha: baseTip };
+    return { done: { status: 'passed', checks: [], base_sha: baseTip, ...(!review && { merged_sha: baseTip }) } };
   }
-  const conflicts = await conflictsWith(repo, baseTip, job.commit);
-  if (conflicts.length) return { status: 'failed', checks: [], conflicts, base_sha: baseTip };
+  // Before the review that can still change: the base branch moves on.
+  const conflicts = review ? [] : await conflictsWith(repo, baseTip, job.commit);
+  if (conflicts.length) return { done: { status: 'failed', checks: [], conflicts, base_sha: baseTip } };
 
   const { head, foreign } = await headFor({ ...job, pull_request: { ours } }, tip, await committer(repo));
   if (foreign) {
-    return {
-      status: 'failed',
-      checks: [],
-      message: `Accepted, but someone else has pushed to \`${branch}\` on ${host.label}, and that isn't in your work. Run \`git fetch origin ${branch}\`, merge \`FETCH_HEAD\` into your branch, check the result, commit, and submit again.`,
-    };
+    const message = `${but}, but someone else has pushed to \`${branch}\` on ${host.label}, and that isn't in your work. Run \`git fetch origin ${branch}\`, merge \`FETCH_HEAD\` into your branch, check the result, commit, and submit again.`;
+    return { done: { status: 'failed', checks: [], message } };
   }
   if (head !== tip) {
     // Cancelled in the meantime (sent back, or pull requests switched off): then nothing leaves this machine.
     await opts.confirm?.();
-    if (opts.signal?.aborted) return { status: 'retry', checks: [], message: 'The runner was stopped.' };
+    if (opts.signal?.aborted) return { done: { status: 'retry', checks: [], message: 'The runner was stopped.' } };
     await pushLargeFiles(repo, head, net);
     try {
       await net(['push', '--porcelain', '--no-verify', '--no-follow-tags', '--no-signed', '--recurse-submodules=no', 'origin', `${head}:refs/heads/${branch}`]);
     } catch (err) {
       // The git host looked at the commits and won't have them: only the agent can change that.
       if (host.refuses.test(err.said ?? '')) {
-        return { status: 'failed', checks: [], message: `Accepted, but ${host.label} refuses these commits:\n\n\`\`\`\n${err.said.replaceAll('```', "'''")}\n\`\`\`\n\nTake it out of the commits themselves (rewrite them), and submit again.` };
+        return { done: { status: 'failed', checks: [], message: `${but}, but ${host.label} refuses these commits:\n\n\`\`\`\n${err.said.replaceAll('```', "'''")}\n\`\`\`\n\nTake it out of the commits themselves (rewrite them), and submit again.` } };
       }
       throw err;
     }
     log(`pushed ${head.slice(0, 10)} to ${branch} on ${host.label}`);
   }
+  return { host, base, baseTip, head };
+}
+
+// So that a reviewer on another machine can fetch it. Nothing is opened yet.
+async function share(job, opts, log) {
+  const { done, head } = await pushTask(job, opts, log);
+  return done ?? { status: 'passed', checks: [], pull_request: { head_sha: head } };
+}
+
+async function pullRequest(job, opts, log) {
+  const { done, host, base, baseTip, head } = await pushTask(job, opts, log);
+  if (done) return done;
+  const { branch, title, body } = job.pull_request;
   const pushed = { head_sha: head };
   try {
     const known = await host.find(branch);
@@ -640,15 +655,16 @@ export async function runJob(job, opts, log = () => {}) {
     return { ...result, message: message.replace(/(https?:\/\/)[^/@\s]+@/g, '$1***@') };
   };
   try {
-    if (listed) job = { ...job, repo_path: listed, base_branch: job.kind === 'pull_request' ? job.base_branch : await new GitReader(listed).baseRef(job.base_branch) };
+    if (listed) job = { ...job, repo_path: listed, base_branch: ['pull_request', 'share'].includes(job.kind) ? job.base_branch : await new GitReader(listed).baseRef(job.base_branch) };
     else if (job.repo_source === 'runner') return { status: 'retry', checks: [], message: `This runner has no folder for ${job.project}.` };
     if (!job.repo_path || !fs.existsSync(job.repo_path)) return report({ status: 'retry', checks: [], message: `The runner can't see ${job.repo_path ?? 'a repo_path'}.` });
-    if (job.git_host && job.kind !== 'pull_request') job = { ...job, base_branch: await hostBase(job, opts, log) };
+    if (job.git_host && !['pull_request', 'share'].includes(job.kind)) job = { ...job, base_branch: await hostBase(job, opts, log) };
     const lacks = await lacking(job, opts, log);
     if (lacks) return report(lacks);
     if (job.kind === 'verify') return report(await verify(job, opts, log));
     if (job.kind === 'merge') return report(await merge(job, opts, log));
     if (job.kind === 'pull_request') return report(await pullRequest(job, opts, log));
+    if (job.kind === 'share') return report(await share(job, opts, log));
     return report(await checkBase(job, opts, log));
   } catch (err) {
     return report({ status: 'retry', checks: [], message: err.message.slice(0, 2000), ...(err.fix && { fix: err.fix }), ...(err.wait && { wait_seconds: Math.ceil(err.wait / 1000) }), ...(err.pushed && { pull_request: err.pushed }) });
@@ -658,7 +674,7 @@ export async function runJob(job, opts, log = () => {}) {
 // ---------------------------------------------------------------- client
 
 // The kinds of job it can do, which it tells the board.
-const DOING = { verify: 'verifying', merge: 'merging', base: 'checking', pull_request: 'opening a pull request for' };
+const DOING = { verify: 'verifying', merge: 'merging', base: 'checking', pull_request: 'opening a pull request for', share: 'pushing for review' };
 
 export function runnerClient(opts, fetchFn = fetch) {
   const call = async (method, apiPath, body, extra = {}, signal) => {
@@ -774,6 +790,13 @@ async function serveReads(opts, client, log) {
   }
 }
 
+// Whether this machine has its runner, given what the board says of a project's (GET /runner). On a team board a teammate's doesn't count:
+// commits that nobody has pushed yet are only here.
+export async function hasRunnerHere({ online, machines = [] }, opts, client = runnerClient(opts)) {
+  const mine = opts.token ? (await client.me().catch(() => null))?.runner?.name : null;
+  return mine ? machines.some((m) => m.online && m.name === mine) : online;
+}
+
 // Takes jobs until told to stop (opts.signal), or until there are none left (once), or the loops are over. Meanwhile, answers what the
 // board asks about the repos listed here.
 export async function runRunner(opts, { client = runnerClient(opts), log = (line) => console.log(line) } = {}) {
@@ -842,7 +865,7 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
           say(`${result.status}${out.next ? ` (${out.next})` : ''}${['retry', 'not_here'].includes(result.status) ? `: ${result.message}` : ''}`);
           break;
         } catch (err) {
-          if (err.status || attempt >= 5) {
+          if (!boardIsAway(err) || attempt >= 5) {
             say(`couldn't report the result: ${err.message}`);
             break;
           }
@@ -912,7 +935,7 @@ async function main() {
   opts.repos = await loadRepos({ file: opts.reposFile, flags: opts.repos, log: console.error });
   const client = runnerClient(opts);
   // A board that is down now is waited for below.
-  const board = await client.me().catch((err) => (err.status ? Promise.reject(err) : null));
+  const board = await client.me().catch((err) => (boardIsAway(err) ? null : Promise.reject(err)));
   if (board?.mode === 'team') {
     if (!board.runner) throw new Error(`${opts.url} is a team board: this machine needs a token of its own. Make one there in Team settings, under Machines, and run the command it shows`);
     if (opts.enable) throw new Error("--enable doesn't work on a team board: an admin switches verification and the merge queue on in the project's settings");

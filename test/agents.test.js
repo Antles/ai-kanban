@@ -5,13 +5,13 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { startServer } from './helpers.js';
+import { startServer, tempRepo } from './helpers.js';
 import { runnerKit } from './runner-helpers.js';
 import { BUILTIN_AGENTS, agentCommand, agentSpec, ensureMcp, loadAgents, parseAgentList, parseOutput, tokenVar } from '../scripts/agents.js';
 import { parseBridgeArgs, runAgents } from '../scripts/loop-bridge.js';
 import { launchGeminiLoop, parseLaunchArgs } from '../scripts/launch-gemini-loop.js';
 import { boardClient } from '../scripts/loop-agent-runner.js';
-import { boardApi, createWorker, runCli } from '../scripts/loop-worker.js';
+import { boardApi, createWorker, putAt, runCli } from '../scripts/loop-worker.js';
 import { applyPlan, buildTextPrompt, parseReply } from '../scripts/text-protocol.js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kanban-agents-'));
@@ -249,6 +249,48 @@ test('unfinished work is committed on its branch and handed back with a note', a
   assert.equal(fs.existsSync(path.join(repo.dir, 'half.txt')), false);
 });
 
+test('a turn that ends while the board is away is handed in when it is back, not done again', async () => {
+  const { worker, log, opts, repo } = await setup('AWAY', { ann: "fs.appendFileSync('turns.txt', 'one\\n'); console.log('SUMMARY: done\\nCRITERION 1: seen');", bob: "console.log('VERDICT: accept\\nFEEDBACK: fine');" }, { verification: false });
+  const { key } = (await s.call('POST', '/api/tasks', { project: 'AWAY', title: 'T', status: 'todo', criteria: ['C'] })).body;
+  // Every request after the turn was given out fails twice: not reached, then a proxy that has no board behind it.
+  const flaky = (name) => {
+    const api = boardApi(opts, name);
+    const failed = new Map();
+    return async (method, at, body) => {
+      const n = failed.get(method + at) ?? 0;
+      if (!at.endsWith('/loop/next') && n < 2) {
+        failed.set(method + at, n + 1);
+        throw n ? Object.assign(new Error('HTTP 502'), { status: 502 }) : new TypeError('fetch failed');
+      }
+      return api(method, at, body);
+    };
+  };
+  await worker('ann', { opts: { once: true }, api: flaky('ann') }).work();
+  let task = await kit.get(key);
+  assert.deepEqual([task.status, task.handoff.summary, task.criteria[0].done], ['review', 'done', true], log.join('\n'));
+  assert.equal(repo.git('show', `${task.handoff.commit}:turns.txt`), 'one');
+  assert.match(log.join('\n'), /Can't reach the board \(fetch failed\); keeping what this turn did/);
+  await worker('bob', { opts: { once: true }, api: flaky('bob') }).work();
+  task = await kit.get(key);
+  assert.equal(task.reviews.at(-1).event, 'accepted', log.join('\n'));
+});
+
+test('a board that stays away is given up on after an hour, and a refusal at once', async () => {
+  const { worker, repo } = await setup('LOST', { ann: "console.log('VERDICT: accept\\nFEEDBACK: fine');", bob: '' });
+  for (const [status, want] of [[undefined, 3601], [403, 1]]) {
+    let clock = 0;
+    let asked = 0;
+    const api = async (method, at) => {
+      if (at.endsWith('/loop/next')) return { action: 'verify_completion', instructions: 'Look', proposal: {} };
+      if (at.endsWith('/repo')) return { base: 'main' };
+      asked += 1;
+      throw Object.assign(new Error('no'), { status });
+    };
+    await worker('ann', { opts: { once: true, repo: repo.dir }, api, now: () => clock, sleep: async (ms) => (clock += ms) }).work();
+    assert.equal(asked, want, `status ${status}`);
+  }
+});
+
 test('an agent out of usage rests, and its task goes back without counting against it', async () => {
   const { worker, log } = await setup('LIMIT', { ann: "fs.writeFileSync('wip.txt', 'x'); console.error('You have hit your usage limit. Resets at 5pm.'); process.exit(1);", bob: '' });
   const { key } = (await s.call('POST', '/api/tasks', { project: 'LIMIT', title: 'T', status: 'todo' })).body;
@@ -364,4 +406,28 @@ test('ending a CLI ends what it started', async () => {
   assert.equal(out.timedOut, true);
   await new Promise((r) => setTimeout(r, 1200));
   assert.equal(fs.existsSync(mark), false);
+});
+
+test('a task’s folder goes to the submitted commit, but never over work that is only there', async () => {
+  const repo = tempRepo();
+  try {
+    const start = repo.commit({ 'a.txt': 'start\n' });
+    repo.git('checkout', '-q', '-b', 'kanban/app-1');
+    const at = () => [repo.git('rev-parse', '--abbrev-ref', 'HEAD'), repo.git('rev-parse', 'HEAD')];
+    const submitted = repo.commit({ 'a.txt': 'submitted\n' });
+    const newer = repo.commit({ 'b.txt': 'newer\n' });
+    await putAt(repo.dir, 'kanban/app-1', submitted);
+    assert.deepEqual(at(), ['kanban/app-1', newer], 'commits on top of it are the author’s next round');
+
+    repo.git('reset', '-q', '--hard', start);
+    fs.writeFileSync(path.join(repo.dir, 'a.txt'), 'not committed\n');
+    await putAt(repo.dir, 'kanban/app-1', submitted);
+    assert.deepEqual([at()[1], fs.readFileSync(path.join(repo.dir, 'a.txt'), 'utf8')], [start, 'not committed\n']);
+
+    repo.git('checkout', '-q', '.');
+    await putAt(repo.dir, 'kanban/app-1', submitted);
+    assert.deepEqual(at(), ['kanban/app-1', submitted]);
+  } finally {
+    repo.remove();
+  }
 });

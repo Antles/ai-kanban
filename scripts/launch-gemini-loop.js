@@ -26,6 +26,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { agentCommand, agentEnv, agentSpec, ensureMcp, keyFor, loadAgents, otherBoard, tokenVar } from './agents.js';
 import { boardFetch } from './board-fetch.js';
 import { loadRepos } from './repos.js';
+import { hasRunnerHere, parseRunnerArgs } from './runner.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER_PATH = path.join(HERE, 'loop-agent-runner.js');
@@ -464,8 +465,8 @@ export function startJobRunner({ project, url, apiKey }) {
 
 async function ensureJobRunner(opts, project, { fetchApi, startRunner }) {
   if (opts.noRunner || !(project?.verification || project?.merge_queue || project?.pull_requests)) return { status: 'not_needed' };
-  const { online } = await fetchApi(opts, 'GET', `/api/projects/${encodeURIComponent(opts.project)}/runner`);
-  if (online) return { status: 'online' };
+  const status = await fetchApi(opts, 'GET', `/api/projects/${encodeURIComponent(opts.project)}/runner`);
+  if (await hasRunnerHere(status, { ...parseRunnerArgs([]), url: opts.url })) return { status: 'online' };
   return { status: 'started', ...startRunner({ project: opts.project, url: opts.url, apiKey: opts.apiKey }) };
 }
 

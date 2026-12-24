@@ -346,7 +346,8 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
       // Before anybody can sign in, whoever sets up a server can still try its name (the health check tells nothing but the version) and
       // open the link that turns team mode on.
       const closed = apiKey || team || LINK_PATHS.has(pathname) || pathname === '/api/health';
-      if (!closed && fromNetwork(req)) throw new ApiError(403, OPEN_TO_NETWORK);
+      // Not a refusal: a runner waits for this to pass, as it does when a backup is about to be put into a new board.
+      if (!closed && fromNetwork(req)) throw new ApiError(503, OPEN_TO_NETWORK, { retry_after_seconds: 10 });
       checkCaller(req, closed);
     }
     if (req.method === 'OPTIONS') {

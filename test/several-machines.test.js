@@ -5,8 +5,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { runJob, runRunner, runnerClient } from '../scripts/runner.js';
-import { fakeGitHub } from './fake-git-host.js';
+import { loadAgents } from '../scripts/agents.js';
+import { parseBridgeArgs, runAgents } from '../scripts/loop-bridge.js';
+import { boardApi, createWorker } from '../scripts/loop-worker.js';
+import { hasRunnerHere, runJob, runRunner, runnerClient } from '../scripts/runner.js';
+import { assertGentle, fakeGitHub } from './fake-git-host.js';
 import { startServer, tempRepo } from './helpers.js';
 import { CHECK, workDir } from './runner-helpers.js';
 
@@ -410,4 +413,198 @@ test('what changes while a machine answers is in the answer', async (t) => {
   };
   const { title, verification } = (await ann('GET', `/api/tasks/${key}`)).body;
   assert.deepEqual([title, verification.state, verification.machine], ['New title', 'passed', 'ann-mac']);
+});
+
+// ---------------------------------------------- reviewing what another machine made
+
+// The team with a git host, and take(machine, bot, name, script): one turn of the loop there, by a pretend agent that runs that script.
+async function onHost(t, settings = {}) {
+  const host = await fakeGitHub();
+  t.after(() => host.close());
+  const f = await team(t, { pull_requests: 'github', ...settings });
+  host.git('fetch', '-q', f.annMac.dir, 'main:main');
+  for (const m of [f.annMac, f.bobLaptop]) {
+    m.git('remote', 'set-url', 'origin', host.origin);
+    m.git('update-ref', 'refs/remotes/origin/main', 'main');
+  }
+  const run = (m) => f.run(m, { hosts: host.hosts });
+  // Both can be asked about their clone all along, and do a job when told to.
+  await f.readsFrom(f.annMac, 'ann-mac');
+  const bobLeaves = await f.readsFrom(f.bobLaptop, 'bob-laptop');
+  await f.ann('POST', '/api/projects/APP/loop/start', { goal: 'Ship', participants: ['ann-claude', 'bob-codex'] });
+  const take = async (m, bot, name, script) => {
+    const file = path.join(m.dir, '..', `${path.basename(m.dir)}-${Math.random().toString(36).slice(2)}`);
+    t.after(() => [`${file}.mjs`, `${file}.json`].forEach((x) => fs.rmSync(x, { force: true })));
+    fs.writeFileSync(`${file}.mjs`, `import fs from 'node:fs';\n${script}`);
+    fs.writeFileSync(`${file}.json`, JSON.stringify({ agents: { [name]: { bin: process.execPath, headless: [`${file}.mjs`, '{prompt}'] } } }));
+    const opts = { ...parseBridgeArgs(['APP', '--once'], {}), url: f.s.base, apiKey: bot.secret, repo: m.dir, hosts: host.hosts };
+    const log = [];
+    const out = await createWorker(opts, loadAgents({ file: `${file}.json` })[name], { log: (line) => log.push(line), api: boardApi(opts, name) }).work();
+    return { ...out, log: log.join('\n') };
+  };
+  const task = async (title) => (await f.ann('POST', '/api/tasks', { project: 'APP', title, status: 'todo' })).body.key;
+  return { ...f, host, run, take, task, bobLeaves };
+}
+const WRITE = (file, text) => `fs.writeFileSync('${file}', '${text}\\n');\nconsole.log('SUMMARY: wrote ${file}');\n`;
+// Accepts only what it finds in the folder it was started in.
+const EXPECT = (file, text, verdict = 'accept') => `const got = fs.existsSync('${file}') ? fs.readFileSync('${file}', 'utf8').trim() : 'nothing';\nconsole.log(got === '${text}' ? 'VERDICT: ${verdict}\\nFEEDBACK: saw it' : 'VERDICT: changes\\nFEEDBACK: found ' + got);\n`;
+
+test('a reviewer on another machine gets exactly the submitted commit, in every round', async (t) => {
+  const { host, run, take, task, get, overdue, annMac, bobLaptop, annBot, bobBot, ann } = await onHost(t);
+  const key = await task('One');
+  await take(annMac, annBot, 'ann-claude', WRITE('one.txt', 'first'));
+  const branch = `kanban/${key.toLowerCase()}`;
+  assert.equal(host.pushes().length, 0, 'nothing leaves the machine before the checks have passed');
+  assert.match((await bobBot('POST', `/api/tasks/${key}/claim-review`, {})).body.error, /still verifying/);
+
+  // The checks, and then the push: two jobs, and the review waits for both.
+  assert.match(await run(annMac), /verifying[^]*passed[^]*pushing for review[^]*pushed \w+ to kanban\/app-1 on GitHub/);
+  let now = await get(key);
+  assert.deepEqual([now.status, now.sharing, now.handoff.pushed.branch, now.handoff.pushed.owner], ['review', undefined, branch, 'ann']);
+  assert.equal(host.git('rev-parse', branch), now.handoff.pushed.commit);
+  assert.equal(host.pulls.length, 0, 'a pull request is for accepted work');
+  const briefing = (await bobBot('POST', `/api/tasks/${key}/claim-review`, {})).body;
+  assert.equal(briefing.workspace.git_host, 'github');
+  await bobBot('POST', `/api/tasks/${key}/release`, {});
+
+  const first = await take(bobLaptop, bobBot, 'bob-codex', EXPECT('one.txt', 'first', 'changes'));
+  assert.equal(first.turn.action, 'review');
+  assert.match(first.turn.instructions, /git fetch origin kanban\/app-1/);
+  now = await get(key);
+  assert.deepEqual([now.status, now.comments.at(-1).body.includes('saw it')], ['todo', true], now.comments.at(-1).body);
+
+  // ann's agent rewrites its commit instead of adding one, twice. bob's folder still has the one before.
+  const rewrite = (text) => `import { execFileSync } from 'node:child_process';\nfs.writeFileSync('one.txt', '${text}\\n');\nexecFileSync('git', ['-c', 'user.name=a', '-c', 'user.email=a@a', 'commit', '-qa', '--amend', '-m', '${text}']);\nconsole.log('SUMMARY: ${text}');\n`;
+  for (const [text, verdict] of [['second', 'changes'], ['third', 'accept']]) {
+    await take(annMac, annBot, 'ann-claude', rewrite(text));
+    await run(annMac);
+    now = await get(key);
+    assert.deepEqual([now.sharing, now.pull_request, host.pulls.length], [undefined, undefined, 0]);
+    const out = await take(bobLaptop, bobBot, 'bob-codex', EXPECT('one.txt', text, verdict));
+    assert.match(out.log, /was at \w{10} here, and is now at the submitted/);
+    assert.match((await get(key)).comments.at(-1).body, /saw it/);
+  }
+  now = await get(key);
+  assert.equal(now.reviews.at(-1).event, 'accepted', now.comments.at(-1).body);
+  overdue(); // ann's machine doesn't get to it. bob's has all it needs as well.
+  await run(bobLaptop);
+  now = await get(key);
+  assert.deepEqual([now.merge.state, host.pulls.length, host.git('show', `${branch}:one.txt`)], ['open', 1, 'third']);
+  assertGentle(host);
+
+  // Merged there: what bob's agent builds next starts from it, though nobody has pulled.
+  host.merge(host.pulls[0].number, 'ann');
+  await ann('POST', `/api/tasks/${key}/move`, { status: 'done' });
+  await task('Two');
+  await take(bobLaptop, bobBot, 'bob-codex', `fs.writeFileSync('two.txt', fs.readFileSync('one.txt'));\nconsole.log('SUMMARY: two');\n`);
+  assert.equal((await get('APP-2')).status, 'review');
+});
+
+test('work that is sent back can be taken over on another machine', async (t) => {
+  const { run, take, task, get, annMac, bobLaptop, annBot, bobBot, ann } = await onHost(t);
+  const key = await task('One');
+  await take(annMac, annBot, 'ann-claude', WRITE('one.txt', 'half'));
+  await run(annMac);
+  await take(bobLaptop, bobBot, 'bob-codex', EXPECT('one.txt', 'half', 'changes'));
+  await ann('DELETE', `/api/tokens/${annBot.id}`);
+  const out = await take(bobLaptop, bobBot, 'bob-codex', `fs.appendFileSync('one.txt', 'and the rest\\n');\nconsole.log('SUMMARY: finished');\n`);
+  assert.deepEqual([out.turn.action, out.turn.task.key], ['implement', key]);
+  const { commit } = (await get(key)).handoff;
+  assert.equal(bobLaptop.git('show', `${commit}:one.txt`), 'half\nand the rest');
+});
+
+test('a review waits until the work is on the git host, and says what is wrong meanwhile', async (t) => {
+  const { host, run, take, task, get, annMac, bobLaptop, annBot, bobBot, ann, db } = await onHost(t);
+  const key = await task('One');
+  await take(annMac, annBot, 'ann-claude', WRITE('one.txt', 'first'));
+  host.canPush = false;
+  await run(annMac);
+  let now = await get(key);
+  assert.equal(now.verification.state, 'passed');
+  assert.deepEqual([now.sharing.state, now.sharing.host, now.sharing.branch], ['queued', 'github', 'kanban/app-1']);
+  assert.match(now.sharing.problem, /may read acme\/app, but not push/);
+  assert.match((await bobBot('POST', `/api/tasks/${key}/claim-review`, {})).body.error, /about to push APP-1 to where you can get it/);
+  const out = await take(bobLaptop, bobBot, 'bob-codex', EXPECT('one.txt', 'first'));
+  assert.equal(out.ended, 'wait');
+  assert.match(out.reason, /APP-1 can't be reviewed yet, because it isn't on GitHub: .*not push/);
+  const { items } = (await ann('GET', '/api/projects/APP/inbox')).body;
+  assert.deepEqual(items.map((i) => [i.kind, i.sharing, i.task]), [['pull_request', true, key]]);
+  assert.match(items[0].fix, /write access/);
+
+  host.canPush = true;
+  assert.equal((await ann('POST', `/api/tasks/${key}/pull-request/retry`)).status, 200);
+  await run(annMac);
+  now = await get(key);
+  assert.deepEqual([now.sharing, Boolean(now.handoff.pushed)], [undefined, true]);
+
+  // Somebody removed the branch: no review of other code, and the task isn't lost.
+  host.git('update-ref', '-d', 'refs/heads/kanban/app-1');
+  const none = await take(bobLaptop, bobBot, 'bob-codex', EXPECT('one.txt', 'first'));
+  assert.match(none.log, /nothing came of it: Commit \w{10} of APP-1 isn't on this machine, and its git host doesn’t have it either/);
+  now = await get(key);
+  assert.deepEqual([now.status, now.review_assignee, now.reviews.length], ['review', null, 1]);
+
+  // Switched off, nothing more is pushed and nothing waits for it.
+  db.exec("UPDATE runner_jobs SET status = 'queued' WHERE kind = 'share'");
+  assert.ok((await get(key)).sharing);
+  await ann('PATCH', '/api/projects/APP', { pull_requests: null, merge_queue: true });
+  assert.equal((await get(key)).sharing, undefined);
+});
+
+test('without checks the work is pushed for review as well, and a commit once', async (t) => {
+  const { host, run, take, task, get, annMac, annBot } = await onHost(t, { verification: false });
+  const key = await task('One');
+  await take(annMac, annBot, 'ann-claude', WRITE('one.txt', 'first'));
+  assert.equal((await get(key)).sharing.state, 'queued');
+  await run(annMac);
+  assert.equal(host.pushes().length, 1);
+  const { commit } = (await get(key)).handoff;
+  assert.equal((await get(key)).verification, undefined, 'and nobody says that it was proven');
+  await annBot('POST', `/api/tasks/${key}/submit`, { summary: 'Same again', commit });
+  await run(annMac);
+  assert.equal(host.pushes().length, 1);
+});
+
+test('the goal is audited on what is merged on the git host, though nobody has pulled', async (t) => {
+  const { host, run, take, task, get, ann, annMac, bobLaptop, annBot, bobBot, overdue } = await onHost(t);
+  const key = await task('One');
+  await take(annMac, annBot, 'ann-claude', WRITE('one.txt', 'done'));
+  await run(annMac);
+  await take(bobLaptop, bobBot, 'bob-codex', EXPECT('one.txt', 'done'));
+  await run(annMac);
+  // ann's runner sees the merge. On bob's machine nobody fetches anything, and what is checked out there is old.
+  host.merge(host.pulls[0].number, 'ann');
+  overdue();
+  await run(annMac);
+  assert.equal((await get(key)).status, 'done');
+  assert.ok(!fs.existsSync(path.join(bobLaptop.dir, 'one.txt')));
+  assert.deepEqual(((r) => [r.ok, r.base, r.git_host])((await ann('GET', '/api/projects/APP/repo')).body), [true, 'origin/main', 'github']);
+
+  await annBot('POST', '/api/projects/APP/loop/complete', { summary: 'All done' });
+  await run(annMac);
+  const audit = await take(bobLaptop, bobBot, 'bob-codex', EXPECT('one.txt', 'done').replace('VERDICT: changes', 'VERDICT: reject'));
+  assert.equal(audit.turn.action, 'verify_completion');
+  assert.match(audit.turn.instructions, /Merged work is on origin's base branch, as it is on GitHub: run `git fetch origin`/);
+  const loop = (await ann('GET', '/api/projects/APP/loop')).body;
+  assert.equal(loop.status, 'completed', JSON.stringify(loop).slice(0, 600));
+});
+
+test('a loop starts the runner of its own machine, whether or not a teammate has one', async (t) => {
+  const { s, host, db, bobLaptop, bobBot, task, get, bobLeaves } = await onHost(t);
+  await bobLeaves();
+  db.exec("UPDATE runners SET last_seen_at = '2026-01-01T00:00:00.000Z' WHERE name = 'bob-laptop'");
+  const key = await task('One');
+  const file = path.join(bobLaptop.dir, '..', `${path.basename(bobLaptop.dir)}-own`);
+  t.after(() => [`${file}.mjs`, `${file}.json`].forEach((x) => fs.rmSync(x, { force: true })));
+  fs.writeFileSync(`${file}.mjs`, `import fs from 'node:fs';\n${WRITE('one.txt', 'one')}`);
+  fs.writeFileSync(`${file}.json`, JSON.stringify({ agents: { 'bob-codex': { bin: process.execPath, headless: [`${file}.mjs`, '{prompt}'] } } }));
+  const log = [];
+  const loop = () =>
+    runAgents({ ...parseBridgeArgs(['APP', '--agents', 'bob-codex', '--once'], {}), url: s.base, apiKey: bobBot.secret, waitSeconds: 0, repos: { APP: bobLaptop.dir }, runner: { workDir, token: bobLaptop.token.secret, hosts: host.hosts } }, { agents: loadAgents({ file: `${file}.json` }), log: (tag, m) => log.push(`${tag}: ${m}`) });
+  await loop();
+  assert.match(log.join('\n'), /runner: none is running on this machine, so the bridge runs one/);
+  assert.equal((await get(key)).status, 'review');
+  // One that is going here is enough; only one that a teammate has isn't.
+  const here = (name) => hasRunnerHere({ online: true, machines: [{ name, online: true }] }, { url: s.base, token: bobLaptop.token.secret });
+  assert.deepEqual([await here('bob-laptop'), await here('ann-mac')], [true, false]);
 });

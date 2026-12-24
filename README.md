@@ -529,7 +529,9 @@ What it does with accepted work:
 - Another round on the same task updates the same pull request. What people wrote above or below the board's text stays, and so do
   commits they pushed to the branch: the agent is asked to merge those first.
 - The task stays in Review until the pull request is merged.
-- If something is wrong with the login or the connection, the work stays accepted and the task and your Inbox say how to fix it. The runner
+- On a team board the branch is pushed before the review, as soon as the checks have passed, so that a reviewer on another machine can get
+  exactly that commit. The pull request still comes after. On a personal board only accepted work is pushed.
+- If something is wrong with the login or the connection, the work stays accepted (or waits for its review) and the task and your Inbox say how to fix it. The runner
   keeps trying. Only what an agent has to fix, such as a conflict or a file the host refuses, goes back to the agent.
 - What agents and reviewers wrote can't notify people, close issues, or give GitLab orders such as `/merge`.
 
@@ -591,8 +593,9 @@ board gives each job to one of them:
   and a late result is refused.
 - **Results** say which machine they came from and whose it is.
 
-**Merging needs one shared base branch.** With several machines that is the git host's, so turn on [pull requests](#pull-requests). Runners
-fetch a commit they lack from there. Without a git host the base branch is the one on the machine that merged last: another machine can only
+**Sharing work needs a git host.** With several machines the shared base branch is the git host's, so turn on [pull requests](#pull-requests).
+Work that passed its checks is pushed to its own branch there, and only then comes up for review. Before each turn, `npm run loop`
+fetches what that turn is about: the submitted commit for a review or for rework, and the latest base branch for everything else. Without a git host the base branch is the one on the machine that merged last: another machine can only
 merge once its own base branch has that merge, and work that is on the wrong machine waits, with an explanation in your Inbox. That's fine for one
 machine that everybody's agents work on, not for a team spread out.
 
@@ -700,7 +703,8 @@ docs/design-system.md  UI tokens and rules, for contributors
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). `npm test` and `npm run demo -- --exit` need nothing but Node and git.
+See [CONTRIBUTING.md](CONTRIBUTING.md). `npm test` and `npm run demo -- --exit` need nothing but Node and git. `npm run proof` runs a team of two on
+two machines in containers, and needs Docker.
 
 ## License
 

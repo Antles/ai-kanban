@@ -20,6 +20,7 @@
     "loop:agent": "node scripts/launch-gemini-loop.js",
     "loop:gemini": "node scripts/launch-gemini-loop.js",
     "install:claude-loop": "node scripts/install-claude-loop.js",
+    "proof": "node test/proof/run.js",
     "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js"
   }
 }

@@ -65,12 +65,12 @@ test('without an API key only loopback Host names are served (DNS rebinding); wi
 });
 
 test('an open board answers nobody through a proxy it was told of, whatever name they call; with an API key it does', async () => {
-  for (const [opts, status] of [[{ trustedProxies: '127.0.0.1' }, 403], [{ trustedProxies: '127.0.0.1', apiKey: 'k' }, 200], [{ trustedProxies: '10.0.0.9' }, 200]]) {
+  for (const [opts, status] of [[{ trustedProxies: '127.0.0.1' }, 503], [{ trustedProxies: '127.0.0.1', apiKey: 'k' }, 200], [{ trustedProxies: '10.0.0.9' }, 200]]) {
     const s = await startServer(opts);
     try {
       const res = await raw(s, 'GET', '/api/projects', { host: 'localhost', 'x-role': 'director', ...(opts.apiKey && { authorization: 'Bearer k' }) });
       assert.equal(res.status, status, JSON.stringify(opts));
-      if (status === 403) assert.match(res.body.error, /answers only on the machine it runs on/);
+      if (status === 503) assert.match(res.body.error, /answers only on the machine it runs on/);
       assert.equal((await raw(s, 'GET', '/api/health', { host: 'board.example.com' })).status, 200);
     } finally {
       await s.close();

@@ -90,6 +90,19 @@ test('nothing is pushed until a person switches it on, nor after they switch it 
   assert.equal((await get(two.key)).status, 'done');
 });
 
+test('on a personal board nothing is pushed before the review has accepted it', async (t) => {
+  for (const [key, verification] of [['MINE', true], ['MINEB', false]]) {
+    const { host, repo, run } = await hosted(t, s, key, { verification });
+    const one = await work(repo, key, { 'a.txt': '1\n' });
+    await run();
+    const task = await get(one.key);
+    assert.deepEqual([task.status, task.sharing, task.handoff.pushed, host.pushes(), host.calls], ['review', undefined, undefined, [], []]);
+    assert.equal((await review(one.key, 'accept')).status, 200);
+    await run();
+    assert.deepEqual([host.pushes().length, host.pulls.length], [1, 1]);
+  }
+});
+
 test('a second round updates the same pull request, without force, even when the commits were rewritten', async (t) => {
   const { host, repo, accepted, again } = await hosted(t, s, 'AGAIN');
   const { key, commit } = await accepted({ 'a.txt': 'first\n', 'extra.txt': 'x\n' });

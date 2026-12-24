@@ -1,4 +1,4 @@
-// Git hosts for tests, on localhost: a real git server over HTTP (git's own http-backend) that wants a login, and as much of GitHub's or
+// Git hosts for tests, on localhost: git's own server programs over HTTP, which want a login, and as much of GitHub's or
 // GitLab's API as the runner uses, at the address a server of your own has it. No test needs the internet. What the GitLab here does was
 // seen on a real one (GitLab CE 19.7).
 import assert from 'node:assert/strict';
@@ -9,6 +9,7 @@ import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { runnerKit } from './runner-helpers.js';
 
 export const TOKEN = 'ghp_only-for-this-fake-host';
@@ -35,17 +36,17 @@ const body = async (req) => {
 // limit: {limit, remaining, reset} is in the headers of every answer; with remaining 0 there is no other answer.
 export const fakeGitHub = () => fakeHost('github');
 // The same with GitLab's API, for the project acme/shop/app, whose pulls are merge requests as GitLab gives them. at: the folder it is in.
-// tls: {key, cert}. It also counts orders: what it was told to do by a line such as "/merge".
+// tls: {key, cert}. listen: {name, host, port}, for others than this machine. people: {token: name}, who can sign in as well and merge with
+// PUT .../merge, as they would on GitLab. It also counts orders: what it was told to do by a line such as "/merge".
 export const fakeGitLab = (opts = {}) => fakeHost('gitlab', opts);
 
-async function fakeHost(kind, { at = '', tls = null } = {}) {
+async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } = {}) {
   const lab = kind === 'gitlab';
   const name = lab ? 'acme/shop/app' : 'acme/app';
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kanban-git-host-'));
   const dir = path.join(root, `${name}.git`);
   fs.mkdirSync(dir, { recursive: true });
   git(dir, 'init', '-q', '--bare', '-b', 'main');
-  git(dir, 'config', 'http.receivepack', 'true');
   // It allows force, so that a test sees it when one is used.
   git(dir, 'config', 'receive.denyNonFastForwards', 'false');
   const log = path.join(root, 'pushes.log');
@@ -135,7 +136,8 @@ async function fakeHost(kind, { at = '', tls = null } = {}) {
   }
 
   Object.assign(host, { project: {}, orders: [], slow: 0 });
-  function labApi(method, route, query, input) {
+  const whose = (token) => (token === host.token ? 'runner' : people[token]);
+  function labApi(method, route, query, input, by) {
     if (route === '/projects/acme%2Fshop%2Fapp' && method === 'GET') {
       return [200, { id: 7, path_with_namespace: name, default_branch: 'main', ssh_url_to_repo: `git@127.0.0.1:${name}.git`, archived: false, visibility: host.roles ? 'public' : 'private', merge_requests_access_level: 'enabled', permissions: { project_access: { access_level: host.canPush ? 30 : 20 }, group_access: null }, ...host.project }];
     }
@@ -147,6 +149,7 @@ async function fakeHost(kind, { at = '', tls = null } = {}) {
       return mine.length ? { id: 900 + m.iid, sha: host.head(m), status: ['pending', 'failed'].find((s) => mine.some((c) => c.state === s)) ?? 'success', web_url: `${host.url}/${name}/-/pipelines/${900 + m.iid}` } : null;
     };
     if (sha) return [200, host.pulls.flatMap((m) => Object.entries(m.checks).filter(([, c]) => c.sha === sha).map(([k, c]) => ({ name: k, status: c.state === 'passed' ? 'success' : c.state, target_url: c.url, allow_failure: false, pipeline_id: 900 + m.iid })))];
+    route = route.replace(/^\/projects\/acme%2Fshop%2Fapp\//, '/projects/7/'); // Either will do.
     if (!route.startsWith('/projects/7/merge_requests')) return [404, { message: '404 Project Not Found' }];
     // The id of somebody is their name here, which keeps it short.
     const user = (by) => (by ? { id: by, username: by } : null);
@@ -179,6 +182,11 @@ async function fakeHost(kind, { at = '', tls = null } = {}) {
       ].map((x) => ({ ...x, author: { id: c.by, username: roleOf(c.by) === 'bot' ? `project_7_bot_${c.by}` : c.by }, internal: c.internal === true, resolvable: false, created_at: c.when })));
       return what === 'notes' ? [200, page(notes, query)] : [404, { message: '404 Not found' }];
     }
+    if (mr && what === 'merge' && method === 'PUT') {
+      if (mr.state !== 'opened') return [405, { message: '405 Method Not Allowed' }];
+      host.merge(mr.iid, by);
+      return [200, brief(mr)];
+    }
     if (!mr || what || method !== 'PUT') return [404, { message: '404 Not found' }];
     if (input.description !== undefined) mr.description = obey(input.description);
     if (input.state_event === 'reopen') mr.state = 'opened';
@@ -210,8 +218,9 @@ async function fakeHost(kind, { at = '', tls = null } = {}) {
       if (url.pathname.startsWith('/api/v4/')) {
         host.calls.push({ method: req.method, path: url.pathname, auth });
         const send = (out) => reply(req, res, out);
-        if (auth !== `Bearer ${host.token}`) return send([401, { message: '401 Unauthorized' }]);
-        return send(labApi(req.method, url.pathname.slice('/api/v4'.length), url.searchParams, input.length ? JSON.parse(input) : {}));
+        const by = whose(auth.replace(/^Bearer /, ''));
+        if (!by) return send([401, { message: '401 Unauthorized' }]);
+        return send(labApi(req.method, url.pathname.slice('/api/v4'.length), url.searchParams, input.length ? JSON.parse(input) : {}, by));
       }
     }
     if (url.pathname.startsWith('/api/v3/')) {
@@ -225,43 +234,29 @@ async function fakeHost(kind, { at = '', tls = null } = {}) {
     // Git LFS: which files it still needs, and those files.
     if (url.pathname.startsWith('/lfs/')) return host.large.set(path.basename(url.pathname), input.toString()), res.writeHead(200).end();
     const login = Buffer.from(auth.replace(/^Basic /, ''), 'base64').toString();
-    if (login !== `${lab ? 'oauth2' : 'x-access-token'}:${host.token}`) return res.writeHead(401, { 'www-authenticate': 'Basic realm="fake"' }).end();
+    if (!login.startsWith(lab ? 'oauth2:' : 'x-access-token:') || !whose(login.slice(login.indexOf(':') + 1))) return res.writeHead(401, { 'www-authenticate': 'Basic realm="fake"' }).end();
     if (!host.canPush && /receive-pack/.test(req.url)) return res.writeHead(403).end('Permission to acme/app.git denied to someone.');
     if (url.pathname.endsWith('/info/lfs/objects/batch')) {
       const objects = JSON.parse(input).objects.map((o) => ({ ...o, ...(!host.large.has(o.oid) && { actions: { upload: { href: `${host.url}/lfs/${o.oid}` } } }) }));
       return res.writeHead(200, { 'content-type': 'application/vnd.git-lfs+json' }).end(JSON.stringify({ transfer: 'basic', objects }));
     }
     if (url.pathname.includes('/info/lfs/')) return res.writeHead(404).end();
-    const child = spawn('git', ['http-backend'], {
-      env: {
-        PATH: process.env.PATH,
-        GIT_PROJECT_ROOT: root,
-        GIT_HTTP_EXPORT_ALL: '1',
-        REMOTE_USER: 'someone',
-        REQUEST_METHOD: req.method,
-        PATH_INFO: url.pathname,
-        QUERY_STRING: url.search.slice(1),
-        CONTENT_TYPE: req.headers['content-type'] ?? '',
-        CONTENT_LENGTH: String(input.length),
-        ...(req.headers['content-encoding'] && { HTTP_CONTENT_ENCODING: req.headers['content-encoding'] }),
-        ...(req.headers['git-protocol'] && { GIT_PROTOCOL: req.headers['git-protocol'] }),
-      },
-    });
-    const chunks = [];
-    child.stdout.on('data', (c) => chunks.push(c));
+    // git's "smart" protocol: what there is (GET .../info/refs?service=git-upload-pack), then the fetch or the push itself (POST .../git-upload-pack).
+    const list = url.pathname.endsWith('/info/refs');
+    const service = list ? url.searchParams.get('service') : path.basename(url.pathname);
+    if (!/^git-(upload|receive)-pack$/.test(service) || !url.pathname.startsWith(`/${name}.git/`)) return res.writeHead(404).end();
+    const version = req.headers['git-protocol'] ?? '';
+    const child = spawn('git', [service.slice(4), '--stateless-rpc', ...(list ? ['--advertise-refs'] : []), dir], { env: { PATH: process.env.PATH, ...(version && { GIT_PROTOCOL: version }) }, stdio: ['pipe', 'pipe', 'inherit'] });
+    res.writeHead(200, { 'content-type': `application/x-${service}-${list ? 'advertisement' : 'result'}`, 'cache-control': 'no-cache' });
+    const title = `# service=${service}\n`;
+    if (list && !version.includes('version=2')) res.write(`${(title.length + 4).toString(16).padStart(4, '0')}${title}0000`);
     child.stdin.on('error', () => {});
-    child.stdin.end(input);
-    child.on('close', () => {
-      const out = Buffer.concat(chunks);
-      const split = out.indexOf('\r\n\r\n');
-      const headers = Object.fromEntries(out.subarray(0, split).toString().split('\r\n').map((l) => l.split(/:\s*/, 2)));
-      const { Status: status = '200', ...rest } = headers;
-      res.writeHead(parseInt(status, 10), rest).end(out.subarray(split + 4));
-    });
+    child.stdin.end(req.headers['content-encoding'] === 'gzip' ? gunzipSync(input) : input);
+    child.stdout.pipe(res);
   };
   const server = tls ? https.createServer(tls, answer) : http.createServer(answer);
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  host.url = `${tls ? 'https' : 'http'}://127.0.0.1:${server.address().port}${at}`;
+  await new Promise((resolve) => server.listen(listen.port ?? 0, listen.host ?? '127.0.0.1', resolve));
+  host.url = `${tls ? 'https' : 'http'}://${listen.name ?? '127.0.0.1'}:${server.address().port}${at}`;
   host.origin = `${host.url}/${name}.git`;
   host.hosts = { [kind]: { token: host.token, url: host.url } };
   host.close = () => {

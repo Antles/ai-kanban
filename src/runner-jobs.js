@@ -16,7 +16,10 @@ import { matchesAny } from './glob.js';
 import { gitHost, landsLater, pullRequestText, taskBranch } from './pull-request.js';
 import { ApiError, csv, list, now, num, obj, oneOf, requireAgent, same, text } from './validate.js';
 
-export const JOB_KINDS = ['verify', 'merge', 'base', 'pull_request'];
+export const JOB_KINDS = ['verify', 'merge', 'base', 'pull_request', 'share'];
+// The ones that push to the git host. Trouble there says nothing about the work, so they are tried until it is over.
+const ON_HOST = ['pull_request', 'share'];
+const ON_HOST_SQL = "('pull_request', 'share')";
 // What a runner can do that doesn't say: one from before pull requests.
 const OLD_KINDS = ['verify', 'merge', 'base'];
 export const JOB_OUTCOMES = ['passed', 'failed', 'retry', 'not_here'];
@@ -115,6 +118,27 @@ export class RunnerJobs {
     return passed ? passed.id : this.insert(row.project_id, row.id, 'verify', { commit: handoff.commit_sha, checks, by });
   }
 
+  // On a team board the reviewer's agent may be on another machine, so submitted work goes to its branch on the project's git host before
+  // the review, once its checks have passed. If the commit is there already, the runner only says so. In a tx.
+  requestShare(row, handoff, by) {
+    const settings = this.kanban.settingsFor(row.project_id);
+    if (!settings.pull_requests || this.kanban.teams.mode() !== 'team' || !handoff.commit_sha) return;
+    if (!this.sharingJob(row, handoff)) this.insert(row.project_id, row.id, 'share', { commit: handoff.commit_sha, by });
+  }
+
+  sharingJob(row, handoff) {
+    return this.q("SELECT * FROM runner_jobs WHERE task_id = ? AND kind = 'share' AND commit_sha = ? AND status IN ('queued', 'running') ORDER BY id DESC LIMIT 1").get(row.id, handoff.commit_sha);
+  }
+
+  // Submitted work on its way to where the reviewer can get it, or null: {state: "queued"|"running", host, branch, problem?, fix?, ...}.
+  sharingOf(row) {
+    if (row.status !== 'review' || !row.handoff) return null;
+    const handoff = JSON.parse(row.handoff);
+    const job = handoff.commit_sha ? this.sharingJob(row, handoff) : null;
+    if (!job) return null;
+    return { state: job.status, commit: job.commit_sha, host: this.kanban.settingsFor(row.project_id).pull_requests, branch: taskBranch(this.keyOf(job)), ...this.waiting(job), ...this.trouble(job) };
+  }
+
   // Queues landing accepted work on the base branch, or its pull request. In a tx.
   requestLanding(row, handoff, by) {
     this.cancel(row.id);
@@ -135,12 +159,12 @@ export class RunnerJobs {
 
   // Someone switched pull requests off: nothing more is pushed. Work that waited for it comes up for review again. In a tx.
   stopPushing(projectId) {
-    this.q("UPDATE runner_jobs SET status = 'cancelled', finished_at = ? WHERE project_id = ? AND kind = 'pull_request' AND status IN ('queued', 'running')").run(now(), projectId);
+    this.q("UPDATE runner_jobs SET status = 'cancelled', finished_at = ? WHERE project_id = ? AND kind IN ('pull_request', 'share') AND status IN ('queued', 'running')").run(now(), projectId);
   }
 
   // Doesn't wait for the next try. In a tx.
   retryNow(row, key) {
-    const { changes } = this.q("UPDATE runner_jobs SET not_before = NULL, passed_on = NULL WHERE task_id = ? AND kind = 'pull_request' AND status = 'queued'").run(row.id);
+    const { changes } = this.q("UPDATE runner_jobs SET not_before = NULL, passed_on = NULL WHERE task_id = ? AND kind IN ('pull_request', 'share') AND status = 'queued'").run(row.id);
     if (!changes) throw new ApiError(409, `${key} has no pull request waiting to be tried again`);
   }
 
@@ -181,7 +205,7 @@ export class RunnerJobs {
   // Why accepted work isn't merged or in a pull request yet, how to fix that, and when it is tried again. Only what needs a person.
   trouble(job) {
     const last = readJson(job.result, null);
-    return last?.message && (job.kind === 'pull_request' || last.held) ? { problem: last.message, ...(last.fix && { fix: last.fix }), ...(job.not_before && { retry_at: job.not_before }) } : {};
+    return last?.message && (ON_HOST.includes(job.kind) || last.held) ? { problem: last.message, ...(last.fix && { fix: last.fix }), ...(job.not_before && { retry_at: job.not_before }) } : {};
   }
 
   // What accepted work waits for, for whoever wants to do something else with it.
@@ -248,7 +272,7 @@ export class RunnerJobs {
 
   // Whether a reviewer can start: the runner is done with it, and it isn't already accepted and merging.
   reviewable(row, settings) {
-    if (this.mergeOf(row) || this.unseen(row, settings)) return false;
+    if (this.mergeOf(row) || this.sharingOf(row) || this.unseen(row, settings)) return false;
     const proof = this.proofOf(row, settings);
     return !proof || !['queued', 'running'].includes(proof.state);
   }
@@ -345,12 +369,12 @@ export class RunnerJobs {
              AND (w.id IS NULL OR w.status = 'done' OR w.shelved = 1)
              ${lists ? '' : "AND COALESCE(json_extract(p.settings, '$.repo_source'), 'disk') <> 'runner'"}
              AND j.kind IN (SELECT value FROM json_each(?))
-             AND (j.kind <> 'pull_request' OR json_extract(p.settings, '$.pull_requests') IS NOT NULL)
+             AND (j.kind NOT IN ${ON_HOST_SQL} OR json_extract(p.settings, '$.pull_requests') IS NOT NULL)
              AND ${this.kanban.access.within('p.team_id')}
              AND NOT (j.kind = 'merge' AND EXISTS (
                SELECT 1 FROM runner_jobs m WHERE m.project_id = j.project_id AND m.kind = 'merge' AND m.status = 'running'))
              ${ids.length ? `AND j.project_id IN (${ids.map(() => '?').join(', ')})` : ''}
-           ORDER BY (j.kind IN ('merge', 'pull_request')) DESC, j.id`,
+           ORDER BY (j.kind IN ('merge', 'pull_request', 'share')) DESC, j.id`,
         ).all(now(), JSON.stringify(kinds), ...ids).find((j) => this.offered(j, me));
         if (!job) return null;
         this.q("UPDATE runner_jobs SET status = 'running', runner = ?, token_id = ?, lease = ?, attempts = attempts + 1, heartbeat_at = ?, not_before = NULL WHERE id = ?").run(
@@ -387,7 +411,7 @@ export class RunnerJobs {
       // null: in the folder the runner has for it, where it also looks up the base branch.
       repo_path: settings.repo_source === 'runner' ? null : settings.repo_path,
       repo_source: settings.repo_source,
-      base_branch: job.kind === 'pull_request' ? (settings.base_branch?.replace(/^origin\//, '') ?? null) : settings.repo_source === 'disk' && settings.repo_path ? await this.kanban.repoFor(job.project_id).baseRef(settings.base_branch) : settings.base_branch,
+      base_branch: ON_HOST.includes(job.kind) ? (settings.base_branch?.replace(/^origin\//, '') ?? null) : settings.repo_source === 'disk' && settings.repo_path ? await this.kanban.repoFor(job.project_id).baseRef(settings.base_branch) : settings.base_branch,
       commit: job.commit_sha,
       checks: JSON.parse(job.checks),
       setup_command: settings.setup_command,
@@ -401,7 +425,7 @@ export class RunnerJobs {
       requested_by: job.requested_by,
       // Failures are only blamed on the base branch if its checks have passed before.
       compare_base: job.kind !== 'base' && this.baseWasGood(job.project_id),
-      ...(job.kind === 'pull_request' && { pull_request: this.pullPayload(job, settings, task) }),
+      ...(ON_HOST.includes(job.kind) && { pull_request: this.pullPayload(job, settings, task) }),
     };
   }
 
@@ -411,8 +435,8 @@ export class RunnerJobs {
     // Not getTask: that may read the repo, through the very runner that is asking.
     const task = { ...this.kanban.formatTask(row), reviews: this.kanban.reviewsFor(row.id) };
     const pushed = this.q('SELECT head_sha FROM pull_requests WHERE task_id = ?').get(row.id)?.head_sha;
-    const tried = this.q("SELECT DISTINCT commit_sha FROM runner_jobs WHERE task_id = ? AND kind = 'pull_request' AND commit_sha IS NOT NULL").all(row.id).map((j) => j.commit_sha);
-    return { host: settings.pull_requests, branch: taskBranch(task.key), ...pullRequestText(task), ours: [...new Set([...(pushed ? [pushed] : []), ...tried])] };
+    const tried = this.q("SELECT DISTINCT commit_sha FROM runner_jobs WHERE task_id = ? AND kind IN ('pull_request', 'share') AND commit_sha IS NOT NULL").all(row.id).map((j) => j.commit_sha);
+    return { host: settings.pull_requests, branch: taskBranch(task.key), ...(job.kind === 'pull_request' && pullRequestText(task)), ours: [...new Set([...(pushed ? [pushed] : []), ...tried])] };
   }
 
   landedElsewhere(job) {
@@ -565,13 +589,13 @@ export class RunnerJobs {
   // Records a job's outcome and moves its task on. In a tx.
   settle(job, outcome, result, signature = null) {
     const ts = now();
-    const pulls = job.kind === 'pull_request';
+    const pulls = ON_HOST.includes(job.kind);
     if (pulls && result.pull_request) this.rememberPull(this.kanban.taskRow(job.task_id), this.kanban.settingsFor(job.project_id).pull_requests ?? 'github', result.pull_request, ts);
     if (outcome === 'retry' && (pulls || job.attempts < MAX_ATTEMPTS)) {
       const notBefore = new Date(Date.now() + Math.max((result.wait_seconds ?? 0) * 1000, Math.min(RETRY_BASE_MS * 2 ** Math.min(job.attempts - 1, 10), RETRY_MAX_MS))).toISOString();
       if (pulls && result.message && result.message !== readJson(job.result, null)?.message) {
         const row = this.kanban.taskRow(job.task_id);
-        this.kanban.log(row.project_id, row.id, `${row.project_key}-${row.number}`, 'runner', 'pull_request_failed', { host: this.kanban.settingsFor(row.project_id).pull_requests, message: result.message.slice(0, 500), ...(result.fix && { fix: result.fix }), ...from(result) });
+        this.kanban.log(row.project_id, row.id, `${row.project_key}-${row.number}`, 'runner', 'pull_request_failed', { ...(job.kind === 'share' && { sharing: true }), host: this.kanban.settingsFor(row.project_id).pull_requests, message: result.message.slice(0, 500), ...(result.fix && { fix: result.fix }), ...from(result) });
       }
       this.requeue(job, { notBefore, result: JSON.stringify(result) });
       return { status: 'queued', next: `retry after ${notBefore}`, ...(pulls && { task: this.keyOf(job) }) };
@@ -613,7 +637,16 @@ export class RunnerJobs {
       if (!handoff.warnings.length) delete handoff.warnings;
       this.q('UPDATE tasks SET handoff = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(handoff), ts, row.id);
       this.kanban.log(row.project_id, row.id, key, 'runner', 'verified', { commit: job.commit_sha, checks: proof.checks, signed: proof.signed, ...from(result) });
+      this.requestShare(row, handoff, job.requested_by);
       return { status, task: key };
+    }
+    if (status === 'passed' && job.kind === 'share') {
+      const host = this.kanban.settingsFor(row.project_id).pull_requests;
+      const branch = taskBranch(key);
+      handoff.pushed = { commit: job.commit_sha, host, branch, at: ts, ...from(result) };
+      this.q('UPDATE tasks SET handoff = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(handoff), ts, row.id);
+      this.kanban.log(row.project_id, row.id, key, 'runner', 'pushed_for_review', { host, branch, commit: job.commit_sha, ...from(result) });
+      return { status, task: key, next: 'up for review' };
     }
     if (status === 'passed' && pulls && !result.merged_sha) {
       const { number, url, head_sha: head, created } = result.pull_request;

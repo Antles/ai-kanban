@@ -113,7 +113,9 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    it do what was asked, and do the tests test it. With `merge_queue`, don't merge yourself: accepting a task queues
    the merge, and it's done once the merge has passed the checks. If it conflicts, the task comes back: merge the base
    branch into yours, resolve, and submit again. With `pull_requests`, never push and never open one yourself: the
-   runner pushes accepted work and opens or updates the task's pull request (on GitLab, a merge request). The task then stays in review with
+   runner pushes accepted work and opens or updates the task's pull request (on GitLab, a merge request). On a team board it
+   pushes your branch before the review; `sharing` says that this is still to come. To review, get the commit first if your clone
+   lacks it: `git fetch origin <handoff.pushed.branch>`. An accepted task then stays in review with
    `merge.state: "open"`; that needs nothing from you. Once people merge it there, the task is done by itself. If they ask
    for changes or close it, the task comes back to you with what they wrote: work on it as on any review, and submit
    again. If it comes back because someone else pushed to its branch, the

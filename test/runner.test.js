@@ -1,11 +1,13 @@
 // The host runner verifying submissions: a real board, a real git repo, and scripts/runner.js.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { startServer, tempRepo } from './helpers.js';
 import { runnerKit, workDir } from './runner-helpers.js';
-import { childEnv, parseRunnerArgs, readEnvFile, runCommand, runnerClient, testChanges } from '../scripts/runner.js';
+import { childEnv, parseRunnerArgs, readEnvFile, runCommand, runRunner, runnerClient, testChanges } from '../scripts/runner.js';
 import { signedHeaders, verifySignature } from '../src/runner-auth.js';
 
 let s;
@@ -83,6 +85,44 @@ test('a runner that dies loses its job, and a late result is refused', async () 
   s.app.kanban.db.prepare('UPDATE runner_jobs SET not_before = NULL WHERE id = ?').run(job.id);
   await run('DEAD');
   assert.equal((await get(key)).verification.state, 'passed');
+});
+
+test('a board that says to come back later gets the result after all', async () => {
+  const repo = await project('AWAY');
+  const { key } = await work(repo, 'AWAY', { 'b.txt': 'b\n' });
+  const opts = { url: s.base, projects: ['AWAY'], name: 'r', workDir, checkTimeoutMinutes: 1, repos: {}, once: true };
+  const client = runnerClient(opts);
+  let sent = 0;
+  await runRunner(opts, { log: () => {}, client: { ...client, finish: (...a) => (sent++ ? client.finish(...a) : Promise.reject(Object.assign(new Error('HTTP 503'), { status: 503 }))) } });
+  assert.deepEqual([sent, (await get(key)).verification.state], [2, 'passed']);
+});
+
+test('a runner that starts while the board isn’t ready waits for it, but not for one that refuses it', async () => {
+  let status = 503;
+  const repo = tempRepo();
+  repo.commit({ 'a.txt': 'a\n' });
+  const board = http.createServer((req, res) => res.writeHead(status, { 'content-type': 'application/json' }).end('{"error":"This board has no sign-in yet"}'));
+  await new Promise((r) => board.listen(0, '127.0.0.1', r));
+  const start = () => {
+    const child = spawn(process.execPath, ['scripts/runner.js', 'APP', '--url', `http://127.0.0.1:${board.address().port}`, '--repo', `APP=${repo.dir}`], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let said = '';
+    for (const out of [child.stdout, child.stderr]) out.on('data', (d) => (said += d));
+    const ended = new Promise((r) => child.on('exit', () => r('ended')));
+    return { child, ended, said: () => said };
+  };
+  try {
+    const patient = start();
+    for (let i = 0; i < 100 && !/trying again/.test(patient.said()); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.match(patient.said(), /Can't reach the board at .*no sign-in yet.*trying again/);
+    assert.equal(patient.child.exitCode, null);
+    patient.child.kill('SIGKILL');
+    status = 401;
+    assert.equal(await start().ended, 'ended');
+  } finally {
+    board.close();
+    board.closeAllConnections();
+    repo.remove();
+  }
 });
 
 test('a runner started for a loop ends with it, even one that is over before it gets to look', async () => {

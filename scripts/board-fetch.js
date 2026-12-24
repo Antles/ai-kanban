@@ -15,6 +15,9 @@ const rest = (ms, signal) =>
     signal?.addEventListener('abort', done, { once: true });
   });
 
+// A failed request that is worth sending again: the board wasn't reached, or a proxy or the board itself says to come back later.
+export const boardIsAway = (err) => !err.status || [502, 503, 504].includes(err.status);
+
 // As fetch(), for a request whose body can be sent again (a string).
 export async function boardFetch(url, init = {}, { fetchFn = fetch, sleep = rest } = {}) {
   for (let attempt = 1; ; attempt++) {

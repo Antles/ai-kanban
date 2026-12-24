@@ -665,7 +665,7 @@ function repoSettingsHtml(project) {
 ${['github', 'gitlab']
         .map(
           (h) => `      <p class="muted small grow" ${after(h)}>The runner pushes it to a branch of its own (<code>kanban/${esc(project.key.toLowerCase())}-12</code>) on the repo's
-        <code>origin</code>, never to the base branch and never with force. The ${GIT_HOSTS[h].pull} shows the summary, the evidence for each
+        <code>origin</code>, never to the base branch and never with force.${state.auth?.mode === 'team' ? ' On a team board that happens before the review, so that a reviewer on another machine can get it.' : ''} The ${GIT_HOSTS[h].pull} shows the summary, the evidence for each
         criterion, the review and the checks, to everyone who can see that repository. It uses ${
           h === 'github'
             ? 'the login on the runner’s machine (<code>gh auth login</code>)'
@@ -1294,6 +1294,13 @@ function proofState(t) {
   if (merge?.problem) return ['warn', 'not merged yet', `Accepted, but: ${merge.problem}`];
   if (merge) return ['muted', merge.waits_for ? `merge waits for ${merge.waits_for}` : 'merging', 'Accepted; the runner tests the merge before it lands'];
   if (t.status !== 'review' && t.status !== 'done') return null;
+  if (t.sharing) {
+    const { label } = gitHost(t.sharing);
+    const { problem, waits_for_machines: away } = t.sharing;
+    if (away) return ['muted', `waits for ${away.join(' or ')}`, `Its commit has to get to ${label} before the review, and no machine that is connected has it`];
+    if (problem) return ['warn', `not on ${label} yet`, `It can't be reviewed yet: ${problem}`];
+    return ['muted', `pushing to ${label}`, `The runner pushes it to its own branch on ${label}, so that a reviewer on another machine can get it`];
+  }
   if (!proof || proof.state === 'not_needed') return null;
   if (proof.state === 'passed') return ['pass', 'proven', `${proof.owner ? machineOf(proof) : 'The runner'} ran the checks on${on(proof)} in a clean checkout${proof.signed && !proof.owner ? ', signed' : ''}`];
   if (proof.state === 'missing') return ['warn', 'not proven', 'The handoff names no commit the runner checked'];
@@ -1688,7 +1695,9 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
     case 'pull_request_updated':
       return `${a.action === 'pull_request_opened' ? 'opened' : 'updated'} ${gitHost(a.detail).pull} ${pullLink(a.detail)}${task ? ` for${task}` : ''}${on(a.detail)}`;
     case 'pull_request_failed':
-      return `couldn't open a ${gitHost(a.detail).pull}${task ? ` for${task}` : ''}${on(a.detail)}: ${esc(a.detail.message)}`;
+      return `couldn't ${a.detail.sharing ? `push${task} to ${gitHost(a.detail).label} for its review` : `open a ${gitHost(a.detail).pull}${task ? ` for${task}` : ''}`}${on(a.detail)}: ${esc(a.detail.message)}`;
+    case 'pushed_for_review':
+      return `pushed${task} to ${gitHost(a.detail).label} for its review${on(a.detail)}`;
     case 'pull_request_changes':
       return `sent back${task}: changes were requested on ${gitHost(a.detail).pull} ${pullLink(a.detail)}`;
     case 'pull_request_closed':
@@ -2173,9 +2182,10 @@ function mineToAccept(t) {
 }
 
 // What keeps accepted work from being merged or becoming a pull request, with what to do about it. Shared with the Inbox.
-function landingTroubleHtml({ problem, fix, retry_at: at, host }, pull) {
+function landingTroubleHtml({ problem, fix, retry_at: at, host, sharing }, pull) {
   const when = at && Date.parse(at) > Date.now() ? ` The runner tries again at ${clock(at)}.` : ' The runner tries again soon.';
-  return trouble(`<p><b>Accepted, but ${pull ? `there is no ${gitHost({ host }).pull} yet` : "it isn't merged yet"}.</b> ${inline(esc(problem))}</p>
+  const what = sharing ? `Not reviewed yet, because it isn’t on ${gitHost({ host }).label}` : `Accepted, but ${pull ? `there is no ${gitHost({ host }).pull} yet` : "it isn't merged yet"}`;
+  return trouble(`<p><b>${what}.</b> ${inline(esc(problem))}</p>
       ${fix ? `<p>${inline(esc(fix))}</p>` : ''}
       <p class="muted">The work is safe on its branch.${when}</p>
       ${pull ? '<button type="button" class="btn small" data-action="retry-pull">Try again now</button>' : ''}`);
@@ -2209,6 +2219,8 @@ const landsAsPull = (t) => t.merge?.via === 'pull_request';
 
 function landingHtml(t) {
   const m = t.merge;
+  if (t.sharing?.problem) return landingTroubleHtml({ ...t.sharing, sharing: true }, true);
+  if (t.sharing) return `<p class="muted small">The runner is about to push <code>${esc(t.sharing.branch)}</code> to ${gitHost(t.sharing).label}, so that a reviewer on another machine can get it. The review starts after that.</p>`;
   if (m?.problem) return landingTroubleHtml(m, landsAsPull(t));
   if (!landsAsPull(t)) return '';
   const { label, pull } = gitHost(m);
@@ -3994,7 +4006,7 @@ const INBOX_KINDS = {
   review: { label: 'Review', hint: 'Submitted work to accept or send back' },
   prerequisite: { label: 'Setup', hint: 'Agents can’t start until you do this' },
   gate: { label: 'Your task', hint: 'Assigned to you, and nothing blocks it any more' },
-  pull_request: { label: 'Pull request', on: { gitlab: 'Merge request' }, hint: 'Accepted work that the runner can’t push' },
+  pull_request: { label: 'Pull request', on: { gitlab: 'Merge request' }, hint: 'Work that the runner can’t push' },
   pull_request_checks: { label: 'Pull request', on: { gitlab: 'Merge request' }, hint: 'Accepted work whose checks fail on the git host' },
   pull_request_unseen: { label: 'Pull requests', on: { gitlab: 'Merge requests' }, hint: 'The runner can’t see what becomes of them' },
   merge: { label: 'Merge', hint: 'Accepted work that no machine can merge' },
@@ -4735,7 +4747,7 @@ async function onSignedIn(user) {
 async function loadAuth() {
   // While the server restarts, what was known still holds.
   state.auth = await api('/api/auth').catch((err) => {
-    if (err.status === 403) state.refused = err.message;
+    if (err.status === 403 || err.status === 503) state.refused = err.message;
     return state.auth ?? null;
   });
   renderDirectorMode();

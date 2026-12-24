@@ -48,7 +48,7 @@ test('the same board answers over HTTPS, and the sign-in cookie is for HTTPS onl
     // Until somebody can sign in, calling itself "localhost" opens nothing to another machine: not the projects, and not becoming its first admin.
     for (const [method, route, body] of [['GET', '/api/projects'], ['GET', '/api/auth'], ['POST', '/api/team-mode', { username: 'eve', password: 'correct horse battery' }], ['POST', '/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/list' }]]) {
       const res = await ask(port, { ca, method, route, body, headers: { host: 'localhost', 'x-role': 'director' } });
-      assert.equal(res.status, 403, route);
+      assert.deepEqual([res.status, res.headers['retry-after']], [503, '10'], `${route}: not ready, so runners try again`);
       assert.match(res.body.error, /answers only on the machine it runs on/);
       assert.equal((await ask(port, { ca, method, route, body, headers: { host: 'board.example.com' } })).body.error, res.body.error, 'the same under its real name');
     }

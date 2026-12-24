@@ -21,7 +21,7 @@ import { agentEnv, ensureMcp, keyFor, loadAgents, parseAgentList } from './agent
 import { boardFetch } from './board-fetch.js';
 import { boardApi, createWorker, killRunning } from './loop-worker.js';
 import { loadRepos } from './repos.js';
-import { enabledMessage, parseRunnerArgs, runRunner, runnerClient } from './runner.js';
+import { enabledMessage, hasRunnerHere, parseRunnerArgs, runRunner, runnerClient } from './runner.js';
 
 export function parseBridgeArgs(argv = process.argv.slice(2), env = process.env) {
   const opts = {
@@ -350,7 +350,7 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
   if (project.repo_source === 'runner' && !mine[opts.project]) {
     throw new Error(`${opts.project}'s code isn't on the board: say where it is on this machine, in repos.json (see repos.example.json).`);
   }
-  opts = { ...opts, repo: mine[opts.project] ?? null };
+  opts = { ...opts, repo: mine[opts.project] ?? null, hosts: runnerOpts.hosts };
   if (!opts.dryRun) {
     for (const [i, spec] of specs.entries()) {
       const mcp = await ensureMcp(spec, { board: opts.url, apiKey: opts.apiKey }, exec).catch((err) => ({ status: 'warning', message: err.message }));
@@ -377,8 +377,8 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
 
   const stop = new AbortController();
   let runner = null;
-  if ((project.verification || project.merge_queue || project.pull_requests || project.repo_source === 'runner') && !opts.noRunner && !opts.dryRun && !(await board('GET', `${at}/runner`)).online) {
-    log('runner', 'none is running, so the bridge runs one');
+  if ((project.verification || project.merge_queue || project.pull_requests || project.repo_source === 'runner') && !opts.noRunner && !opts.dryRun && !(await hasRunnerHere(await board('GET', `${at}/runner`), runnerOpts))) {
+    log('runner', `none is running${runnerOpts.token ? ' on this machine' : ''}, so the bridge runs one`);
     runner = runRunner({ ...runnerOpts, signal: stop.signal }, { log: (line) => log('runner', line) }).catch((err) => log('runner', `stopped: ${err.message}`));
   }
   const workers = specs.map((spec) =>
