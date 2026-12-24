@@ -523,8 +523,8 @@ test('a question waits for as long as its task does: not while that is put away,
 test('letting go of a task that was put away doesn\'t take it up again, and a release to the backlog on purpose puts it away', async () => {
   const key = await project({ hands_off: false });
   const ok = async (res) => assert.ok((await res).status < 300, JSON.stringify((await res).body));
-  // Three of each, so that one kind alone would make a finding.
-  for (const [i, how] of ['ann lets go', 'the Director lets go', 'ann chooses the backlog', 'the Director chooses it'].flatMap((x, i) => Array(3).fill([i, x]))) {
+  // Three of each, on three days, so that one kind alone would make a finding.
+  for (const [i, how, day] of ['ann lets go', 'the Director lets go', 'ann chooses the backlog', 'the Director chooses it'].flatMap((x, i) => [3, 4, 5].map((d) => [i, x, d]))) {
     const t = await task(key);
     await ok(s.director('PATCH', `/api/tasks/${t}`, { status: 'todo' }));
     await ok(s.call('POST', `/api/tasks/${t}/claim`, {}, 'ann'));
@@ -534,8 +534,8 @@ test('letting go of a task that was put away doesn\'t take it up again, and a re
     await ok(how.startsWith('ann') ? s.call('POST', `/api/tasks/${t}/release`, i < 2 ? {} : { status: 'backlog' }, 'ann') : s.director('POST', `/api/tasks/${t}/release`, i < 2 ? {} : { status: 'backlog' }));
     const row = s.app.kanban.taskRow(t);
     assert.deepEqual([row.status, row.assignee], ['backlog', null], how);
-    s.app.kanban.q('UPDATE questions SET asked_at = ? WHERE task_id = ?').run(ago(3), row.id);
-    s.app.kanban.q('UPDATE activity SET created_at = ? WHERE task_id = ? AND id > ?').run(ago(3, -1), row.id, from);
+    s.app.kanban.q('UPDATE questions SET asked_at = ? WHERE task_id = ?').run(ago(day), row.id);
+    s.app.kanban.q('UPDATE activity SET created_at = ? WHERE task_id = ? AND id > ?').run(ago(day, -1), row.id, from);
   }
   assert.deepEqual((await read(key)).added, [], 'each of them waited one hour');
 });
