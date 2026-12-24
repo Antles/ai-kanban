@@ -466,6 +466,26 @@ test('standing still counts until agents could work again, and one agent that is
   assert.equal((await ok(s.call('GET', `/api/projects/${key}/updates`))).days.length, 2);
 });
 
+test('a lead that somebody stopped while it rested did not stand still because of its budget after that', async () => {
+  const key = await lead();
+  const [from, until] = ['2026-01-05T00:00:00.000Z', '2026-01-06T00:00:00.000Z'];
+  const at = (time) => `2026-01-05T${time}:00.000Z`;
+  const project = s.app.kanban.projectRow(key);
+  const says = () => s.app.kanban.updates.wrong({ project, from, until, cut: (words) => words }).map((i) => i.text);
+  const log = (action, detail, time) => sql("INSERT INTO activity (project_id, actor, action, detail, created_at) VALUES (?, 'x', ?, ?, ?)", project.id, action, JSON.stringify(detail), at(time));
+  sql("INSERT INTO lead_rests (project_id, why, note, started_at, until) VALUES (?, 'budget', '15 of 15 minutes', ?, ?)", project.id, at('10:00'), '2026-01-06T08:00:00.000Z');
+  assert.deepEqual(says(), ['It stood still for 14 h 0 min, because its budget was used up. 15 of 15 minutes.']);
+  // Stopped after half an hour, going on at noon, and paused by itself twenty minutes later.
+  log('loop_updated', { status: 'paused' }, '10:30');
+  log('loop_updated', { status: 'stopped' }, '11:00');
+  log('loop_updated', { status: 'running' }, '12:00');
+  log('loop_paused', { reason: 'Stuck' }, '12:20');
+  assert.deepEqual(says(), ['It stood still for 50 min, because its budget was used up. 15 of 15 minutes.']);
+  log('loop_updated', { status: 'paused' }, '09:00');
+  log('loop_started', {}, '10:15');
+  assert.deepEqual(says(), ['It stood still for 35 min, because its budget was used up. 15 of 15 minutes.']);
+});
+
 test('the length holds for any language, for long words and for very short ones', async () => {
   for (const [name, w] of [['words', 'please sign in again and then do the following thing '], ['letters', 'a b c d e f g h i j k l m n o p q r s t '], ['Chinese', '请重新登录然后按照下面的步骤操作直到它可以工作为止。'], ['Thai', 'กรุณาลงชื่อเข้าใช้อีกครั้งแล้วทำตามขั้นตอนต่อไปนี้'], ['one word', 'x'.repeat(60)]]) {
     const key = await lead({}, { in_hands_when: 'delivered' });

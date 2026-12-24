@@ -309,6 +309,22 @@ export class Updates {
     });
   }
 
+  // When the lead wasn't meant to run, as [from, to] in ms, because somebody stopped it or it paused itself. A rest goes on in that time, since a
+  // budget that is used up still is when it starts again. But it isn't the rest that keeps it still.
+  off(projectId, until) {
+    const out = [];
+    let since = null;
+    for (const { action, detail, created_at: at } of this.q("SELECT action, detail, created_at FROM activity WHERE project_id = ? AND action IN ('loop_started', 'loop_updated', 'loop_paused') AND created_at < ? ORDER BY created_at, id").all(projectId, until)) {
+      const status = { loop_started: 'running', loop_paused: 'paused' }[action] ?? JSON.parse(detail).status;
+      if (status !== 'running') since ??= Date.parse(at);
+      else if (since !== null) {
+        out.push([since, Date.parse(at)]);
+        since = null;
+      }
+    }
+    return since === null ? out : [...out, [since, Infinity]];
+  }
+
   wrong({ project, from, until, cut }) {
     const within = [project.id, from, until];
     const items = [];
@@ -320,8 +336,13 @@ export class Updates {
     if (this.q("SELECT 1 FROM activity WHERE project_id = ? AND created_at >= ? AND created_at < ? AND action = 'research_skipped' LIMIT 1").get(...within)) items.push({ text: 'No page opened when it wanted to look on the web, so there was no research.', refs: [board] });
     for (const [why, says] of [['budget', 'its budget was used up'], ['usage', 'no agent could work']]) {
       const rests = this.q('SELECT started_at, ended_at, until, note FROM lead_rests WHERE project_id = ? AND why = ? AND started_at < ? AND COALESCE(ended_at, until) >= ? ORDER BY id').all(project.id, why, until, from);
-      const end = Math.min(Date.parse(until), Date.now());
-      const ms = rests.reduce((sum, r) => sum + Math.max(0, Math.min(end, Date.parse(r.ended_at ?? r.until)) - Math.max(Date.parse(from), Date.parse(r.started_at))), 0);
+      const shared = ([a, b], [c, d]) => Math.max(0, Math.min(b, d) - Math.max(a, c));
+      const day = [Date.parse(from), Math.min(Date.parse(until), Date.now())];
+      const off = this.off(project.id, until);
+      const ms = rests.reduce((sum, r) => {
+        const rest = [Math.max(day[0], Date.parse(r.started_at)), Math.min(day[1], Date.parse(r.ended_at ?? r.until))];
+        return sum + shared(rest, rest) - off.reduce((n, o) => n + shared(rest, o), 0);
+      }, 0);
       if (ms >= 60_000) items.push({ text: `It stood still for ${duration(ms)}, because ${says}. ${stop(cut(rests.at(-1).note, 140))}`, refs: [board] });
     }
     return items;
