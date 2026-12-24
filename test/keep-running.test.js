@@ -75,10 +75,22 @@ test('a board that a lead worked with before is waited for, and never replaced b
   const docker = (code) => async () => {
     throw Object.assign(new Error('Cannot connect to the Docker daemon'), { code });
   };
-  await assert.rejects(ensureBoard({ url, known: true }, { files, exec: docker('ENOENT') }), /Your board was there before/);
+  const never = path.join(tmp, 'never.js');
+  const refused = async (board, exec, why) => {
+    const before = fs.readdirSync(files.data);
+    await assert.rejects(ensureBoard({ url, ...board }, { files, exec, server: never }), why);
+    assert.deepEqual(fs.readdirSync(files.data), before);
+  };
+  const volume = async () => ({ stdout: 'aikanban_kanban-data\n' });
+  await refused({ ours: false }, docker('ENOENT'), /Your board was there before/);
   fs.writeFileSync(files.env, 'COMPOSE_PROJECT_NAME=mine\n');
-  await assert.rejects(ensureBoard({ url }, { files, exec: docker(1) }), /Docker isn't running\. The settings in .* say that your board is in Docker/);
-  assert.deepEqual(fs.readdirSync(files.data), []);
+  await refused({}, docker(1), /Docker isn't running\. The settings in .* say that your board is in Docker/);
+  // One from long ago in this folder is no better than an empty one, unless it is the one that the lead worked with.
+  fs.writeFileSync(path.join(files.data, 'kanban.db'), 'old');
+  await refused({ ours: false }, docker('ENOENT'), /Your board was there before/);
+  await refused({}, docker(1), /say that your board is in Docker/);
+  await refused({}, volume, /You have a board in Docker[\s\S]*To use the one in .*kanban\.db instead, start that with npm start/);
+  await assert.rejects(ensureBoard({ url, ours: true }, { files, exec: volume, server: never }), /The board didn't start/);
 });
 
 // A copy of this repo, a repo to work on, pretend CLIs and a pretend launchd, as on somebody's Mac.
@@ -107,15 +119,22 @@ async function machine({ url } = {}) {
     new Promise((resolve) => {
       execFile(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(kanban, 'scripts', 'lead.js'), ...args], { cwd: home, env, timeout: 90_000 }, (err, stdout, stderr) => resolve({ code: err?.code ?? 0, out: `${stdout}\n${stderr}` }));
     });
+  // As in a window that stays open: {child, out(), done}.
+  const open = (...args) => {
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(kanban, 'scripts', 'lead.js'), ...args], { cwd: home, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let said = '';
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', (d) => (said += d));
+    return { child, out: () => said, done: new Promise((r) => child.on('exit', (code) => r(code))) };
+  };
   const data = path.join(kanban, 'data');
   const agents = path.join(home, 'Library', 'LaunchAgents');
   const plist = () => (fs.existsSync(agents) ? fs.readdirSync(agents).map((f) => path.join(agents, f))[0] : undefined);
   const entry = () => {
     const dir = path.join(data, 'leads');
-    return JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]), 'utf8'));
+    return JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir).find((f) => f.endsWith('.json'))), 'utf8'));
   };
   const log = () => fs.readdirSync(data).filter((f) => /^lead-.*\.log$/.test(f)).map((f) => fs.readFileSync(path.join(data, f), 'utf8')).join('');
-  const boardPid = () => (fs.existsSync(path.join(data, 'board.pid')) ? Number(fs.readFileSync(path.join(data, 'board.pid'), 'utf8')) : 0);
+  const boardPid = () => (fs.existsSync(path.join(data, 'board.json')) ? JSON.parse(fs.readFileSync(path.join(data, 'board.json'), 'utf8')).pid : 0);
   const supervisor = () => Number(fs.readFileSync(path.join(launchd.state, `${readJob(plist()).label}.pid`), 'utf8'));
   // The power goes, and nobody gets to say goodbye.
   const crash = () => {
@@ -135,7 +154,7 @@ async function machine({ url } = {}) {
     const res = await fetch(`${url ?? `http://localhost:${saved.KANBAN_PORT}`}${at}`, { ...options, headers: { 'content-type': 'application/json', 'x-role': 'director', authorization: `Bearer ${saved.KANBAN_API_KEY ?? ''}` } });
     return res.json();
   };
-  return { home, repo, fakes, launchd, lead, plist, entry, log, crash, login, board, boardPid, data };
+  return { home, repo, fakes, launchd, lead, open, plist, entry, log, crash, login, board, boardPid, data };
 }
 const looks = (m) => m.fakes.calls().filter((c) => c.kind === 'look').length;
 
@@ -154,13 +173,14 @@ test('it goes on without a window, after a crash and after a restart, and one co
   await until('the first look, without a window', () => looks(m) > 0);
   const shown = await until('a status that says it runs', async () => { const s = await m.lead('--status'); return s.code === 0 && s; });
   assert.match(shown.out, /running since .*, starts at login/);
-  assert.match(fs.readFileSync(path.join(m.home, 'caffeinate.txt'), 'utf8'), new RegExp(`-i -w ${m.entry().pid}`));
+  const awake = path.join(m.home, 'caffeinate.txt');
+  await until('what keeps the Mac awake', () => fs.existsSync(awake) && fs.readFileSync(awake, 'utf8').includes(`-i -w ${m.entry().pid}`));
   assert.match((await m.lead(m.repo.dir)).out, /is running already/);
 
   // The lead alone is gone: it is back by itself.
   const was = m.entry().pid;
   process.kill(was, 'SIGKILL');
-  await until('another process', () => m.entry().pid && m.entry().pid !== was);
+  await until('another process', () => m.entry().pid && m.entry().pid !== was && m.log().match(/goes on with/g).length > 1);
 
   // The whole machine: the board too, in the middle of a turn. After the login everything comes back, with one board and the same project.
   const projects = (await m.board('/api/projects')).length;
@@ -172,7 +192,9 @@ test('it goes on without a window, after a crash and after a restart, and one co
   m.fakes.set('claude', { signed_in: false }); // Overnight its sign-in ran out.
   m.login();
   await until('a lead after the restart', () => m.entry().pid && m.entry().pid !== at);
-  await until('its next look', () => looks(m) > seen);
+  // The looks of a pretend agent come to nothing. When a round of them was over before the crash, it rests now, until somebody wakes it.
+  const wake = () => m.board(`/api/projects/${m.entry().key}/loop`, { method: 'PATCH', body: JSON.stringify({ wake: true }) });
+  await until('its next look', async () => looks(m) > seen || (await wake(), false));
   assert.equal((await m.board('/api/projects')).length, projects);
   assert.equal((m.log().match(/goes on with/g) ?? []).length, 3, m.log());
 
@@ -200,6 +222,38 @@ test('it goes on without a window, after a crash and after a restart, and one co
   await sleep(500);
   assert.match((await m.lead('--status')).out, /not running\n/);
   assert.match(m.launchd.calls(), /bootout gui\/\d+\/ai-kanban\.lead\./);
+});
+
+test('of two that start on one repo in the same moment, one goes on, and it hands everything back when it is told to stop', { timeout: 120_000 }, async () => {
+  const m = await machine();
+  // What a turn left behind that only read, in a program that was killed.
+  const old = path.join(m.home, '.cache', 'ai-kanban', 'loop', `read-${2 ** 22 + 1}-abcdef`);
+  fs.mkdirSync(old, { recursive: true });
+  const both = [1, 2].map(() => m.open(m.repo.dir));
+  const [other] = await Promise.race(both.map(async (w) => [w, await w.done]));
+  assert.equal(await other.done, 0, other.out());
+  assert.match(other.out(), /The lead of \w+ is running already \(process \d+\)/);
+  const one = both.find((w) => w !== other);
+  await until('the first look', () => looks(m) > 0);
+  assert.equal(fs.existsSync(old), false);
+  assert.equal(m.entry().pid, one.child.pid);
+  assert.equal((await m.board('/api/projects')).length, 1);
+  assert.deepEqual(fs.readdirSync(path.join(m.data, 'leads')).length, 1);
+  assert.equal(m.fakes.calls().filter((c) => c.kind === 'draft_brief').length, 1);
+
+  // In a window of its own there is nothing to turn on in the background.
+  const again = await m.lead(m.repo.dir, '--keep-running');
+  assert.equal(again.code, 1);
+  assert.match(again.out, /It runs in another window, and ends with that\. To have it in the background instead: npm run lead -- --stop/);
+  assert.equal(m.plist(), undefined);
+
+  const began = Date.now();
+  const stopped = await m.lead('--stop');
+  assert.match(stopped.out, /is stopped\. What it was working on is kept/);
+  await one.done;
+  assert.ok(Date.now() - began < 5000, 'also while it waits for the board to have something');
+  assert.equal(fs.readdirSync(path.join(m.home, '.cache', 'ai-kanban', 'turns')).length, 0, 'nothing is left for the next start to do');
+  assert.equal(m.entry().pid, undefined);
 });
 
 test('after a restart it waits until the board is there, as with Docker, and starts none of its own', { skip: !mac && 'launchd is only on a Mac', timeout: 240_000 }, async () => {

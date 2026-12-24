@@ -319,6 +319,7 @@ compares it with this section.
 | `POST /api/projects/:key/loop/start` | member | hands-off | no | Only an admin's start may switch hands-off or lead mode on |
 | `PATCH /api/projects/:key/loop` | member | hands-off | no | Lead mode as above. Anyone here may pause or stop it |
 | `POST /api/projects/:key/loop/next` | no | yes | no | People don't take turns |
+| `POST /api/projects/:key/loop/release` | no | yes | no | An agent gives back its own planning turn |
 | `POST /api/projects/:key/loop/resting` | no | yes | no | An agent's worker says that it is out of usage |
 | `POST /api/projects/:key/loop/swap` | member | hands-off | no | |
 | `POST /api/projects/:key/loop/complete` | no | yes | no | |

@@ -7,7 +7,7 @@ import { matchesAny, matchesGlob, globsOverlap } from './glob.js';
 import { GitReader, GitError } from './git.js';
 import { parseGlossary, lintGlossary, glossaryWarning } from './glossary.js';
 import { matchAllSafe, REGEX_BUDGET_MS } from './safe-regex.js';
-import { ApiError, agentName, csv, flag, list, now, num, obj, oneOf, requireAgent, same, text } from './validate.js';
+import { ApiError, agentName, csv, flag, interruption, list, now, num, obj, oneOf, requireAgent, same, text } from './validate.js';
 import { PullFollower } from './pull-follow.js';
 import { GIT_HOSTS, gitHost, landsLater, taskBranch } from './pull-request.js';
 import { RunnerJobs } from './runner-jobs.js';
@@ -5138,6 +5138,29 @@ export class Kanban {
         this.q('UPDATE project_loops SET active_plan_agent = NULL, active_plan_at = NULL, updated_at = ? WHERE project_id = ?').run(ts, project.id);
       }
       return holders.flatMap((h) => this.releaseAgentClaims(project, h.name, note, ts)).map((r) => ({ ...r, project: project.key }));
+    });
+  }
+
+  // The agent that plans can't finish its turn. interrupted: for a reason that says nothing about what there is to plan, such as a lost
+  // connection. The turn then counts neither towards those that changed nothing nor towards those of its bet.
+  releasePlan(ref, input = {}, actor) {
+    const project = this.projectRow(ref);
+    const name = requireAgent(input.agent ?? actor, 'give back a planning turn');
+    const why = interruption(input);
+    return this.tx(() => {
+      const loop = this.loopRow(project.id);
+      if (!loop?.active_plan_agent || !same(loop.active_plan_agent, name)) return { released: false };
+      const ts = now();
+      const state = JSON.parse(loop.plan_state ?? 'null');
+      if (why && state) {
+        state.repeats -= 1;
+        const bet = /^bet (\d+)$/.exec(state.why);
+        if (bet) this.bets.unplanned(Number(bet[1]));
+      }
+      this.q('UPDATE project_loops SET active_plan_agent = NULL, active_plan_at = NULL, plan_state = ?, updated_at = ? WHERE project_id = ?').run(state && JSON.stringify(state), ts, project.id);
+      this.setEscalations(project.id, 'planning', why ? 'open' : 'cleared');
+      this.log(project.id, null, null, name, 'plan_released', { ...(why && { interrupted: why }) });
+      return { released: true };
     });
   }
 

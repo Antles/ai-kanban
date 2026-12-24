@@ -26,8 +26,10 @@ import { gitHost } from '../src/pull-request.js';
 import { signedHeaders } from '../src/runner-auth.js';
 import { afterAwake } from './awake.js';
 import { boardFetch, boardIsAway, rest } from './board-fetch.js';
+import { readJson, readText } from './files.js';
 import { CERT_FIX, HOSTS, HostTrouble } from './git-hosts.js';
 import { sendUpdates } from './mailer.js';
+import { isStill, newProcess, thisProcess } from './processes.js';
 import { loadRepos, parseRepo } from './repos.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -146,19 +148,71 @@ const worktrees = async (repo) =>
     return { path: get('worktree'), branch: get('branch') };
   });
 
+// Makes git forget one worktree whose folder is gone. `git worktree prune` would also forget the person's own ones, on a drive that just isn't
+// connected.
+export async function forgetWorktree(repo, dir) {
+  const common = (await git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'], { allowFail: true })).stdout;
+  const all = path.join(common, 'worktrees');
+  const same = [dir, real(dir)].map((d) => path.join(d, '.git'));
+  for (const name of common && fs.existsSync(all) ? fs.readdirSync(all) : []) {
+    if (same.includes(readText(path.join(all, name, 'gitdir')).trim())) fs.rmSync(path.join(all, name), { recursive: true, force: true });
+  }
+}
+// Of a folder that may be gone: then of the one it was in.
+const real = (dir) => {
+  try {
+    return fs.realpathSync(dir);
+  } catch {
+    const up = path.dirname(dir);
+    return up === dir ? dir : path.join(real(up), path.basename(dir));
+  }
+};
+
+// Folders that are in use now. What runs in one is written down next to it, for whoever clears up after a program that was killed.
+const inUse = new Set();
+const notesOf = (dir) => `${dir}.json`;
+
 // Checks a commit out in a folder of its own, runs fn in it, and removes it again.
 export async function withCheckout(repo, commit, workDir, label, fn) {
   fs.mkdirSync(workDir, { recursive: true });
-  const dir = fs.mkdtempSync(path.join(workDir, `${label}-`));
+  const dir = fs.mkdtempSync(path.join(workDir, `${label}-${process.pid}-`));
+  inUse.add(dir);
   try {
     await git(repo, ['worktree', 'add', '--detach', '--force', dir, commit]);
     return await fn(dir);
   } finally {
-    await git(repo, ['worktree', 'remove', '--force', dir], { allowFail: true });
-    fs.rmSync(dir, { recursive: true, force: true });
-    await git(repo, ['worktree', 'prune'], { allowFail: true });
+    await removeCheckout(repo, dir);
   }
 }
+
+async function removeCheckout(repo, dir) {
+  inUse.delete(dir);
+  await git(repo, ['worktree', 'remove', '--force', dir], { allowFail: true });
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(notesOf(dir), { force: true });
+  await forgetWorktree(repo, dir);
+}
+
+// Clears up after a program that was killed: its folders, and what still runs in them.
+export async function sweepCheckouts(workDir) {
+  for (const name of fs.existsSync(workDir) ? fs.readdirSync(workDir) : []) {
+    const pid = Number(/^[a-z]+-(\d+)-\w+$/.exec(name)?.[1]);
+    const dir = path.join(workDir, name);
+    if (!pid || inUse.has(dir) || (await isStill({ pid }))) continue;
+    const runs = readJson(notesOf(dir));
+    if (runs?.started && (await isStill(runs))) endGroup(runs.pid);
+    // "gitdir: <repo>/.git/worktrees/<name>"
+    const repo = /^gitdir: (.*)[/\\]worktrees[/\\][^/\\]+$/m.exec(readText(path.join(dir, '.git')))?.[1];
+    if (repo && fs.existsSync(repo)) await removeCheckout(repo, dir);
+    else for (const gone of [dir, notesOf(dir)]) fs.rmSync(gone, { recursive: true, force: true });
+  }
+}
+
+const endGroup = (pid) => {
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {}
+};
 
 // ---------------------------------------------------------------- checks
 
@@ -178,11 +232,8 @@ export function runCommand(command, cwd, { timeoutMs, signal } = {}) {
     let timedOut = false;
     // Its own process group, so a timeout also ends what the command started.
     const child = spawn('/bin/sh', ['-c', command], { cwd, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
-    const kill = () => {
-      try {
-        process.kill(-child.pid, 'SIGKILL');
-      } catch {}
-    };
+    if (child.pid && inUse.has(cwd)) fs.writeFileSync(notesOf(cwd), JSON.stringify(newProcess(child.pid)));
+    const kill = () => child.pid && endGroup(child.pid);
     const limit = afterAwake(timeoutMs, () => {
       timedOut = true;
       kill();
@@ -317,58 +368,94 @@ async function hostBase(job, opts, log) {
 async function withRepoLock(repo, fn) {
   const common = (await git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).stdout;
   const lock = path.join(common, 'ai-kanban-merge.lock');
+  // Left by a runner that was killed: its process is gone, or, when it ran on another machine or in a container, nothing has touched it.
   try {
-    if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) fs.rmSync(lock, { force: true });
+    const { host, ...by } = readJson(lock) ?? {};
+    if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS || (host === os.hostname() && !(await isStill(by)))) fs.rmSync(lock, { force: true });
   } catch {}
-  let handle;
   try {
-    handle = fs.openSync(lock, 'wx');
+    fs.writeFileSync(lock, JSON.stringify({ ...thisProcess(), host: os.hostname() }), { flag: 'wx' });
   } catch {
-    return { status: 'retry', checks: [], message: 'Another runner is merging into this repo.' };
+    return { status: 'retry', busy: true, checks: [], message: 'Another runner is merging into this repo.' };
   }
   const beat = setInterval(() => fs.utimesSync(lock, new Date(), new Date()), 60_000);
   try {
     return await fn();
   } finally {
     clearInterval(beat);
-    fs.closeSync(handle);
     fs.rmSync(lock, { force: true });
   }
 }
 
-// Files that the merge would change where the base branch is checked out, and that somebody has work in: changed and not committed, or
-// there without git knowing about it. Git itself would write over one that is ignored.
+// What git keeps in its folder while somebody is in the middle of something, and what that is.
+const UNDER_WAY = [['rebase-merge', 'rebase'], ['rebase-apply/applying', 'am'], ['rebase-apply', 'rebase'], ['MERGE_HEAD', 'merge'], ['CHERRY_PICK_HEAD', 'cherry-pick'], ['REVERT_HEAD', 'revert']];
+
+// Where the base branch is checked out: {path, doing}. doing: what a person has begun there and not finished. While they rebase it, git calls
+// no branch checked out, and still needs it to stay where it is.
+async function homeOf(repo, branch) {
+  const ref = `refs/heads/${branch}`;
+  for (const w of await worktrees(repo)) {
+    if (w.branch && w.branch !== ref) continue;
+    const dir = (await git(w.path, ['rev-parse', '--absolute-git-dir'], { allowFail: true })).stdout;
+    if (!dir) continue;
+    const doing = UNDER_WAY.find(([name]) => fs.existsSync(path.join(dir, name)))?.[1] ?? null;
+    if (w.branch || ['rebase-merge', 'rebase-apply'].some((d) => readText(path.join(dir, d, 'head-name')).trim() === ref)) return { path: w.path, doing };
+  }
+  return null;
+}
+
+// Why the merge can't be brought to where the base branch is checked out, as {message, fix}, or null: somebody is in the middle of something
+// there, or has work in a file that it would change. That is one that is changed and not committed, also when git was told to look away from
+// it, or one that git doesn't know. Git itself would write over one that is ignored.
 async function inTheWay(job, baseSha, mergedSha) {
-  const home = (await worktrees(job.repo_path)).find((w) => w.branch === `refs/heads/${job.base_branch}`);
+  const home = await homeOf(job.repo_path, job.base_branch);
   if (!home) return null;
+  if (home.doing) return { message: `Somebody is in the middle of a ${home.doing} of ${job.base_branch} in ${home.path}`, fix: `Finish it, or end it with git ${home.doing} --abort. The merge is tried again by itself.` };
   const list = async (...args) => (await git(home.path, args)).stdout.split('\0').filter(Boolean);
   const [changed, added, theirs] = await Promise.all([
     list('diff', '-z', '--name-only', '--no-renames', baseSha, mergedSha),
     list('diff', '-z', '--name-only', '--no-renames', '--diff-filter=A', baseSha, mergedSha),
     list('diff', '-z', '--name-only', '--no-renames', 'HEAD'),
   ]);
+  // "S": skip-worktree. A small letter: assume-unchanged.
+  const hidden = (await list('ls-files', '-z', '-v')).filter((l) => /^[Sa-z] /.test(l)).map((l) => l.slice(2)).filter((f) => changed.includes(f) && fs.existsSync(path.join(home.path, f)));
+  for (const f of hidden) {
+    const [here, known] = await Promise.all([['hash-object', '--', f], ['rev-parse', `HEAD:${f}`]].map((args) => git(home.path, args, { allowFail: true })));
+    if (here.stdout !== known.stdout) theirs.push(f);
+  }
   const files = changed.filter((f) => theirs.includes(f) || (added.includes(f) && fs.existsSync(path.join(home.path, f))));
-  if (!files.length) return null;
-  return {
-    message: `${job.base_branch} is checked out in ${home.path}, and there is work in ${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''} that isn't committed`,
-    fix: 'Commit it, or move it away. The merge is tried again by itself.',
-  };
+  if (files.length) {
+    return {
+      message: `${job.base_branch} is checked out in ${home.path}, and there is work in ${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''} that isn't committed`,
+      fix: 'Commit it, or move it away. The merge is tried again by itself.',
+    };
+  }
+  // Whatever else git would refuse, such as a lock that a program left behind. This only asks.
+  const asked = await git(home.path, ['read-tree', '-n', '-m', '-u', 'HEAD', mergedSha], { allowFail: true });
+  return asked.ok ? null : refused(job, home, asked);
 }
+const refused = (job, home, out) => ({
+  message: `Can't update ${job.base_branch} in ${home.path}: ${(out.stderr || out.stdout).split('\n').filter(Boolean).slice(0, 12).join('\n')}`,
+  fix: `Put that right in ${home.path}. The merge is tried again by itself.`,
+});
 
 // Moves the base branch to the tested merge. Where it's checked out the files have to follow, so that goes
-// through a fast-forward, which refuses rather than overwrite anyone's uncommitted work.
+// through a fast-forward, which refuses rather than overwrite anyone's uncommitted work. Returns why it couldn't, or null.
 async function land(job, baseSha, mergedSha) {
   const ref = `refs/heads/${job.base_branch}`;
-  const home = (await worktrees(job.repo_path)).find((w) => w.branch === ref);
-  if ((await revParse(job.repo_path, ref)) !== baseSha) return { retry: `${job.base_branch} moved while the merge was being tested.` };
+  const moved = { busy: true, message: `${job.base_branch} moved while the merge was being tested.` };
+  if ((await revParse(job.repo_path, ref)) !== baseSha) return moved;
+  // The checks took a while, and somebody may have begun something since.
+  const theirs = await inTheWay(job, baseSha, mergedSha);
+  if (theirs) return { held: true, ...theirs };
+  const home = await homeOf(job.repo_path, job.base_branch);
   if (home) {
     const out = await git(home.path, ['merge', '--ff-only', mergedSha], { allowFail: true });
-    if (!out.ok) return { retry: `Can't update ${job.base_branch} in ${home.path}: ${out.stderr.split('\n').slice(0, 12).join('\n')}` };
-  } else {
-    const out = await git(job.repo_path, ['update-ref', '-m', `kanban: merge ${job.task.key}`, ref, mergedSha, baseSha], { allowFail: true });
-    if (!out.ok) return { retry: `${job.base_branch} moved while the merge was being tested.` };
+    // Not foreseen, so the checks would run again each time.
+    return out.ok ? null : { held: true, wait_seconds: 900, ...refused(job, home, out) };
   }
-  return {};
+  const out = await git(job.repo_path, ['update-ref', '-m', `kanban: merge ${job.task.key}`, ref, mergedSha, baseSha], { allowFail: true });
+  return out.ok ? null : moved;
 }
 
 // The task's own worktree and branch have done their job once the work is on the base branch. Anything
@@ -423,8 +510,8 @@ async function merge(job, opts, log) {
         return { status: 'failed', checks, base_sha: baseSha, ...(broken.length === failed.length && { base_broken: broken }) };
       }
       if (!already) {
-        const { retry } = await land(job, baseSha, mergedSha);
-        if (retry) return { status: 'retry', checks: [], message: retry };
+        const not = await land(job, baseSha, mergedSha);
+        if (not) return { status: 'retry', checks: [], ...not };
         log(`landed on ${job.base_branch} as ${mergedSha.slice(0, 10)}`);
       }
       await tidy(job, mergedSha);
@@ -827,6 +914,7 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
   const told = new Set();
   const held = new Map(); // merges that wait for a person: said once, not every minute
   const startedAt = Date.now();
+  await sweepCheckouts(opts.workDir).catch((err) => log(`(${err.message})`));
   const worker = async () => {
     while (!opts.signal?.aborted) {
       let job;
@@ -881,7 +969,7 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
         continue;
       }
       // A run cut short by a shutdown says nothing about the work, unless it had already landed.
-      if (opts.signal?.aborted && !result.merged_sha && !result.pull_request) result = { status: 'retry', checks: [], message: 'The runner was stopped.' };
+      if (opts.signal?.aborted && !result.merged_sha && !result.pull_request) result = { status: 'retry', busy: true, checks: [], message: 'The runner was stopped.' };
       for (let attempt = 1; ; attempt++) {
         try {
           const out = await client.finish(job.id, { ...result, lease: job.lease });

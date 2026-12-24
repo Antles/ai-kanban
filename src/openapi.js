@@ -891,6 +891,14 @@ export function buildOpenApi(baseUrl) {
         parameters: [projectKey],
         post: { summary: 'Claim next loop turn (implement, review, plan, verify_completion, wait, or stop; in lead mode also a lead turn, with lead_turn: {id, kind, limits, folder}); supports wait_seconds long-poll. A worker that holds its agent to the limits of a turn says to which: isolated: ["web", "read", "run"] (or true for all). Turns that read the web only go to those. While a lead rests, the answer is wait, with rest: {why, note, since, until}', responses: { 200: json({ type: 'object' }), ...errors } },
       },
+      '/api/projects/{key}/loop/release': {
+        parameters: [projectKey],
+        post: {
+          summary: "Give back your planning turn when you can't finish it, so that the next agent can plan. With interrupted it doesn't count as a turn that planned nothing",
+          requestBody: body({ type: 'object', properties: { agent: { type: 'string' }, interrupted: { type: 'string', enum: INTERRUPTED, description: 'What stopped the agent, when that says nothing about the work' } } }),
+          responses: { 200: json({ type: 'object', properties: { released: { type: 'boolean', description: "false when it wasn't yours, or was over" } } }), ...errors },
+        },
+      },
       '/api/projects/{key}/loop/resting': {
         parameters: [projectKey],
         post: {
@@ -1154,7 +1162,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/runner/jobs/{id}/finish': {
         parameters: [runId],
-        post: { summary: 'Runner only: report a job\'s result: {status: passed|failed|retry|not_here, lease, message?, checks?}. not_here with lacks: commit|base means that this machine lacks it, and the job goes to another. 409 when the job was handed to someone else since. For a pull request also {pull_request: {number, url, head_sha, created}}, and with retry a fix that a person can follow, and wait_seconds when the git host wants to be left alone. For a merge that somebody\'s uncommitted work is in the way of: retry with held: true, message and fix. It is tried again every minute, uses up no tries and never sends the work back', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Runner only: report a job\'s result: {status: passed|failed|retry|not_here, lease, message?, checks?}. not_here with lacks: commit|base means that this machine lacks it, and the job goes to another. 409 when the job was handed to someone else since. For a pull request also {pull_request: {number, url, head_sha, created}}, and with retry a fix that a person can follow, and wait_seconds when the git host wants to be left alone. For a merge that somebody\'s uncommitted work is in the way of: retry with held: true, message and fix. It is tried again every minute (or after wait_seconds, if that is longer), uses up no tries and never sends the work back. retry with busy: true uses up none either: something of the runner\'s own came in between, such as another merge', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/tasks/{ref}/heartbeat': {
         parameters: [taskRef],

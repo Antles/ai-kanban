@@ -495,7 +495,7 @@ address where you can watch: `http://localhost:8080`, or the next free port. Fro
 | stop it for good | `npm run lead -- --stop ~/code/my-app`: now, and at login. What it was working on is kept |
 | stop the board too | `npm run lead -- --stop-board`. Everything on it is kept |
 
-If a finished change touches a file that you have uncommitted work in, its merge waits until you have committed that, and so does what builds
+If a finished change touches a file that you have uncommitted work in, or if you are in the middle of a merge or rebase, its merge waits until you are done with that, and so does what builds
 on it. The Inbox and the Lead view say so. It goes on by itself then. The board's data is in `~/ai-kanban/data`, and its key and port in `~/ai-kanban/.env`. In your project, the lead only adds branches
 that start with `kanban/` and the folder `.kanban/`, which git ignores. Other options: `npm run lead -- --help`. On a [team board](#work-as-a-team), or to use a project that you have set up yourself, start the lead in the
 **Lead** view, or with `npm run loop -- APP --agents claude,codex --lead`.

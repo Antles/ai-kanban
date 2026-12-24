@@ -42,7 +42,7 @@ Each version says what changed and whether you need to do anything when you upgr
 - **The lead runs day after day.** `npm run lead -- ~/code/my-app --keep-running` has it go on in the background, and start again at login and after
   a crash (macOS). `--status` shows each lead and what needs you, `--stop` ends one for good, and `--stay-awake` keeps the Mac from going to sleep by itself.
 - **Time asleep doesn't count.** When the machine slept, no agent loses its claim or its turn for having been silent, and no time limit or budget in
-  minutes is used up. Work that sleep cut off starts again at once.
+  minutes is used up. Work that sleep cut off starts again soon after the machine is awake.
 - **An agent that can't work rests, and the others go on:** when its sign-in ran out, when there is no connection, or when its CLI is gone. The Lead view
   says what to do. Its work goes back without counting as a failed try, and it is back soon after somebody put it right.
 - **One update a day from the lead,** at the top of the Lead view and as one file: what changed, whether it helped, what went wrong, what needs you, what
@@ -57,6 +57,8 @@ Each version says what changed and whether you need to do anything when you upgr
 - Text that a git host doesn't show, on the line that opens a block of code, no longer reaches agents with a pull request's comments.
 - A merge that would touch a file somebody has uncommitted work in now waits for that person, and the board says so. Before, the work was sent back
   after five tries as if something were wrong with it. A file that git ignores isn't written over any more either.
+- A merge waits while somebody is in the middle of a merge or rebase of the base branch. One that was cut off, or that finds another runner merging,
+  doesn't count as a failed try, and the lock of a runner that was killed holds nobody up any more.
 - `npm run loop` runs a runner whenever none does, also later on. Started right after another one had stopped, it took that one to be still
   there, and nothing was checked or merged from then on.
 

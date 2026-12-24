@@ -1822,6 +1822,8 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `paused the loop: ${esc(a.detail.reason)}`;
     case 'loop_resting':
       return `lets the lead rest until ${esc(fullDate(a.detail.until))}: ${esc(a.detail.note)}`;
+    case 'plan_released':
+      return `gave its planning turn back${a.detail.interrupted ? `: ${esc({ usage: 'out of usage', signed_out: 'signed out', offline: 'no connection', asleep: 'the machine slept', stopped: 'it was stopped' }[a.detail.interrupted] ?? 'it can’t work for now')}` : ''}`;
     case 'loop_out_of_usage':
       if (a.detail.why) return `can’t work for now: ${esc({ signed_out: 'signed out', offline: 'no connection', missing: 'its program isn’t there', uncapped: 'it pays for each use, and has no limit' }[a.detail.why] ?? a.detail.reason ?? a.detail.why)}${a.detail.fix ? `. To put that right: ${esc(a.detail.fix)}` : ''}`;
       return `is out of usage until about ${esc(fullDate(a.detail.until))}`;

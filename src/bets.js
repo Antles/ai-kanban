@@ -768,6 +768,11 @@ export class Bets {
 
   // ------------------------------------------------------------- tasks and people
 
+  // A planning turn that was cut short doesn't count. In a tx.
+  unplanned(id) {
+    this.q('UPDATE bets SET planned = MAX(0, planned - 1) WHERE id = ?').run(id);
+  }
+
   // One more task for the planning turn's count. In a tx.
   planned(bet) {
     this.q('UPDATE bets SET planned = planned + 1 WHERE id = ?').run(bet.id);

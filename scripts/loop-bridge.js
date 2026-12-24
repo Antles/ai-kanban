@@ -20,9 +20,18 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { agentEnv, askSignIn, capsFor, ensureMcp, howItPays, keyFor, loadAgents, parseAgentList } from './agents.js';
 import { boardFetch, rest } from './board-fetch.js';
-import { boardApi, createWorker, killRunning } from './loop-worker.js';
+import { boardApi, createWorker, killRunning, newShared } from './loop-worker.js';
 import { loadRepos } from './repos.js';
 import { enabledMessage, hasRunnerHere, parseRunnerArgs, runRunner, runnerClient } from './runner.js';
+
+// Ends the CLIs and the checks that are running. What was being worked on is handed back first. If that takes long, for one because the board
+// is away, the next start does it (turn-note.js).
+const HAND_BACK_MS = 8000;
+export function stopNow(stop) {
+  killRunning();
+  stop.abort();
+  setTimeout(() => process.exit(1), HAND_BACK_MS).unref();
+}
 
 // Where the person is who starts it: a lead's days are theirs, also when the board runs elsewhere.
 export const hereZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -211,7 +220,7 @@ export function execChild(cmd, args, { cwd, env, timeout } = {}) {
     child.on('close', (code) => {
       clearTimeout(timer);
       if (code === 0) resolve({ code, stdout, stderr });
-      else reject(new Error(`${cmd} exited with code ${code}: ${stderr.trim() || stdout.trim()}`));
+      else reject(Object.assign(new Error(`${cmd} exited with code ${code}: ${stderr.trim() || stdout.trim()}`), { stdout, stderr }));
     });
   });
 }
@@ -396,8 +405,8 @@ export async function assertCapped(specs, config, exec = execChild) {
 export const participantsOf = (specs) => specs.map((s) => ({ agent: s.agent, ...(s.roles && { roles: s.roles }), ...(s.provider && { provider: s.provider }) }));
 
 // Runs the agents named in --agents until the loop ends, with a runner alongside when the project needs one
-// and none is up. Returns how each worker ended.
-export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new Date().toISOString().slice(11, 19)}] [${tag}] ${msg}`), state = {}, agents = loadAgents({ file: opts.agentsFile }), exec = execChild, deps = {} } = {}) {
+// and none is up. Returns how each worker ended. signal: stop now, and hand back what is under way.
+export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new Date().toISOString().slice(11, 19)}] [${tag}] ${msg}`), state = {}, signal, agents = loadAgents({ file: opts.agentsFile }), exec = execChild, retryMs = 60_000, deps = {} } = {}) {
   const specs = parseAgentList(opts.agents, agents);
   if (!specs.length) throw new Error('--agents needs at least one agent, e.g. --agents claude,codex');
   // On a team board the bridge has no name of its own: it speaks as the first of its agents.
@@ -459,6 +468,8 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
   } else if (Object.keys(opts.budgets).length) await board('PATCH', `${at}/loop`, opts.budgets);
 
   const stop = new AbortController();
+  if (signal?.aborted) stop.abort();
+  signal?.addEventListener('abort', () => stop.abort(), { once: true });
   // Runs one where none does, and looks again while agents work: one that was stopped a moment ago still seems to be there for a while,
   // and one that somebody runs apart can end at any time. Without it, nothing would be checked or merged any more.
   const lacksRunner = async (p) =>
@@ -481,15 +492,26 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
   const signIn = async (s) => {
     const is = await askSignIn(s, exec);
     if (is !== 'ready' || !opts.keep) return is;
-    const { config } = await board('GET', `${at}/loop`);
+    const { config } = await board('GET', `${at}/loop`).catch(() => ({}));
+    if (!config) return is; // The board is away. No turn comes from it before it is back, and then this is asked again.
     return (await uncapped([s], config, exec)).length ? 'uncapped' : 'ready';
   };
+  // What the agents of this program share, since they work next to each other on one machine.
+  const shared = newShared();
   const workers = specs.map((spec) =>
-    createWorker(opts, spec, { signIn, ...deps, log: (msg) => log(spec.agent, msg), buildMcpPrompt: (turn, dir) => `${buildTurnPrompt(opts.project, spec.agent, opts.aside && !turn.task ? { ...turn, repo_path: dir } : turn, opts.url)}${turn.task?.workspace ? `\n\nYou are already in the task's workspace (${dir}).` : opts.aside ? `\n\nYou are in a clean copy of the base branch (${dir}). It is thrown away afterwards, so change nothing. Stay out of the repo's own folder: somebody may have work in it that isn't committed.` : ''}\n\nDo only this turn: don't call loop_next_turn. You're started again for the next one.` }),
+    createWorker(opts, spec, { signIn, signal, shared, ...deps, log: (msg) => log(spec.agent, msg), buildMcpPrompt: (turn, dir) => `${buildTurnPrompt(opts.project, spec.agent, opts.aside && !turn.task ? { ...turn, repo_path: dir } : turn, opts.url)}${turn.task?.workspace ? `\n\nYou are already in the task's workspace (${dir}).` : opts.aside ? `\n\nYou are in a clean copy of the base branch (${dir}). It is thrown away afterwards, so change nothing. Stay out of the repo's own folder: somebody may have work in it that isn't committed.` : ''}\n\nDo only this turn: don't call loop_next_turn. You're started again for the next one.` }),
   );
   const ended = await Promise.all(
     workers.map(async (w) => {
-      const out = await w.work(state);
+      let out;
+      // One that fails for a reason nobody foresaw must not take the others with it: whoever starts the lead again would have them twice.
+      while (!out) {
+        out = await w.work(state).catch((err) => {
+          log(w.name, `stopped: ${err.message}`);
+          return opts.keep && !state.stopping ? null : { ended: 'broken', reason: err.message };
+        });
+        if (!out) await rest(retryMs, stop.signal);
+      }
       if (['missing', 'refused', 'broken'].includes(out.ended)) log(w.name, `left the loop: ${out.reason}`);
       return { agent: w.name, ...out };
     }),
@@ -553,18 +575,20 @@ async function main() {
     process.exit(opts.help ? 0 : 1);
   }
   const state = { stopping: false };
+  const stop = new AbortController();
   for (const sig of ['SIGINT', 'SIGTERM']) {
     process.on(sig, () => {
       if (state.stopping || sig === 'SIGTERM') {
-        killRunning();
-        process.exit(1);
+        state.stopping = true;
+        stopNow(stop);
+        return;
       }
       state.stopping = true;
       console.log('\nStopping loop bridge after active turns finish… (Ctrl-C again to stop now)');
     });
   }
   if (opts.agents) {
-    const ended = await runAgents(opts, { state });
+    const ended = await runAgents(opts, { state, signal: stop.signal });
     const limit = ended.find((e) => e.ended === 'limit');
     if (limit) console.log(limit.reason);
     process.exit(limit ? 3 : ended.every((e) => ['missing', 'refused', 'broken'].includes(e.ended)) ? 1 : 0);

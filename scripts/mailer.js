@@ -3,8 +3,8 @@
 // agent is given them.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { writeJson } from './files.js';
 import { MailError, isAddress, sendMail } from './smtp.js';
 
 const LOOK_MS = 60_000;
@@ -61,10 +61,7 @@ export function readMail(file) {
   return { ...mail, user: mail.user || mail.from, at: timeOf(mail.at), changed: String(mtimeMs) };
 }
 export function saveMail(file, mail) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const fresh = `${file}.${process.pid}`;
-  fs.writeFileSync(fresh, `${JSON.stringify(mail, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(fresh, file);
+  writeJson(file, mail, { mode: 0o600 });
 }
 // A lead that starts on another board has its updates sent too.
 export function addBoard(file, url) {

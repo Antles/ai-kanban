@@ -8,7 +8,7 @@ import path from 'node:path';
 import { loadAgents, parseAgentList, twoModels } from '../scripts/agents.js';
 import { findChecks, ranNothing } from '../scripts/find-checks.js';
 import { hereZone } from '../scripts/loop-bridge.js';
-import { chooseAgents, ensureBoard, lookAtRepo, lookForAgents, parseLeadArgs, projectKey, startLead, stopBoard } from '../scripts/lead.js';
+import { chooseAgents, ensureBoard, leadStatus, lookAtRepo, lookForAgents, parseLeadArgs, projectKey, startLead, stopBoard, stopLead } from '../scripts/lead.js';
 import { saveMail } from '../scripts/mailer.js';
 import { installFakes } from './fake-agent-cli.js';
 import { tempRepo } from './helpers.js';
@@ -63,12 +63,12 @@ function repoWith(files) {
 }
 const env = {};
 // Starts it, and stops it at the first look for evidence, or whenever until() says so.
-async function start(folder, { files, fakes, args = [], until = (calls) => calls.some((c) => c.kind === 'look'), ...more }) {
+async function start(folder, { files, fakes, quick = ['--wait', '1', '--poll', '1'], args = [], until = (calls) => calls.some((c) => c.kind === 'look'), ...more }) {
   const lines = [];
   const state = { stopping: false };
   const poll = setInterval(() => (state.stopping ||= until(fakes.calls(), lines)), 100);
   try {
-    const out = await startLead(parseLeadArgs([folder, '--wait', '1', '--poll', '1', ...args], env), { say: (line) => lines.push(line), files, env, state, ...more });
+    const out = await startLead(parseLeadArgs([folder, ...quick, ...args], env), { say: (line) => lines.push(line), files, env, state, ...more });
     return { ...out, said: lines.join('\n') };
   } finally {
     clearInterval(poll);
@@ -206,24 +206,31 @@ test('what is wrong with the folder is said in words, and an address that is tak
   await assert.rejects(lookAtRepo(path.join(plain, 'nowhere')), /There is no /);
   await assert.rejects(lookAtRepo(plain), /isn't a git repo[\s\S]*Run git init there/);
   await assert.rejects(lookAtRepo(repoWith(null).dir), /has no commit yet/);
+  const bare = path.join(plain, 'bare.git');
+  repoWith({ 'a.txt': 'a' }).git('clone', '-q', '--bare', '.', bare);
+  await assert.rejects(lookAtRepo(bare), /is a bare repo: it has no files to work with\. Make a clone of it/);
   const repo = repoWith({ 'src/a.txt': 'a' });
   repo.git('branch', '-m', 'trunk');
   assert.equal((await lookAtRepo(path.join(repo.dir, 'src'))).base, 'trunk', 'a folder inside it stands for the repo');
   await assert.rejects(lookAtRepo(repo.dir, 'gone'), /has no branch gone/);
 
-  const other = createServer((req, res) => res.end('{"ok":true}'));
-  await new Promise((r) => other.listen(0, '127.0.0.1', r));
-  const { port } = other.address();
+  // Not one of those that the system hands out: the next one could be a board of another test.
+  const other = createServer((req, res) => res.end('{"ok":true}')).unref();
+  const port = 20_000 + Math.floor(Math.random() * 20_000);
+  await new Promise((resolve, reject) => other.once('error', reject).listen(port, '127.0.0.1', resolve));
   const files = await home({ port });
   withClis({});
   const lines = [];
-  const board = await ensureBoard({ url: `http://localhost:${port}`, apiKey: '', directorKey: '' }, { files, say: (l) => lines.push(l) });
-  other.close();
+  const board = await ensureBoard({ url: `http://localhost:${port}`, apiKey: '', directorKey: '' }, { files, exec: noDocker, say: (l) => lines.push(l) });
   assert.notEqual(new URL(board.url).port, String(port));
   assert.match(lines[0], /is taken by something else/);
   assert.match(fs.readFileSync(files.env, 'utf8'), new RegExp(`KANBAN_PORT=${new URL(board.url).port}\\n`));
   assert.equal(await stopBoard(files), true);
   assert.equal(await stopBoard(files), false, 'only one that it started');
+  // With a board of the person's own somewhere, a new one next to it would only confuse.
+  const inDocker = async () => ({ stdout: 'kanban_kanban-data\n', stderr: '' });
+  await assert.rejects(ensureBoard({ url: `http://localhost:${port}` }, { files: await home({ port }), exec: inDocker }), /You have a board in Docker, and something else answers at/);
+  await assert.rejects(ensureBoard({ url: `http://localhost:${port}`, ours: false }, { files, exec: noDocker }), /Something else answers at .* this command didn't start it/);
   await assert.rejects(ensureBoard({ url: 'http://board.example.invalid:8080' }, { files }), /No board answers at/);
 });
 
@@ -232,6 +239,136 @@ test('a board in Docker that is down is not replaced by an empty one', async () 
   const url = `http://localhost:${await freePort()}`;
   await assert.rejects(ensureBoard({ url }, { files, exec: async () => ({ stdout: 'kanban_kanban-data\n', stderr: '' }) }), /You have a board in Docker, and nothing answers at/);
   assert.ok(!fs.existsSync(files.data));
+});
+
+const noDocker = async () => {
+  throw Object.assign(new Error('no docker'), { code: 'ENOENT' });
+};
+const recordOf = (files) => {
+  const dir = path.join(files.data, 'leads');
+  const names = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+  assert.ok(names.length < 2 && !names.some((f) => f.endsWith('.lock')), names.join(' '));
+  return names.length ? JSON.parse(fs.readFileSync(path.join(dir, names[0]), 'utf8')) : null;
+};
+const launchd = (jobs) => ({ works: true, isOn: () => jobs.length > 0, turnOn: async (job) => jobs.push(job), turnOff: async () => false });
+
+test('a CLI that was installed since joins the next time, and the branch that was named once stays, also when none is checked out', { timeout: 120_000 }, async () => {
+  const files = await home();
+  let fakes = withClis({ claude: {} });
+  const repo = repoWith(NODE);
+  repo.git('branch', '-m', 'develop');
+  repo.git('checkout', '-q', '--detach');
+  await assert.rejects(start(repo.dir, { files, fakes }), /Which branch of .* should finished work go to\?/);
+  assert.equal(recordOf(files), null);
+  const first = await start(repo.dir, { files, fakes, args: ['--base', 'develop'] });
+  assert.match(first.said, /Claude Code, with two models/);
+  assert.match(recordOf(files).chosen, /^claude=claude:\S+,claude-2=claude:\S+$/);
+  assert.equal(recordOf(files).base, 'develop');
+
+  fakes = withClis({ claude: {}, codex: {} });
+  const second = await start(repo.dir, { files, fakes });
+  assert.match(second.said, /Agents   Claude Code and Codex\. What one builds, another checks/);
+  assert.equal(recordOf(files).chosen, 'claude,codex');
+  const loop = await boardOf(files)(`/api/projects/${first.key}/loop`);
+  assert.deepEqual(loop.participants.map((p) => p.agent), ['claude', 'codex']);
+
+  // A third one joins those two. One that is signed out for now keeps its place.
+  fakes = withClis({ claude: { signed_in: false }, codex: {}, agy: {} });
+  await start(repo.dir, { files, fakes });
+  assert.equal(recordOf(files).chosen, 'claude,codex,gemini');
+  // Whom somebody named, they stay with.
+  await start(repo.dir, { files, fakes: withClis({ claude: {}, codex: {}, agy: {} }), args: ['--agents', 'claude,codex'] });
+  await start(repo.dir, { files, fakes: withClis({ claude: {}, codex: {}, agy: {} }) });
+  assert.equal(recordOf(files).agents, 'claude,codex');
+});
+
+test('limits and options that are given to a lead in the background reach it, or it says that they did not', { timeout: 120_000 }, async () => {
+  const files = await home();
+  const fakes = withClis({ claude: {}, codex: {} });
+  const dir = path.join(fs.mkdtempSync(path.join(tmp, 'odd-')), "my app's");
+  fs.renameSync(repoWith(NODE).dir, dir);
+  const jobs = [];
+  const { key } = await start(dir, { files, fakes });
+  const proxies = { PATH: process.env.PATH, HTTPS_PROXY: 'ann:secret@proxy.example:3128', HTTP_PROXY: 'http://proxy.example:3128' };
+  const config = async () => (await boardOf(files)(`/api/projects/${key}/loop`)).config;
+  const kept = await start(dir, { files, fakes, env: proxies, login: launchd(jobs), args: ['--keep-running', '--budget-minutes', '30', '--looks', '1'] });
+  assert.equal(kept.kept, true);
+  assert.deepEqual([(await config()).budget_minutes, (await config()).look_turns], [30, 1]);
+  assert.match(kept.said, /You limited it to 30 minutes of work a day/);
+  assert.deepEqual([jobs[0].env.HTTPS_PROXY, jobs[0].env.HTTP_PROXY], [undefined, 'http://proxy.example:3128']);
+  assert.doesNotMatch(JSON.stringify(jobs), /secret/);
+  assert.match(kept.said, /HTTPS_PROXY has a login in it, so that isn't written down for the background either/);
+  assert.ok(kept.said.includes(`--stop '${dir.replace("'", "'\\''")}'`), kept.said);
+  assert.equal(recordOf(files).pid, undefined, 'this command is not the lead');
+
+  const more = await start(dir, { files, fakes, login: launchd(jobs), quick: [], args: ['--budget-minutes', '50'] });
+  assert.deepEqual([more.already, more.undone, (await config()).budget_minutes], [true, false, 50]);
+  assert.match(more.said, /starts at login and runs in the background[\s\S]*It keeps to the new limits from now on/);
+  const left = await start(dir, { files, fakes, login: launchd(jobs), quick: [], args: ['--agents', 'codex,claude', '--turn-timeout', '5'] });
+  assert.equal(left.undone, true);
+  assert.match(left.said, /Not done: --agents and --turn-timeout\. That needs a new start: npm run lead -- --stop '/);
+});
+
+test('a board that ends while the lead runs is started again, unless somebody stopped it', { timeout: 120_000 }, async () => {
+  const files = await home();
+  const fakes = withClis({ claude: {}, codex: {} });
+  const board = () => JSON.parse(fs.readFileSync(path.join(files.data, 'board.json'), 'utf8'));
+  const answers = () => fetch(`${board().url}/api/health`).then((r) => r.ok, () => false);
+  const there = async (is) => {
+    for (let i = 0; i < 200 && (await answers()) !== is; i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(await answers(), is);
+  };
+  let end = false;
+  let first;
+  const stop = new AbortController();
+  const running = start(repoWith(NODE).dir, { files, fakes, boardEvery: 100, signal: stop.signal, until: (calls, lines) => end || (!first && calls.some((c) => c.kind === 'look') && ((first = board().pid), false)) });
+  for (let i = 0; i < 600 && !first; i++) await new Promise((r) => setTimeout(r, 50));
+  process.kill(first, 'SIGKILL');
+  await there(false);
+  await there(true);
+  assert.notEqual(board().pid, first, 'another process');
+  assert.equal(await stopBoard(files), true);
+  await there(false);
+  await new Promise((r) => setTimeout(r, 600));
+  assert.equal(await answers(), false, 'stopped is stopped');
+  assert.equal(board().stopped, true);
+  end = true;
+  stop.abort();
+  const { said } = await running;
+  assert.match(said, /The board ended, and is started again/);
+});
+
+test('stopped while its tests are tried, it leaves nothing behind and starts nothing', { timeout: 60_000 }, async () => {
+  const files = await home();
+  const fakes = withClis({ claude: {}, codex: {} });
+  const repo = repoWith({ ...NODE, 'app.test.js': 'setTimeout(() => {}, 60_000);\n' });
+  const stop = new AbortController();
+  await assert.rejects(start(repo.dir, { files, fakes, signal: stop.signal, until: (calls, lines) => (lines.some((l) => /trying/.test(l)) && setTimeout(() => stop.abort(), 500), false) }), /Stopped before it began/);
+  assert.equal(repo.git('worktree', 'list').split('\n').length, 1);
+  assert.equal(recordOf(files), null);
+  const [project] = await boardOf(files)('/api/projects');
+  assert.equal((await boardOf(files)(`/api/projects/${project.key}/loop`)).status, 'idle');
+  assert.equal(fakes.calls().length, 0);
+});
+
+test('a board that hangs keeps neither --status nor --stop waiting', async () => {
+  const frozen = createServer(() => {});
+  await new Promise((r) => frozen.listen(0, '127.0.0.1', r));
+  const files = await home();
+  const url = `http://localhost:${frozen.address().port}`;
+  fs.mkdirSync(path.join(files.data, 'leads'), { recursive: true });
+  // Written by something that has this process's number now, but started long before.
+  fs.writeFileSync(path.join(files.data, 'leads', 'a.json'), JSON.stringify({ url, key: 'APP', repo: tmp, chosen: 'a,b', pid: process.ppid, started: 1 }));
+  const lines = [];
+  const common = { files, env, say: (l) => lines.push(l), login: launchd([]), timeout: 200 };
+  const began = Date.now();
+  assert.equal(await leadStatus(common), 1);
+  assert.equal(await stopLead({ key: 'APP' }, common), 0);
+  assert.ok(Date.now() - began < 3000);
+  assert.match(lines[0], /APP  not running\n[\s\S]*The board at .* doesn't answer/);
+  assert.match(lines[1], /The lead of APP was not running\..* The board couldn't be told \(it doesn't answer\), so it doesn't know yet/);
+  frozen.closeAllConnections();
+  frozen.close();
 });
 
 test('the options are read strictly, and a path is meant from where the person is', () => {
@@ -258,6 +395,8 @@ test('the usual ways to run tests are found, and only where there are tests', as
     [{ 'package.json': pkg({ devDependencies: {} }) }, [['npm test', '']]],
     [{ 'package.json': pkg({ scripts: { test: 'echo "Error: no test specified" && exit 1' } }) }, []],
     [{ 'package.json': 'not json' }, []],
+    ...["echo 'no tests yet'", 'exit 0', 'true # vitest run', 'eslint . && tsc --noEmit', 'npm run lint', 'CI=1 npx prettier --check .', 'npm run build'].map((test) => [{ 'package.json': pkg({ scripts: { test }, devDependencies: {} }) }, []]),
+    ...['tsc && node --test', 'npm run lint && npm run test:unit', 'NODE_ENV=test mocha', 'echo go; ./run-tests.sh'].map((test) => [{ 'package.json': pkg({ scripts: { test }, devDependencies: {} }) }, [['npm test', '']]]),
     [{ 'go.mod': '', 'a_test.go': '' }, [['go test ./...', '']]],
     [{ 'go.mod': '', 'a.go': '' }, []],
     [{ 'Cargo.toml': '', 'src/lib.rs': 'mod t { #[test] fn a() {} }' }, [['cargo test', '']]],
@@ -273,6 +412,12 @@ test('the usual ways to run tests are found, and only where there are tests', as
   ];
   for (const [files, want] of cases) assert.deepEqual(await find(files), want, Object.keys(files).join(' '));
   assert.ok(ranNothing('ℹ tests 0\nℹ pass 0') && ranNothing('?   	x	[no test files]') && ranNothing('Ran 0 tests in 0.000s'));
+  for (const said of ['\n  0 passing (1ms)\n', 'No test files found, exiting with code 0', 'No tests found, exiting with code 0', 'No tests executed!', '0 examples, 0 failures', "\t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds", 'running 0 tests\n\ntest result: ok. 0 passed\n\nrunning 0 tests\n', 'No test is available in a.dll.']) {
+    assert.ok(ranNothing(said), said);
+  }
+  for (const said of ['  12 passing (1s)\n  1 pending', 'running 3 tests\n\nrunning 0 tests\n', 'Executed 0 tests, with 0 failures\nTest run with 5 tests passed', '10 examples, 0 failures', 'Executed 10 tests, with 0 failures']) {
+    assert.ok(!ranNothing(said), said);
+  }
   assert.ok(!ranNothing('ok  	x/a	0.2s\n?   	x	[no test files]') && !ranNothing('ℹ tests 10\n'));
 });
 

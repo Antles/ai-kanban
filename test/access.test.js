@@ -160,6 +160,7 @@ const REQUESTS = {
   'POST /api/projects/:key/loop/start': () => ({ body: { goal: 'Go' } }),
   'PATCH /api/projects/:key/loop': () => ({ body: { goal: 'Go on' } }),
   'POST /api/projects/:key/loop/next': () => ({ body: { wait_seconds: 0 } }),
+  'POST /api/projects/:key/loop/release': () => ({ body: { interrupted: 'offline' } }),
   'POST /api/projects/:key/loop/resting': () => ({ body: { until: new Date(Date.now() + 3_600_000).toISOString(), reason: 'usage limit reached' } }),
   'POST /api/projects/:key/loop/swap': () => ({ body: { from: 'max-peer', to: 'other' } }),
   'POST /api/projects/:key/loop/complete': (r) => ({ ...at('DONE')(r), body: { summary: 'All done' } }),

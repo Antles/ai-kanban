@@ -30,8 +30,7 @@ export async function findChecks({ files, read }) {
   if (top('package.json')) {
     const pkg = json(await read('package.json'));
     const script = pkg.scripts?.test;
-    // What `npm init` writes isn't a test.
-    if (typeof script === 'string' && script.trim() && !/no test specified/i.test(script)) {
+    if (typeof script === 'string' && testsSomething(script)) {
       const { setup, run } = NODE_LOCKS.find(([lock]) => top(lock))?.[1] ?? { setup: 'npm install --no-package-lock', run: 'npm test' };
       const needs = ['dependencies', 'devDependencies', 'optionalDependencies', 'workspaces'].some((k) => Object.keys(pkg[k] ?? {}).length);
       add('tests', run, needs ? setup : null);
@@ -70,6 +69,16 @@ export async function findChecks({ files, read }) {
   return found;
 }
 
+// Whether a script can be about behaviour at all. What `npm init` writes isn't a test, nor is one that only says something, or only looks at
+// how the code is written.
+const NO_TEST = /^(echo|printf|true|:|exit|#|sleep)\b|^#|^:$|^$/;
+const LOOKS_ONLY = /^(npx |yarn |pnpm |bunx |npm run |npm exec )?(-- )?(eslint|prettier|tsc|biome|standard|xo|stylelint|oxlint|tslint|lint|format|typecheck|type-check|check-types|markdownlint|build)\b/;
+function testsSomething(script) {
+  if (/no test specified/i.test(script)) return false;
+  const parts = script.replace(/\s#.*$/, '').split(/&&|\|\||;|\n/).map((part) => part.trim().replace(/^(cross-env |\w+=\S*\s+)+/, ''));
+  return parts.some((part) => !NO_TEST.test(part) && !LOOKS_ONLY.test(part));
+}
+
 async function holds(files, read, name, what) {
   for (const file of files.filter((f) => name.test(f)).slice(0, 200)) if (what.test((await read(file)) ?? '')) return true;
   return false;
@@ -87,5 +96,13 @@ async function pythonEnv(top, read, runner = '') {
 const inPython = ({ python, setup }, args) => [`${python} ${args}`, setup];
 
 // What a run printed when there was nothing to run, although it passed.
-const NOTHING_RAN = [/^(?:# |ℹ )tests 0$/m, /\bcollected 0 items\b/, /\bRan 0 tests\b/, /^No tests found/im];
-export const ranNothing = (output) => NOTHING_RAN.some((re) => re.test(output)) || (/\[no test files\]/.test(output) && !/^ok\s/m.test(output));
+const NOTHING_RAN = [/^(?:# |ℹ )tests 0$/m, /\bcollected 0 items\b/, /\bRan 0 tests\b/, /^\s*No tests? (files? )?(found|executed)/im, /^\s*0 examples, 0 failures/m, /\bNo test is available\b/];
+// What prints a line for each part of a project: nothing ran when every one of them says so.
+const NONE_IN_PART = [[/^\s*(\d+) passing\b/gm], [/^running (\d+) tests?$/gm], [/\bExecuted (\d+) tests?\b/g, /\bTest run with (\d+) tests?\b/g]];
+export const ranNothing = (output) =>
+  NOTHING_RAN.some((re) => re.test(output)) ||
+  NONE_IN_PART.some((kinds) => {
+    const counts = kinds.flatMap((re) => [...output.matchAll(re)].map((m) => Number(m[1])));
+    return counts.length > 0 && counts.every((n) => n === 0);
+  }) ||
+  (/\[no test files\]/.test(output) && !/^ok\s/m.test(output));

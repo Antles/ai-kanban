@@ -113,6 +113,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   router.post('/api/projects/:key/loop/start', (ctx) => kanban.startLoop(ctx.params.key, ctx.body, as(ctx), { role: ctx.role }));
   router.patch('/api/projects/:key/loop', (ctx) => kanban.updateLoop(ctx.params.key, ctx.body, as(ctx), { role: ctx.role }));
   router.post('/api/projects/:key/loop/next', (ctx) => kanban.nextLoopTurn(ctx.params.key, ctx.body.agent ?? ctx.actor, ctx.body, ctx.signal));
+  router.post('/api/projects/:key/loop/release', (ctx) => kanban.releasePlan(ctx.params.key, ctx.body, ctx.actor));
   router.post('/api/projects/:key/loop/resting', (ctx) => kanban.rests.report(ctx.params.key, ctx.body, ctx.actor));
   router.post('/api/projects/:key/loop/swap', (ctx) => kanban.swapLoopParticipant(ctx.params.key, ctx.body, as(ctx), { role: ctx.role }));
   router.post('/api/projects/:key/loop/complete', (ctx) => kanban.proposeLoopCompletion(ctx.params.key, ctx.body, as(ctx)));

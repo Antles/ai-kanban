@@ -580,6 +580,8 @@ export class RunnerJobs {
       ...(input.fix && { fix: text(input.fix, 'fix', { max: 2000 }) }),
       // It waits for a person, not for the work: tried until it goes.
       ...(input.held === true && { held: true }),
+      // Something of the runner's own came in between, such as another merge. That isn't a try.
+      ...(input.busy === true && { busy: true }),
       merged_sha: text(input.merged_sha, 'merged_sha', { max: 64 }) || null,
       base_sha: text(input.base_sha, 'base_sha', { max: 64 }) || null,
       // The git host's request limit is used up: until when.
@@ -619,8 +621,8 @@ export class RunnerJobs {
     const ts = now();
     const pulls = ON_HOST.includes(job.kind);
     if (pulls && result.pull_request) this.rememberPull(this.kanban.taskRow(job.task_id), this.kanban.settingsFor(job.project_id).pull_requests ?? 'github', result.pull_request, ts);
-    if (outcome === 'retry' && (pulls || result.held || job.attempts < MAX_ATTEMPTS)) {
-      const notBefore = new Date(Date.now() + (result.held ? HELD_MS : Math.max((result.wait_seconds ?? 0) * 1000, Math.min(RETRY_BASE_MS * 2 ** Math.min(job.attempts - 1, 10), RETRY_MAX_MS)))).toISOString();
+    if (outcome === 'retry' && (pulls || result.held || result.busy || job.attempts < MAX_ATTEMPTS)) {
+      const notBefore = new Date(Date.now() + (result.held ? Math.max(HELD_MS, (result.wait_seconds ?? 0) * 1000) : Math.max((result.wait_seconds ?? 0) * 1000, Math.min(RETRY_BASE_MS * 2 ** Math.min(job.attempts - 1, 10), RETRY_MAX_MS)))).toISOString();
       if (pulls && result.message && result.message !== readJson(job.result, null)?.message) {
         const row = this.kanban.taskRow(job.task_id);
         this.kanban.log(row.project_id, row.id, `${row.project_key}-${row.number}`, 'runner', 'pull_request_failed', { ...(job.kind === 'share' && { sharing: true }), host: this.kanban.settingsFor(row.project_id).pull_requests, message: result.message.slice(0, 500), ...(result.fix && { fix: result.fix }), ...from(result) });
@@ -628,7 +630,7 @@ export class RunnerJobs {
       if (result.held && job.task_id && result.message !== readJson(job.result, null)?.message) {
         this.kanban.log(job.project_id, job.task_id, this.keyOf(job), 'runner', 'merge_held', { message: result.message, ...(result.fix && { fix: result.fix }) });
       }
-      this.requeue(job, { notBefore, result: JSON.stringify(result), ...(result.held && { attempts: job.attempts - 1 }) });
+      this.requeue(job, { notBefore, result: JSON.stringify(result), ...((result.held || result.busy) && { attempts: job.attempts - 1 }) });
       return { status: 'queued', next: `retry after ${notBefore}`, ...((pulls || result.held) && { task: this.keyOf(job) }) };
     }
     const status = outcome === 'passed' ? 'passed' : 'failed';

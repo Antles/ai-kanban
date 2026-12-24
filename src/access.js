@@ -41,6 +41,7 @@ export const ROUTES = {
   'POST /api/projects/:key/loop/start': row('member', 'hands-off', 'no'),
   'PATCH /api/projects/:key/loop': row('member', 'hands-off', 'no'),
   'POST /api/projects/:key/loop/next': row('no', 'yes', 'no'),
+  'POST /api/projects/:key/loop/release': row('no', 'yes', 'no'),
   'POST /api/projects/:key/loop/resting': row('no', 'yes', 'no'),
   'POST /api/projects/:key/loop/swap': row('member', 'hands-off', 'no'),
   'POST /api/projects/:key/loop/complete': row('no', 'yes', 'no'),

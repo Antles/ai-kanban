@@ -1,21 +1,12 @@
 // What an agent of the lead is working on, written down on this machine (KB-112). When the machine is restarted or the lead is killed, nobody
-// gives that work back. The agent's next worker finds the note, and does it, so that nothing waits for a claim to run out.
+// gives that work back, and the agent's CLI goes on by itself, with nobody who reads its answer. The agent's next worker finds the note,
+// ends that CLI, and gives the turn back, so that nothing waits for a claim to run out and nothing is done twice.
 import { createHash } from 'node:crypto';
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-
-const startedUp = () => Date.now() - os.uptime() * 1000;
-const commandOf = (pid) => new Promise((resolve) => execFile('ps', ['-o', 'command=', '-p', String(pid)], (err, stdout) => resolve(err ? '' : stdout.trim())));
-const isThere = (pid) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err.code === 'EPERM';
-  }
-};
+import { readJson, writeJson } from './files.js';
+import { isStill, newProcess, thisProcess } from './processes.js';
 
 export class TurnNote {
   constructor({ url, project, agent, dir = path.join(os.homedir(), '.cache', 'ai-kanban', 'turns') }) {
@@ -25,20 +16,28 @@ export class TurnNote {
 
   write(more) {
     this.note = { ...this.note, ...more };
-    fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    fs.writeFileSync(this.file, JSON.stringify(this.note), { mode: 0o600 });
+    writeJson(this.file, this.note, { mode: 0o600 });
   }
 
-  // A turn begins. Only tasks: a turn of the lead's own is given to the agent again as soon as it asks.
-  begin({ action, task }) {
-    if (!task || !['implement', 'review'].includes(action)) return;
+  // A turn begins.
+  begin({ action, task, lead_turn: lead }) {
     this.note = null;
-    this.write({ pid: process.pid, at: new Date().toISOString(), action, task: { key: task.key, ...(task.workspace && { workspace: { branch: task.workspace.branch } }) } });
+    this.write({
+      worker: thisProcess(),
+      action,
+      ...(task && { task: { key: task.key, ...(task.workspace && { workspace: { branch: task.workspace.branch } }) } }),
+      ...(lead && { lead_turn: { id: lead.id } }),
+    });
   }
 
-  // Where it works, or which process does.
+  // Where it works.
   add(more) {
     if (this.note) this.write(more);
+  }
+
+  // Which process does it.
+  runs(pid) {
+    this.add({ cli: newProcess(pid) });
   }
 
   end() {
@@ -46,19 +45,14 @@ export class TurnNote {
     this.note = null;
   }
 
-  // The turn that a worker before this one left, or null. Ends its CLI, which goes on by itself when only the worker was killed.
-  async left(bin) {
-    let note;
-    try {
-      note = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-    } catch {
-      return null;
-    }
-    const thisBoot = Date.parse(note.at) >= startedUp();
-    if (thisBoot && note.pid !== process.pid && isThere(note.pid)) return null; // Another terminal's.
-    if (thisBoot && note.cli && (await commandOf(note.cli)).includes(path.basename(bin))) {
+  // The turn that a worker before this one left, or null.
+  async left() {
+    const note = readJson(this.file);
+    if (!note) return null;
+    if (note.worker?.pid !== process.pid && (await isStill(note.worker))) return null; // Another terminal's.
+    if (note.cli?.started && (await isStill(note.cli))) {
       try {
-        process.kill(-note.cli, 'SIGKILL');
+        process.kill(-note.cli.pid, 'SIGKILL');
       } catch {}
     }
     this.note = note;

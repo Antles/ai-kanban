@@ -169,16 +169,24 @@ export const USAGE_LIMIT_PATTERNS = [
 ];
 
 // What a CLI says when it ends because of its login or the connection, and not because of its work.
-const SIGNED_OUT = /not logged in|(please|must|need to) (run|use)[^.\n]{0,30}(\/login|log ?in|sign ?in)|please (log|sign) ?in|authentication_error|invalid (api key|authentication credentials|bearer token)|(oauth|access|refresh|session) ?(token|session)?[^.\n]{0,40}(has expired|expired|revoked)|\b401\b[^\n]{0,40}unauthori[sz]ed|unauthori[sz]ed[^\n]{0,20}\b401\b/i;
-const NO_CONNECTION = /\b(ENOTFOUND|EAI_AGAIN|ENETUNREACH|ENETDOWN|EHOSTUNREACH)\b|getaddrinfo|network is (down|unreachable)|(internet|network) connection|connection error|fetch failed|(could ?n[o']t|cannot|can't|unable to|failed to) (connect|resolve|reach)|dns error|error sending request|no route to host/i;
+const SIGNED_OUT = /not logged in|(please|must|need to) (run|use)[^.\n]{0,30}(\/login|log ?in|sign ?in)|please (log|sign) ?in|invalid (api key|authentication credentials|bearer token)|(oauth|access|refresh|session) ?(token|session)?[^.\n]{0,40}(has expired|expired|revoked)|\b401\b[^\n]{0,40}unauthori[sz]ed|unauthori[sz]ed[^\n]{0,20}\b401\b/i;
+const NO_CONNECTION = /\b(ENOTFOUND|EAI_AGAIN|ENETUNREACH|ENETDOWN|EHOSTUNREACH)\b|getaddrinfo|network is (down|unreachable)|(internet|network) connection|connection error|fetch failed|(could ?n[o']t|cannot|can't|unable to|failed to) (connect|resolve|reach)|dns error|error sending request|no route to host|stream disconnected/i;
 
-// Why a CLI's session ended early although nothing was wrong with its work: "signed_out", "offline" or null. text: the end of its output.
-export const cutOffBy = (text) => (SIGNED_OUT.test(text) ? 'signed_out' : NO_CONNECTION.test(text) ? 'offline' : null);
+// What is quoted is about something else, except in an API's own answer: a page that says "Please log in", or an error in the product's log.
+const API_REFUSED = /"type":\s*"authentication_error"/;
+const QUOTED = /"[^"\n]*"|“[^”\n]*”|`[^`\n]*`|(?<![\w'])'[^'\n]+'(?!\w)/g;
+
+// Why a CLI's session ended early although nothing was wrong with its work: "signed_out", "offline" or null. text: what the CLI itself said
+// at the end (troubleIn), and not what its agent wrote about the product.
+export const cutOffBy = (text) => {
+  const own = text.replace(QUOTED, '');
+  return SIGNED_OUT.test(own) || API_REFUSED.test(text) ? 'signed_out' : NO_CONNECTION.test(own) ? 'offline' : null;
+};
 
 // "missing" | "signed_out" | "ready", from a command that asks about the login and costs no usage.
 export async function askSignIn(spec, exec) {
   const { ask = ['--version'], says } = spec.signed_out ?? {};
-  const said = await exec(spec.bin, ask, { env: spec.env, timeout: 30_000 }).then((r) => `${r.stdout}\n${r.stderr}`, (err) => (err.code === 'ENOENT' ? null : String(err.message)));
+  const said = await exec(spec.bin, ask, { env: spec.env, timeout: 30_000 }).then((r) => `${r.stdout}\n${r.stderr}`, (err) => (err.code === 'ENOENT' ? null : [err.message, err.stdout, err.stderr].join('\n')));
   return said === null ? 'missing' : says && new RegExp(says, 'i').test(said) ? 'signed_out' : 'ready';
 }
 
@@ -464,8 +472,8 @@ const lastJson = (out) => {
 };
 const n = (v) => (Number.isFinite(v) && v > 0 ? Math.round(v) : 0);
 
-// Each turns a CLI's output into {text, usage, error}. usage counts fresh tokens in input_tokens and cache
-// reads in cached_tokens, whichever way the CLI adds them up.
+// Each turns a CLI's output into {text, usage, error, trouble?}. usage counts fresh tokens in input_tokens and cache reads in cached_tokens,
+// whichever way the CLI adds them up. trouble: what the CLI says went wrong, where its output keeps that apart from what the agent wrote.
 export const OUTPUT_PARSERS = {
   text: (out) => ({ text: out }),
   'claude-json': (out) => {
@@ -476,6 +484,7 @@ export const OUTPUT_PARSERS = {
     return {
       text: String(r.result ?? ''),
       error: r.is_error === true,
+      trouble: r.is_error === true ? String(r.result ?? '') : '',
       usage: {
         input_tokens: n(u.input_tokens) + n(u.cache_creation_input_tokens),
         output_tokens: n(u.output_tokens),
@@ -500,7 +509,7 @@ export const OUTPUT_PARSERS = {
       }
       if (e.type === 'turn.failed' || e.type === 'error') errors.push(e.error?.message ?? e.message ?? 'failed');
     }
-    return { text: [...said, ...errors].join('\n\n'), error: events.some((e) => e.type === 'turn.failed'), usage };
+    return { text: [...said, ...errors].join('\n\n'), error: events.some((e) => e.type === 'turn.failed'), trouble: errors.join('\n'), usage };
   },
   'agy-json': (out) => {
     const r = lastJson(out);
@@ -509,6 +518,7 @@ export const OUTPUT_PARSERS = {
     return {
       text: String(r.response ?? r.error ?? ''),
       error: Boolean(r.status) && r.status !== 'SUCCESS',
+      trouble: String(r.error ?? (r.status && r.status !== 'SUCCESS' ? (r.response ?? '') : '')),
       usage: { input_tokens: Math.max(0, n(u.input_tokens) - n(u.cache_read_tokens)), output_tokens: n(u.output_tokens), cached_tokens: n(u.cache_read_tokens) },
     };
   },
@@ -523,14 +533,14 @@ export const OUTPUT_PARSERS = {
       usage.output_tokens += n(t.candidates) + n(t.thoughts);
       usage.model ??= model;
     }
-    return { text: String(r.response ?? r.error?.message ?? ''), error: Boolean(r.error), usage };
+    return { text: String(r.response ?? r.error?.message ?? ''), error: Boolean(r.error), trouble: String(r.error?.message ?? ''), usage };
   },
   'opencode-jsonl': (out) => {
     const events = jsonLines(out);
     if (!events.length) return { text: out };
     const usage = { input_tokens: 0, output_tokens: 0, cached_tokens: 0, cost_usd: 0 };
     const said = [];
-    let error = false;
+    const errors = [];
     for (const e of events) {
       const part = e.part ?? {};
       if (e.type === 'text' && part.text) said.push(part.text);
@@ -541,11 +551,11 @@ export const OUTPUT_PARSERS = {
         usage.cost_usd += Number(part.cost) || 0;
       }
       if (e.type === 'error') {
-        error = true;
-        said.push(e.error?.data?.message ?? e.error?.message ?? 'error');
+        errors.push(e.error?.data?.message ?? e.error?.message ?? 'error');
+        said.push(errors.at(-1));
       }
     }
-    return { text: said.join('\n\n'), error, usage };
+    return { text: said.join('\n\n'), error: errors.length > 0, trouble: errors.join('\n'), usage };
   },
 };
 
@@ -553,6 +563,12 @@ export function parseOutput(spec, out) {
   const parsed = OUTPUT_PARSERS[spec.output](out);
   const used = parsed.usage && (parsed.usage.input_tokens || parsed.usage.output_tokens || parsed.usage.cost_usd);
   return { text: parsed.text, error: parsed.error === true, usage: used ? parsed.usage : null };
+}
+
+// What a CLI that failed says about it. One that doesn't keep that apart from what its agent wrote says it at the very end.
+export function troubleIn(spec, out) {
+  const { trouble, text } = OUTPUT_PARSERS[spec.output](out);
+  return trouble || text.trimEnd().split('\n').slice(-6).join('\n');
 }
 
 // What a CLI reports about its turns, and so what a cap for it can be in. Minutes are counted by the board.
@@ -564,7 +580,7 @@ export const capsFor = (spec) => ['minutes', ...(spec.output === 'text' ? [] : [
 export async function howItPays(spec, ask) {
   if (['plan', 'use'].includes(spec.pays)) return spec.pays;
   if (!spec.pays) return 'unknown';
-  const said = await ask(spec.bin, spec.pays.ask).then((r) => `${r.stdout}\n${r.stderr}`, (err) => String(err.message));
+  const said = await ask(spec.bin, spec.pays.ask).then((r) => `${r.stdout}\n${r.stderr}`, (err) => [err.message, err.stdout, err.stderr].join('\n'));
   if (new RegExp(spec.pays.use, 'i').test(said)) return 'use';
   return new RegExp(spec.pays.plan, 'i').test(said) ? 'plan' : 'unknown';
 }

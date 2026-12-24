@@ -7,7 +7,7 @@
 // is going to happen, and goes. Run it again on the same repo and it goes on where it was. It asks nothing, except for a cap when an
 // agent pays for each use. docs/design/lead.md, section 8.
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,10 +18,11 @@ import { mailOf as mailText } from '../src/update-page.js';
 import { askSignIn, loadAgents, parseAgentList, twoModels } from './agents.js';
 import { Login, labelOf, nodePath } from './at-login.js';
 import { boardFetch, rest } from './board-fetch.js';
+import { readJson, writeJson } from './files.js';
 import { findChecks, ranNothing } from './find-checks.js';
-import { execChild, hereZone, parseBridgeArgs, participantsOf, runAgents, uncapped } from './loop-bridge.js';
-import { killRunning } from './loop-worker.js';
+import { execChild, hereZone, parseBridgeArgs, participantsOf, runAgents, stopNow, uncapped } from './loop-bridge.js';
 import { NotSetUp, addBoard, readMail, setUpMail } from './mailer.js';
+import { isStill, newProcess, thisProcess } from './processes.js';
 import { loadRepos } from './repos.js';
 import { git, parseRunnerArgs, readEnvFile, runCommand, runnerClient, withCheckout } from './runner.js';
 
@@ -33,6 +34,8 @@ const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 const and = (list) => (list.length > 1 ? `${list.slice(0, -1).join(', ')} and ${list.at(-1)}` : (list[0] ?? ''));
 // A path as the person would type it.
 const short = (dir) => (dir.startsWith(`${os.homedir()}/`) ? `~${dir.slice(os.homedir().length)}` : dir);
+// The same in a command that can be copied. In quotes the shell leaves ~ alone, and this command reads it itself.
+const typed = (dir) => (/^[\w./~@%+:,=-]+$/.test(short(dir)) ? short(dir) : `'${short(dir).replaceAll("'", "'\\''")}'`);
 
 // Something the person has to do first. Shown without a stack.
 export class Stop extends Error {}
@@ -78,6 +81,7 @@ export async function lookAtRepo(folder, wanted = '') {
     return out.ok ? out.stdout.trim() : '';
   };
   const top = await ask('rev-parse', '--show-toplevel');
+  if (!top && (await ask('rev-parse', '--is-bare-repository')) === 'true') throw new Stop(`${folder} is a bare repo: it has no files to work with. Make a clone of it (git clone ${typed(folder)} <new folder>), and give that folder.`);
   if (!top) throw new Stop(`${folder} isn't a git repo. The lead builds each change on a branch of its own, so it needs one. Run git init there, commit what belongs in it, and try again.`);
   const dir = fs.realpathSync(top);
   if (!(await ask('rev-parse', '--verify', '--quiet', 'HEAD^{commit}'))) throw new Stop(`${dir} has no commit yet. Commit what belongs in it, and try again.`);
@@ -187,24 +191,33 @@ async function answers(url) {
   }
 }
 
-// Makes sure that a board is up: {url, apiKey, directorKey, started?, newKey?}. One that it starts goes on without this program.
-export async function ensureBoard({ url, apiKey, directorKey, runnerKey, fixed, known }, { say = () => {}, exec = execChild, files = FILES, server = path.join(HERE, 'src', 'index.js') } = {}) {
+// The board that this command started last on this machine, or null: {pid, started, url, stopped?}. stopped: with --stop-board.
+const ownBoard = (files) => readJson(path.join(files.data, 'board.json'));
+
+// Another start may have made a new board, with a key, since this one read the settings.
+const keyIn = (files) => parseRunnerArgs([], {}, readEnvFile(files.env)).apiKey;
+
+// Makes sure that a board is up: {url, apiKey, directorKey, started?, newKey?}. One that it starts goes on without this program. ours: of the
+// board that a lead worked with here before, whether this command had started it.
+export async function ensureBoard({ url, apiKey, directorKey, runnerKey, fixed, ours = null }, { say = () => {}, exec = execChild, files = FILES, server = path.join(HERE, 'src', 'index.js') } = {}) {
   let there = await answers(url);
-  if (there === 'board') return { url, apiKey, directorKey };
+  if (there === 'board') return { url, apiKey: apiKey || keyIn(files), directorKey };
+  ours ??= ownBoard(files) ? true : null;
   const at = new URL(url);
   if (!LOCAL.includes(at.hostname) || at.protocol !== 'http:') throw new Stop(`No board answers at ${url}. Start it there, or leave out the address to have one on this machine.`);
   const db = path.join(files.data, 'kanban.db');
-  if (!there && !fs.existsSync(db)) {
-    if (known) throw new Stop(`Nothing answers at ${url}. Your board was there before, and this command didn't start it. If it is in Docker, it is back as soon as Docker is.`);
-    // Its board is in Docker, which isn't up. A second, empty one in its place would only confuse.
+  const who = there ? 'Something else' : 'Nothing';
+  if (ours === false) throw new Stop(`${who} answers at ${url}. Your board was there before, and this command didn't start it. If it is in Docker, it is back as soon as Docker is.`);
+  if (!ours) {
+    // Its board may be in Docker, which isn't up. Another one in its place, empty or from long ago, would only confuse.
     let asleep = false;
     const volumes = await exec('docker', ['volume', 'ls', '-q', '--filter', 'label=com.docker.compose.volume=kanban-data'], { timeout: 10_000 }).then((r) => r.stdout.trim(), (err) => ((asleep = err.code !== 'ENOENT'), ''));
     // Docker is on this machine and doesn't answer, so it can't say what it has. Settings that only Docker reads are a sign of a board in it.
     if (asleep && fs.existsSync(files.env) && /^(COMPOSE_|KANBAN_(BIND|REPOS|BACKUPS|CERTS|DOMAIN)=)/m.test(fs.readFileSync(files.env, 'utf8'))) {
-      throw new Stop(`Nothing answers at ${url}, and Docker isn't running. The settings in ${short(files.env)} say that your board is in Docker. Start Docker, and then run this again.`);
+      throw new Stop(`${who} answers at ${url}, and Docker isn't running. The settings in ${short(files.env)} say that your board is in Docker. Start Docker, and then run this again.`);
     }
     if (asleep) say("Docker isn't running, so this can't see whether you have a board in it. If you do: stop this, start Docker, and run it again.");
-    if (volumes) throw new Stop(`You have a board in Docker, and nothing answers at ${url}. If it isn't running, start it with docker compose up -d in ${short(HERE)}. If it has another address, add --url <address>. Then run this again.`);
+    if (volumes) throw new Stop(`You have a board in Docker, and ${who.toLowerCase()} answers at ${url}. If it isn't running, start it with docker compose up -d in ${short(HERE)}. If it has another address, add --url <address>.${fs.existsSync(db) ? ` To use the one in ${short(db)} instead, start that with npm start.` : ''} Then run this again.`);
   }
   let port = Number(at.port) || 80;
   while (there) {
@@ -219,81 +232,72 @@ export async function ensureBoard({ url, apiKey, directorKey, runnerKey, fixed, 
     say(`Port ${at.port} is taken by something else, so the board is on ${port} (KANBAN_PORT in .env).`);
     if (there === 'board') return { url, apiKey, directorKey };
   }
-  // A new board gets a key. Agents may then start servers of their own when they try the product: nothing that they run can change the
-  // board. A board that is in use already stays as it is, since adding a key would lock out what is connected to it.
-  let newKey = null;
-  if (!apiKey && !fs.existsSync(db)) {
-    apiKey = newKey = randomBytes(24).toString('base64url');
-    remember(files.env, 'KANBAN_API_KEY', apiKey);
-  }
-  fs.mkdirSync(files.data, { recursive: true });
-  // Two leads that start at the same login would both start it.
-  const starting = path.join(files.data, 'board.starting');
-  if (fs.existsSync(starting) && Date.now() - fs.statSync(starting).mtimeMs > 60_000) fs.rmSync(starting, { force: true });
-  try {
-    fs.closeSync(fs.openSync(starting, 'wx'));
-  } catch {
-    for (let i = 0; i < 150; i++) {
-      if ((await answers(url)) === 'board') return { url, apiKey, directorKey };
+  // Two leads that start at the same login would both start it, and both think of a key for it.
+  return oneAtATime(path.join(files.data, 'board.lock'), async () => {
+    if ((await answers(url)) === 'board') return { url, apiKey: apiKey || keyIn(files), directorKey };
+    // A new board gets a key. Agents may then start servers of their own when they try the product: nothing that they run can change the
+    // board. A board that is in use already stays as it is, since adding a key would lock out what is connected to it.
+    let newKey = null;
+    if (!apiKey && !fs.existsSync(db)) {
+      apiKey = newKey = randomBytes(24).toString('base64url');
+      remember(files.env, 'KANBAN_API_KEY', apiKey);
+    }
+    const log = path.join(files.data, 'board.log');
+    const out = fs.openSync(log, 'a');
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', server], {
+      cwd: path.dirname(files.data),
+      detached: true,
+      stdio: ['ignore', out, out],
+      env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', DB_PATH: db, API_KEY: apiKey, DIRECTOR_KEY: directorKey ?? '', RUNNER_KEY: runnerKey ?? '' },
+    });
+    fs.closeSync(out);
+    if (child.pid) writeJson(path.join(files.data, 'board.json'), { ...newProcess(child.pid), url });
+    let ended = false;
+    child.on('exit', () => (ended = true));
+    child.on('error', () => (ended = true));
+    child.unref();
+    for (let i = 0; i < 150 && !ended; i++) {
+      if ((await answers(url)) === 'board') return { url, apiKey, directorKey, started: child.pid, newKey };
       await sleep(200);
     }
-    throw new Stop(`Another lead is starting the board, and it isn't there yet. Try again in a minute.`);
-  }
-  const log = path.join(files.data, 'board.log');
-  const out = fs.openSync(log, 'a');
-  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', server], {
-    cwd: path.dirname(files.data),
-    detached: true,
-    stdio: ['ignore', out, out],
-    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', DB_PATH: db, API_KEY: apiKey, DIRECTOR_KEY: directorKey ?? '', RUNNER_KEY: runnerKey ?? '' },
+    throw new Stop(`The board didn't start. The end of ${log}:\n${fs.readFileSync(log, 'utf8').trim().split('\n').slice(-12).join('\n')}`);
   });
-  fs.closeSync(out);
-  let ended = false;
-  child.on('exit', () => (ended = true));
-  child.on('error', () => (ended = true));
-  child.unref();
-  try {
-    for (let i = 0; i < 150; i++) {
-      if ((await answers(url)) === 'board') {
-        fs.writeFileSync(path.join(files.data, 'board.pid'), `${child.pid}\n`);
-        return { url, apiKey, directorKey, started: child.pid, newKey };
-      }
-      if (ended) break;
-      await sleep(200);
-    }
-  } finally {
-    fs.rmSync(starting, { force: true });
-  }
-  throw new Stop(`The board didn't start. The end of ${log}:\n${fs.readFileSync(log, 'utf8').trim().split('\n').slice(-12).join('\n')}`);
 }
 
-const startedUp = () => Date.now() - os.uptime() * 1000;
-
-// Whether the process that wrote this down is still there. After a restart of the machine its number belongs to somebody else.
-async function isAlive({ pid, since } = {}) {
-  if (!pid || pid === process.pid || Date.parse(since) < startedUp()) return false;
-  return (await commandOf(pid)).includes('lead.js');
-}
-
-const commandOf = (pid) => execChild('ps', ['-o', 'command=', '-p', String(pid)]).then((r) => r.stdout.trim(), () => '');
+// Whether another process runs the lead that this record is about. It gets stopped by its number, so that has to be certain.
+const isAlive = async (lead) => Boolean(lead.started) && lead.pid !== process.pid && (await isStill(lead));
 
 // Stops the board that this program started, and no other.
 export async function stopBoard(files = FILES) {
-  const file = path.join(files.data, 'board.pid');
-  const pid = fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8')) : 0;
-  if (!pid || fs.statSync(file).mtimeMs < startedUp() || !(await commandOf(pid)).includes(path.join(HERE, 'src', 'index.js'))) return false;
-  process.kill(pid, 'SIGTERM');
-  fs.rmSync(file, { force: true });
+  const board = ownBoard(files);
+  if (!board || board.stopped) return false;
+  // Written down first: a lead that sees it end would start it again.
+  writeJson(path.join(files.data, 'board.json'), { ...board, stopped: true });
+  if (!board.started || !(await isStill(board))) return false;
+  process.kill(board.pid, 'SIGTERM');
   return true;
+}
+
+// A board that this command started has nobody else who would start it again when it ends. One that was stopped on purpose stays away.
+async function keepBoard(at, { files, signal, say, every = 10_000, ...deps }) {
+  while (!signal.aborted) {
+    await rest(every, signal);
+    const board = ownBoard(files);
+    if (signal.aborted || !board || board.stopped || board.url !== at.url || (await isStill(board)) || (await answers(at.url)) === 'board') continue;
+    say(`The board ended, and is started again. Why it ended may be at the end of ${short(path.join(files.data, 'board.log'))}`);
+    await ensureBoard({ ...at, fixed: true, ours: true }, { ...deps, files }).catch((err) => say(err.message));
+  }
 }
 
 // ------------------------------------------------------------------ the project
 
-function boardAs(board, name = 'lead-setup') {
+// timeout: for a question that somebody waits for in front of the screen.
+function boardAs(board, { timeout = 0 } = {}) {
   return async (method, at, body) => {
     const res = await boardFetch(`${board.url}${at}`, {
       method,
-      headers: { 'Content-Type': 'application/json', 'X-Agent': name, 'X-Role': 'director', ...(board.apiKey && { Authorization: `Bearer ${board.apiKey}` }), ...(board.directorKey && { 'X-Director-Key': board.directorKey }) },
+      ...(timeout && { signal: AbortSignal.timeout(timeout) }),
+      headers: { 'Content-Type': 'application/json', 'X-Agent': 'lead-setup', 'X-Role': 'director', ...(board.apiKey && { Authorization: `Bearer ${board.apiKey}` }), ...(board.directorKey && { 'X-Director-Key': board.directorKey }) },
       ...(body !== undefined && { body: JSON.stringify(body) }),
     });
     const data = await res.json().catch(() => ({}));
@@ -397,25 +401,81 @@ async function askForCap(open, ask) {
   }
 }
 
-// What is remembered of each lead that was started here: {url, key, repo, agents | chosen, pid?, since?, log?}. One file each, since two of
-// them can start in the same moment.
+// What is remembered of each lead that was started here: {url, key, repo, base, ours, agents | chosen, pid?, started?, since?, log?}. ours:
+// whether this command started its board. One file each, since two of them can start in the same moment.
 const leadFile = (files, url, key) => path.join(files.data, 'leads', `${labelOf(key, url)}.json`);
-const readLead = (file) => {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return null;
-  }
-};
 function leadsOf(files) {
   const dir = path.join(files.data, 'leads');
   const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort() : [];
-  return names.map((f) => readLead(path.join(dir, f))).filter(Boolean).map((l) => ({ ...l, label: labelOf(l.key, l.url) }));
+  return names.map((f) => readJson(path.join(dir, f))).filter(Boolean).map((l) => ({ ...l, label: labelOf(l.key, l.url) }));
 }
 
-export async function startLead(opts, { say = console.log, ask = null, exec = execChild, files = FILES, env = process.env, agentsFile, run = runAgents, state = {}, pause = 0, signal, server, login = new Login({ exec }) } = {}) {
+// Lets one program at a time do something on this machine. Two that start in the same moment would both go on otherwise: each looks what is
+// there before the other has written itself down.
+async function oneAtATime(name, fn) {
+  fs.mkdirSync(path.dirname(name), { recursive: true });
+  for (let tries = 0; ; tries++) {
+    try {
+      fs.writeFileSync(name, JSON.stringify(thisProcess()), { flag: 'wx' });
+      break;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
+    const by = readJson(name);
+    if (by ? !(await isStill(by)) : tries > 50) fs.rmSync(name, { force: true });
+    else if (tries > 1200) throw new Stop(`Another command (process ${by?.pid}) is starting something here, and doesn't get on with it. End that one, and run this again.`);
+    else await sleep(100);
+  }
+  try {
+    return await fn();
+  } finally {
+    fs.rmSync(name, { force: true });
+  }
+}
+
+// Options that a lead only reads when it starts.
+const AT_START = ['agents', 'test', 'setup'];
+// What somebody asked of a lead that runs already: the board keeps its limits, and the rest needs a new start. Whether all of it was done.
+async function tellRunning({ opts, bridge, mine, api, at, again, say }) {
+  if (Object.keys(bridge.budgets).length) {
+    await api('PATCH', at, bridge.budgets);
+    say('It keeps to the new limits from now on.');
+  }
+  const left = [...AT_START.filter((name) => opts[name] && opts[name] !== (mine.agents ?? mine.chosen)).map((name) => `--${name}`), ...(opts.stayAwake ? ['--stay-awake'] : []), ...opts.bridge.filter((arg) => KEPT.includes(arg))];
+  if (left.length) say(`Not done: ${and(left)}. That needs a new start: ${again}`);
+  return !left.length;
+}
+
+// Who works on it from now on, when nobody named them: those of the last time, and a CLI that is new here. Two models of one CLI only stood
+// in for a second one.
+async function chooseAgain(list, { known, found, exec, named }) {
+  const specs = seats(list, known, found, true);
+  const fresh = found.filter((f) => f.state === 'ready' && f.spec.limits && !specs.some((s) => s.bin === f.spec.bin)).filter((f, i, all) => all.findIndex((o) => o.spec.bin === f.spec.bin) === i);
+  if (!fresh.length) return named(list, true);
+  if (new Set(specs.map((s) => s.bin)).size === 1) return chooseAgents(found, exec);
+  return named([list, ...fresh.map((f) => f.name)].join(','), true);
+}
+
+export async function startLead(opts, deps = {}) {
+  // What to put back when it doesn't get as far as running.
+  const undo = [];
+  try {
+    return await begin(opts, deps, undo);
+  } catch (err) {
+    for (const back of undo) back();
+    throw err;
+  }
+}
+
+async function begin(opts, { say = console.log, ask = null, exec = execChild, files = FILES, env = process.env, agentsFile, run = runAgents, state = {}, pause = 0, signal, server, login = new Login({ exec }), boardEvery }, undo) {
   if ((opts.keepRunning || opts.stayAwake) && !login.works) throw new Stop(`${opts.keepRunning ? '--keep-running' : '--stay-awake'} is for a Mac. Elsewhere, run this in tmux, or as a service of your system with the option --background.`);
-  const repo = await lookAtRepo(opts.folder, opts.base);
+  // Named once, it stays: a repo on another branch, or on none, doesn't have to be told each time.
+  const inside = real(opts.folder) ?? opts.folder;
+  const before = leadsOf(files).find((l) => inside === l.repo || inside.startsWith(`${l.repo}${path.sep}`));
+  const repo = await lookAtRepo(opts.folder, opts.base || before?.base).catch((err) => {
+    if (opts.base || !before?.base) throw err;
+    return lookAtRepo(opts.folder); // That branch is gone.
+  });
   const saved = parseRunnerArgs([], env, readEnvFile(files.env));
   const reposFile = saved.reposFile || path.join(path.dirname(files.data), 'repos.json');
   const bridge = { ...parseBridgeArgs(opts.bridge, {}), aside: true, lead: true };
@@ -430,7 +490,8 @@ export async function startLead(opts, { say = console.log, ask = null, exec = ex
   let agents = opts.agents ? named(opts.agents) : going ? null : await chooseAgents(found, exec);
   let specs = agents && seats(agents.list, known, found);
 
-  at.known = leadsOf(files).some((l) => l.url === at.url);
+  const last = leadsOf(files).filter((l) => l.url === at.url).sort((a, b) => String(a.since).localeCompare(String(b.since))).at(-1);
+  if (last) at.ours = last.ours === true;
   const board = await ensureBoard(at, { say, exec, files, ...(server && { server }) });
   const api = boardAs(board);
   const mode = await api('GET', '/api/auth').catch((err) => {
@@ -439,32 +500,48 @@ export async function startLead(opts, { say = console.log, ask = null, exec = ex
   if (mode.mode === 'team') throw new Stop(`${board.url} is a team board. There an admin makes the project and gives the agents their tokens: see docs/setup/team-server.md, then npm run loop -- KEY --agents claude,codex --lead.`);
   if (mode.director_key_required && mode.role !== 'director') throw new Stop(`The board at ${board.url} wants its Director key. Put KANBAN_DIRECTOR_KEY=<key> in ${short(files.env)}, and run this again.`);
 
-  const { project: first, isNew } = await ensureProject(api, repo, { key: opts.key, base: opts.base, reposFile });
+  const own = ownBoard(files);
+  const ours = own?.url === board.url && (await isStill(own));
+  const { project: first, isNew, file, mine, running } = await oneAtATime(path.join(files.data, 'leads', `${createHash('sha256').update(repo.dir).digest('hex').slice(0, 16)}.lock`), async () => {
+    const it = await ensureProject(api, repo, { key: opts.key, base: opts.base, reposFile });
+    const file = leadFile(files, board.url, it.project.key);
+    const was = fs.existsSync(file) ? fs.readFileSync(file) : null;
+    const mine = readJson(file) ?? {};
+    if (await isAlive(mine)) return { ...it, file, mine, running: true };
+    undo.push(() => (was ? fs.writeFileSync(file, was) : fs.rmSync(file, { force: true })));
+    writeJson(file, { ...mine, url: board.url, key: it.project.key, repo: repo.dir, ours, ...thisProcess(), since: new Date().toISOString() });
+    return { ...it, file, mine };
+  });
   const { key } = first;
-  if (!opts.base && first.base_branch) repo.base = first.base_branch; // Named once, it stays.
+  if (!opts.base && first.base_branch) repo.base = first.base_branch;
   const path_ = `/api/projects/${key}`;
-  const file = leadFile(files, board.url, key);
-  const mine = readLead(file) ?? {};
-  if (await isAlive(mine)) {
-    say(`The lead of ${key} is running already (process ${mine.pid}). Watch it at ${board.url}/#/${key}, under Lead`);
-    return { already: true, key };
-  }
   const label = labelOf(key, board.url);
-  if (!opts.background && login.isOn(label)) {
-    if (!opts.keepRunning) {
-      say(`The lead of ${key} starts at login and runs in the background. Watch it at ${board.url}/#/${key}, under Lead\nTo have it in this window instead: npm run lead -- --stop ${short(repo.dir)}, and then this again.`);
-      return { already: true, key };
-    }
+  const atLogin = !opts.background && login.isOn(label);
+  const stopIt = `npm run lead -- --stop ${typed(repo.dir)}, and then this again.`;
+  if (running && !opts.background) {
+    say(`The lead of ${key} is running already (process ${mine.pid}${atLogin ? ', in the background' : ''}). Watch it at ${board.url}/#/${key}, under Lead`);
+    const done = await tellRunning({ opts, bridge, mine, api, at: `${path_}/loop`, again: stopIt, say });
+    if (opts.keepRunning && !atLogin) say(`It runs in another window, and ends with that. To have it in the background instead: ${stopIt}`);
+    return { already: true, key, undone: !done || (opts.keepRunning && !atLogin) };
+  }
+  if (running) return { already: true, key };
+  if (atLogin && !opts.keepRunning) {
+    for (const back of undo.splice(0)) back();
+    say(`The lead of ${key} starts at login and runs in the background. Watch it at ${board.url}/#/${key}, under Lead\nTo have it in this window instead: ${stopIt}`);
+    return { already: true, key, undone: !(await tellRunning({ opts, bridge, mine, api, at: `${path_}/loop`, again: stopIt, say })) };
   }
   const loop = await api('GET', `${path_}/loop`);
   const led = loop.config?.mode === 'lead';
   if (!led && ['running', 'paused'].includes(loop.status)) throw new Stop(`${key} has a loop with a goal that isn't finished. Stop it in the Loop view first, or let it finish.`);
   // Somebody paused or stopped it on the board. A restart of the machine doesn't overrule that.
-  if (opts.background && loop.status !== 'running') return { key, api, waits: loop.status };
+  if (opts.background && loop.status !== 'running') {
+    for (const back of undo.splice(0)) back();
+    return { key, api, waits: loop.status };
+  }
   // Named once, they stay. One that can't work now doesn't keep the others from it.
   if (!agents) {
     const of = mine.agents ?? mine.chosen;
-    agents = of ? named(of, true) : await chooseAgents(found, exec);
+    agents = !of ? await chooseAgents(found, exec) : mine.agents || opts.background ? named(of, true) : await chooseAgain(of, { known, found, exec, named });
     specs = seats(agents.list, known, found, Boolean(of));
   }
   const tell = opts.background ? () => {} : say;
@@ -482,8 +559,12 @@ AI Kanban lead for ${short(repo.dir)}
   tell(introduction({ repo, agents, project: first, waits: limited.length ? `You limited it to ${and(limited)} a ${bridge.budgets.budget_period ?? caps.budget_period ?? 'day'}.` : undefined }));
   if (pause && !led) {
     say(`\nStarting in ${pause} seconds. Ctrl-C to stop.`);
-    await sleep(pause * 1000);
+    await rest(pause * 1000, signal);
   }
+  const goOn = () => {
+    if (signal?.aborted) throw new Stop('Stopped before it began.');
+  };
+  goOn();
   tell('');
 
   // Its tests: the check that all work has to pass.
@@ -493,6 +574,7 @@ AI Kanban lead for ${short(repo.dir)}
   if (required.length && !opts.test) tell(`Tests: ${and(required.map((c) => c.command))}`);
   else {
     tried = await tryTests(repo, { test: opts.test, setup: opts.setup || project.setup_command || '', workDir: saved.workDir, timeoutMs: saved.checkTimeoutMinutes * 60_000, signal, say: (line) => say(`Tests: ${line}…`) });
+    goOn();
     for (const t of tried.passed) say(`Tests: ${t.command} passes (${t.seconds} s). All work has to pass it.`);
     for (const t of tried.failed) say(`Tests: ${t.command} ${t.why} in a clean copy of ${repo.base}, so it can't show yet whether a change is sound.`);
     if (!tried.passed.length) say(`Tests: ${tried.failed.length ? 'none that pass' : 'none found'}. So the first thing that gets built is a check, and nothing else is accepted before it is in.`);
@@ -515,45 +597,48 @@ AI Kanban lead for ${short(repo.dir)}
       const said = tried.failed.map((t) => `\`${t.command}\` ${t.why}:\n\`\`\`\n${t.output.replaceAll('```', "'''") || '(no output)'}\n\`\`\``).join('\n\n');
       await api('POST', `/api/tasks/${task.key}/comments`, { body: `Tried when the lead was started, in a clean checkout of ${repo.base}:\n\n${said}` });
     }
+  } else if (Object.keys(bridge.budgets).length) {
+    // Also when it goes on in the background, which is told none of this.
+    await api('PATCH', `${path_}/loop`, bridge.budgets);
   }
 
-  const save = (now) => {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, `${JSON.stringify({ url: board.url, key, repo: repo.dir, ...(opts.agents || mine.agents ? { agents: opts.agents || mine.agents } : { chosen: agents.list }), ...now }, null, 2)}\n`);
-  };
+  const save = (now) => writeJson(file, { url: board.url, key, repo: repo.dir, base: repo.base, ours, ...(opts.agents || mine.agents ? { agents: opts.agents || mine.agents } : { chosen: agents.list }), since: new Date().toISOString(), ...now });
   if (opts.keepRunning) {
     const log = path.join(files.data, `lead-${key}.log`);
     save({ log });
+    undo.length = 0;
+    const withLogin = PASSED_ON.filter((name) => /_proxy$/i.test(name) && env[name]?.includes('@'));
     await login.turnOn({
       label,
       args: [nodePath(env), '--disable-warning=ExperimentalWarning', path.join(HERE, 'scripts', 'lead.js'), repo.dir, '--background', '--key', key, '--url', board.url, ...(opts.stayAwake ? ['--stay-awake'] : []), ...forever(opts.bridge)],
       cwd: HERE,
       log,
-      env: Object.fromEntries(['PATH', ...PASSED_ON].filter((name) => env[name] && !/:\/\/[^/]*@/.test(env[name])).map((name) => [name, env[name]])),
+      env: Object.fromEntries(['PATH', ...PASSED_ON].filter((name) => env[name] && !withLogin.includes(name)).map((name) => [name, env[name]])),
     });
     const secret = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'].filter((name) => env[name]);
     say(`\nThe lead of ${key} runs in the background now, and starts again when you log in. You can close this window.
   Watch it    ${board.url}/#/${key}, under Lead
   How is it?  npm run lead -- --status
-  Stop it     npm run lead -- --stop ${short(repo.dir)}
+  Stop it     npm run lead -- --stop ${typed(repo.dir)}
   By email?   npm run lead -- --email
-  Its log     ${short(log)}${guardedFolder(repo.dir) ? `\n\nYour project is in ${guardedFolder(repo.dir)}, which macOS guards. It may ask whether node may look there. Without that, the lead can't work: check with --status in a minute.` : ''}${secret.length ? `\n\n${and(secret)} ${secret.length > 1 ? 'are' : 'is'} set in this window, and not written down for the background. There the agents use the login that they have themselves.` : ''}`);
+  Its log     ${short(log)}${guardedFolder(repo.dir) ? `\n\nYour project is in ${guardedFolder(repo.dir)}, which macOS guards. It may ask whether node may look there. Without that, the lead can't work: check with --status in a minute.` : ''}${secret.length ? `\n\n${and(secret)} ${secret.length > 1 ? 'are' : 'is'} set in this window, and not written down for the background. There the agents use the login that they have themselves.` : ''}${withLogin.length ? `\n\n${and(withLogin)} ${withLogin.length > 1 ? 'have' : 'has'} a login in it, so that isn't written down for the background either. If the internet can't be reached without it, run the lead in a window.` : ''}`);
     return { key, kept: true };
   }
   if (opts.stayAwake) keepAwake();
   const mail = mailOf(files);
   if (mail.account) addBoard(mail.file, board.url);
-  save({ pid: process.pid, since: new Date().toISOString(), ...(opts.background && { log: mine.log }) });
+  save({ ...thisProcess(), ...(opts.background && { log: mine.log }) });
+  undo.length = 0;
   if (opts.background) say(`The lead of ${key} goes on with ${specs.map((s) => s.agent).join(' and ')}`);
   tell(`\nThe lead of ${key} ${led ? 'goes on' : 'has started'}. Watch it, or change its mind, at ${board.url}/#/${key}, under Lead.\nCtrl-C stops it after the turns that are running. The same command goes on from there. To have it go on without this window, and after a restart: add --keep-running${mail.account || mail.trouble ? '' : '\nOne update a day tells what came of it, in the Lead view. To have it by email too: npm run lead -- --email'}\n`);
   const watching = new AbortController();
-  const brief = opts.background ? null : showBrief(api, key, say, watching.signal);
+  const beside = [opts.background ? null : showBrief(api, key, say, watching.signal), keepBoard({ ...at, url: board.url, apiKey: board.apiKey }, { files, signal: watching.signal, say, exec, every: boardEvery, ...(server && { server }) })];
   try {
-    const ended = await run({ ...bridge, project: key, url: board.url, apiKey: board.apiKey ?? '', agents: agents.list, begun: true, repos: { [key]: repo.dir }, runner: { mailFile: mail.file } }, { state, agents: known, exec });
+    const ended = await run({ ...bridge, project: key, url: board.url, apiKey: board.apiKey ?? '', agents: agents.list, begun: true, repos: { [key]: repo.dir }, runner: { mailFile: mail.file } }, { state, signal, agents: known, exec });
     return { key, api, ended };
   } finally {
     watching.abort();
-    await brief;
+    await Promise.all(beside);
     save(opts.background ? { log: mine.log } : {});
   }
 }
@@ -611,8 +696,11 @@ export async function keepLead(opts, deps = {}) {
   return 1; // For launchd: whoever wanted it gone for good took the job away first.
 }
 
+// How long somebody in front of the screen waits for a board that hangs.
+const BOARD_MS = 10_000;
+
 // Says for each lead whether it runs, what it is doing, and what a person has to do.
-export async function leadStatus({ say = console.log, exec = execChild, files = FILES, env = process.env, login = new Login({ exec }) } = {}) {
+export async function leadStatus({ say = console.log, exec = execChild, files = FILES, env = process.env, login = new Login({ exec }), timeout = BOARD_MS } = {}) {
   const leads = leadsOf(files);
   if (!leads.length) say('No lead has been started here. Start one with: npm run lead -- <folder of your project>');
   const saved = parseRunnerArgs([], env, readEnvFile(files.env));
@@ -621,14 +709,15 @@ export async function leadStatus({ say = console.log, exec = execChild, files = 
     const alive = await isAlive(l);
     const atLogin = login.isOn(l.label);
     all &&= alive;
-    const board = await boardAs({ ...saved, url: l.url })('GET', `/api/projects/${l.key}/lead`).catch((err) => ({ trouble: err.status ? err.message : `The board at ${l.url} doesn't answer.` }));
+    const board = await boardAs({ ...saved, url: l.url }, { timeout })('GET', `/api/projects/${l.key}/lead`).catch((err) => ({ trouble: err.status ? err.message : `The board at ${l.url} doesn't answer.` }));
+    if (board.trouble) all = false;
     const runs = alive ? `running since ${new Date(l.since).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` : atLogin ? 'not running, although it should be' : 'not running';
     const lines = [`${l.key}  ${runs}${atLogin ? ', starts at login' : ''}`, `  ${short(l.repo)}, ${l.url}/#/${l.key}`];
     if (board.trouble) lines.push(`  ${board.trouble}`);
     else if (alive || board.status !== 'running') lines.push(`  ${board.status === 'running' ? board.now : `The lead is ${board.status} on the board.`}`);
     for (const o of board.out_of_usage ?? []) lines.push(`  ${o.agent}: ${o.fix ? `${{ signed_out: 'is signed out', missing: "can't be started", uncapped: 'has no limit' }[o.why] ?? "can't work"}. ${o.fix}` : `${o.why === 'usage' ? 'out of usage' : o.reason || o.why} until about ${new Date(o.until).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`}`);
     if (!alive && atLogin) lines.push(`  See the end of ${short(l.log ?? path.join(files.data, `lead-${l.key}.log`))}`);
-    if (!alive) lines.push(`  To go on: npm run lead -- ${short(l.repo)}${atLogin ? ' --keep-running' : ''}`);
+    if (!alive) lines.push(`  To go on: npm run lead -- ${typed(l.repo)}${atLogin ? ' --keep-running' : ''}`);
     say(lines.join('\n'));
   }
   const mail = mailOf(files);
@@ -681,12 +770,12 @@ export async function email(what, { say = console.log, ask = null, askHidden = n
 }
 
 // Ends a lead for good: the program that runs now, and its start at login. On the board it is paused, and everything is kept.
-export async function stopLead({ folder = '', key = '' }, { say = console.log, exec = execChild, files = FILES, env = process.env, login = new Login({ exec }), wait = 10_000 } = {}) {
+export async function stopLead({ folder = '', key = '' }, { say = console.log, exec = execChild, files = FILES, env = process.env, login = new Login({ exec }), wait = 10_000, timeout = BOARD_MS } = {}) {
   const leads = leadsOf(files);
   const dir = folder && (real(folder) ?? folder);
   const mine = leads.filter((l) => (key ? l.key === key : !dir || l.repo === dir || dir.startsWith(`${l.repo}${path.sep}`)));
   if (!mine.length) throw new Stop(leads.length ? `No lead was started for ${short(dir) || key}. There ${leads.length === 1 ? 'is one' : 'are some'} for ${and(leads.map((l) => short(l.repo)))}.` : 'No lead has been started here.');
-  if (mine.length > 1) throw new Stop(`Which one? ${mine.map((l) => `\n  npm run lead -- --stop ${short(l.repo)}`).join('')}`);
+  if (mine.length > 1) throw new Stop(`Which one? ${mine.map((l) => `\n  npm run lead -- --stop ${typed(l.repo)}`).join('')}`);
   const [lead] = mine;
   const saved = parseRunnerArgs([], env, readEnvFile(files.env));
   const wasOn = await login.turnOff(lead.label);
@@ -695,12 +784,12 @@ export async function stopLead({ folder = '', key = '' }, { say = console.log, e
     process.kill(lead.pid, 'SIGTERM');
     for (const until = Date.now() + wait; Date.now() < until && (await isAlive(lead)); ) await sleep(200);
   }
-  const api = boardAs({ ...saved, url: lead.url });
+  const api = boardAs({ ...saved, url: lead.url }, { timeout });
   const at = `/api/projects/${lead.key}/loop`;
   const paused = await api('GET', at)
     .then((loop) => (loop.status === 'running' ? api('PATCH', at, { status: 'paused', stop_reason: 'Stopped with npm run lead -- --stop. The same command as before starts it again.' }) : loop))
-    .then(() => '', (err) => ` The board couldn't be told (${err.message}).`);
-  say(`The lead of ${lead.key} ${wasOn || ran ? 'is stopped' : 'was not running'}${wasOn ? ', and no longer starts at login' : ''}. What it was working on is kept.${paused}\nTo go on: npm run lead -- ${short(lead.repo)}`);
+    .then(() => '', (err) => ` The board couldn't be told (${err.name === 'TimeoutError' ? "it doesn't answer" : err.message}), so it doesn't know yet.`);
+  say(`The lead of ${lead.key} ${wasOn || ran ? 'is stopped' : 'was not running'}${wasOn ? ', and no longer starts at login' : ''}. What it was working on is kept.${paused}\nTo go on: npm run lead -- ${typed(lead.repo)}`);
   return 0;
 }
 
@@ -778,11 +867,9 @@ async function main() {
       const again = state.stopping;
       state.stopping = true;
       if (again || !working || sig !== 'SIGINT') {
-        killRunning();
-        stop.abort();
-        if (!working) process.exit(1);
-        // What was being worked on is handed back first. If that takes long, the next start does it (turn-note.js).
-        setTimeout(() => process.exit(1), 5000);
+        stopNow(stop);
+        // Nothing to hand back yet, only a copy to remove that the tests ran in.
+        if (!working) setTimeout(() => process.exit(1), 1500);
         return;
       }
       console.log('\nStopping after the turns that are running. Ctrl-C again to stop now.');
@@ -790,7 +877,7 @@ async function main() {
   }
   if (opts.background) return keepLead(opts, { state, signal: stop.signal, run: (...args) => ((working = true), runAgents(...args)) });
   const out = await startLead(opts, { ask: terminal ? askFor(false) : null, pause: terminal ? 5 : 0, state, signal: stop.signal, run: (...args) => ((working = true), runAgents(...args)) });
-  if (out.already || out.kept) return 0;
+  if (out.already || out.kept) return out.undone ? 1 : 0;
   return out.ended.every((e) => ['missing', 'refused', 'broken'].includes(e.ended)) ? 1 : 0;
 }
 

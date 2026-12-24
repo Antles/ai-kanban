@@ -6,10 +6,10 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { askSignIn, cutOffBy, loadAgents } from '../scripts/agents.js';
+import { askSignIn, cutOffBy, howItPays, loadAgents, troubleIn } from '../scripts/agents.js';
 import { afterAwake } from '../scripts/awake.js';
-import { parseBridgeArgs } from '../scripts/loop-bridge.js';
-import { createWorker, killRunning, runCli } from '../scripts/loop-worker.js';
+import { execChild, parseBridgeArgs, runAgents } from '../scripts/loop-bridge.js';
+import { createWorker, killRunning, newShared, runCli } from '../scripts/loop-worker.js';
 import { runCommand } from '../scripts/runner.js';
 import { TurnNote } from '../scripts/turn-note.js';
 import { Awake } from '../src/awake.js';
@@ -164,8 +164,35 @@ test('what a CLI says about its login or the connection is told from trouble wit
   }
 });
 
+test('what an agent writes about the product is not what its CLI says about itself', () => {
+  for (const text of ["1 test still fails: expected the banner 'Please log in to continue' on /account", 'The app shows "TypeError: fetch failed" instead of a message', 'It says `Not logged in` now']) {
+    assert.equal(cutOffBy(text), null, text);
+  }
+  assert.equal(cutOffBy("It couldn't connect to the service, and can't go on"), 'offline', 'an apostrophe is no quote');
+  const agents = loadAgents({ env: {} });
+  const lines = (...all) => all.map((l) => JSON.stringify(l)).join('\n');
+  const trouble = (cli, out) => troubleIn(agents[cli], out);
+  const page = 'Visitors who have no account must log in: please log in, says the page.';
+  assert.equal(trouble('codex', lines({ type: 'item.completed', item: { type: 'agent_message', text: page } }, { type: 'turn.failed', error: { message: 'stream disconnected before completion' } })), 'stream disconnected before completion');
+  assert.equal(cutOffBy('stream disconnected before completion'), 'offline');
+  assert.equal(trouble('claude', lines({ type: 'result', is_error: true, result: 'Not logged in · Please run /login' })), 'Not logged in · Please run /login');
+  assert.equal(trouble('opencode', lines({ type: 'text', part: { text: page } }, { type: 'error', error: { data: { message: 'Connection error' } } })), 'Connection error');
+  assert.equal(trouble('gemini', lines({ response: page, status: 'ERROR', error: 'network is unreachable' })), 'network is unreachable');
+  // One that only prints text says at the end what went wrong.
+  assert.equal(trouble('aider', [page, ...Array.from({ length: 9 }, (_, i) => `line ${i}`), 'Connection error'].join('\n')).includes('please log in'), false);
+});
+
+test('a CLI that is signed out is noticed, also when it prints a warning about something else', async () => {
+  const bin = path.join(tmp, 'warns');
+  fs.writeFileSync(bin, '#!/bin/sh\necho "a new version is there" >&2\necho "{\\"loggedIn\\": false}"\nexit 1\n', { mode: 0o755 });
+  assert.equal(await askSignIn({ ...loadAgents({ env: {} }).claude, bin }, execChild), 'signed_out');
+  // How it pays is in what it says too, also when it fails.
+  fs.writeFileSync(bin, '#!/bin/sh\necho "{\\"authMethod\\": \\"api_key\\"}" >&2\nexit 1\n', { mode: 0o755 });
+  assert.equal(await howItPays({ ...loadAgents({ env: {} }).claude, bin }, execChild), 'use');
+});
+
 // A worker whose CLI does what `turns` say, one after the other: {code, stderr, slept} or a function.
-async function worker(key, turns, { signIn = async () => 'ready', online = () => true, opts = {}, spec: more = {} } = {}) {
+async function worker(key, turns, { signIn = async () => 'ready', online = () => true, jumps = [], opts = {}, spec: more = {}, hours = 6 } = {}) {
   const agents = loadAgents({ env: {} });
   const spec = { ...agents.claude, agent: 'ann', signed_out: { ...agents.claude.signed_out, fix: 'run claude and sign in' }, ...more };
   const log = [];
@@ -179,8 +206,8 @@ async function worker(key, turns, { signIn = async () => 'ready', online = () =>
   };
   const w = createWorker({ ...parseBridgeArgs([key, '--poll', '1'], {}), url: s.base, waitSeconds: 0, repo: tmp, keep: true, notesDir: path.join(tmp, 'turns'), ...opts }, spec, {
     run, signIn, online, log: (m) => log.push(m), now: () => Date.now() + shift, sleep: async (ms) => {
-      shift += ms;
-      if (shift > 6 * HOUR) state.stopping = true; // Nothing comes any more.
+      shift += ms + (jumps.shift() ?? 0);
+      if (shift > hours * HOUR) state.stopping = true; // Nothing comes any more.
     }, buildMcpPrompt: () => 'x',
   });
   const out = await w.work(state);
@@ -213,6 +240,16 @@ test('an agent whose sign-in ran out is left out, says what to do, and is back s
   assert.equal(said.length, 1, 'said once, though it was still signed out half an hour later');
 });
 
+test('an agent whose session fails after it wrote about a login has a task that failed, and goes on', async () => {
+  const key = await lead();
+  const one = await task(key);
+  const said = ['The page told me: please log in', ...Array.from({ length: 9 }, (_, i) => `Step ${i}`)].join('\n');
+  const { log, waited } = await worker(key, [{ stdout: JSON.stringify({ type: 'result', is_error: false, result: said, usage: {} }) }, { code: 0 }]);
+  assert.match(log, /its CLI failed \(status 1\)/);
+  assert.ok(waited < 2 * 60_000, `${waited}`);
+  assert.deepEqual(released(one), [undefined, undefined]);
+});
+
 test('without a connection it waits for one, however often that happens, and a task isn\'t blamed', async () => {
   const key = await lead();
   const one = await task(key);
@@ -226,14 +263,22 @@ test('without a connection it waits for one, however often that happens, and a t
   assert.equal((await get(one)).status, 'todo');
 });
 
-test('a session that sleep cut off starts again at once, with the same work', async () => {
+test('a session that sleep cut off starts again with the same work, once the machine stays awake', async () => {
   const key = await lead();
   const one = await task(key);
   const { log, waited } = await worker(key, [{ slept: 8 * HOUR }, { code: 0 }]);
   assert.match(log, /nothing came of it: the machine slept/);
   assert.equal(log.match(new RegExp(`implement ${one}`, 'g')).length, 2);
-  assert.ok(waited < 60_000);
+  // A sleeping Mac wakes for less than a minute now and then.
+  assert.ok(waited >= 2 * 60_000 && waited < 3 * 60_000, `${waited}`);
   assert.equal(released(one)[0], 'asleep');
+
+  // It wakes three times for less than two minutes, half an hour apart, and then for good.
+  const nap = [...Array(5).fill(0), HOUR / 2];
+  const other = await lead();
+  await task(other);
+  const later = await worker(other, [{ slept: 8 * HOUR }, { code: 0 }], { jumps: [...nap, ...nap, ...nap] });
+  assert.ok(later.waited >= 1.5 * HOUR + 5 * 60_000 - 1000, `${later.waited / 60_000} min`);
 });
 
 test('what an agent was doing when its worker was killed goes back at once, with what it had not committed', async () => {
@@ -250,11 +295,12 @@ test('what an agent was doing when its worker was killed goes back at once, with
   // Its CLI is still there, as after a crash of the lead alone.
   const cli = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });
   const ended = new Promise((r) => cli.on('exit', (code, signal) => r(signal)));
-  note.add({ dir: repo.dir, cli: cli.pid });
+  note.add({ dir: repo.dir });
+  note.runs(cli.pid);
   let during = null;
   const turn = () => ((during = JSON.parse(fs.readFileSync(note.file, 'utf8'))), { code: 0 });
-  const { log } = await worker(key, [turn], { spec: { bin: '/bin/sleep' } });
-  assert.deepEqual([during.pid, during.action, Boolean(during.task.key), Boolean(during.dir)], [process.pid, 'implement', true, true], 'the next turn is written down as well');
+  const { log } = await worker(key, [turn]);
+  assert.deepEqual([during.worker.pid, during.action, Boolean(during.task.key), Boolean(during.dir)], [process.pid, 'implement', true, true], 'the next turn is written down as well');
   assert.match(log, new RegExp(`gave back ${one}`));
   assert.equal(await ended, 'SIGKILL');
   assert.equal(repo.git('show', 'work:half.txt'), 'half');
@@ -263,12 +309,249 @@ test('what an agent was doing when its worker was killed goes back at once, with
   assert.equal(fs.readdirSync(path.join(tmp, 'turns')).length, 0, 'and nothing is left of the note');
 
   // One that belongs to another terminal is left alone, and one from before the machine started isn't.
-  const held = { ...note.note, pid: process.ppid, at: new Date().toISOString(), action: 'implement', task: { key: two } };
+  const other = spawn('sleep', ['60'], { stdio: 'ignore' });
+  const held = { worker: { pid: other.pid, started: Date.now() }, action: 'implement', task: { key: two } };
   fs.writeFileSync(note.file, JSON.stringify(held));
-  assert.equal(await new TurnNote(where).left('sleep'), null);
-  fs.writeFileSync(note.file, JSON.stringify({ ...held, at: new Date(Date.now() - os.uptime() * 1000 - 60_000).toISOString() }));
-  assert.equal((await new TurnNote(where).left('sleep')).task.key, two);
+  assert.equal(await new TurnNote(where).left(), null);
+  // The number belongs to another program by now, and so may the one of the CLI, which isn't ended then.
+  const before = Date.now() - 60 * 60_000;
+  fs.writeFileSync(note.file, JSON.stringify({ ...held, worker: { pid: other.pid, started: before }, cli: { pid: other.pid, started: before } }));
+  assert.equal((await new TurnNote(where).left()).task.key, two);
+  assert.equal(other.exitCode ?? other.signalCode, null);
+  other.kill();
   fs.rmSync(note.file);
+});
+
+// A lead with one accepted bet that has no tasks yet, so that ann's next turn plans it.
+async function betToPlan() {
+  const key = await lead();
+  const { kanban } = s.app;
+  const project = kanban.projectRow(key);
+  const answer = async (agent, body) => {
+    const turn = await next(key, agent);
+    const res = await s.call('POST', `/api/lead/turns/${turn.lead_turn?.id}/answer`, { answer: body }, agent);
+    assert.equal(res.status, 200, JSON.stringify([turn.action, res.body]));
+  };
+  const { finding } = (await s.director('POST', `/api/projects/${key}/findings`, { kind: 'research', title: 'Seen', claim: 'Reports leave out what was not tested', quote: 'They leave it out', url: 'https://example.com/a' })).body;
+  await s.director('PATCH', `/api/projects/${key}/findings/${finding.ref}`, { state: 'holds', reason: 'Looked' });
+  await answer('ann', { ranking: 'Trust first', not_picked: ['Speed: nobody asked'], bets: [{ title: 'Say what was not tested', kind: 'change', helps: 'Builders see what to look at', evidence: [{ finding: finding.ref, here: 'No such line' }], expected: 'Every report has it', measure: 'Count the reports that have it', measured_in: 'product', check_after_days: 0, gives_up_when: 'Nobody says it', turns: 6 }] });
+  await answer('bob', { verdict: 'accept', reason: 'I ran it', questions: { carried: { answer: 'yes', why: 'F-001' }, smaller: { answer: 'no', why: 'One line' }, exists: { answer: 'no', why: 'Not there' }, only_copies: { answer: 'no', why: 'Users say it' } }, starting_point: { is: '2 of 10', how: 'npm run report', printed: '2 of 10' } });
+  return { key, bet: () => kanban.q('SELECT * FROM bets WHERE project_id = ?').get(project.id), loop: () => kanban.loopRow(project.id) };
+}
+
+test('a planning turn that breaks off for a reason of the machine counts neither against its bet nor against the lead', async () => {
+  for (const cut of [{ stderr: 'API Error: Connection error.' }, { stderr: 'socket hang up', slept: HOUR }, { code: null, stopped: true }, { stderr: 'You have hit your usage limit.' }]) {
+    const { key, bet, loop } = await betToPlan();
+    const { taken } = await worker(key, Array(6).fill(cut));
+    assert.ok(taken >= 4, `${taken}: more than the two for a bet and the three in a row`);
+    assert.deepEqual([bet().state, bet().planned, loop().status, loop().active_plan_agent], ['accepted', 0, 'running', null], JSON.stringify(cut));
+  }
+  // One that ends without a plan does count.
+  const { key, bet } = await betToPlan();
+  await worker(key, [{ code: 0 }, { code: 0 }, { code: 0 }], { hours: 0.1 });
+  assert.equal(bet().state, 'stopped');
+  assert.match(bet().ended, /2 planning turns made no task for it/);
+});
+
+test('a planning turn is given back by whoever has it, and what it was to think over waits for the next planner', async () => {
+  const { key, bet, loop } = await betToPlan();
+  const one = await task(key, 'Stuck');
+  s.app.kanban.q("UPDATE tasks SET status = 'backlog', escalation = ? WHERE id = ?").run(JSON.stringify({ state: 'planning', count: 1 }), s.app.kanban.taskRow(one).id);
+  const state = () => JSON.parse(s.app.kanban.taskRow(one).escalation).state;
+  const release = async (agent, body) => (await s.call('POST', `/api/projects/${key}/loop/release`, body, agent)).body.released;
+  s.app.kanban.q("UPDATE project_loops SET active_plan_agent = 'ann', active_plan_at = updated_at, plan_state = ? WHERE project_id = ?").run(JSON.stringify({ at: 1, why: `bet ${bet().id}`, repeats: 2 }), s.app.kanban.projectRow(key).id);
+  s.app.kanban.bets.planned(bet());
+  assert.equal(await release('bob', { interrupted: 'offline' }), false);
+  assert.equal(loop().active_plan_agent, 'ann');
+  assert.equal(await release('ann', { interrupted: 'offline' }), true);
+  assert.deepEqual([loop().active_plan_agent, JSON.parse(loop().plan_state).repeats, bet().planned, state()], [null, 1, 0, 'open']);
+  assert.equal(await release('ann', { interrupted: 'offline' }), false, 'once');
+  assert.equal(bet().planned, 0);
+  assert.equal((await s.call('POST', `/api/projects/${key}/loop/release`, { interrupted: 'bored' }, 'ann')).status, 400);
+});
+
+test('every kind of turn is written down, so that after a crash its CLI is ended and the turn is given back', async () => {
+  const { key, bet, loop } = await betToPlan();
+  const where = { url: s.base, project: key, agent: 'ann', dir: path.join(tmp, 'turns') };
+  const crash = async (turn) => {
+    const cli = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });
+    const ended = new Promise((r) => cli.on('exit', (code, signal) => r(signal)));
+    const note = new TurnNote(where);
+    note.begin(turn);
+    note.runs(cli.pid);
+    const { log } = await worker(key, [{ stderr: 'API Error: Connection error.' }]);
+    assert.equal(await ended, 'SIGKILL');
+    return log;
+  };
+  const plan = await next(key, 'ann');
+  assert.equal(plan.action, 'plan');
+  assert.match(await crash(plan), /gave back the turn \(plan\)/);
+  assert.deepEqual([bet().planned, loop().active_plan_agent], [0, null]);
+
+  const other = await lead({ look_turns: 1 });
+  const look = await next(other, 'ann');
+  assert.ok(look.lead_turn, JSON.stringify(look));
+  const note = new TurnNote({ ...where, project: other });
+  note.begin(look);
+  const { log } = await worker(other, [], { hours: 0.1 });
+  assert.match(log, new RegExp(`gave back the turn \\(${look.action.replaceAll('_', ' ')}\\)`));
+  const row = s.app.kanban.q('SELECT status, note FROM lead_turns WHERE id = ?').get(look.lead_turn.id);
+  assert.notEqual(row.status, 'running');
+});
+
+test('when the board can\'t be told that the lead was stopped, the next start tells it', async () => {
+  const key = await lead();
+  const one = await task(key);
+  const stop = new AbortController();
+  const state = { stopping: false };
+  const dir = path.join(tmp, 'untold');
+  const spec = { ...loadAgents({ env: {} }).claude, agent: 'ann' };
+  let away = false;
+  const api = async (method, at, body) => {
+    if (away) throw new Error('fetch failed');
+    const res = await s.call(method, at, body, 'ann');
+    if (res.status >= 400) throw Object.assign(new Error(res.body.error), { status: res.status });
+    return res.body;
+  };
+  const w = createWorker({ ...parseBridgeArgs([key, '--poll', '1'], {}), url: s.base, waitSeconds: 0, repo: tmp, keep: true, notesDir: dir }, spec, {
+    api, signal: stop.signal, log: () => {}, signIn: async () => 'ready', online: () => true, buildMcpPrompt: () => 'x',
+    run: async () => {
+      away = true;
+      state.stopping = true;
+      stop.abort();
+      return { stdout: '', stderr: '', code: null, stopped: true, slept: 0 };
+    },
+  });
+  const began = Date.now();
+  await w.work(state);
+  assert.ok(Date.now() - began < 3000, 'it doesn\'t wait for the board');
+  assert.equal((await get(one)).status, 'in_progress');
+  assert.equal(fs.readdirSync(dir).length, 1, 'it is still written down');
+  await worker(key, [{ code: 0 }], { opts: { notesDir: dir } });
+  assert.equal(released(one)[0], 'stopped');
+});
+
+test('after the machine slept, the claims of all its agents are renewed before any of them asks for work', async () => {
+  // A board on another machine, which stayed awake: it only sees that nobody was heard from.
+  const key = await lead();
+  const [one] = [await task(key), await task(key, 'Two')];
+  const shared = newShared();
+  const calls = [];
+  let shift = 0;
+  const make = (agent, run) => {
+    const api = async (method, at, body) => {
+      calls.push(`${agent} ${method} ${at.replace(/^.*\/(tasks|projects)\//, '')}`);
+      const res = await s.call(method, at, body, agent);
+      if (res.status >= 400) throw Object.assign(new Error(res.body.error), { status: res.status });
+      return res.body;
+    };
+    return createWorker({ ...parseBridgeArgs([key, '--poll', '1'], {}), url: s.base, waitSeconds: 0, repo: tmp, once: true }, { ...loadAgents({ env: {} }).claude, agent }, { api, shared, now: () => Date.now() + shift, log: () => {}, run, buildMcpPrompt: () => 'x' });
+  };
+  const ann = make('ann', async () => {
+    // Asleep for eight hours, with ann in the middle of it. Bob wakes first.
+    later(8 * HOUR);
+    shift += 8 * HOUR;
+    await make('bob', async () => nothing).work({});
+    return nothing;
+  });
+  await ann.work({});
+  const from = calls.indexOf(`bob POST ${key}/loop/next`);
+  assert.equal(calls[from - 1], `ann POST ${one}/heartbeat`);
+  const taken = s.app.kanban.q("SELECT actor, task_key FROM activity WHERE action = 'claimed' AND project_id = ? ORDER BY id").all(s.app.kanban.projectRow(key).id).map((a) => `${a.actor} ${a.task_key}`);
+  assert.deepEqual(taken, [`ann ${one}`, `bob ${key}-2`]);
+});
+
+const nothing = { stdout: '', stderr: '', code: 0, slept: 0 };
+// Agents of one program, on a project where each task has a folder of its own. Each takes one turn, and `run` stands in for its CLI.
+async function together(opts = {}) {
+  const key = await lead();
+  const repo = tempRepo();
+  repo.git('config', 'user.name', 't');
+  repo.git('config', 'user.email', 't@t');
+  repo.commit({ 'a.txt': 'a' }, 'Start');
+  await s.director('PATCH', `/api/projects/${key}`, { repo_path: repo.dir, merge_queue: true });
+  const shared = newShared();
+  return (agent, run) => createWorker({ ...parseBridgeArgs([key, '--poll', '1'], {}), url: s.base, waitSeconds: 0, repo: repo.dir, once: true, ...opts }, { ...loadAgents({ env: {} }).claude, agent }, { shared, log: () => {}, run, buildMcpPrompt: () => 'x' });
+}
+
+test('an agent whose task went to somebody else is ended before the other one works in the same folder', async () => {
+  const make = await together();
+  const order = [];
+  const ann = make('ann', async (command, { signal, cwd }) => {
+    order.push(['ann begins']);
+    const one = path.basename(cwd);
+    // The board gave it away meanwhile.
+    s.app.kanban.q("UPDATE tasks SET status = 'todo', assignee = NULL WHERE id = ?").run(s.app.kanban.taskRow(one).id);
+    const bob = make('bob', async () => (order.push(['bob begins', signal.aborted]), nothing)).work({});
+    await new Promise((r) => signal.addEventListener('abort', r));
+    await new Promise((r) => setTimeout(r, 100));
+    order.push(['ann ends']);
+    bobs = bob;
+    return { ...nothing, code: null };
+  });
+  let bobs;
+  await ann.work({});
+  await bobs;
+  assert.deepEqual(order, [['ann begins'], ['ann ends'], ['bob begins', true]]);
+});
+
+test('an agent that hears that its task is somebody else\'s is ended, and one whose word came at a bad moment is not', async () => {
+  const make = await together({ beatMs: 30 });
+  const during = async (change) => {
+    let ended;
+    await make('ann', async (command, { signal, cwd }) => {
+      s.app.kanban.q(change).run(s.app.kanban.taskRow(path.basename(cwd)).id);
+      await new Promise((r) => setTimeout(r, 400));
+      ended = signal.aborted;
+      return { ...nothing, code: ended ? null : 0 };
+    }).work({});
+    return ended;
+  };
+  assert.equal(await during("UPDATE tasks SET status = 'review', assignee = 'ann' WHERE id = ?"), false, 'handed in: it may finish what it says');
+  s.app.kanban.q("UPDATE tasks SET status = 'todo', assignee = NULL WHERE status = 'review'").run();
+  assert.equal(await during("UPDATE tasks SET assignee = 'bob' WHERE id = ?"), true);
+});
+
+test('an agent that is done with a task may finish its last words while another one reviews it', async () => {
+  const make = await together();
+  let reviewed = false;
+  let ended = null;
+  await make('ann', async (command, { signal, cwd }) => {
+    s.app.kanban.q("UPDATE tasks SET status = 'review', assignee = 'ann' WHERE id = ?").run(s.app.kanban.taskRow(path.basename(cwd)).id);
+    await make('bob', async () => ((reviewed = true), nothing)).work({});
+    ended = signal.aborted;
+    return nothing;
+  }).work({});
+  assert.deepEqual([reviewed, ended], [true, false]);
+});
+
+test('an agent whose worker fails for an unforeseen reason tries again, and the others are not started twice', async () => {
+  const key = await lead();
+  const lines = [];
+  const state = { stopping: false };
+  const stop = new AbortController();
+  let asked = 0;
+  let turns = 0;
+  const agents = loadAgents({ env: {} });
+  const one = await task(key);
+  const running = runAgents({ ...parseBridgeArgs([key, '--agents', 'ann=claude,bob=claude', '--lead', '--wait', '1', '--poll', '1'], {}), url: s.base, repos: { [key]: tmp }, runnerLookMs: 50 }, {
+    state, signal: stop.signal, agents, retryMs: 50, exec: async () => ({ stdout: '{"loggedIn": true, "authMethod": "claude.ai"}', stderr: '' }), log: (tag, msg) => lines.push(`${tag}: ${msg}`),
+    deps: {
+      run: async (command, { cwd }) => ((turns += 1), nothing),
+      signIn: async (spec) => {
+        if (spec.agent === 'ann' && asked++ < 2) throw new Error('nobody foresaw this');
+        return 'ready';
+      },
+    },
+  });
+  for (let i = 0; i < 100 && (asked < 3 || !lines.some((l) => l === `ann: implement ${one}`)); i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(lines.filter((l) => l === 'ann: stopped: nobody foresaw this').length, 2, lines.join('\n'));
+  const both = await Promise.race([running.then(() => 'ended'), new Promise((r) => setTimeout(r, 500, 'goes on'))]);
+  assert.equal(both, 'goes on');
+  state.stopping = true;
+  stop.abort();
+  const ended = await running;
+  assert.deepEqual(ended.map((e) => e.agent), ['ann', 'bob']);
 });
 
 test('stopping the lead doesn\'t count against the task it was working on', async () => {
@@ -277,6 +560,38 @@ test('stopping the lead doesn\'t count against the task it was working on', asyn
   await worker(key, [() => runCli({ bin: 'sh', args: ['-c', 'sleep 30'] }, { cwd: tmp, timeoutMs: 60_000, started: () => setTimeout(killRunning, 50) })]);
   assert.deepEqual(released(one), ['stopped']);
   assert.equal(s.app.kanban.handedBack(s.app.kanban.taskRow(one), '2000-01-01'), 0);
+});
+
+test('a turn that fails because the lead is being stopped doesn\'t count either', async () => {
+  const key = await lead();
+  const one = await task(key);
+  const stop = new AbortController();
+  const w = createWorker({ ...parseBridgeArgs([key, '--poll', '1'], {}), url: s.base, waitSeconds: 0, repo: tmp, keep: true }, { ...loadAgents({ env: {} }).claude, agent: 'ann' }, {
+    signal: stop.signal, log: () => {}, signIn: async () => 'ready', online: () => true, buildMcpPrompt: () => 'x',
+    run: async () => {
+      stop.abort();
+      throw new Error('This operation was aborted');
+    },
+  });
+  await w.work({});
+  assert.deepEqual(released(one), ['stopped']);
+});
+
+test('a program that has the number of a CLI from before a restart is left alone', async () => {
+  const other = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+  const where = { dir: path.join(tmp, 'numbers'), url: s.base, project: 'NUM', agent: 'ann' };
+  try {
+    for (const cli of [{ pid: other.pid, started: Date.now() - HOUR }, { pid: other.pid }]) {
+      const note = new TurnNote(where);
+      note.begin({ action: 'plan' });
+      note.add({ worker: { pid: 2 ** 22 + 1, started: 1 }, cli });
+      assert.equal((await new TurnNote(where).left()).action, 'plan');
+      await new Promise((r) => setTimeout(r, 50));
+      assert.deepEqual([other.exitCode, other.signalCode], [null, null]);
+    }
+  } finally {
+    other.kill();
+  }
 });
 
 test('an agent of a lead never leaves for good: when its turns come to nothing, or its CLI is gone, it tries again later', async () => {
