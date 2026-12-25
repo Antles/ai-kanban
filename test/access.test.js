@@ -8,10 +8,11 @@ import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { ROUTES, TOOLS, assertComplete, enough } from '../src/access.js';
-import { startServer, tempRepo } from './helpers.js';
+import { cheapPasswords, startServer, tempRepo } from './helpers.js';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PASSWORD = 'correct horse battery';
+cheapPasswords();
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
 // In everything our team wrote, so it can be looked for in what others get to see.
 const SECRET = 'XYZZY';

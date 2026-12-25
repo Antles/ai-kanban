@@ -57,9 +57,7 @@ function withClis(clis) {
   return fakes;
 }
 function repoWith(files) {
-  const repo = tempRepo();
-  repo.git('config', 'user.name', 't');
-  repo.git('config', 'user.email', 't@t');
+  const repo = tempRepo({ named: true });
   if (files) repo.commit(files, 'Start');
   return repo;
 }

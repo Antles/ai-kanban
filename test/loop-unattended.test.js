@@ -214,18 +214,30 @@ test('a heartbeat keeps the claim of an agent that works in silence', async () =
   assert.equal((await get(key)).assignee, 'bob', 'without one, the claim runs out');
 });
 
-test('an agent that hangs up while waiting is not given work it will never see', async () => {
+test('an agent that hangs up while waiting is not given work it will never see', async (t) => {
   await loop('GONE');
   await s.call('POST', '/api/projects/GONE/loop/next', { agent: 'bob' }, 'bob'); // bob is planning, so ann waits
   for (const [url, body] of [
     ['/api/projects/GONE/loop/next', { agent: 'ann', wait_seconds: 20 }],
     ['/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'loop_next_turn', arguments: { project: 'GONE', agent: 'ann', wait_seconds: 20 } } }],
   ]) {
+    // The signal of the request that the board holds: it says when the board has seen the hang-up.
+    const { waitForChange } = s.app.kanban;
+    let held;
+    s.app.kanban.waitForChange = (project, ms, signal) => waitForChange(project, ms, (held = signal));
+    t.after(() => (s.app.kanban.waitForChange = waitForChange));
+    const until = async (what) => {
+      for (let i = 0; !what(); i++) {
+        assert.ok(i < 500, 'the board never got there');
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
     const hangUp = new AbortController();
     const poll = fetch(s.base + url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-agent': 'ann' }, body: JSON.stringify(body), signal: hangUp.signal });
-    await new Promise((r) => setTimeout(r, 100));
+    await until(() => held);
     hangUp.abort();
     await assert.rejects(poll);
+    await until(() => held.aborted);
     await new Promise((r) => setTimeout(r, 50));
     const key = await task('GONE', 'Work');
     assert.equal((await get(key)).status, 'todo');

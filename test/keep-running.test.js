@@ -109,19 +109,17 @@ async function machine({ url } = {}) {
   fs.writeFileSync(path.join(kanban, '.env'), `KANBAN_PORT=${port}\n${url ? 'KANBAN_API_KEY=\n' : ''}`);
   const fakes = installFakes({ claude: {}, codex: {} });
   const launchd = installLaunchd(home);
-  const bin = path.join(home, 'bin');
+  // Not called "bin": a git that is linked into one takes the folder around it for where all of git is.
+  const bin = path.join(home, 'tools');
   fs.mkdirSync(bin);
-  fs.symlinkSync(launchd.file, path.join(bin, 'launchctl'));
   fs.writeFileSync(path.join(bin, 'caffeinate'), `#!/bin/sh\necho "$@" >> '${home}/caffeinate.txt'\n`, { mode: 0o755 });
   for (const tool of ['git', 'sh', 'ps', 'grep', 'cat', 'env', 'npm', 'node', 'sleep']) {
     const at = process.env.PATH.split(':').map((d) => path.join(d, tool)).find((f) => fs.existsSync(f));
     if (at) fs.symlinkSync(at, path.join(bin, tool));
   }
-  const repo = tempRepo();
-  repo.git('config', 'user.name', 't');
-  repo.git('config', 'user.email', 't@t');
+  const repo = tempRepo({ named: true });
   repo.commit({ 'package.json': JSON.stringify({ name: 'app', scripts: { test: 'node --test' } }), 'app.test.js': "import('node:test').then(({ test }) => test('works', () => {}));\n" }, 'Start');
-  const env = { HOME: home, TMPDIR: os.tmpdir(), USER: 'x', PATH: `${bin}:${fakes.bin}`, ANTHROPIC_API_KEY: 'sk-not-real', KANBAN_MAIL_FILE: path.join(home, 'mail.json') };
+  const env = { HOME: home, TMPDIR: os.tmpdir(), USER: 'x', PATH: `${bin}:${fakes.bin}:${launchd.state}`, ANTHROPIC_API_KEY: 'sk-not-real', KANBAN_MAIL_FILE: path.join(home, 'mail.json') };
   const lead = (...args) =>
     new Promise((resolve) => {
       execFile(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(kanban, 'scripts', 'lead.js'), ...args], { cwd: home, env, timeout: 90_000 }, (err, stdout, stderr) => resolve({ code: err?.code ?? 0, out: `${stdout}\n${stderr}` }));
@@ -155,7 +153,7 @@ async function machine({ url } = {}) {
       } catch {}
     }
   };
-  const login = () => execFileSync(path.join(bin, 'launchctl'), ['bootstrap', 'gui/501', plist()], { env });
+  const login = () => execFileSync(path.join(launchd.state, 'launchctl'), ['bootstrap', 'gui/501', plist()], { env });
   ends.push(async () => {
     for (const child of windows) endGroup(child, 'SIGKILL');
     if (plist()) await lead('--stop');

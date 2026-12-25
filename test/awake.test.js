@@ -694,9 +694,7 @@ const nothing = { stdout: '', stderr: '', code: 0, slept: 0 };
 // Agents of one program, on a project where each task has a folder of its own. Each takes one turn, and `run` stands in for its CLI.
 async function together(opts = {}) {
   const key = await lead();
-  const repo = tempRepo();
-  repo.git('config', 'user.name', 't');
-  repo.git('config', 'user.email', 't@t');
+  const repo = tempRepo({ named: true });
   repo.commit({ 'a.txt': 'a' }, 'Start');
   await s.director('PATCH', `/api/projects/${key}`, { repo_path: repo.dir, merge_queue: true });
   const shared = newShared();
