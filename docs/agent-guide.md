@@ -107,6 +107,8 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    roles, and what the leaver held goes back to the board (in-progress work to To Do with a resume note, review locks
    and pinned rework released). If you are the newcomer, a task you get may be half done: read its checkpoint and
    check git before redoing work.
+   When a participant can't work, the reason of a `wait` turn says why, and `loop_status` has it in `out_of_usage`. If it stopped at a question
+   such as "Trust this folder?", tell the user and never answer it yourself: that is saved, and lets the folder's settings run code.
    In a loop you may also see:
    - `workspace` on an implement turn: the `branch` and `path` to work in. Create the worktree with its `create` command
      if the folder isn't there, and work only there, not in the main checkout.

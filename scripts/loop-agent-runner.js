@@ -4,7 +4,8 @@
 // run out of usage, crashed or gone silent while the loop is still running, swaps the next agent in the
 // rotation into its seat: the board hands the leaver's claims back (POST /loop/swap) and the next CLI
 // starts here with a prompt that says what it is taking over. The rotation goes round (Gemini, Codex,
-// Gemini, ...) until the loop is over, waiting for usage to come back when every agent is out.
+// Gemini, ...) until the loop is over, waiting for usage to come back when every agent is out. An agent that
+// would stop at a question before it starts, such as "Trust this folder?", is passed over until somebody has answered it.
 //
 // Usage: node scripts/loop-agent-runner.js <config.json>   (the launcher writes the config)
 //
@@ -12,8 +13,9 @@
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { USAGE_LIMIT_PATTERNS, agentEnv, findUsageLimit } from './agents.js';
+import { USAGE_LIMIT_PATTERNS, agentEnv, findQuestion, findUsageLimit } from './agents.js';
 import { boardFetch } from './board-fetch.js';
+import { answerIt, trustQuestion } from './folder-trust.js';
 import { buildKickoffPrompt, entryArgs, loopWindowTitle } from './launch-gemini-loop.js';
 
 export { USAGE_LIMIT_PATTERNS, findUsageLimit };
@@ -26,21 +28,29 @@ export function sessionView(screen, marker) {
   return at < 0 ? screen : screen.slice(at + marker.length);
 }
 
+// A menu that comes up later than this isn't what the CLI asks before it starts.
+const STARTING_MS = 5 * 60_000;
+
 // Judges successive snapshots of the window. An agent at work keeps redrawing; one that is out of
 // usage sits on its error. So a usage-limit message on a screen that has been still for quietMs is a
 // limit, and a screen still for stallMs is a stall whatever it says. The words alone never count: an
-// agent may be writing a rate limiter. Returns null while the agent looks alive.
+// agent may be writing a rate limiter. In the same way, a CLI that sits at a menu when it has only just been started waits
+// for an answer. Returns null while the agent looks alive.
 export function createScreenWatch({ quietMs = 90_000, stallMs = 900_000, patterns = USAGE_LIMIT_PATTERNS } = {}) {
   let last = null;
   let changedAt = 0;
+  let startedAt = null;
   return (screen, at) => {
     if (screen !== last) {
       last = screen;
       changedAt = at;
     }
+    startedAt ??= at;
     const quiet = at - changedAt;
     const evidence = quiet >= quietMs ? findUsageLimit(screen, patterns) : null;
     if (evidence) return { type: 'limit', evidence };
+    const question = quiet >= quietMs && changedAt - startedAt < STARTING_MS ? findQuestion(screen) : null;
+    if (question) return { type: 'asking', evidence: question };
     if (stallMs > 0 && quiet >= stallMs) return { type: 'stalled', minutes: Math.round(quiet / 60_000) };
     return null;
   };
@@ -116,8 +126,8 @@ export function boardClient(cfg, fetchFn = fetch) {
   // On a team board it has no name of its own: it speaks with the token of an agent in this window.
   const key = Object.values(cfg.keys ?? {})[0] ?? cfg.apiKey;
   if (key) headers.Authorization = `Bearer ${key}`;
-  const call = async (method, url, body) => {
-    const res = await boardFetch(url, { method, headers, ...(body !== undefined && { body: JSON.stringify(body) }) }, { fetchFn });
+  const call = async (method, url, body, own = {}) => {
+    const res = await boardFetch(url, { method, headers: { ...headers, ...own }, ...(body !== undefined && { body: JSON.stringify(body) }) }, { fetchFn });
     const data = await res.json().catch(() => ({}));
     return { ok: res.ok, status: res.status, data };
   };
@@ -138,6 +148,13 @@ export function boardClient(cfg, fetchFn = fetch) {
       const seated = (res.data.participants ?? []).some((p) => p.agent.toLowerCase() === to.toLowerCase());
       if (res.status === 409 && seated) return { swapped: { from, to, reason }, released: [], already: true };
       throw new Error(res.data.error || `HTTP ${res.status} from the board`);
+    },
+    // Has the board say why an agent that keeps its seat can't work, and what would help. The agent says so itself, as it would through
+    // the bridge. Nothing here depends on it.
+    async cant(agent, { until, why, reason, fix }) {
+      const own = cfg.keys?.[agent] ?? cfg.apiKey;
+      const body = { agent, until: new Date(until).toISOString(), why, reason: reason.slice(0, 300), ...(fix && { fix: fix.slice(0, 300) }) };
+      await call('POST', `${base}/resting`, body, { 'X-Agent': agent, ...(own && { Authorization: `Bearer ${own}` }) }).catch(() => {});
     },
   };
 }
@@ -187,18 +204,21 @@ function signalTree(child, signal) {
 }
 
 // Why an agent dropped out, in words for its successor's opening prompt. They must not read like a
-// usage-limit message themselves: the successor's CLI echoes its prompt into the window being watched.
+// usage-limit message or a question themselves: the successor's CLI echoes its prompt into the window being watched.
 const TAKEOVER_REASONS = {
   limit: 'it has no usage left for now',
   stalled: 'it went silent',
   crashed: 'its CLI crashed',
   missing: 'its CLI could not be started',
+  asking: 'its CLI needs an answer from the user first',
 };
+// And for the board (INTERRUPTED in src/validate.js).
+const BOARD_REASONS = { limit: 'usage', asking: 'asking', missing: 'missing' };
 
 // scripts/loop-bridge.js --exit-on-limit
 const BRIDGE_LIMIT_EXIT = 3;
 
-// Runs one agent CLI until it exits or has to be replaced. Resolves {failover, why, reason, code}.
+// Runs one agent CLI until it exits or has to be replaced. Resolves {failover, why, reason, code, fix}: fix is what a person can do about it.
 export async function runAgent(cfg, entry, prompt, deps = {}) {
   const {
     spawnAgent = spawnAgentCli,
@@ -268,6 +288,10 @@ export async function runAgent(cfg, entry, prompt, deps = {}) {
     if (!(await Promise.race([exited, sleep(5000).then(() => null)]))) signalTree(child, 'SIGKILL');
     await exited;
     reset();
+    if (verdict.type === 'asking') {
+      const fix = answerIt(entry.bin, cfg.cwd);
+      return { failover: true, why: 'asking', reason: `it stopped at a question before it started: "${verdict.evidence}". To put that right: ${fix}`, fix };
+    }
     return {
       failover: true,
       why: verdict.type,
@@ -282,10 +306,11 @@ const SHORT_SESSION_MS = 10 * 60_000;
 // When an agent that just dropped out may have the seat again: {until, delayMs}, or null for right away.
 // One out of usage rests retryMinutes; one still out when its turn comes back rests twice as long as last
 // time, up to maxRetryMinutes. A CLI that crashes within a minute of starting rests too, from a minute, so
-// two broken CLIs can't hand the seat back and forth forever.
+// two broken CLIs can't hand the seat back and forth forever. One that stopped at a question is tried again like one out of usage:
+// somebody may have answered it.
 export function restAfter(prev, outcome, ranMs, at, cfg = {}) {
   const base =
-    outcome.why === 'limit' ? (cfg.retryMinutes ?? 30) * 60_000 : outcome.why === 'crashed' && ranMs < 60_000 ? 60_000 : 0;
+    ['limit', 'asking'].includes(outcome.why) ? (cfg.retryMinutes ?? 30) * 60_000 : outcome.why === 'crashed' && ranMs < 60_000 ? 60_000 : 0;
   if (!base) return null;
   const max = Math.max(base, (cfg.maxRetryMinutes ?? 240) * 60_000);
   const delayMs = prev && ranMs < SHORT_SESSION_MS ? Math.max(base, Math.min(prev.delayMs * 2, max)) : base;
@@ -295,11 +320,15 @@ export function restAfter(prev, outcome, ranMs, at, cfg = {}) {
 // Loop statuses that mean nobody needs the seat any more: a rotation stops on them.
 const LOOP_OVER = new Set(['completed', 'stopped', 'idle']);
 
+// An agent that can't be started at all gets no other try. The board takes no time that is further away than 14 days.
+const LONGEST_HOLD_MS = 13 * 24 * 60 * 60_000;
+
 const clockTime = (ms) => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 
 // Runs the rotation: the first agent, then whoever is next whenever the one running drops out, round and
 // round (Gemini, Codex, Gemini, ...) until the loop is over. An agent whose CLI can't be started leaves the
-// rotation; one that ran out of usage gets its seat back once it has rested (see restAfter).
+// rotation; one that ran out of usage gets its seat back once it has rested (see restAfter). One that would stop at a question
+// is passed over. If nobody else is left, the agent that dropped out keeps the seat, and the board says what everybody waits for.
 export async function superviseChain(cfg, deps = {}) {
   const {
     board = boardClient(cfg),
@@ -307,6 +336,7 @@ export async function superviseChain(cfg, deps = {}) {
     log = (line) => console.log(line),
     sleep = realSleep,
     now = Date.now,
+    asks = async (entry) => (cfg.trustCheck && !entry.unwatched ? trustQuestion(entry, cfg.cwd) : null),
   } = deps;
   const shared = { ...deps, board, screen, sleep, log, now };
   const pollMs = (cfg.pollSeconds ?? 15) * 1000;
@@ -315,6 +345,40 @@ export async function superviseChain(cfg, deps = {}) {
   const rests = new Map();
   let replaced = cfg.replaced ?? null;
   let entry = rotation[0];
+
+  // The first of these that can start now. Each one that is passed over is named once, until it can.
+  const passedOver = new Map();
+  const firstReady = async (entries) => {
+    for (const e of entries) {
+      const asked = await asks(e);
+      if (!asked) {
+        passedOver.delete(e.agent);
+        return e;
+      }
+      if (!passedOver.has(e.agent)) log(`\x1b[1;35m=== ${e.label} (${e.agent}) is passed over: it would stop at "${asked.question}". To put that right: ${asked.fix} ===\x1b[0m`);
+      passedOver.set(e.agent, asked);
+    }
+    return null;
+  };
+  // Nobody else can take the seat. Resolves who goes on: another agent once its question is answered, this one when it has rested or its own
+  // question is answered, or null when the loop is over.
+  const holdSeat = async (holder, outcome, others, until) => {
+    const own = outcome.why === 'asking' && (await asks(holder));
+    if (until > now()) {
+      const fixes = [(own || outcome).fix, ...others.map((o) => `${passedOver.get(o.agent).fix}, so that ${o.agent} can take over`)].filter(Boolean);
+      const again = until === Infinity ? '' : ` It gets another try at ${clockTime(until)}, or as soon as that is done.`;
+      log(`\x1b[1;35m=== Nobody can take over from ${holder.label} (${holder.agent}) now. To go on: ${fixes.join('. Or ')}.${again} ===\x1b[0m\n`);
+      await board.cant(holder.agent, { until: Math.min(until, now() + LONGEST_HOLD_MS), why: BOARD_REASONS[outcome.why] ?? 'broken', reason: outcome.reason, fix: fixes.join('. Or ') });
+    }
+    while (now() < until) {
+      if (LOOP_OVER.has(await board.status())) return null;
+      await sleep(Math.min(pollMs, until - now()));
+      const ready = await firstReady(others);
+      if (ready) return ready;
+      if (own && !(await asks(holder))) return holder;
+    }
+    return holder;
+  };
 
   while (entry) {
     const prompt = buildKickoffPrompt(cfg.project, entry.agent, { boardUrl: cfg.boardUrl, goal: cfg.goal, replaced });
@@ -328,8 +392,20 @@ export async function superviseChain(cfg, deps = {}) {
     if (rest) rests.set(entry.agent, rest);
     else rests.delete(entry.agent);
     const at = rotation.indexOf(entry);
-    const next = rotation.length > 1 ? rotation[(at + 1) % rotation.length] : null;
+    const others = [...rotation.slice(at + 1), ...rotation.slice(0, at)];
     if (outcome.why === 'missing') rotation.splice(at, 1);
+    let next = await firstReady(others);
+    if (!next && (others.length || outcome.why === 'asking')) {
+      next = await holdSeat(entry, outcome, others, outcome.why === 'missing' ? Infinity : (rest?.until ?? 0));
+      if (!next) {
+        log(`The ${cfg.project} loop is over: nobody else is started.`);
+        break;
+      }
+      if (next === entry) {
+        replaced = null;
+        continue;
+      }
+    }
     if (!next) {
       log('No other agent is left to take over. Relaunch one with: npm run loop:gemini -- ' + `${cfg.project} --cli <agent> --replace ${entry.agent}`);
       break;
@@ -360,7 +436,8 @@ export async function superviseChain(cfg, deps = {}) {
     const until = rests.get(next.agent)?.until ?? 0;
     if (until > now()) {
       const minutes = Math.ceil((until - now()) / 60_000);
-      log(`\x1b[1;35m=== ${next.label} (${next.agent}) ran out of usage too recently: it gets another try in ${minutes} min (${clockTime(until)}) ===\x1b[0m\n`);
+      const why = history.findLast((h) => h.agent === next.agent)?.why === 'asking' ? 'stopped at a question' : 'ran out of usage';
+      log(`\x1b[1;35m=== ${next.label} (${next.agent}) ${why} too recently: it gets another try in ${minutes} min (${clockTime(until)}) ===\x1b[0m\n`);
       while (now() < until && !LOOP_OVER.has(await board.status())) await sleep(Math.min(pollMs, until - now()));
       if (now() < until) {
         log(`The ${cfg.project} loop is over: ${next.label} won't be started.`);

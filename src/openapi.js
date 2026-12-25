@@ -884,7 +884,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/loop': {
         parameters: [projectKey],
-        get: { summary: 'Get project autonomous loop state and board summary', responses: { 200: json({ type: 'object' }), ...errors } },
+        get: { summary: "Get project autonomous loop state and board summary. out_of_usage is there when a participant can't work now: [{agent, until, why, reason, fix}]", responses: { 200: json({ type: 'object' }), ...errors } },
         patch: { summary: 'Update, pause, resume, or stop a project loop. wake: true ends the rest of a lead that found nothing worth doing', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/loop/start': {

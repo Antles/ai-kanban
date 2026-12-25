@@ -756,7 +756,7 @@ export async function leadStatus({ say = console.log, exec = execChild, files = 
     if (board.trouble) lines.push(`  ${board.trouble}`);
     if (waits) lines.push(`  ${waits}`);
     else if (!board.trouble && (alive || board.status !== 'running')) lines.push(`  ${board.status === 'running' ? inLocal(board.now) : `The lead is ${board.status} on the board.`}`);
-    for (const o of board.out_of_usage ?? []) lines.push(`  ${o.agent}: ${o.fix ? `${{ signed_out: 'is signed out', missing: "can't be started", uncapped: 'has no limit' }[o.why] ?? "can't work"}. ${o.fix}` : `${o.why === 'usage' ? 'out of usage' : o.reason || o.why} until about ${local(o.until)}`}`);
+    for (const o of board.out_of_usage ?? []) lines.push(`  ${o.agent}: ${o.fix ? `${{ signed_out: 'is signed out', missing: "can't be started", uncapped: 'has no limit', asking: 'stopped at a question' }[o.why] ?? "can't work"}. ${o.fix}` : `${o.why === 'usage' ? 'out of usage' : o.reason || o.why} until about ${local(o.until)}`}`);
     if (!alive && !waits && atLogin) lines.push(`  See the end of ${short(l.log ?? path.join(files.data, `lead-${l.key}.log`))}`);
     if (!alive && !waits) lines.push(`  To go on: npm run lead -- ${typed(l.repo)}${atLogin ? ' --keep-running' : ''}`);
     say(lines.join('\n'));

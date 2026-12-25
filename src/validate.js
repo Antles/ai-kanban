@@ -32,7 +32,7 @@ export function oneOf(value, allowed, field) {
 }
 
 // Why an agent stopped before its work was over, when that says nothing about the work: it goes back without counting as a failure.
-export const INTERRUPTED = ['usage', 'signed_out', 'offline', 'asleep', 'stopped', 'missing', 'uncapped', 'broken'];
+export const INTERRUPTED = ['usage', 'signed_out', 'offline', 'asleep', 'stopped', 'missing', 'uncapped', 'asking', 'broken'];
 // out_of_usage: true is how the first agents said it.
 export const interruption = (input) => (input?.interrupted ? oneOf(input.interrupted, INTERRUPTED, 'interrupted') : input?.out_of_usage === true ? 'usage' : null);
 

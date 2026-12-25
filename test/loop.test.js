@@ -444,8 +444,8 @@ test('Gemini terminal launcher: args, safe runner script, side-by-side JXA, MCP 
   assert.equal(dry.runnerConfig.retryMinutes, 30);
   assert.equal(parseLaunchArgs(['MLOOP', '--retry-minutes', '45'], {}).retryMinutes, 45);
   assert.deepEqual(dry.runnerConfig.chain, [
-    { kind: 'gemini', label: 'Gemini', agent: 'antigravity', bin: 'agy', args: ['--mode', 'auto'] },
-    { kind: 'codex', label: 'Codex', agent: 'codex', bin: 'codex', args: ['--approve-for-me'] },
+    { kind: 'gemini', label: 'Gemini', agent: 'antigravity', bin: 'agy', args: ['--mode', 'auto'], trust: 'agy' },
+    { kind: 'codex', label: 'Codex', agent: 'codex', bin: 'codex', args: ['--approve-for-me'], trust: 'codex' },
   ]);
   assert.equal(dry.title, 'Gemini Loop · MLOOP (antigravity)');
   assert.match(dry.jxa, /Application\('Terminal'\)/);
@@ -554,7 +554,7 @@ test('usage-limit detection: the message alone never swaps an agent, a still scr
   assert.equal(findUsageLimit(sessionView(window, sessionMarker(codex))), null);
   assert.equal(sessionView('full-screen TUI, no marker in sight', sessionMarker(codex)), 'full-screen TUI, no marker in sight');
   // Nor do the words the supervisor itself puts in front of an agent: every opening prompt is clean.
-  for (const reason of ['it has no usage left for now', 'it went silent', 'its CLI crashed', 'its CLI could not be started']) {
+  for (const reason of ['it has no usage left for now', 'it went silent', 'its CLI crashed', 'its CLI could not be started', 'its CLI needs an answer from the user first']) {
     const prompt = buildKickoffPrompt('APP', 'codex', { goal: 'Ship it', replaced: { agent: 'antigravity', reason } });
     assert.equal(findUsageLimit(prompt), null, reason);
   }
@@ -639,9 +639,9 @@ test('loop supervisor: Gemini runs out of usage mid-task and Codex takes its sea
   assert.deepEqual(spawned[0].args.slice(0, 3), ['--mode', 'auto', '-i']);
   assert.match(spawned[0].args[3], /as agent "antigravity"/);
   assert.equal(spawned[1].args[0], '--approve-for-me');
-  assert.match(spawned[1].args[1], /as agent "codex"/);
-  assert.match(spawned[1].args[1], /taking over from agent "antigravity", which left mid-loop \(it has no usage left for now\)/);
-  assert.equal(findUsageLimit(spawned[1].args[1]), null, "the takeover prompt can't be mistaken for Codex running out");
+  assert.match(spawned[1].args.at(-1), /as agent "codex"/);
+  assert.match(spawned[1].args.at(-1), /taking over from agent "antigravity", which left mid-loop \(it has no usage left for now\)/);
+  assert.equal(findUsageLimit(spawned[1].args.at(-1)), null, "the takeover prompt can't be mistaken for Codex running out");
   assert.deepEqual(titles, ['Codex Loop · FAIL (codex)']);
   assert.deepEqual(
     history.map((h) => [h.agent, h.failover]),
