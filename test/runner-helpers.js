@@ -24,7 +24,9 @@ export function runnerKit(getServer) {
   }
   const run = (key, server = getServer(), opts = {}) => {
     const log = [];
-    const o = { url: server.base, projects: [key], name: 'runner', workDir, checkTimeoutMinutes: 1, once: true, ...opts };
+    // machineId null: a runner that can't say which machine it is on runs every check, also at a merge, which is what these tests are about.
+    // test/proven-merge.test.js gives it one.
+    const o = { url: server.base, projects: [key], name: 'runner', workDir, checkTimeoutMinutes: 1, once: true, machineId: null, ...opts };
     return runRunner(o, { log: (line) => log.push(line) }).then(() => log);
   };
   const get = async (key, server = getServer()) => (await server.call('GET', `/api/tasks/${key}`)).body;
