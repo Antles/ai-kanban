@@ -4,6 +4,7 @@
 import { findingRef, line } from './findings.js';
 import { wordsOf } from './lessons.js';
 import { quoted, visible } from './pull-request.js';
+import { clock } from './rests.js';
 import { RESULTS } from './results.js';
 import { ApiError, now, oneOf, same, text } from './validate.js';
 
@@ -352,7 +353,7 @@ export class Bets {
     const last = this.lastTurn(projectId, 'done');
     const failed = this.q("SELECT * FROM lead_turns WHERE project_id = ? AND kind = 'choose' AND status = 'failed' AND json_extract(about, '$.bet') IS NULL AND id > ? ORDER BY id").all(projectId, last?.id ?? 0);
     const until = failed.length >= MAX_FAILURES && Date.parse(failed.at(-1).ended_at) + AGAIN_MS;
-    if (until > Date.now()) return { wait: `Choosing came to nothing ${failed.length} times (${failed.at(-1).note}). It is tried again at ${new Date(until).toISOString().slice(0, 16)} UTC.` };
+    if (until > Date.now()) return { wait: `Choosing came to nothing ${failed.length} times (${failed.at(-1).note}). It is tried again at ${clock(until)}.` };
     // Seen once more is nothing new to choose from. Checked, or back after it was put away, is.
     const since = last?.started_at ?? '';
     const fresh = this.q(

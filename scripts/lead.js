@@ -649,7 +649,7 @@ AI Kanban lead for ${short(repo.dir)}
     return { key, kept: true };
   }
   if (opts.stayAwake) keepAwake();
-  const mail = mailOf(files);
+  const mail = mailOf(files, env);
   if (mail.account) addBoard(mail.file, board.url);
   save({ ...thisProcess(), ...(opts.background && { log: mine.log }) });
   undo.length = 0;
@@ -674,7 +674,7 @@ const KEPT = ['--agents-file', '--turn-timeout', '--retry-minutes', '--wait', '-
 const forever = (bridge) => bridge.flatMap((arg, i) => (KEPT.includes(arg) ? [arg, bridge[i + 1]] : []));
 
 // What a lead in the background knows of the terminal that it was started from. No keys: launchd's file is no place for them.
-const PASSED_ON = ['LANG', 'LC_ALL', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME'];
+const PASSED_ON = ['LANG', 'LC_ALL', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'KANBAN_MAIL_FILE'];
 
 // Folders that macOS keeps from programs until the person allows it.
 const guardedFolder = (dir) => ['Desktop', 'Documents', 'Downloads', 'Library/Mobile Documents'].find((f) => dir.startsWith(path.join(os.homedir(), f) + path.sep)) ?? null;
@@ -761,7 +761,7 @@ export async function leadStatus({ say = console.log, exec = execChild, files = 
     if (!alive && !waits) lines.push(`  To go on: npm run lead -- ${typed(l.repo)}${atLogin ? ' --keep-running' : ''}`);
     say(lines.join('\n'));
   }
-  const mail = mailOf(files);
+  const mail = mailOf(files, env);
   if (mail.trouble) say(`The daily update can't be sent by email: ${mail.trouble}. To set it up again: npm run lead -- --email`);
   else if (mail.account) say(`The daily update goes to ${mail.account.to} at ${mail.account.at}. To change that: npm run lead -- --email`);
   return leads.length && all ? 0 : 1;
@@ -770,8 +770,8 @@ export async function leadStatus({ say = console.log, exec = execChild, files = 
 // ------------------------------------------------------------------ the daily update by email
 
 // {file, account} of the email account on this machine, or what is wrong with it.
-function mailOf(files) {
-  const file = path.join(files.data, 'mail.json');
+function mailOf(files, env) {
+  const file = env.KANBAN_MAIL_FILE || readEnvFile(files.env).KANBAN_MAIL_FILE || path.join(files.data, 'mail.json');
   try {
     return { file, account: readMail(file) };
   } catch (err) {
@@ -780,7 +780,7 @@ function mailOf(files) {
 }
 
 export async function email(what, { say = console.log, ask = null, askHidden = null, files = FILES, env = process.env, send } = {}) {
-  const { file, account: was = null } = mailOf(files);
+  const { file, account: was = null } = mailOf(files, env);
   const saved = parseRunnerArgs([], env, readEnvFile(files.env));
   // The boards forget them by themselves after two days. Until then they'd say that emails go out, and a big bet would wait for one.
   const tellBoards = async () => {

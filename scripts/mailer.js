@@ -4,15 +4,15 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { boardIsAway } from './board-fetch.js';
 import { writeJson } from './files.js';
 import { MailError, isAddress, sendMail } from './smtp.js';
 
 const LOOK_MS = 60_000;
 const MINUTE = 60_000;
-// What this machine allows, whatever a board hands out, so that a board that is wrong or lies can't get the person's account locked: so many
-// emails each time the chosen time comes, and no try sooner than this after one that failed. A board that works asks for less.
-const MOST = 30;
+// What this machine allows, whatever a board hands out, so that one that is wrong or lies can't use the person's account for a flood: so many
+// tries in an hour, sent or not, and none sooner than this after one that failed. Mail accounts allow a few hundred a day.
+const HOUR = 60 * MINUTE;
+const MOST = 20;
 const REST_MS = { login: 180 * MINUTE, other: 4 * MINUTE };
 const APP_PASSWORDS = {
   google: 'Make an app password at https://myaccount.google.com/apppasswords (your account needs 2-Step Verification for that)',
@@ -101,6 +101,7 @@ const isLetter = (mail, projects) =>
 export async function sendUpdates(opts, client, log, { send = sendMail, pause = LOOK_MS, today = () => new Date(), clock = Date.now } = {}) {
   const went = new Map(); // by receiver and project: {due, day, result} of the last email that went out
   const rests = new Map(); // by project, or 'login' for the account: {account, until, result}, after a failure
+  let tries = []; // when, in the last hour
   const untold = new Map(); // by the email's id: what came of it, until the board has heard it
   let said = '';
   const say = (words) => {
@@ -112,8 +113,8 @@ export async function sendUpdates(opts, client, log, { send = sendMail, pause = 
   const tell = async () => {
     for (const [id, result] of untold) {
       await client.reportMail(id, result).catch((err) => {
-        // Otherwise it was handed out again since, or is done, and saying so once more changes nothing.
-        if (boardIsAway(err) || [401, 403].includes(err.status)) throw err;
+        // It was handed out again since, or is done, and saying so once more changes nothing. Whatever else is wrong can pass.
+        if (![400, 404].includes(err.status)) throw err;
       });
       untold.delete(id);
     }
@@ -124,11 +125,13 @@ export async function sendUpdates(opts, client, log, { send = sendMail, pause = 
     const last = went.get(key);
     // The board forgot that it went out, for example since it was put back to an earlier copy. Another day has to wait for the next time.
     if (last?.due === due) return last.day === mail.day ? last.result : null;
-    if ([...went.values()].filter((w) => w.due === due).length >= MOST) return null;
     for (const what of ['login', mail.project]) {
       const rest = rests.get(what);
       if (rest?.account === account.changed && clock() < rest.until) return what === 'login' ? rest.result : null;
     }
+    tries = tries.filter((at) => clock() - at < HOUR);
+    if (tries.length >= MOST) return void say(`${MOST} emails in an hour are enough for one account. The other projects follow later`);
+    tries.push(clock());
     let result = { sent: true };
     try {
       await send(account, letterFrom(account, mail, opts.url), { ca: caOf(account.ca) });
@@ -145,7 +148,7 @@ export async function sendUpdates(opts, client, log, { send = sendMail, pause = 
       const account = readMail(opts.mailFile);
       if (account?.boards.includes(opts.url)) {
         await tell();
-        const projects = (opts.projects?.length ? opts.projects : (await client.look()).keys).map((p) => p.toUpperCase());
+        const projects = opts.projects?.length ? opts.projects : (await client.look()).keys;
         const due = lastTime(account.at, today()).toISOString();
         const { mails, full = [] } = await client.claimMails({ projects, receiver: account.id, at: account.at, due_at: due, account: account.changed });
         if (full.length) say(`${full.join(', ')}: as many people as can be get its updates by email already, so yours stay on the board`);

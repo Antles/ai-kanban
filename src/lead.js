@@ -5,6 +5,7 @@ import { BET_TURNS } from './bets.js';
 import { OUTSIDE, line, webAddress } from './findings.js';
 import { LOOK_TURNS, Looks, MAX_ALTERNATIVES } from './looks.js';
 import { quoted } from './pull-request.js';
+import { clock } from './rests.js';
 import { RESULT_TURNS, readCommits } from './results.js';
 import { ApiError, flag, interruption, list, now, obj, oneOf, requireAgent, same, text } from './validate.js';
 
@@ -594,7 +595,7 @@ export class Lead {
   whyWaiting(projectId) {
     const step = this.briefStep(projectId);
     if (step?.running) return `Waiting for ${step.running.agent}, who is ${KINDS[step.running.kind].doing()}.`;
-    if (step?.until) return `Drafting the brief came to nothing ${MAX_FAILURES} times (${step.why}). It is tried again at ${new Date(step.until).toISOString().slice(0, 16)} UTC. A person can also write it, in the Lead view.`;
+    if (step?.until) return `Drafting the brief came to nothing ${MAX_FAILURES} times (${step.why}). It is tried again at ${clock(step.until)}. A person can also write it, in the Lead view.`;
     const loop = this.kanban.loopRow(projectId);
     const participants = JSON.parse(loop?.participants ?? '[]');
     const unheld = this.unheld(projectId, participants);

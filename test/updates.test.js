@@ -627,6 +627,24 @@ test('a time in an update is one of the clocks of whoever started the lead', asy
   );
 });
 
+test('also the time of the next try, after choosing or the brief came to nothing, is one of those clocks', async () => {
+  const fail = async (key, times) => {
+    for (let i = 0; i < times; i++) await ok(post(`/api/lead/turns/${(await next(key, 'ann')).lead_turn.id}/answer`, { failed: 'no JSON' }, 'ann'));
+  };
+  const choosing = await lead();
+  await finding(choosing, 'Why a calendar');
+  await fail(choosing, 2);
+  const drafting = await lead({}, { users: '', value: '' });
+  await fail(drafting, 2);
+  for (const [key, says] of [[choosing, 'Choosing'], [drafting, 'Drafting the brief']]) {
+    assert.match((await next(key, 'ann')).reason, new RegExp(`${says} came to nothing 2 times .*tried again at \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d UTC\\.`));
+    await ok(s.director('PATCH', `/api/projects/${key}/loop`, { time_zone: 'Asia/Tokyo' }));
+    const said = JSON.stringify((await ok(s.call('GET', `/api/projects/${key}/updates/latest`))).sections);
+    assert.match(said, new RegExp(`${says} came to nothing 2 times .*tried again at \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d GMT\\+9\\.`));
+    assert.doesNotMatch(said, /UTC/);
+  }
+});
+
 test('a task that is finished in the same millisecond as the result before it counts for the next part', async () => {
   const key = await lead();
   const b = await bet(key, 'A calendar');

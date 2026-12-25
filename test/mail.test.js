@@ -476,11 +476,17 @@ test('a board that lies adds no header, and gets one email out for each project 
   const loud = await against(() => { throw Object.assign(new Error('No.\r\n[10:00:00] APP: sent the update'), { status: 400 }); });
   assert.deepEqual(loud.lines, ['Email: No. [10:00:00] APP: sent the update'], 'nor a line to the log');
 
-  // Not more than makes sense either, however many projects it says that it has.
-  let count = 0;
-  const many = Array.from({ length: 80 }, (_, i) => `P${i}`);
-  await against(() => ({ mails: many.map((p) => letter(p, day(1))) }), { projects: many, send: async () => count++ });
-  assert.equal(count, 30);
+  // Not more than makes sense either, however many projects it says that it has, and whether they go out or not.
+  for (const why of [null, 'refused', 'away', 'unsure']) {
+    const [at, names] = [[], []];
+    let now = 1_000_000_000;
+    let n = 0;
+    await against(() => ({ mails: names.map((p) => letter(p, day(1))) }), {
+      projects: names, rounds: 180, clock: () => now, tick: () => { now += 60_000; for (let i = 0; i < 5; i++) names.push(`N${n++}`); },
+      send: async () => { at.push(now); if (why) throw new MailError('No', why); },
+    });
+    assert.equal(at.length, 60, `${why}: 20 an hour`);
+  }
 });
 
 test('after a failure this machine waits by itself, and one refused login is enough for all projects', async () => {
@@ -502,6 +508,19 @@ test('after a failure this machine waits by itself, and one refused login is eno
   assert.deepEqual(tries.splice(0), ['APP app-password', 'APP new'], 'a new login is tried at once');
   await against(hands, { projects: ['APP'], send: fail('away'), clock: () => now, rounds: 9, tick: () => (now += 60_000) });
   assert.deepEqual(tries.length, 3, 'every four minutes at the most');
+});
+
+test('with more leads than emails in an hour, each one gets its email, and the log says why some come later', async () => {
+  const names = Array.from({ length: 35 }, (_, i) => `P${i}`);
+  const sent = [];
+  let now = 1_000_000_000;
+  const { lines } = await against(
+    (_, body) => ({ mails: body.projects.filter((p) => !sent.some(([q]) => p === q)).map((p) => letter(p, day(1))) }),
+    { projects: names, rounds: 90, clock: () => now, tick: () => (now += 60_000), send: async (_, m) => sent.push([m.subject.split(':')[0], now]) },
+  );
+  assert.deepEqual(sent.map(([p]) => p).sort(), [...names].sort());
+  assert.equal(Math.round((sent.at(-1)[1] - sent[0][1]) / 60_000), 60);
+  assert.equal(lines.filter((l) => l === '20 emails in an hour are enough for one account. The other projects follow later').length, 1);
 });
 
 test('the board hears of an email before it hands out the next, so no day is told twice', async () => {
@@ -549,8 +568,10 @@ test('an email that nobody confirmed is not sent again when the board forgets it
 test('an answer that the board refuses for good holds up nothing', async () => {
   const out = await against((i) => ({ mails: i === 1 ? [letter('APP', day(2))] : [] }), { send: async () => {}, report: async () => { throw Object.assign(new Error('No email of yours has that id'), { status: 404 }); } });
   assert.deepEqual([out.told.length, out.asked], [1, 7]);
-  const away = await against((i) => ({ mails: i === 1 ? [letter('APP', day(2))] : [] }), { send: async () => {}, report: async (id, r, times) => { if (times < 4) throw Object.assign(new Error('Bad gateway'), { status: 502 }); } });
-  assert.deepEqual([away.told.length, away.told.every(([id]) => id === `APP-${day(2)}`)], [4, true]);
+  for (const status of [undefined, 401, 403, 429, 500, 502]) {
+    const away = await against((i) => ({ mails: i === 1 ? [letter('APP', day(2))] : [] }), { send: async () => {}, report: async (id, r, times) => { if (times < 4) throw Object.assign(new Error('Not now'), { status }); } });
+    assert.deepEqual([away.told.length, away.told.every(([id]) => id === `APP-${day(2)}`)], [4, true], `${status} can pass`);
+  }
 });
 
 test('a board that the account was not set up for gets nothing sent, and a broken file stops only the emails', async () => {
@@ -612,6 +633,18 @@ test('setting it up asks, tries it with a first email, and saves the login where
   await assert.rejects(email('on', { say: () => {}, files, env: {} }), /run it in a terminal/);
 });
 
+test('the setup keeps the account where the runner looks for it', async () => {
+  const [data, own, listed] = ['data-2', 'own.json', 'listed.json'].map((f) => path.join(dir, f));
+  const files = { env: path.join(dir, 'listed.env'), data };
+  const set = async (env) => email('on', { say: () => {}, ask: async (q) => (/Where/.test(q) ? 'ann@gmail.com' : ''), askHidden: async () => 'x', files, env, send: async () => {} });
+  fs.writeFileSync(files.env, `KANBAN_MAIL_FILE=${listed}\n`);
+  await set({});
+  await set({ KANBAN_MAIL_FILE: own });
+  assert.deepEqual([listed, own, path.join(data, 'mail.json')].map((f) => fs.existsSync(f)), [true, true, false]);
+  await email('off', { say: () => {}, files, env: {} });
+  assert.deepEqual([listed, own].map((f) => fs.existsSync(f)), [false, true]);
+});
+
 test('a file that others can read is closed to them, and code that agents wrote is not told where it is', () => {
   const file = path.join(dir, 'open.json');
   fs.writeFileSync(file, JSON.stringify({ boards: [], to: 'a@b.cd', ...ACCOUNT, port: 465, at: '8:00' }), { mode: 0o644 });
@@ -622,6 +655,8 @@ test('a file that others can read is closed to them, and code that agents wrote 
   assert.equal(readMail(file).at, '08:00');
   assert.equal(fs.statSync(file).mode & 0o077, 0);
   assert.equal(childEnv({ KANBAN_MAIL_FILE: file, PATH: 'x' }).KANBAN_MAIL_FILE, undefined);
+  // The runner and the setup look in the same place.
+  assert.equal(parseRunnerArgs([], {}, { KANBAN_MAIL_FILE: file }).mailFile, file);
   assert.deepEqual(['8:00', '23:59', '24:00', '8', '8:60'].map((t) => timeOf(t) ?? null), ['08:00', '23:59', null, null, null]);
   assert.equal(serverOf('a@ME.com').host, 'smtp.mail.me.com');
   assert.equal(serverOf('a@example.com'), null);
