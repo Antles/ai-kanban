@@ -8,6 +8,7 @@ import { startServer, tempRepo } from './helpers.js';
 import { runnerKit, workDir } from './runner-helpers.js';
 import { acceptedBeforeConflict } from '../src/accepted.js';
 import { conflictsWith, isIn } from '../scripts/runner.js';
+import { buildTurnPrompt } from '../scripts/loop-bridge.js';
 import { buildTextPrompt } from '../scripts/text-protocol.js';
 
 let s;
@@ -103,6 +104,27 @@ test('the loop hands out the conflict as its own kind of rework and review', asy
   const prompt = buildTextPrompt(check, { project: 'LOOP', agent: 'bob' });
   assert.match(prompt, new RegExp(`compare it with the accepted commit ${two.commit}`));
   assert.doesNotMatch(prompt, /git diff main\.\.\./);
+});
+
+test('another agent that takes over a conflict hears that only the conflict is left, and whose work it is', async () => {
+  const { two } = await clash('TAKEN');
+  const participants = [{ agent: 'ann', roles: ['implement'] }, { agent: 'bob', roles: ['review'] }, { agent: 'carl', roles: ['implement'] }];
+  const started = await s.director('POST', '/api/projects/TAKEN/loop/start', { goal: 'g', participants });
+  assert.ok(started.status < 300, JSON.stringify(started.body));
+  const pid = s.app.kanban.projectRow('TAKEN').id;
+  for (const { agent } of participants) s.app.kanban.looks.heard(pid, agent, ['web', 'read', 'run']);
+  const other = (await s.call('POST', '/api/tasks', { project: 'TAKEN', title: 'Other', status: 'todo', criteria: [] }, 'ann')).body;
+  await s.call('POST', `/api/tasks/${other.key}/claim`, {}, 'ann');
+
+  const turn = (await s.call('POST', '/api/projects/TAKEN/loop/next', { agent: 'carl', isolated: ['web', 'read', 'run'] }, 'carl')).body;
+  assert.equal(turn.action, 'implement', JSON.stringify(turn));
+  assert.equal(turn.task.key, two.key);
+  assert.equal(turn.rework_from.author, 'ann');
+  assert.match(turn.instructions, new RegExp(`^Resolve the merge conflict on ${two.key}\\. .*Only resolve the conflict.*ann built this before \\(busy with other work`));
+  assert.doesNotMatch(turn.instructions, /Address review feedback/);
+  const prompt = buildTurnPrompt('TAKEN', 'carl', turn, s.base);
+  assert.match(prompt, /Only resolve the conflict/);
+  assert.match(prompt, /Previous author: ann/);
 });
 
 test('a conflict counts against no round limit', async () => {

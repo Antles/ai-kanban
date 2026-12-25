@@ -108,6 +108,14 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### Fixed
 
+- Rework no longer keeps an idle agent waiting while the agent that built it is busy with other work or can't work (out of usage, signed out,
+  offline, etc.). In a loop of fresh-process workers the idle agent takes it over at once; for an author running in an open session (which
+  still holds the context), the rework stays pinned for 10 minutes of awake time first, and the wait reason says how long and why. Rework of
+  an agent that has no `implement` role in the loop, or has left it, is handed over at once. Takeover only happens when another agent would
+  remain who may review it (excluding earlier builders), and the turn carries `rework_from` naming the previous author, branch, commit and
+  handoff, and what sent the work back last: a reviewer, the runner, or people on the git host. When a task has more than one builder,
+  earlier builders leave its review to an independent reviewer only while one can work, has been seen recently, and for up to 10 minutes of
+  awake time. Meanwhile nobody leaves that review to an earlier builder for being from another vendor.
 - A loop with a goal was paused as "No agent has joined" after it was resumed, while a reviewer held a review or an agent was auditing
   the completion, and when every agent reported that it was out of usage before one asked for a turn. It waits now: for a review as long
   as its claim holds, for an audit up to 90 minutes, and for an agent that is out until `stuck_minutes` after it said it would be back.
