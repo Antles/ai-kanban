@@ -169,14 +169,14 @@ export function buildKickoffPrompt(projectKey, agentName = 'antigravity', { boar
     replaced
       ? `You are taking over from agent "${replaced.agent}", which left mid-loop${replaced.reason ? ` (${replaced.reason})` : ''}. Its unfinished work went back to the board, so a task you get may be half done: read its checkpoint and comments, and check git status and existing branches before redoing anything.`
       : '',
-    `Repeatedly call the kanban MCP tool loop_next_turn with {"project": "${projectKey}", "agent": "${agentName}", "wait_seconds": 25}.`,
+    `Repeatedly call the kanban MCP tool loop_next_turn with {"project": "${projectKey}", "agent": "${agentName}", "wait_seconds": 55}.`,
     `Always pass agent: "${agentName}" on every kanban MCP call so peer review and ownership stay attributed to you.`,
     'Follow the returned action and instructions each turn:',
     '- "implement": read the full briefing (agent_brief, checkpoint, criteria, context, comments), implement or rework the task, tick criteria with check_criteria + evidence, run checks, commit, and call submit_for_review.',
     '- "review": inspect the handoff, diff, criteria and verify steps, run checks, and call review_task (verdict: "accept" or "changes").',
     '- "plan": triage backlog tasks to todo and/or create next tasks toward the project goal; once everything in the goal is genuinely built and verified with zero open tasks left, call loop_complete (mode: "propose").',
     '- "verify_completion": independently audit the project goal and run checks/tests, then call loop_complete (mode: "verify", verdict: "accept" or "reject").',
-    '- "wait": immediately call loop_next_turn again with wait_seconds: 25.',
+    '- "wait": immediately call loop_next_turn again with wait_seconds: 55.',
     '- "stop": summarize the final state and stop.',
     'Begin now by calling loop_next_turn.',
   ];

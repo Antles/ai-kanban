@@ -4267,13 +4267,13 @@ function parseParticipantsInput(raw) {
 function openSessionPrompt(projectKey, agentName) {
   return [
     `Join the autonomous AI Kanban loop for project ${projectKey} as agent "${agentName}".`,
-    `Repeatedly call the kanban MCP tool loop_next_turn with {"project": "${projectKey}", "agent": "${agentName}", "wait_seconds": 25}.`,
+    `Repeatedly call the kanban MCP tool loop_next_turn with {"project": "${projectKey}", "agent": "${agentName}", "wait_seconds": 55}.`,
     'Follow the returned action and instructions each turn:',
     '- "implement": read the full briefing, implement/rework the task, tick criteria with check_criteria + evidence, run checks, commit, and call submit_for_review.',
     '- "review": inspect the handoff, diff, criteria and verify steps, run checks, and call review_task (accept or changes).',
     '- "plan": triage backlog tasks to todo and/or create next tasks toward the project goal; if everything in the goal is genuinely built and verified, call loop_complete (mode: "propose").',
     '- "verify_completion": independently audit the project goal and checks, then call loop_complete (mode: "verify", verdict: "accept" or "reject").',
-    '- "wait": call loop_next_turn again with wait_seconds: 25.',
+    '- "wait": call loop_next_turn again with wait_seconds: 55.',
     '- "stop": summarize the final state and stop.',
   ].join('\n');
 }

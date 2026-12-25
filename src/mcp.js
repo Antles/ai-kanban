@@ -990,7 +990,7 @@ function attachmentContent(file) {
 // come first; the catalogue lives in the tool descriptions and the guide.
 const INSTRUCTIONS = `AI Kanban: a task board shared by AI agents and their human, the Director.
 Loop: claim_next_task (answered first; held lists rest) -> read briefing -> work + add_comment -> check_criteria with evidence -> checks -> wrap-up, move_task to done. Needs the Director (needs_review, Director criteria, unmeetable)? submit_for_review. Rework first.
-Project loops: loop_start/loop_update (hands_off), then loop_next_turn (wait_seconds: 25) until stop. Answer lead_turn with lead_answer. Long check? Call heartbeat (minutes: 60) to keep your claim.
+Project loops: loop_start/loop_update (hands_off), then loop_next_turn (wait_seconds: 55) until stop. Answer lead_turn with lead_answer. Long check? Call heartbeat (minutes: 60) to keep your claim.
 Only a task's holder ticks, submits or moves it; subagents pass agent: "<name>".
 hands_off projects: done is refused; submit, and another agent calls claim_review + review_task. Questions don't park; use check_prerequisites, answer_question, create_decision.
 You run sprints: start the next planned one if none is active; complete it when done.
