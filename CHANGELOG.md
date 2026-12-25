@@ -80,7 +80,8 @@ Each version says what changed and whether you need to do anything when you upgr
   Nor do footnotes that nothing refers to, cells of a table beyond the width of its header, `<? ?>` and `<! >`, or a comment after what only
   looks like a block of code. What is in code stays, and so does `<!--` inside a line without an end, since people see it.
 - A merge that would touch a file somebody has uncommitted work in now waits for that person, and the board says so. Before, the work was sent back
-  after five tries as if something were wrong with it. A file that git ignores isn't written over any more either.
+  after five tries as if something were wrong with it. A file that git ignores isn't written over any more either. Moving your work away
+  is enough for the merge to go on.
 - A merge that puts a file or a link in place of a submodule deleted the submodule's folder, with ignored files in it such as an `.env`, and
   with commits that were never pushed if its `.git` folder was in there. Now it waits, and the board says what is in there and what to do.
 - A merge waits while somebody is in the middle of a merge or rebase of the base branch. One that was cut off, or that finds another runner merging,
