@@ -7,6 +7,8 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### New
 
+- The history files that a lead gets say, on each task's last `submitted` line, how many page files its handoff lists (`page_files`) and
+  how many images its submitter attached (`images`). Older tasks have the numbers too.
 - **The project lead, first steps.** A loop can run as a lead: without a goal, from a brief that says who the product is for. An agent
   drafts the brief from the code and docs, another one checks it, and you can change any part in the new Lead view. Agents never
   replace what you wrote. It needs two agents. Loops with a goal work as before.
