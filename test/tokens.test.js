@@ -373,6 +373,8 @@ test('a personal board takes names as before, and has no tokens', async (t) => {
   const { body } = await s.call('POST', '/api/tasks', { project: 'APP', title: 'T', status: 'todo' }, 'a');
   assert.equal((await s.call('POST', `/api/tasks/${body.key}/claim`, {}, 'a')).body.assignee, 'a');
   assert.equal((await s.rpc('add_comment', { task: body.key, body: 'x', agent: 'other' }, 'a')).author, 'other');
+  // Another name is somebody else, so the holder is told of that comment before its work goes in (KB-159).
+  assert.equal((await s.call('POST', `/api/tasks/${body.key}/submit`, { summary: 'x' }, 'a')).status, 409);
   assert.equal((await s.call('POST', `/api/tasks/${body.key}/submit`, { summary: 'x' }, 'a')).status, 200);
   // A slash in a name means nothing here.
   assert.equal((await s.call('POST', `/api/tasks/${body.key}/claim-review`, {}, 'a')).status, 403);

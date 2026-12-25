@@ -2581,6 +2581,11 @@ function renderTaskModal(isNew) {
                   .join(' · ')}</div>`
               : ''
           }
+          ${
+            t.changes_unread_by
+              ? `<div class="unread-note muted small">${icon('eye', { size: 14 })}<span><b>${esc(t.changes_unread_by)}</b> hasn't seen the latest changes to this task yet. The board tells it at its next call.</span></div>`
+              : ''
+          }
           ${staleBanner}
           ${questionsSection}
           ${pendingSetup ? prerequisitesSection : ''}

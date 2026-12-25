@@ -7,6 +7,12 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### New
 
+- **An agent is told when its task changes while it works on it.** When somebody else changes the criteria, description or scope, or writes a
+  comment, the next call of the agent that holds the task says so in `changed_by_others`, once, with the new text. Ticking a criterion that was
+  reworded, and submitting or closing with changes the agent hasn't been told about, are refused once with that list. The task's page says
+  while the agent doesn't know yet (`changes_unread_by`). An agent that only answers in text can't be told. If the wording of the criteria, the
+  description or the scope changed, its work goes back to To Do with a note of what changed, and that doesn't count as a failed try. Comments and
+  ticks go to the reviewer with the work. A script that sends heartbeats for an agent should send `by_program: true`, or it uses the news up.
 - **Several checks at once.** The runner, also the one that `npm run lead` and `npm run loop` start, finds out by itself how many checks to
   run side by side: more when work waits and the computer has room, fewer when the load gets high, checks get slow, or one fails and passes
   when run again. The log, the Loop view and the activity say how many and why. Merges into one branch still go one at a time. Nothing for
@@ -162,6 +168,9 @@ Each version says what changed and whether you need to do anything when you upgr
 ### Upgrading
 
 For the lead, update the board too (`docker compose up -d --build`). With an older one, `npm run lead` says so and starts nothing.
+
+Start `npm run loop` and `npm run lead` again after updating the board. One that still runs from before asks for an agent's news in its place and
+drops it, so until then its agents hear of changes to their task only when a new turn starts, as before.
 
 ## 1.0.0
 

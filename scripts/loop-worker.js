@@ -64,7 +64,7 @@ export function boardApi({ url, apiKey }, agent, fetchFn = fetch) {
       ...(body !== undefined && { body: JSON.stringify(body) }),
     }, { fetchFn });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status} on ${method} ${apiPath}`), { status: res.status, missing: data.missing });
+    if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status} on ${method} ${apiPath}`), { status: res.status, missing: data.missing, changes: data.changed_by_others });
     return data;
   };
 }
@@ -272,7 +272,8 @@ export function createWorker(opts, spec, deps = {}) {
     return true;
   }
 
-  // The board's side of a turn, for an agent that only answers in text. Returns why nothing came of it, or null.
+  // The board's side of a turn, for an agent that only answers in text. Returns why nothing came of it, or null. {changed}: why, when the agent
+  // did its work and somebody changed the task meanwhile.
   async function applyReply(turn, reply, dir, { note: turnNote } = {}) {
     const { task } = turn;
     if (turn.lead_turn) {
@@ -287,15 +288,40 @@ export function createWorker(opts, spec, deps = {}) {
       const changed = head !== before;
       if (!changed && !reply.no_code) return 'it changed no files';
       const met = [...reply.criteria].filter(([n]) => n >= 1 && n <= (task.criteria ?? []).length && task.criteria[n - 1].owner !== 'human');
-      if (met.length) await quietly(api('POST', `${taskUrl(task.key)}/criteria`, { items: met.map(([n, evidence]) => ({ item: n - 1, evidence })) }));
-      await api('POST', `${taskUrl(task.key)}/submit`, {
-        summary: reply.summary || `(${me} gave no summary)`,
-        checks: reply.checks,
-        ...(reply.untested && { untested: reply.untested }),
-        ...(reply.first_check && { first_check: reply.first_check }),
-        ...(changed ? { commit: head, branch: task.workspace.branch } : { no_code: true }),
-      });
-      return null;
+      // This agent has ended, so it can't be told what others changed on the task meanwhile. If that is what the task asks for, the work goes back,
+      // and whoever takes it up next reads the changes in the note. Comments and ticks go to the reviewer with the work.
+      const news = [];
+      const asksFor = (t) => JSON.stringify([(t.criteria ?? []).map((c) => c.text), t.description ?? '', t.scope ?? []]);
+      const outdated = async (changes) => {
+        news.push(...changes);
+        if (asksFor(await api('GET', taskUrl(task.key))) === asksFor(task)) return null;
+        return { changed: `the task was changed while it was worked on, and this work doesn't take that into account (${news.join('; ')})` };
+      };
+      const forReviewer = () => {
+        if (!news.length) return '';
+        return `\n\n**For the reviewer:** this came while ${me} worked. It only answers at the end, so its work doesn't take it into account:\n\n${news.map((n) => `- ${n.replaceAll('\n', '\n  ')}`).join('\n')}`;
+      };
+      if (met.length) {
+        const items = met.map(([n, evidence]) => ({ item: n - 1, evidence }));
+        const changes = await api('POST', `${taskUrl(task.key)}/criteria`, { items }).then((t) => t.changed_by_others, (err) => err.changes ?? log(`(${err.message})`));
+        const back = changes && (await outdated(changes));
+        if (back) return back;
+      }
+      // Refused once for each time that somebody changed something.
+      for (let tries = 0; ; tries++) {
+        const refused = await api('POST', `${taskUrl(task.key)}/submit`, {
+          summary: (reply.summary || `(${me} gave no summary)`) + forReviewer(),
+          checks: reply.checks,
+          ...(reply.untested && { untested: reply.untested }),
+          ...(reply.first_check && { first_check: reply.first_check }),
+          ...(changed ? { commit: head, branch: task.workspace.branch } : { no_code: true }),
+        }).then(() => null, (err) => {
+          if (!err.changes || tries >= 5) throw err;
+          return err.changes;
+        });
+        const back = refused && (await outdated(refused));
+        if (!refused || back) return back;
+      }
     }
     if (turn.action === 'review') {
       const verdict = reply.verdict === 'reject' ? 'changes' : reply.verdict;
@@ -380,7 +406,8 @@ export function createWorker(opts, spec, deps = {}) {
     let heard = now();
     const beat = async () => {
       try {
-        await callBoard('POST', `${held}/heartbeat`, {});
+        // by_program: the agent doesn't see the answer, so what others changed on its task is kept for its own next call.
+        await callBoard('POST', `${held}/heartbeat`, { by_program: true });
       } catch (err) {
         if (boardIsAway(err)) throw err;
         if (err.status === 409 && (await lost())) over.abort();
@@ -428,7 +455,7 @@ export function createWorker(opts, spec, deps = {}) {
     const told = failed ? troubleIn(spec, out.stdout) : '';
     const own = failed ? `${told}\n${out.stderr}`.trim().slice(-4000) : '';
     const limit = failed && !out.timedOut ? findUsageLimit(own, limitPatterns(spec)) : null;
-    const cut = limit ? 'usage' : out.stopped ? 'stopped' : !failed || out.timedOut ? null : (cutOffBy(own) ?? (online() ? (out.slept > 0 ? 'asleep' : null) : 'offline'));
+    let cut = limit ? 'usage' : out.stopped ? 'stopped' : !failed || out.timedOut ? null : (cutOffBy(own) ?? (online() ? (out.slept > 0 ? 'asleep' : null) : 'offline'));
     const denied = !out.timedOut && !cut ? deniedIn(spec, out.stdout, logText) : null;
     const ignored = ignoredRulesIn(spec, logText, out.stderr, out.stdout);
     if (ignored) log(ignored);
@@ -440,7 +467,8 @@ export function createWorker(opts, spec, deps = {}) {
       try {
         // A CLI may finish its work and still exit badly, so a usable answer counts.
         const nothing = await applyReply(turn, reply, dir, { note: ignored });
-        why = nothing ? (why ?? denied ?? nothing) : null;
+        if (nothing?.changed) [cut, why] = ['changed', nothing.changed];
+        else why = nothing ? (why ?? denied ?? nothing) : null;
         if (!nothing) turn.answered = true;
       } catch (err) {
         // What is wrong with an answer is mostly its form. The agent gets one chance to put that right, in the same folder.
@@ -458,7 +486,7 @@ export function createWorker(opts, spec, deps = {}) {
     }
     const fallback = denied ?? SILENT;
     const reason = [why ?? (silent ? fallback : 'its session ended'), ignored].filter(Boolean).join('; ');
-    const left = await settle(turn, { reason, dir, cut, tail: cut ? '' : tail });
+    const left = await settle(turn, { reason, dir, cut, tail: cut && cut !== 'changed' ? '' : tail });
     // A task or a review that was handed in got done, whatever was said at the end.
     if (silent && !why && !turn.answered && (left || !['implement', 'review'].includes(turn.action))) why = fallback;
     return { cut, limit, reset: limit && resetAt(own, limitPatterns(spec), now()), why: why ?? (left ? 'its session ended without finishing' : null) };
@@ -644,6 +672,12 @@ export function createWorker(opts, spec, deps = {}) {
         log(`out of usage ("${outcome.limit}"); trying again in ${Math.round(resting.delayMs / 60_000)} min. Its work went back to the board.`);
         if ((await rest(resting.delayMs, state)) !== null) continue;
       } else if (outcome.cut === 'stopped') continue;
+      else if (outcome.cut === 'changed') {
+        // The agent did its work, so nothing is wrong with it.
+        resting = null;
+        fruitless = 0;
+        continue;
+      }
       else if (outcome.cut === 'asleep') {
         await awakeAgain(state);
         continue;
