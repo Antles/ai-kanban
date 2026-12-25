@@ -35,6 +35,7 @@ import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
+import { withoutKeys } from '../src/keys.js';
 
 export class HostTrouble extends Error {
   // wait: milliseconds that the host wants to be left alone for.
@@ -69,7 +70,7 @@ export function parseRemote(url) {
 // What a program prints, or null when it isn't there or fails.
 const output = (cmd, args, { env = process.env, input = '', cwd = os.tmpdir() } = {}) =>
   new Promise((resolve) => {
-    const child = execFile(cmd, args, { encoding: 'utf8', timeout: 10_000, env, cwd }, (err, stdout) => resolve(err ? null : stdout.trim()));
+    const child = execFile(cmd, args, { encoding: 'utf8', timeout: 10_000, env: withoutKeys(env), cwd }, (err, stdout) => resolve(err ? null : stdout.trim()));
     child.stdin?.on('error', () => {});
     child.stdin?.end(input);
   });

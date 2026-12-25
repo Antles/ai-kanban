@@ -89,6 +89,9 @@ Each version says what changed and whether you need to do anything when you upgr
 - When the answer to a new task got lost on the way, `npm run loop` made the planned task a second time.
 - The short answers of the MCP tools left out what the runner still has to do. Accepting work that waits to be merged looked as if nothing
   had happened. `submit_for_review` now says where the checks are (`verification`), and `review_task` where the merge or pull request is (`merge`).
+- With `KANBAN_DIRECTOR_KEY`, `DIRECTOR_KEY` or `RUNNER_KEY` exported in the shell that a loop or the runner was started from, agents could
+  see it, and with the Director key act as you. These keys and `API_KEY` are no longer passed on to agents. An agent gets the board's key in
+  `KANBAN_API_KEY`, as before. If one of them used `API_KEY` for something else, put it in that agent's `env` in `agents.json`.
 
 ### Upgrading
 
