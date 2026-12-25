@@ -1,0 +1,139 @@
+// The lesson that the board writes by itself when the runner keeps failing the same check: "Run `npm test` ... before you submit". Where a
+// runner checks the work, agents are told to run only the tests for their change, so there it is neither written nor shown. Elsewhere only
+// failures that come from the work count towards it.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { buildTextPrompt } from '../scripts/text-protocol.js';
+import { runnerClient } from '../scripts/runner.js';
+import { startServer } from './helpers.js';
+import { runnerKit, workDir } from './runner-helpers.js';
+
+let s;
+const { project, run, get, work, review } = runnerKit(() => s);
+before(async () => {
+  s = await startServer();
+});
+after(async () => {
+  await s.close();
+  fs.rmSync(workDir, { recursive: true, force: true });
+});
+
+const check = (name, command) => ({ name, command, required: true });
+const ruleFor = (name, command) => `Run \`${command}\` (${name}) on a clean checkout of your commit before you submit; the runner keeps rejecting work that fails it.`;
+const lessons = async (key) => (await s.call('GET', `/api/projects/${key}/lessons`)).body.map((l) => ({ text: l.text, status: l.status, sightings: l.sightings, shown: l.shown }));
+const seen = async (key) => (await lessons(key)).map((l) => [l.text, l.sightings]);
+const newTask = async (key) => (await s.rpc('create_task', { project: key, title: 'More work', status: 'todo' })).key;
+const told = async (key) => ((await s.rpc('claim_task', { task: await newTask(key) }, 'zoe')).lessons ?? []).map((l) => l.text);
+// Merges only: what agents hand in isn't checked first, so nothing tells them that a runner does it.
+const MERGES = { verification: false, merge_queue: true };
+// Hands work in, accepts it, and has the runner try to merge it.
+async function land(repo, key, files) {
+  const made = await work(repo, key, files);
+  assert.equal((await review(made.key, 'accept')).status, 200);
+  await run(key);
+  return get(made.key);
+}
+// A runner that says that "test" failed, and more about it.
+async function failing(key, settings = {}) {
+  const repo = await project(key, { checks: [check('test', 'npm test')], ...settings });
+  const client = runnerClient({ url: s.base, projects: [key], name: `r-${key}` });
+  let n = 0;
+  return async (more = {}, result = {}) => {
+    const { key: task } = await work(repo, key, { [`${++n}.txt`]: 'x\n' });
+    if (settings.merge_queue) assert.equal((await review(task, 'accept')).status, 200);
+    const job = await client.claim(0);
+    await client.finish(job.id, { status: 'failed', lease: job.lease, checks: [{ name: 'test', passed: false, exit_code: 1, duration_ms: 5, output_tail: 'no', ...more }], ...result });
+    assert.equal((await get(task)).status, 'todo', 'the work itself goes back in any case');
+    return job;
+  };
+}
+
+test('where the runner checks the work, a check that keeps failing writes no lesson', async () => {
+  const fail = await failing('CHECKED');
+  for (let i = 0; i < 4; i++) assert.equal((await fail()).kind, 'verify');
+  assert.deepEqual(await lessons('CHECKED'), []);
+  assert.deepEqual(await told('CHECKED'), []);
+});
+
+test('where the runner only merges, the third task on which a check fails still makes the lesson', async () => {
+  const fail = await failing('MERGES', MERGES);
+  const rule = ruleFor('test', 'npm test');
+  for (let i = 1; i <= 3; i++) {
+    assert.deepEqual(await told('MERGES'), []);
+    assert.equal((await fail()).kind, 'merge');
+    assert.deepEqual(await seen('MERGES'), [[rule, i]]);
+  }
+  assert.equal((await lessons('MERGES'))[0].status, 'active');
+  assert.deepEqual(await told('MERGES'), [rule]);
+});
+
+test('a check that passed when it was run again is no sighting', async () => {
+  const fail = await failing('AGAIN', MERGES);
+  const rerun = (passed) => ({ rerun: { passed, exit_code: passed ? 0 : 1, duration_ms: 5 } });
+  const count = async () => (await seen('AGAIN')).map(([, n]) => n);
+  await fail(rerun(true));
+  assert.deepEqual(await count(), []);
+  await fail(rerun(false));
+  assert.deepEqual(await count(), [1]);
+  await fail(rerun(true));
+  assert.deepEqual(await count(), [1]);
+});
+
+test('a check that fails on the base branch too is no sighting, and one that only the work fails is', async () => {
+  const own = 'test ! -e bad.txt';
+  const checks = [check('old', 'grep -qx ok ok.txt'), check('own', own)];
+  // Broken from the start, so no merge has ever passed there.
+  const never = await project('NEVER', { ...MERGES, checks });
+  never.commit({ 'ok.txt': 'no\n' }, 'break it');
+  assert.equal((await land(never, 'NEVER', { 'a.txt': '1\n' })).status, 'todo', 'nothing waits for a base branch that was never good');
+  assert.deepEqual(await seen('NEVER'), []);
+
+  // Broken later on. Work that fails something else too goes back for that.
+  const later = await project('LATER', { ...MERGES, checks });
+  assert.equal((await land(later, 'LATER', { 'good.txt': 'g\n' })).status, 'done');
+  later.commit({ 'ok.txt': 'no\n' }, 'break it');
+  assert.equal((await land(later, 'LATER', { 'bad.txt': '1\n' })).status, 'todo');
+  assert.deepEqual(await seen('LATER'), [[ruleFor('own', own), 1]]);
+
+  // An older runner only says so when every failed check does.
+  const fail = await failing('OLDER', MERGES);
+  await fail({}, { base_broken: ['test'] });
+  assert.deepEqual(await seen('OLDER'), []);
+});
+
+test('a lesson from before reaches no briefing while a runner checks the work, and comes back without one', async () => {
+  const old = ruleFor('test', 'npm test');
+  const other = 'Run the migration on a copy of a real board before you submit it';
+  const start = async (key, settings) => {
+    await project(key, { checks: [check('test', 'npm test')], ...settings });
+    for (const text of [old, other]) assert.equal((await s.call('POST', `/api/projects/${key}/lessons`, { text }, 'bob')).status, 201);
+  };
+  await start('OLD');
+  assert.deepEqual(await told('OLD'), [old, other], 'no runner yet');
+
+  const connect = (key) => runnerClient({ url: s.base, projects: [key], name: `r-${key}` }).claim(0);
+  await connect('OLD');
+  assert.deepEqual(await told('OLD'), [other]);
+  await newTask('OLD');
+  assert.deepEqual((await s.rpc('claim_next_task', { project: 'OLD' }, 'yan')).task.lessons.map((l) => l.text), [other]);
+  const next = await newTask('OLD');
+  await s.rpc('loop_start', { project: 'OLD', goal: 'Build it', participants: ['ann', 'bob'] }, 'ann');
+  const turn = await s.rpc('loop_next_turn', { project: 'OLD', agent: 'ann' });
+  assert.deepEqual([turn.task.key, turn.task.lessons.map((l) => l.text)], [next, [other]]);
+  const prompt = buildTextPrompt(turn, { project: 'OLD', agent: 'ann' });
+  assert.ok(prompt.includes(other) && !prompt.includes('on a clean checkout of your commit'), prompt);
+  // A reviewer is told that the checks have passed already.
+  await s.rpc('submit_for_review', { task: next, summary: 'done', no_code: true }, 'ann');
+  assert.deepEqual((await s.rpc('claim_review', { task: next }, 'bob')).lessons.map((l) => l.text), [other]);
+  // Who didn't get it wasn't told, so it isn't counted as a lesson that doesn't help.
+  assert.deepEqual((await lessons('OLD')).map((l) => [l.status, l.shown]), [['active', 1], ['active', 4]]);
+
+  s.app.kanban.q("UPDATE runners SET last_seen_at = '2020-01-01T00:00:00.000Z' WHERE name = 'r-OLD'").run();
+  assert.deepEqual(await told('OLD'), [old, other]);
+
+  // The runner is there, but nothing that agents hand in goes to it.
+  await start('UNCHECKED', { verification: false });
+  await connect('UNCHECKED');
+  assert.deepEqual(await told('UNCHECKED'), [old, other]);
+});
