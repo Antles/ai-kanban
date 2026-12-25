@@ -186,6 +186,10 @@ Each version says what changed and whether you need to do anything when you upgr
 - With Docker and no `KANBAN_REPOS`, a correct repo path was refused as one that "does not exist". The message now says to set it.
 - `npm start` with its port taken ended in a stack trace. It says how to choose another port.
 - When git itself failed, a submit was told that its commit or branch doesn't exist. It now says that git couldn't be asked, and why.
+- When the same check failed on three tasks, the board wrote a lesson that told every agent to run that whole check before it submits. Where
+  a runner checks the work, the turn says the opposite, so there the lesson isn't written any more, and one from before reaches no briefing.
+  Where the runner only merges, it is written as before, but a check that passed when it was run again, or that fails on the base branch
+  too, no longer counts towards it. For the last one, update the runner with the board.
 
 ### Upgrading
 

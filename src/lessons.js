@@ -11,6 +11,9 @@ const CHECK_FAILS = 3;
 // Retired once it was shown to this many tasks and came up again on at least half of them.
 const MIN_SHOWN = 6;
 const FAIL_RATE = 0.5;
+// The lesson that the board writes by itself about a check that keeps failing (sawCheckFail), and how to know one.
+const checkRule = (what) => `Run ${what} on a clean checkout of your commit before you submit; the runner keeps rejecting work that fails it.`;
+const CHECK_RULE = new RegExp(`^${checkRule('.+')}$`, 's');
 
 const STOP = new Set('a an the to of in on for and or is are be it its this that with when your you must should always never not do don t before after'.split(' '));
 export const wordsOf = (s) => new Set(s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').split(' ').filter((w) => w && !STOP.has(w)));
@@ -110,11 +113,18 @@ export class Lessons {
     for (const l of worst.slice(0, Math.max(0, active.length - MAX_ACTIVE))) this.setStatus(l, 'retired', 'Made room for lessons that come up more often.');
   }
 
+  // Whether agents are told that the runner runs the checks and that they only have to run the tests for their change (runner_checks in the
+  // briefing). A lesson that asks for a whole check would say the opposite, so there it is neither written nor shown.
+  leavesChecksToRunner(row) {
+    return Boolean(this.kanban.runnerChecksFor({ id: row.project_id, key: row.project_key }));
+  }
+
   // The runner failing the same check on several tasks is a lesson nobody has to write. In a tx.
   sawCheckFail(row, name) {
+    if (this.leavesChecksToRunner(row)) return;
     const { checks } = this.kanban.settingsFor(row.project_id);
     const command = checks.find((c) => c.name === name)?.command;
-    this.saw(row.project_id, `Run ${command ? `\`${command}\`` : name} (${name}) on a clean checkout of your commit before you submit; the runner keeps rejecting work that fails it.`, {
+    this.saw(row.project_id, checkRule(`${command ? `\`${command}\`` : name} (${name})`), {
       taskId: row.id,
       by: 'runner',
       promoteAt: CHECK_FAILS,
@@ -126,8 +136,9 @@ export class Lessons {
   // The active lessons for a task, most often seen first. With claim, counts the task as having been told. In a tx when claiming.
   forTask(row, { claim = false } = {}) {
     const labels = JSON.parse(row.labels).map((l) => l.toLowerCase());
+    const byRunner = this.leavesChecksToRunner(row);
     const active = this.rows(row.project_id)
-      .filter((l) => l.status === 'active')
+      .filter((l) => l.status === 'active' && !(byRunner && CHECK_RULE.test(l.text)))
       .filter((l) => {
         const m = JSON.parse(l.match);
         return (!m.labels?.length || m.labels.some((x) => labels.includes(x.toLowerCase()))) && (!m.types?.length || m.types.includes(row.type));

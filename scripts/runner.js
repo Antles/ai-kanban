@@ -370,7 +370,7 @@ export async function testChanges(repo, from, to) {
     .map(([added, removed, file]) => ({ file, added: Number(added) || 0, removed: Number(removed) || 0, ...(deleted.has(file) && { deleted: true }) }));
 }
 
-// Which of the failed checks also fail on the base branch, so this work isn't to blame for them.
+// Which of the failed checks also fail on the base branch, so this work isn't to blame for them. Notes it on each, too (`fails_on_base`).
 async function brokenOnBase(job, baseSha, failed, opts, log) {
   if (!job.compare_base || !failed.length) return [];
   log(`checking whether ${job.base_branch} fails too`);
@@ -378,7 +378,9 @@ async function brokenOnBase(job, baseSha, failed, opts, log) {
   const results = await withCheckout(job.repo_path, baseSha, opts.workDir, 'base', (dir) =>
     runChecks({ ...job, checks: job.checks.filter((c) => names.has(c.name)) }, dir, opts, () => {}),
   );
-  return results.filter((r) => !r.passed).map((r) => r.name);
+  const broken = results.filter((r) => !r.passed).map((r) => r.name);
+  for (const c of failed) if (broken.includes(c.name)) c.fails_on_base = true;
+  return broken;
 }
 
 // ------------------------------------------------------------------ jobs
