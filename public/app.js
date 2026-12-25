@@ -1306,7 +1306,7 @@ function proofState(t) {
   const merge = t.merge;
   const on = (p) => (p.commit ? ` ${p.commit.slice(0, 8)}` : '');
   if (merge?.via && merge.state === 'merged') return ['pass', 'merged', `Merged on ${gitHost(merge).label} as ${merge.sha.slice(0, 8)}${merge.merged_by ? ` by ${merge.merged_by}` : ''}`];
-  if (merge?.state === 'merged') return ['pass', 'merged', `Checked and merged as ${merge.sha.slice(0, 8)}${merge.owner ? ` on ${machineOf(merge)}` : ''}`];
+  if (merge?.state === 'merged') return ['pass', 'merged', `${merge.proven_by ? `Merged as ${merge.sha.slice(0, 8)} (checks not run again: passed in job ${merge.proven_by.job_id})` : `Checked and merged as ${merge.sha.slice(0, 8)}`}${merge.owner ? ` on ${machineOf(merge)}` : ''}`];
   if (merge?.via === 'pull_request') {
     const { label, pull, mark } = gitHost(merge);
     if (merge.state === 'open' && t.pull_request?.checks?.state === 'failed') return ['warn', `checks fail on ${label}`, `Accepted, and its ${pull} is open: ${t.pull_request.checks.failed.map((c) => c.name).join(', ')} failed there`];
