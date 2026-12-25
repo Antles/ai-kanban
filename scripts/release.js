@@ -20,7 +20,7 @@ import { VERSION } from '../src/version.js';
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ARCHES = ['amd64', 'arm64'];
 // For contributors and for building, so not in the bundle. release/ goes to its top folder instead.
-const LEFT_OUT = /^(test|\.github|release)\/|^(Dockerfile|\.dockerignore|\.gitignore)$/;
+const LEFT_OUT = /^(test|\.github|release)\/|^(Dockerfile|\.dockerignore|\.gitattributes|\.gitignore)$/;
 const DIND = 'docker:29-dind';
 
 const out = (cmd, args, opts = {}) => execFileSync(cmd, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...opts });
