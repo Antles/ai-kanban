@@ -103,12 +103,12 @@ function betSections(turn) {
 
 // What a lead turn may touch, in words. The bridge holds the agent to it, so this is to save it from trying. dir: the folder it is in.
 const TOUCH = {
-  web: () => "You can search the web, open pages, and read the files in this folder. You can't run commands or change files.",
-  read: () => "You can read the files in this folder. You can't open web pages, run commands or change files.",
-  run: ({ local }) =>
-    `You can run commands in this folder. They have no internet${
+  web: ({ dir }) => `You can search the web, open pages, and read files inside ${dir} only. You can't run commands or change files. Don't ask for files outside ${dir}: a refused read ends your turn.`,
+  read: ({ dir }) => `You can read files inside ${dir} only. You can't open web pages, run commands or change files. Don't ask for files outside ${dir}: a refused read ends your turn.`,
+  run: ({ local, dir }) =>
+    `You can run commands and read files inside ${dir}. They have no internet${
       local ? ', and may start servers on this machine and call them.' : " and can't start or reach a server, not even on this machine. What needs one you try another way: call the code directly, or without a port."
-    } If that keeps you from seeing something, say so and don't guess.`,
+    } Don't ask for files outside ${dir} or to run commands outside the sandbox. If that keeps you from seeing something, say so and don't guess.`,
 };
 const HOLDS = { code: 'the code, as it is on the base branch', history: "board-history/: what this project's board recorded (start with board-history/README.md)", pages: 'cited-pages/: the web pages that the findings cite, as text, opened just now' };
 const VERSIONS = { before: 'before/: the product without it', after: 'after/: the version that users have now' };
@@ -116,19 +116,20 @@ function touchText({ limits, folder = [], versions = [], setup }, { dir, local, 
   const has = folder.flatMap((f) => (f === 'versions' ? versions.map((v) => VERSIONS[v.folder] ?? `${v.folder}/: one of the two versions`) : HOLDS[f]));
   return [
     `Work in the folder you are in, ${dir}. ${has.length ? `In it: ${has.join('; ')}.` : 'It is empty.'}`,
-    TOUCH[limits]({ local }),
+    TOUCH[limits]({ local, dir }),
     ...(setup && limits === 'run' ? [failed ? `It was to be set up with \`${setup}\`, which failed:\n${failed}` : `${versions.length ? 'Each of them' : 'It'} is set up already (\`${setup}\`).`] : []),
   ].join('\n');
 }
 
 // The second try at an answer that the board refused.
-export const repairPrompt = (turn, { problems, reply }) =>
+export const repairPrompt = (turn, { problems, reply }, at = {}) =>
   [
     `# ${turn.question}`,
     'You answered this a moment ago, and the answer was refused. What is wrong with it:',
     bullets(problems),
     `# Your answer\n${String(reply).slice(-60_000)}`,
-    `# What to do\nPut right what is wrong, and leave the rest as it is. The folder is the one you worked in. If a source has to be opened again for that, open it. Don't make anything up to fill a gap: rather leave a finding out. ${turn.guidance}`,
+    `# What to do\nPut right what is wrong, and leave the rest as it is. ${at.dir ? `Work only in ${at.dir}: read no files outside it.` : 'The folder is the one you worked in.'} If a source has to be opened again for that, open it. Don't make anything up to fill a gap: rather leave a finding out. ${turn.guidance}`,
+    ...(at.dir ? [`# What you can touch\n${touchText(turn.lead_turn, at)}`] : []),
     `# How to end\nEnd with the whole answer as one JSON block of this shape:\n${FENCE}json\n${JSON.stringify(turn.answer_format, null, 2)}\n${FENCE}`,
   ].join('\n\n');
 
@@ -155,14 +156,27 @@ export function buildTextPrompt(turn, { project, agent, ...at }) {
   const t = turn.task;
   const lines = [`You are "${agent}", working on project ${project} with other AI agents. You're started for this one job and can't ask questions. You don't need to update any board: your last lines are read by a program.`];
   if (turn.action === 'implement') {
+    const checks = has(t.checks) ? t.checks : [];
+    // With runner_checks in the briefing, a runner is there to run every check that can be required. The optional ones stay with the agent.
+    const byRunner = checks.filter((c) => c.required || c.required_when_paths?.length);
+    const byAgent = checks.filter((c) => !byRunner.includes(c));
+    const line = (c) => `${c.name}: \`${c.command}\``;
+    const runnerLine = (c) => (c.required ? line(c) : `${line(c)} (when changing ${c.required_when_paths.join(', ')})`);
+    const checkSections = t.runner_checks
+      ? [
+          section('Checks the runner runs', `The runner runs these in a clean checkout after you finish, and sends the task back if one fails:\n${bullets(byRunner.map(runnerLine))}`),
+          section('Checks to run yourself', byAgent.length ? `The runner doesn't run ${byAgent.length === 1 ? 'this' : 'these'}:\n${bullets(byAgent.map(line))}` : ''),
+        ]
+      : [section('Checks that must pass', checks.length ? bullets(checks.map(line)) : '')];
+    const whatToRun = t.runner_checks ? `run only the tests that cover your change${byAgent.length ? ' and the checks to run yourself' : ''}` : 'run the checks';
     lines.push(
       `# Do this task${turn.is_rework ? ' again: it was sent back, and the latest comments say why' : ''}`,
       ...taskSections(t),
       section('Where it was left', t.checkpoint?.body),
       comments(t),
-      section('Checks that must pass', has(t.checks) ? bullets(t.checks.map((c) => `${c.name}: \`${c.command}\``)) : ''),
+      ...checkSections,
       `# How to work
-Work in the current folder only: it's a git checkout made for this task. ${t.workspace?.setup ? `Set it up first if that hasn't been done: \`${t.workspace.setup}\`. ` : ''}Make the change, run the checks, and fix what fails. Never weaken or delete a test to make it pass. You may commit; anything you leave uncommitted is committed for you. Don't merge, switch branches or push.
+Work in the current folder only: it's a git checkout made for this task. ${t.workspace?.setup ? `Set it up first if that hasn't been done: \`${t.workspace.setup}\`. ` : ''}Make the change, ${whatToRun}, and fix what fails. Never weaken or delete a test to make it pass. You may commit; anything you leave uncommitted is committed for you. Don't merge, switch branches or push.
 
 # How to end
 End your answer with these lines:

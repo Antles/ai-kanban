@@ -59,7 +59,44 @@ const inBrief = (said) => {
   return line.length > 200 ? `${line.slice(0, 200).replace(/\s\S*$/, '')}…` : line;
 };
 const readJson = (value, fallback) => (value ? JSON.parse(value) : fallback);
+
+// What a runner says it is: the machine it runs on and the installation of the runner there, or null when it can't say both. Its name and
+// its folders are neither: two machines can have the same.
+function normIdentity(value) {
+  if (value === undefined || value === null) return null;
+  const given = obj(value, 'identity');
+  const [machine, runner] = ['machine', 'runner'].map((field) => text(given[field], `identity.${field}`, { max: 100 }) || null);
+  return machine && runner ? { machine, runner } : null;
+}
 const named = (names) => names.map((n) => `"${n}"`).join(', ');
+
+// How many checks a runner says it runs at once, and why that last changed.
+function normScale(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const atOnce = Number(raw.at_once);
+  if (!Number.isInteger(atOnce) || atOnce < 1) return null;
+  const max = Number.isInteger(Number(raw.max)) && Number(raw.max) >= 1 ? Math.min(16, Math.max(atOnce, Number(raw.max))) : Math.min(16, atOnce);
+  const reason = typeof raw.reason === 'string' ? raw.reason.slice(0, 200) : null;
+  const changedAt = typeof raw.changed_at === 'string' && !Number.isNaN(Date.parse(raw.changed_at)) ? raw.changed_at : now();
+  return {
+    at_once: Math.min(16, atOnce),
+    auto: raw.auto !== false,
+    max,
+    ...(reason && { reason }),
+    changed_at: changedAt,
+  };
+}
+
+const scaleFields = (row) =>
+  row?.scale_at_once
+    ? {
+        at_once: row.scale_at_once,
+        auto: row.scale_auto === 1,
+        max: row.scale_max,
+        ...(row.scale_reason && { reason: row.scale_reason }),
+        changed_at: row.scale_changed_at,
+      }
+    : {};
 
 // How one run of a check went.
 function normRun(r, field) {
@@ -151,6 +188,19 @@ export class RunnerJobs {
       "SELECT id FROM runner_jobs WHERE task_id = ? AND kind = 'verify' AND status = 'passed' AND commit_sha = ? AND checks = ? ORDER BY id DESC LIMIT 1",
     ).get(row.id, handoff.commit_sha, JSON.stringify(checks));
     return passed ? passed.id : this.insert(row.project_id, row.id, 'verify', { commit: handoff.commit_sha, checks, by });
+  }
+
+  // The run of the checks on submitted work that a merge can rest on, if the merged files turn out to be the ones it ran on: it passed the
+  // same checks on this commit, after the same setup command, with the same runner on the same machine. The run's own record says so, not the
+  // settings of today. null when any of that differs or isn't known. job: the merge, as handed out. now: {setup, identity, signed} of it.
+  provingRun(job, { setup, identity, signed }) {
+    if (job.kind !== 'merge' || job.checks === '[]' || !identity) return null;
+    const run = this.latest(job.task_id, 'verify', job.commit_sha);
+    if (run?.status !== 'passed' || run.checks !== job.checks) return null;
+    const was = readJson(run.result, {});
+    const sameRunner = run.token_id === job.token_id && (job.token_id !== null || run.runner === job.runner);
+    const sameMachine = was.identity?.machine === identity.machine && was.identity?.runner === identity.runner;
+    return sameRunner && sameMachine && was.setup_command === setup && (was.signed === true || !signed) ? run : null;
   }
 
   // On a team board the reviewer's agent may be on another machine, so submitted work goes to its branch on the project's git host before
@@ -369,15 +419,33 @@ export class RunnerJobs {
     return { key: keyOfRunner({ name: runner, token_id: token }), name: runner, token, owner };
   }
 
-  // token: the id of the runner's token on a team board. lists: projects are all it has, so none means none.
-  touch(runner, projects, signed, token = null, lists = false) {
+  // token: the id of the runner's token on a team board. lists: projects are all it has, so none means none. Returns the ids of the projects
+  // whose page shows another number of checks at once now, for rescaled.
+  touch(runner, projects, signed, token = null, lists = false, scale = null, logProjectIds = null) {
     const before = token && this.presence(token);
+    let shown = [];
+    const prevRow = scale ? this.q('SELECT projects FROM runners WHERE name = ? AND COALESCE(token_id, 0) = ?').get(runner, token ?? 0) : null;
+    const prevScale = scale ? this.q('SELECT at_once FROM runner_scale WHERE name = ? AND token_id = ?').get(runner, token ?? 0) : null;
     this.q(
       `INSERT INTO runners (name, token_id, projects, lists, signed, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT (name, COALESCE(token_id, 0)) DO UPDATE SET projects = COALESCE(?, projects), lists = COALESCE(?, lists), signed = excluded.signed, last_seen_at = excluded.last_seen_at`,
     ).run(runner, token, JSON.stringify(projects ?? []), lists ? 1 : 0, signed ? 1 : 0, now(), projects ? JSON.stringify(projects) : null, projects ? Number(lists) : null);
+    if (scale) {
+      this.q(
+        `INSERT INTO runner_scale (name, token_id, at_once, auto, max, reason, changed_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (name, token_id) DO UPDATE SET at_once = excluded.at_once, auto = excluded.auto, max = excluded.max, reason = excluded.reason, changed_at = excluded.changed_at`,
+      ).run(runner, token ?? 0, scale.at_once, scale.auto ? 1 : 0, scale.max, scale.reason ?? null, scale.changed_at);
+      if (prevScale && prevScale.at_once !== scale.at_once) {
+        const ids = logProjectIds ?? (projects ?? readJson(prevRow?.projects, [])).map((k) => this.kanban.hasProject(k) && this.kanban.projectRow(k).id).filter(Boolean);
+        const me = this.identity(runner, token);
+        const detail = { from: prevScale.at_once, to: scale.at_once, auto: scale.auto, max: scale.max, ...(scale.reason && { reason: scale.reason }), ...from({ machine: me.name, owner: me.owner }) };
+        for (const projectId of ids) this.kanban.log(projectId, null, null, runner, 'runner_scale', detail);
+        shown = ids;
+      }
+    }
     // The page that shows the team's machines.
     if (before && (!before.connected || (projects && before.projects.join() !== projects.join()))) this.kanban.teams.changed(this.kanban.tokens.row(token).team_id);
+    return shown;
   }
 
   // A runner that can be asked about code: the board knows it, and which projects it has, also before it asks for work.
@@ -399,7 +467,9 @@ export class RunnerJobs {
   runnersOf(project) {
     const team = this.kanban.teams.mode() === 'team';
     return this.q(
-      `SELECT r.*, u.username AS owner FROM runners r LEFT JOIN tokens t ON t.id = r.token_id LEFT JOIN users u ON u.id = t.owner_id
+      `SELECT r.*, u.username AS owner, s.at_once AS scale_at_once, s.auto AS scale_auto, s.max AS scale_max, s.reason AS scale_reason, s.changed_at AS scale_changed_at
+       FROM runners r LEFT JOIN tokens t ON t.id = r.token_id LEFT JOIN users u ON u.id = t.owner_id
+       LEFT JOIN runner_scale s ON s.name = r.name AND s.token_id = COALESCE(r.token_id, 0)
        WHERE ${team ? 't.team_id = ? AND t.revoked_at IS NULL' : 'r.token_id IS NULL AND ? IS NOT NULL'} ORDER BY r.last_seen_at DESC`,
     )
       .all(project.team_id)
@@ -439,15 +509,25 @@ export class RunnerJobs {
     if (changes && token) this.kanban.teams.changed(this.kanban.tokens.row(token).team_id);
   }
 
+  // Has open pages show the new number. After the tx.
+  rescaled(ids, runner) {
+    for (const id of ids) this.kanban.emit('runner.scale', this.q('SELECT key FROM projects WHERE id = ?').get(id).key, null, { actor: runner });
+  }
+
   // Hands the next job to a runner, waiting up to wait_seconds for one. Merges go first (they free
   // dependent tasks) and one at a time per project, so each is tested on top of the one before.
-  async claim(runnerName, input = {}, { signed = false, signal, token = null } = {}) {
+  async claim(runnerName, input = {}, opts = {}) {
+    return (await this.claimWithQueue(runnerName, input, opts)).job;
+  }
+
+  async claimWithQueue(runnerName, input = {}, { signed = false, signal, token = null } = {}) {
     const runner = requireAgent(runnerName);
     if (input.leaving === true) {
       this.gone(runner, token);
-      return null;
+      return { job: null, waiting: 0 };
     }
     const me = this.identity(runner, token);
+    let scale = normScale(input.scale);
     // The projects whose code it has: it is offered nothing else. One from before version 1 doesn't say, and gets what is on the board's disk.
     const lists = input.repos !== undefined;
     const repos = csv(input.repos).map((p) => p.toUpperCase()).filter((p) => this.kanban.hasProject(p));
@@ -459,14 +539,16 @@ export class RunnerJobs {
     // A request that was open when the runner stopped may not be seen to have closed yet. It must not mark the runner online again.
     const stops = this.stops.get(me.key);
     while (true) {
-      if (signal?.aborted || this.stops.get(me.key) !== stops) return null;
+      if (signal?.aborted || this.stops.get(me.key) !== stops) return { job: null, waiting: 0 };
       const moved = [];
+      const shown = [];
+      let waiting = 0;
       const id = this.kanban.tx(() => {
-        this.touch(runner, projects, signed, token, lists);
+        const ids = projects.map((p) => this.kanban.projectRow(p).id);
+        shown.push(...this.touch(runner, projects, signed, token, lists, scale, ids.length ? ids : null));
         moved.push(...detached(() => this.reapExpired())); // Of every team, so not as this runner.
         this.sweep();
-        const ids = projects.map((p) => this.kanban.projectRow(p).id);
-        const job = none ? null : this.q(
+        const available = none ? [] : this.q(
           `SELECT j.* FROM runner_jobs j JOIN projects p ON p.id = j.project_id LEFT JOIN tasks w ON w.id = j.waits_for_id
            WHERE j.status = 'queued' AND (j.not_before IS NULL OR j.not_before <= ?)
              AND (w.id IS NULL OR w.status = 'done' OR w.shelved = 1)
@@ -478,8 +560,11 @@ export class RunnerJobs {
                SELECT 1 FROM runner_jobs m WHERE m.project_id = j.project_id AND m.kind = 'merge' AND m.status = 'running'))
              ${ids.length ? `AND j.project_id IN (${ids.map(() => '?').join(', ')})` : ''}
            ORDER BY (j.kind IN ('merge', 'pull_request', 'share')) DESC, j.id`,
-        ).all(now(), JSON.stringify(kinds), ...ids).find((j) => this.offered(j, me));
+        ).all(now(), JSON.stringify(kinds), ...ids);
+        const offered = available.filter((j) => this.offered(j, me));
+        const job = offered[0] ?? null;
         if (!job) return null;
+        waiting = offered.slice(1).filter((j) => !(job.kind === 'merge' && j.kind === 'merge' && j.project_id === job.project_id)).length;
         this.q("UPDATE runner_jobs SET status = 'running', runner = ?, token_id = ?, lease = ?, attempts = attempts + 1, heartbeat_at = ?, not_before = NULL WHERE id = ?").run(
           runner,
           token,
@@ -489,23 +574,28 @@ export class RunnerJobs {
         );
         return job.id;
       });
+      // True when it asked. By the next look, a heartbeat may have told of another.
+      scale = null;
+      this.rescaled(shown, runner);
       for (const m of moved) this.kanban.emit('task.moved', m.project, m.key);
       if (id !== null) {
-        const job = await this.payload(id);
+        const job = await this.payload(id, { identity: normIdentity(input.identity), signed });
         this.kanban.emit('runner.started', job.project, job.task?.key ?? null, { actor: runner, kind: job.kind });
-        return job;
+        return { job, waiting };
       }
       const left = deadline - Date.now();
-      if (left <= 0) return null;
+      if (left <= 0) return { job: null, waiting: 0 };
       await this.kanban.waitForChange(null, left, signal);
     }
   }
 
   // Everything the runner needs to do a job without asking again.
-  async payload(id) {
+  async payload(id, { identity, signed }) {
     const job = this.q('SELECT j.*, p.key AS project_key FROM runner_jobs j JOIN projects p ON p.id = j.project_id WHERE j.id = ?').get(id);
     const settings = this.kanban.settingsFor(job.project_id);
     const task = job.task_id ? this.kanban.taskRow(job.task_id) : null;
+    const setup = readJson(task?.handoff, null)?.first_check?.setup ?? settings.setup_command;
+    const run = this.provingRun(job, { setup, identity, signed });
     return {
       id: job.id,
       kind: job.kind,
@@ -517,7 +607,9 @@ export class RunnerJobs {
       base_branch: ON_HOST.includes(job.kind) ? (settings.base_branch?.replace(/^origin\//, '') ?? null) : settings.repo_source === 'disk' && settings.repo_path ? await this.kanban.repoFor(job.project_id).baseRef(settings.base_branch) : settings.base_branch,
       commit: job.commit_sha,
       checks: JSON.parse(job.checks),
-      setup_command: readJson(task?.handoff, null)?.first_check?.setup ?? settings.setup_command,
+      setup_command: setup,
+      // These checks passed already: a merge whose files are the ones of this commit runs none of them again.
+      ...(run && { proven: { job_id: run.id, commit: run.commit_sha } }),
       attempt: job.attempts,
       // Comes back with the result, so that one from an earlier try is told apart.
       lease: job.lease,
@@ -569,12 +661,23 @@ export class RunnerJobs {
 
   heartbeat(id, runnerName, input, { signed = false, token = null } = {}) {
     const runner = requireAgent(runnerName);
-    return this.kanban.tx(() => {
+    const scale = normScale(input?.scale);
+    let shown = [];
+    const out = this.kanban.tx(() => {
       const job = this.runningJob(id, runner, token, input?.lease);
-      this.touch(runner, null, signed, token);
+      shown = this.touch(runner, null, signed, token, false, scale, [job.project_id]);
       this.q('UPDATE runner_jobs SET heartbeat_at = ? WHERE id = ?').run(now(), job.id);
-      return { id: job.id, status: job.status };
+      const waiting = this.q(
+        `SELECT COUNT(*) AS n FROM runner_jobs j LEFT JOIN tasks w ON w.id = j.waits_for_id
+         WHERE j.project_id = ? AND j.status = 'queued' AND (j.not_before IS NULL OR j.not_before <= ?)
+           AND (w.id IS NULL OR w.status = 'done' OR w.shelved = 1)
+           AND NOT (j.kind = 'merge' AND EXISTS (
+             SELECT 1 FROM runner_jobs m WHERE m.project_id = j.project_id AND m.kind = 'merge' AND m.status = 'running'))`,
+      ).get(job.project_id, now()).n;
+      return { id: job.id, status: job.status, waiting };
     });
+    this.rescaled(shown, runner);
+    return out;
   }
 
   // A runner's token ended or was replaced: what it was doing is there for another at once, as if it had never been taken. In a tx; returns
@@ -676,6 +779,9 @@ export class RunnerJobs {
         ...(t.deleted === true && { deleted: true }),
       })),
       signed,
+      // What the run was, for a later merge to compare with (provingRun). A runner from before this says neither.
+      ...(normIdentity(input.identity) && { identity: normIdentity(input.identity) }),
+      ...(input.setup_command !== undefined && { setup_command: text(input.setup_command, 'setup_command', { max: 2000 }) || null }),
     };
     const pull = normPull(input.pull_request);
     if (pull) result.pull_request = pull;
@@ -684,6 +790,7 @@ export class RunnerJobs {
       this.touch(runner, null, signed, token);
       if (lacks) return this.passOn(job, me, lacks, result);
       if (outcome === 'passed') {
+        if (input.proven_by !== undefined) this.restOn(job, input.proven_by, result);
         const unproven = JSON.parse(job.checks).filter((c) => !result.checks.some((r) => r.name === c.name && r.passed));
         if (unproven.length) throw new ApiError(400, `Job ${job.id} can't pass without a passing result for ${named(unproven.map((c) => c.name))}`);
         if (job.kind === 'merge' && !result.merged_sha) throw new ApiError(400, 'A passed merge needs merged_sha');
@@ -695,6 +802,16 @@ export class RunnerJobs {
     const { key } = this.q('SELECT p.key FROM runner_jobs j JOIN projects p ON p.id = j.project_id WHERE j.id = ?').get(Number(id));
     this.kanban.emit(out.moved ? 'task.moved' : 'runner.finished', key, out.moved?.key ?? out.task ?? null, { actor: runner });
     return { id: Number(id), status: out.status, ...(out.next && { next: out.next }) };
+  }
+
+  // A merge that ran no check, because an earlier run had passed on the same files: its checks are that run's. The files are the runner's
+  // word, like a check's result; that such a run is there is looked up again. In a tx.
+  restOn(job, id, result) {
+    const run = this.provingRun(job, { setup: result.setup_command, identity: result.identity, signed: result.signed });
+    if (!run || run.id !== id) throw new ApiError(400, `Job ${job.id} can't rest on job ${id}: run its checks`);
+    // Without their output and times: nothing ran now.
+    result.checks = JSON.parse(run.result).checks.map(({ name, passed }) => ({ name, passed, output_tail: '' }));
+    result.proven_by = { job_id: run.id, commit: run.commit_sha };
   }
 
   // Records a job's outcome and moves its task on. In a tx.
@@ -773,7 +890,7 @@ export class RunnerJobs {
       return { status, task: key, next: `${gitHost(host).pull} ${number}` };
     }
     if (status === 'passed') {
-      handoff.merged = { sha: result.merged_sha, base_sha: result.base_sha, at: ts, accepted_by: job.requested_by, ...from(result), checks: proof.checks, signed: proof.signed };
+      handoff.merged = { sha: result.merged_sha, base_sha: result.base_sha, at: ts, accepted_by: job.requested_by, ...from(result), checks: proof.checks, signed: proof.signed, ...(result.proven_by && { proven_by: result.proven_by }) };
       this.kanban.finishMerged(row, handoff, ts);
       return { status, task: key, moved: { project: row.project_key, key }, next: 'done' };
     }
@@ -945,7 +1062,7 @@ export class RunnerJobs {
         // A job that is queued or running again may be with another machine than the one its last result came from.
         ...from({ machine: j.runner, owner: j.owner, ...(!['queued', 'running'].includes(j.status) && result?.machine && from(result)) }),
         ...this.waiting(j),
-        ...(result && { checks: result.checks.map(({ name, passed, duration_ms }) => ({ name, passed, duration_ms })), message: result.message, merged_sha: result.merged_sha, ...(result.fix && { fix: result.fix }), ...(result.pull_request && { pull_request: result.pull_request }) }),
+        ...(result && { checks: result.checks.map(({ name, passed, duration_ms }) => ({ name, passed, duration_ms })), message: result.message, merged_sha: result.merged_sha, ...(result.fix && { fix: result.fix }), ...(result.pull_request && { pull_request: result.pull_request }), ...(result.proven_by && { proven_by: result.proven_by }) }),
       };
     };
     return {
@@ -955,8 +1072,8 @@ export class RunnerJobs {
       merge_queue: settings.merge_queue,
       ...(settings.pull_requests && { pull_requests: settings.pull_requests }),
       online: Boolean(seen),
-      runner: last ? { name: last.name, last_seen_at: last.last_seen_at, signed: last.signed === 1 } : null,
-      machines: machines.filter((r) => r.token_id || isOnline(r)).map((r) => ({ name: r.name, ...(r.owner && { owner: r.owner }), online: isOnline(r), last_seen_at: r.last_seen_at })),
+      runner: last ? { name: last.name, last_seen_at: last.last_seen_at, signed: last.signed === 1, ...scaleFields(last) } : null,
+      machines: machines.filter((r) => r.token_id || isOnline(r)).map((r) => ({ name: r.name, ...(r.owner && { owner: r.owner }), online: isOnline(r), last_seen_at: r.last_seen_at, ...scaleFields(r) })),
       queue: jobs.filter((j) => ['queued', 'running'].includes(j.status)).reverse().map(format),
       recent: jobs.filter((j) => !['queued', 'running'].includes(j.status)).slice(0, 10).map(format),
     };

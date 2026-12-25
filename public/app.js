@@ -1748,6 +1748,8 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `merged${task} as ${copyCode(a.detail.sha, a.detail.sha.slice(0, 8))}${on(a.detail)}`;
     case 'merge_held':
       return `can't merge${task} yet: ${esc(a.detail.message)}`;
+    case 'runner_scale':
+      return `changed checks at once from ${esc(a.detail.from)} to ${esc(a.detail.to)}${a.detail.reason ? ` (${esc(a.detail.reason)})` : ''}`;
     case 'base_verified':
       return `checked the base branch${a.detail.commit ? ` at ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}` : ''}${on(a.detail)}: all passed`;
     case 'base_failed':
@@ -2164,6 +2166,7 @@ function handoffHtml(t, { skipLead = false } = {}) {
               ${h.commit ? `<dt>Commit</dt><dd>${copyCode(h.commit, h.commit.slice(0, 10))}</dd>` : ''}
               ${t.pull_request ? `<dt>${capital(gitHost(t.pull_request).pull)}</dt><dd>${pullLink(t.pull_request)} <span class="muted">on ${gitHost(t.pull_request).label}</span></dd>` : ''}
               ${h.merged ? `<dt>Merged</dt><dd>${copyCode(h.merged.sha, h.merged.sha.slice(0, 10))} <span class="muted">${mergedBy(h.merged)}</span></dd>` : ''}
+              ${h.merged?.proven_by ? `<dt>Checks</dt><dd>Not run again: the same files passed them in runner job ${h.merged.proven_by.job_id} <span class="muted">on ${esc(h.merged.proven_by.commit.slice(0, 10))}</span></dd>` : ''}
               ${h.first_check ? `<dt>New check</dt><dd>${copyCode(h.first_check.command)}${h.first_check.setup ? ` <span class="muted">after</span> ${copyCode(h.first_check.setup)}` : ''}</dd>` : ''}
               ${h.test_changes?.length ? `<dt>Tests changed</dt><dd>${h.test_changes.map((c) => copyCode(c.file)).join(' ')}${h.test_changes.some((c) => c.deleted || c.removed > c.added) ? ' <span class="warn">fewer tests than before</span>' : ''}</dd>` : ''}
               ${files}
@@ -4521,19 +4524,23 @@ function runnerHtml(l, runner) {
     if (l.status !== 'running' && !runner.queue.length) return '';
     return `<div class="loop-banner"><span class="small"><strong>No runner is connected.</strong> Work waits until one checks it. Loops started with <code>npm run loop</code> bring their own; to start one by itself: ${team ? 'make it a token in Team settings, under Machines' : copyCode(cmd)}.</span></div>`;
   }
-  const now = runner.queue.find((j) => j.status === 'running');
   const doing = (j) => runnerDoes(j.kind, gitHost({ host: runner.pull_requests }));
+  const describe = (list) => list.map((j) => `${doing(j)}${j.task ? ` ${taskLink(j.task)}` : ''}`).join(', ');
+  const capacity = (r) =>
+    r?.at_once ? ` · ${r.at_once} check${r.at_once === 1 ? '' : 's'} at a time${r.reason ? ` (${esc(r.reason)})` : ''}` : '';
   if (runner.machines.some((m) => m.owner)) {
-    const busy = (m) => runner.queue.find((j) => j.status === 'running' && j.machine === m.name);
+    const busy = (m) => runner.queue.filter((j) => j.status === 'running' && j.machine === m.name);
     const line = (m) => `<li><strong>${esc(m.name)}</strong> <span class="muted">(${esc(m.owner)})</span> ${
-      !m.online ? `<span class="muted">last seen ${ago(m.last_seen_at)}</span>` : busy(m) ? `${doing(busy(m))}${busy(m).task ? ` ${taskLink(busy(m).task)}` : ''}` : 'connected'
-    }</li>`;
+      !m.online ? `<span class="muted">last seen ${ago(m.last_seen_at)}</span>` : busy(m).length ? describe(busy(m)) : 'connected'
+    }${m.online ? `<span class="muted">${capacity(m)}</span>` : ''}</li>`;
     const waiting = runner.queue.filter((j) => j.status === 'queued').length;
     return `<div class="small"><p class="muted">Machines that check and merge the work${waiting ? ` · ${waiting} waiting` : ''}</p><ul class="machine-list">${runner.machines.map(line).join('')}</ul></div>`;
   }
+  const active = runner.queue.filter((j) => j.status === 'running');
+  const waiting = runner.queue.filter((j) => j.status === 'queued').length;
   return `<p class="muted small">Runner <strong>${esc(runner.runner.name)}</strong> is connected${runner.runner.signed ? ', results signed' : ''}: ${
-    now ? `${doing(now)}${now.task ? ` ${taskLink(now.task)}` : ''}` : 'idle'
-  }${runner.queue.length > (now ? 1 : 0) ? ` · ${runner.queue.length - (now ? 1 : 0)} waiting` : ''}</p>`;
+    active.length ? describe(active) : 'idle'
+  }${capacity(runner.runner)}${waiting ? ` · ${waiting} waiting` : ''}</p>`;
 }
 
 const percent = (r) => (r === null ? '<span class="muted">n/a</span>' : `${Math.round(r * 100)}%`);

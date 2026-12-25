@@ -79,6 +79,128 @@ test('a loop that no agent ever joins pauses after stuck_minutes; one that was j
   for (const key of ['NEW', 'JOINED', 'LEAD']) assert.equal((await state(key)).status, 'running', key);
 });
 
+// A board of its own with loops that were resumed 31 minutes ago and that no agent has asked for a turn since. tick() lets it look.
+async function resumedBoard(t) {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const board = await startServer();
+  t.after(() => board.close());
+  const ago = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
+  const db = () => board.app.kanban.db;
+  const idOf = (key) => db().prepare('SELECT id FROM projects WHERE key = ?').get(key).id;
+  const ok = async (request) => {
+    const res = await request;
+    assert.ok(res.status < 300, JSON.stringify(res.body));
+    return res.body;
+  };
+  const post = (url, body, agent) => ok(board.call('POST', url, body, agent));
+  return {
+    db,
+    idOf,
+    ago,
+    post,
+    director: (key, patch) => ok(board.director('PATCH', `/api/projects/${key}/loop`, patch)),
+    start: async (key) => {
+      await ok(board.director('POST', '/api/projects', { key, name: key, hands_off: true }));
+      await ok(board.director('POST', `/api/projects/${key}/loop/start`, { goal: 'g', participants: ['ann', 'bob'] }));
+    },
+    // A task that ann submitted, in Review.
+    submitted: async (key) => {
+      const task = (await post('/api/tasks', { project: key, title: 'T', status: 'todo' })).key;
+      await post(`/api/tasks/${task}/claim`, {}, 'ann');
+      await post(`/api/tasks/${task}/submit`, { summary: 'did it' }, 'ann');
+      return task;
+    },
+    resume: async (key) => {
+      await ok(board.director('PATCH', `/api/projects/${key}/loop`, { status: 'paused' }));
+      await ok(board.director('PATCH', `/api/projects/${key}/loop`, { status: 'running' }));
+      db().prepare('UPDATE activity SET created_at = ? WHERE project_id = ?').run(ago(31), idOf(key));
+      db().prepare("UPDATE project_loops SET started_at = ?, resumed_at = ?, seen = '{}' WHERE project_id = ?").run(ago(31), ago(31), idOf(key));
+    },
+    tick: () => t.mock.timers.tick(60_000),
+    loop: async (key) => (await board.call('GET', `/api/projects/${key}/loop`)).body,
+  };
+}
+
+test('a resumed loop isn’t paused while a reviewer holds its claim; a claim that ran out holds nothing', async (t) => {
+  const b = await resumedBoard(t);
+  const claimed = async (key) => {
+    await b.start(key);
+    const task = await b.submitted(key);
+    await b.post(`/api/tasks/${task}/claim-review`, {}, 'bob');
+    await b.resume(key);
+    b.db().prepare("UPDATE tasks SET review_claimed_at = ? WHERE project_id = ? AND status = 'review'").run(b.ago(31), b.idOf(key));
+    return task;
+  };
+  // Claimed 31 minutes ago, past claim_ttl_minutes, but held by a heartbeat of 60.
+  const long = await claimed('LONG');
+  await b.post(`/api/tasks/${long}/heartbeat`, { minutes: 60 }, 'bob');
+  // A beat a minute ago, as a bridge sends them.
+  const beating = await claimed('BEAT');
+  await b.post(`/api/tasks/${beating}/heartbeat`, {}, 'bob');
+  await claimed('GONE');
+  b.tick();
+  for (const key of ['LONG', 'BEAT']) assert.equal((await b.loop(key)).status, 'running', key);
+  assert.equal((await b.loop('GONE')).status, 'paused');
+});
+
+test('a resumed loop isn’t paused while the completion is audited, until the audit is given back or takes too long', async (t) => {
+  const b = await resumedBoard(t);
+  const audited = async (key) => {
+    await b.start(key);
+    await b.post(`/api/projects/${key}/loop/complete`, { summary: 'all done' }, 'ann');
+    assert.equal((await b.post(`/api/projects/${key}/loop/next`, { agent: 'bob' }, 'bob')).action, 'verify_completion');
+  };
+  await audited('AUDIT');
+  await audited('BACK');
+  await audited('SLOW');
+  await b.post('/api/projects/BACK/loop/release', {}, 'bob');
+  for (const key of ['AUDIT', 'BACK', 'SLOW']) await b.resume(key);
+  b.db().prepare("UPDATE project_loops SET completion_proposal = json_set(completion_proposal, '$.audit.at', ?) WHERE project_id = ?").run(b.ago(91), b.idOf('SLOW'));
+  b.tick();
+  assert.equal((await b.loop('AUDIT')).status, 'running');
+  for (const key of ['BACK', 'SLOW']) assert.equal((await b.loop(key)).status, 'paused', key);
+  await b.post('/api/projects/AUDIT/loop/verify', { verdict: 'accept', feedback: 'yes' }, 'bob');
+  assert.equal((await b.loop('AUDIT')).status, 'completed');
+});
+
+test('a loop whose agents are all out of usage waits for them, and goes on when one is back', async (t) => {
+  const b = await resumedBoard(t);
+  // back: minutes from now until the agents said that they would be back.
+  const out = async (key, back) => {
+    await b.start(key);
+    await b.submitted(key);
+    for (const agent of ['ann', 'bob']) await b.post(`/api/projects/${key}/loop/resting`, { agent, until: new Date(Date.now() + 60_000).toISOString() }, agent);
+    await b.resume(key);
+    const until = new Date(Date.now() + back * 60_000).toISOString();
+    for (const agent of ['ann', 'bob']) b.db().prepare(`UPDATE project_loops SET out_of_usage = json_set(out_of_usage, '$.${agent}.until', ?) WHERE project_id = ?`).run(until, b.idOf(key));
+  };
+  await out('OUT', 120);
+  await out('DUE', -5); // Due back, and not asked yet.
+  await out('LOST', -31); // Never came back.
+  b.tick();
+  for (const key of ['OUT', 'DUE']) assert.equal((await b.loop(key)).status, 'running', key);
+  assert.equal((await b.loop('LOST')).status, 'paused');
+  const turn = await b.post('/api/projects/OUT/loop/next', { agent: 'bob' }, 'bob');
+  assert.equal(turn.action, 'review', JSON.stringify(turn));
+});
+
+test('a loop that is started afresh forgets who was out; one that is restarted while it runs still waits for them', async (t) => {
+  const b = await resumedBoard(t);
+  const restarted = async (key, { stop }) => {
+    await b.start(key);
+    await b.post(`/api/projects/${key}/loop/resting`, { agent: 'ann', until: new Date(Date.now() + 5 * 86_400_000).toISOString() }, 'ann');
+    if (stop) await b.director(key, { status: 'stopped' });
+    await b.post(`/api/projects/${key}/loop/start`, { reset_iterations: true }, 'ann');
+    b.db().prepare('UPDATE activity SET created_at = ? WHERE project_id = ?').run(b.ago(31), b.idOf(key));
+    b.db().prepare("UPDATE project_loops SET started_at = ?, resumed_at = ?, seen = '{}' WHERE project_id = ?").run(b.ago(31), b.ago(31), b.idOf(key));
+  };
+  await restarted('FRESH', { stop: true });
+  await restarted('RUNS', { stop: false });
+  b.tick();
+  assert.equal((await b.loop('FRESH')).status, 'paused');
+  assert.equal((await b.loop('RUNS')).status, 'running');
+});
+
 test('in a container without a mounted folder of repos, a repo_path says how to mount one', async (t) => {
   t.after(() => {
     delete process.env.KANBAN_DOCKER;

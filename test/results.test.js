@@ -724,7 +724,7 @@ test('which of the two is newer changes from trial to trial, and a trial does no
 
 const kit = runnerKit(() => s);
 // A bet in a project with a merge queue, and what lands for it through the real runner: lands(files, again) → {key, sha}.
-async function queued(bet = {}) {
+async function queued(bet = {}, runner = {}) {
   const repo = tempRepo({ named: true });
   const base = repo.commit({ 'app.js': 'old\n' });
   const it = await accepted({ settings: { repo_path: repo.dir, merge_queue: true, verification: true }, bet, commit: base });
@@ -738,9 +738,9 @@ async function queued(bet = {}) {
     assert.equal((await post(`/api/tasks/${key}/claim`, {}, 'ann')).status, 200);
     const commit = kit.commitOn(repo, `kanban/${key.toLowerCase()}`, files);
     assert.equal((await post(`/api/tasks/${key}/submit`, { summary: 'Done', commit }, 'ann')).status, 200);
-    await kit.run(it.key);
+    await kit.run(it.key, s, runner);
     assert.equal((await kit.review(key, 'accept')).status, 200);
-    await kit.run(it.key);
+    await kit.run(it.key, s, runner);
     const task = await get(`/api/tasks/${key}`);
     assert.equal(task.status, 'done', JSON.stringify(task.merge));
     return { key, sha: task.merge.sha };
@@ -791,6 +791,25 @@ test('the version before is the one before the first part landed, also when a pa
     for (const { key, sha: commit } of landed) assert.match(description, new RegExp(`- ${key} \\(.*${commit.slice(0, 10)}`), `${name}: whoever takes it back finds every part`);
     it.repo.remove();
   }
+});
+
+test('a part that lands on the result of its submission is recorded with the same landing and the same version before', async () => {
+  const it = await queued({}, { machineId: 'this-machine' });
+  const one = await it.lands({ 'app.js': 'new\n' });
+  const two = await it.lands({ 'b.txt': 'b\n' });
+  const landed = [];
+  for (const [part, from] of [[one, it.base], [two, one.sha]]) {
+    const { merge } = await get(`/api/tasks/${part.key}`);
+    assert.ok(merge.proven_by, `${part.key} ran no check at the merge`);
+    const { merged } = JSON.parse(s.app.kanban.q('SELECT handoff FROM landings WHERE task_id = ?').get(s.app.kanban.taskRow(part.key).id).handoff);
+    assert.deepEqual([merged.sha, merged.base_sha, merged.proven_by], [part.sha, from, merge.proven_by]);
+    landed.push(merged.sha);
+  }
+  assert.equal(it.repo.git('rev-parse', 'main'), two.sha);
+  const { before, after } = await it.versions();
+  assert.equal(before.commit, it.base);
+  assert.deepEqual(landed.filter((sha) => after.has.includes(sha)), landed);
+  it.repo.remove();
 });
 
 test('what takes a bet back names only its own work, also when a part was accepted once more without anything new', async () => {
