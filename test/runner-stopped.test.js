@@ -151,6 +151,37 @@ test('what a runner that was killed left behind is cleared up, and nothing of an
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('two that make and remove their checkouts at the same moment are not in each other\'s way', async (t) => {
+  const repo = tempRepo({ named: true });
+  repo.commit({ 'a.txt': 'a\n' }, 'Start');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kanban-beside-'));
+  const all = path.join(repo.dir, '.git', 'worktrees');
+
+  // Git is in the middle of making another one: this is how it looks for a moment, and no `git worktree` works meanwhile.
+  const half = path.join(all, 'half');
+  fs.mkdirSync(half, { recursive: true });
+  fs.writeFileSync(path.join(half, 'gitdir'), `${path.join(dir, 'half', '.git')}\n`);
+  fs.writeFileSync(path.join(half, 'commondir'), '');
+  assert.throws(() => repo.git('worktree', 'add', '-q', '--detach', path.join(dir, 'mine')), /commondir/);
+  setTimeout(() => fs.rmSync(half, { recursive: true }), 200);
+  assert.equal(await withCheckout(repo.dir, 'main', path.join(dir, 'work'), 'verify', (mine) => fs.readFileSync(path.join(mine, 'a.txt'), 'utf8')), 'a\n');
+
+  // The other one was the last, and git removes the folder that they were all in just before this one looks into it.
+  const list = fs.readdirSync;
+  let gone = 0;
+  t.mock.method(fs, 'readdirSync', (what, ...more) => {
+    if (path.basename(String(what)) === 'worktrees') fs.rmSync(what, { recursive: true, force: true }), gone++;
+    return list(what, ...more);
+  });
+  const passed = await withCheckout(repo.dir, 'main', path.join(dir, 'work'), 'verify', () => {
+    fs.mkdirSync(path.join(all, 'other'));
+    return 'passed';
+  });
+  assert.deepEqual([passed, gone, list(path.join(dir, 'work'))], ['passed', 1, []]);
+  fs.rmSync(dir, { recursive: true, force: true });
+  repo.remove();
+});
+
 // What a person has begun in the repo, and how they end it. The merge of the lead's work waits meanwhile, and changes nothing.
 const UNDER_WAY = {
   'a merge': {

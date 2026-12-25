@@ -15,16 +15,23 @@ Each version says what changed and whether you need to do anything when you upgr
   ticks go to the reviewer with the work. A script that sends heartbeats for an agent should send `by_program: true`, or it uses the news up.
   An agent's own comments are no news to it. On a team board, neither are those under its token's name to a subagent (`token/name`).
 - **Several checks at once.** The runner, also the one that `npm run lead` and `npm run loop` start, finds out by itself how many checks to
-  run side by side: more when work waits and the computer has room, fewer when the load gets high, checks get slow, or one fails and passes
-  when run again. The log, the Loop view and the activity say how many and why. Merges into one branch still go one at a time. Nothing for
-  you to do. To fix the number, use `--checks <n>`, or `--concurrency <n>` with `npm run runner`, which did one at a time until now.
+  run side by side: more when work waits and the computer has room, fewer when the load gets high, checks get slow, or one fails beside
+  others and passes alone. The log, the Loop view and the activity say how many and why. Merges into one branch still go one at a time, and
+  accepted work gets the next free place before new submissions. Nothing for you to do. To fix the number, use `--checks <n>`, or
+  `--concurrency <n>` with `npm run runner`, which did one at a time until now.
+- **A check that fails beside others is no verdict.** Two of them may want the same port, or the computer has too much to do. So all checks of
+  that job run again with nothing beside them, and only that counts: for a submission, a merge and the base branch. If a check passes then,
+  nothing runs beside that project's checks for an hour, and twice as long each time it happens again, up to a day. The reviewer and the
+  activity are told (`failed_beside_others` in `verification.checks`), and the merge runs the checks again. The runner only knows what it runs
+  itself: a check that you or an agent start by hand at the same time can still be in its way. Two jobs that make or remove their
+  checkouts at the same moment no longer hand each other's work back. Update the runner with the board.
 - **A merge conflict costs less.** Accepted work that only conflicts with the base branch goes back with the accepted commit and the
   files: the agent solves the conflict and nothing that wasn't asked for since, and the next reviewer checks what changed since that commit. It counts toward no
   review round limit and is no finding about work sent back. The check before a pull request reads `.gitattributes` from the base branch
   (git 2.41 or newer), so that `merge=union` and the like hold there too. Update the runner with the board.
 - A merge no longer runs the checks again when the merged files are exactly the ones that passed when the work was submitted: same checks, same
-  setup command, same time limit, same runner on the same machine, and no earlier failed run of those checks on that commit (whether on submission
-  or at a merge). The task says which run it rests on (`merge.proven_by`: job and commit). If any of that differs or isn't known, everything runs
+  setup command, same time limit, same runner on the same machine, and no check that ever failed on that commit (whether on submission
+  or at a merge, also if the project's checks were others then). The task says which run it rests on (`merge.proven_by`: job and commit). If any of that differs or isn't known, everything runs
   as before. Update the runner with the board. A runner tells the board an id of its machine (hashed), one of its own kept in its work folder, and
   its check time limit; where the system has no machine id (many containers), everything runs as before. The runner's environment isn't compared:
   if you restart a runner with different environment variables, change the setup command or the checks (or pass a different `--check-timeout`)
@@ -54,7 +61,8 @@ Each version says what changed and whether you need to do anything when you upgr
 - **The lead doesn't wait for the last work to be finished.** It used to choose only with To Do, In Progress and Review empty, so one slow test
   run kept every agent waiting. Now it looks and chooses again as soon as less is ready than its agents could build. It sees what is still
   being built, checked or merged, with the files, and can't choose that again. Nothing for you to do, but it uses more of your AI plans in the
-  same time: set a budget if you don't want that.
+  same time: set a budget if you don't want that. When all work waits for you, it isn't paused as stuck (`stuck_minutes`) while one of its
+  agents still looks for evidence, chooses or challenges.
 - **One command brings a new version to your board, with proof:** `npm run update-board`, for a board that runs with Docker from a clone. It looks for keys
   and names of your other projects in what is new, runs every test on Linux and here, and tries the upgrade on a copy of your data without a
   network. Then it lets the lead finish its turns, exchanges the version and compares loops and claims with before. The board is away for a few seconds. If
@@ -62,8 +70,6 @@ Each version says what changed and whether you need to do anything when you upgr
 - **The lead can bring finished work to your users by itself,** after each reviewed merge into the main branch: write the command for that into Project settings,
   under Repository (`deliver_command`). What fails becomes the next bug to fix. It is off until you do, agents can't switch it on, and it is there on
   personal boards only.
-  same time: set a budget if you don't want that. When all work waits for you, it isn't paused as stuck (`stuck_minutes`) while one of its
-  agents still looks for evidence, chooses or challenges.
 - **The lead decides how much it takes on.** There is no fixed number of bets or known bugs any more. It sees how many agents can build and how
   long work has waited for a check, a review or a merge, and says how much it takes on and why. The Lead view shows that. When too much is
   waiting, it can leave a choice for later, and chooses again once as few tasks are unfinished as it said, or half of them if it gave no
@@ -192,8 +198,8 @@ Each version says what changed and whether you need to do anything when you upgr
 - When git itself failed, a submit was told that its commit or branch doesn't exist. It now says that git couldn't be asked, and why.
 - When the same check failed on three tasks, the board wrote a lesson that told every agent to run that whole check before it submits. Where
   a runner checks the work, the turn says the opposite, so there the lesson isn't written any more, and one from before reaches no briefing.
-  Where the runner only merges, it is written as before, but a check that passed when it was run again, or that fails on the base branch
-  too, no longer counts towards it. For the last one, update the runner with the board.
+  Where the runner only merges, it is written as before, but a check that passed when it was run again, that failed only beside other
+  checks, or that fails on the base branch too, no longer counts towards it. For the last two, update the runner with the board.
 
 ### Upgrading
 

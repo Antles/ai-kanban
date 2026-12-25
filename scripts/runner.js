@@ -34,7 +34,7 @@ import { sendUpdates } from './mailer.js';
 import { followMain } from './deliver.js';
 import { endGroup, isStill, newProcess, onStop, outliveReader, thisProcess } from './processes.js';
 import { loadRepos, parseRepo } from './repos.js';
-import { createScaler } from './runner-scale.js';
+import { createPlaces, createScaler } from './runner-scale.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUTPUT_KEEP = 64 * 1024;
@@ -183,8 +183,21 @@ const revParse = async (cwd, ref) => {
   return out.ok ? out.stdout : null;
 };
 
+// `git worktree` reads all worktrees of the repo, and gives up on one that another job or an agent is just making. It has changed nothing then,
+// so it is asked again.
+async function gitWorktree(repo, args) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await git(repo, ['worktree', ...args]);
+    } catch (err) {
+      if (attempt >= 6 || !/worktrees[/\\][^/\\]+[/\\]commondir/.test(err.message)) throw err;
+      await rest(50 * attempt);
+    }
+  }
+}
+
 const worktrees = async (repo) =>
-  (await git(repo, ['worktree', 'list', '--porcelain'])).stdout.split('\n\n').map((block) => {
+  (await gitWorktree(repo, ['list', '--porcelain'])).stdout.split('\n\n').map((block) => {
     const get = (key) => block.match(new RegExp(`^${key} (.*)$`, 'm'))?.[1] ?? null;
     return { path: get('worktree'), branch: get('branch') };
   });
@@ -195,7 +208,14 @@ export async function forgetWorktree(repo, dir) {
   const common = (await git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'], { allowFail: true })).stdout;
   const all = path.join(common, 'worktrees');
   const same = [dir, real(dir)].map((d) => path.join(d, '.git'));
-  for (const name of common && fs.existsSync(all) ? fs.readdirSync(all) : []) {
+  let names = [];
+  try {
+    if (common) names = fs.readdirSync(all);
+  } catch (err) {
+    // Git removes the folder with the last worktree in it, which may be that of another job that ends at the same moment.
+    if (err.code !== 'ENOENT') throw err;
+  }
+  for (const name of names) {
     if (same.includes(readText(path.join(all, name, 'gitdir')).trim())) fs.rmSync(path.join(all, name), { recursive: true, force: true });
   }
 }
@@ -219,7 +239,7 @@ export async function withCheckout(repo, commit, workDir, label, fn) {
   const dir = fs.mkdtempSync(path.join(workDir, `${label}-${process.pid}-`));
   inUse.add(dir);
   try {
-    await git(repo, ['worktree', 'add', '--detach', '--force', dir, commit]);
+    await gitWorktree(repo, ['add', '--detach', '--force', dir, commit]);
     return await fn(dir);
   } finally {
     await removeCheckout(repo, dir);
@@ -334,11 +354,33 @@ async function runChecks(job, dir, opts, log) {
   return results;
 }
 
+// Runs all checks of a job with run() and returns their results. What failed beside other checks is no verdict: the two may want the same port,
+// or the computer had too much to do. So all of them run once more with nothing beside them, and only that counts. What failed the first time
+// has that as `beside_others`. After any failure nothing starts beside this job any more, so what it does next to judge the failure runs alone too.
+// opts.company: who runs beside it. Without it, nobody does.
+async function judge(run, { company }, log) {
+  const first = await run();
+  const failed = first.filter((c) => !c.passed);
+  if (!failed.length || !company) return first;
+  const ran = company.most();
+  if (ran > 1) log(`${failed.map((c) => c.name).join(', ')} failed beside other checks, which is no verdict: all of them run again once nothing else does`);
+  if (!(await company.leave())) throw new Error('The runner was stopped.');
+  if (ran < 2) return first;
+  const again = await run();
+  for (const c of again) {
+    const { name, output_tail: _, not_run, rerun, ...was } = failed.find((f) => f.name === c.name) ?? {};
+    if (name) c.beside_others = was;
+  }
+  const clash = again.find((c) => c.passed && c.beside_others);
+  if (clash) company.clashed(ran, clash.name);
+  return again;
+}
+
 // Runs the checks that failed on a submitted commit once more, in a new checkout, and notes on each how that went (`rerun`). They stay failed:
-// it only tells the agent and the board whether the same commit can also pass. One that timed out would take as long again. Whatever goes
-// wrong in here says nothing about the work, so the first results stand as they are.
+// it only tells the agent and the board whether the same commit can also pass. One that timed out would take as long again, and one that failed
+// beside others before has run twice already. Whatever goes wrong in here says nothing about the work, so the first results stand as they are.
 async function runAgain(job, failed, opts, log) {
-  const again = failed.filter((c) => !c.timed_out && !c.not_run);
+  const again = failed.filter((c) => !c.timed_out && !c.not_run && !c.beside_others);
   const stopped = () => Boolean(opts.signal?.aborted);
   if (!again.length || stopped()) return;
   log(`running again on the same commit: ${again.map((c) => c.name).join(', ')}`);
@@ -390,7 +432,7 @@ async function verify(job, opts, log) {
   const baseSha = await revParse(repo, job.base_branch);
   // A base branch that is behind the one the team merges into can't be blamed for anything.
   if (!(await hasLanded(job, baseSha))) job = { ...job, compare_base: false };
-  const checks = await withCheckout(repo, job.commit, opts.workDir, 'verify', (dir) => runChecks(job, dir, opts, log));
+  const checks = await judge(() => withCheckout(repo, job.commit, opts.workDir, 'verify', (dir) => runChecks(job, dir, opts, log)), opts, log);
   const failed = checks.filter((c) => !c.passed);
   if (failed.length) {
     await runAgain(job, failed, opts, log);
@@ -407,7 +449,7 @@ async function verify(job, opts, log) {
 async function checkBase(job, opts, log) {
   const baseSha = await revParse(job.repo_path, job.base_branch);
   if (!baseSha) return { status: 'failed', checks: [], message: `The base branch ${job.base_branch} doesn't exist.` };
-  const checks = await withCheckout(job.repo_path, baseSha, opts.workDir, 'base', (dir) => runChecks(job, dir, opts, log));
+  const checks = await judge(() => withCheckout(job.repo_path, baseSha, opts.workDir, 'base', (dir) => runChecks(job, dir, opts, log)), opts, log);
   return { status: checks.every((c) => c.passed) ? 'passed' : 'failed', checks, base_sha: baseSha };
 }
 
@@ -723,10 +765,10 @@ async function merge(job, opts, log) {
       // Files that are exactly the ones these checks passed on, when the work was submitted, don't have to pass them again.
       const proven = job.proven && (await treeOf(dir, mergedSha)) === (await treeOf(dir, job.proven.commit)) ? job.proven : null;
       if (proven) log(`the same files passed the checks already (job ${proven.job_id}, ${proven.commit.slice(0, 10)}): not run again`);
-      // Other files: the checks run, beside others only if there is a place for them.
-      const full = !proven && job.proven ? await opts.takePlace?.() : null;
-      if (full) return full;
-      const checks = proven ? [] : await runChecks(job, dir, opts, log);
+      // The merge is in this folder. A second run gets a new one, without what the first has left in it.
+      let used = false;
+      const inFolder = (fn) => (used ? withCheckout(repo, mergedSha, opts.workDir, 'merge', fn) : ((used = true), fn(dir)));
+      const checks = proven ? [] : await judge(() => inFolder((folder) => runChecks(job, folder, opts, log)), opts, log);
       const failed = checks.filter((c) => !c.passed);
       if (failed.length) {
         const broken = await brokenOnBase(job, baseSha, failed, opts, log);
@@ -1201,6 +1243,7 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
   const logScale = (change) => {
     if (change) log(`checks at once: ${change.from} -> ${change.to} (${change.reason})`);
   };
+  const places = createPlaces(scaler, { onChange: logScale });
   if (!opts.once) {
     if (fixed) log(`checks at once: fixed at ${fixed}`);
     else log(`checks at once: automatic (starts at ${scaler.limit}, up to ${scaler.max})`);
@@ -1253,11 +1296,6 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
   const runOne = async (job, waiting) => {
     const label = job.kind === 'base' ? job.project : job.task.key;
     const say = (line) => log(`${label}: ${line}`);
-    const askForPlace = () => {
-      const place = scaler.admit();
-      logScale(place.change);
-      return place;
-    };
     const stop = new AbortController();
     const onAbort = () => stop.abort();
     opts.signal?.addEventListener('abort', onAbort, { once: true });
@@ -1286,40 +1324,45 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
       clearInterval(beat);
       opts.signal?.removeEventListener('abort', onAbort);
     };
-    let token = null;
-    // A place among the checks that run at once: null once it has one, else what to hand the job back with. It is asked for when the checks
-    // are about to run, because a claim may have waited for long. With once, nobody comes back for a job that was handed back: it waits here.
-    const takePlace = async () => {
-      let place = askForPlace();
-      while (!place.ok && opts.once && !stop.signal.aborted) {
-        await rest(250, stop.signal);
-        place = askForPlace();
-      }
-      if (!place.ok) return { status: 'retry', busy: true, checks: [], message: `No room for another check beside those that run (${place.why}).` };
-      token = scaler.onStart(job);
-      return null;
-    };
-    // A merge that may rest on an earlier run takes no place until it turns out that it has to run the checks.
-    if (!job.proven) {
-      const full = await takePlace();
-      if (full) {
-        end();
-        await finishJob(job, full, label, say);
-        return;
-      }
+    // Every job takes a place before it does anything, also a merge that may rest on an earlier run: whether it can is known only once it has
+    // merged, and the place it needs then would be taken. With once, nobody comes back for a job that was handed back, so all of them wait.
+    let { token = null, why } = await places.take(job, { signal: stop.signal, wait: Boolean(opts.once) });
+    const stopped = { status: 'retry', busy: true, checks: [], message: 'The runner was stopped.' };
+    let result = stopped;
+    if (why) result = { status: 'retry', busy: true, checks: [], message: `No room for another check beside those that run (${why}).` };
+    if (token) {
+      logScale(scaler.onQueue(waiting));
+      // It may have waited, and nobody was asked for more work meanwhile.
+      wake();
+      if (!held.has(label)) say(`${DOING[job.kind]} ${job.commit?.slice(0, 10) ?? `the base branch${job.base_branch ? `, ${job.base_branch}` : ''}`}`);
+      // What runs beside this job, for judge(): a failure only counts with nothing beside it.
+      const company = {
+        most: () => token.peakActive,
+        // From here on nothing runs beside it. Where something does, it gives its place back and waits until it can run alone. False: it was stopped.
+        leave: async () => {
+          if (scaler.active > 1) {
+            scaler.onFinish(token, stopped);
+            ({ token = null } = await places.take(job, { signal: stop.signal, wait: true, alone: true }));
+          }
+          if (token) Object.assign(token, { alone: true, peakActive: 1 });
+          return Boolean(token) && !stop.signal.aborted;
+        },
+        clashed: (ran, name) => {
+          const { minutes, change } = scaler.clashed(job.project, ran, name);
+          say(`${name} passed alone, so nothing runs beside the checks of ${job.project} for the next ${minutes} minutes`);
+          logScale(change);
+        },
+      };
+      result = await runJob(job, { ...opts, signal: stop.signal, confirm, company }, say);
+      if (token) logScale(scaler.onFinish(token, result));
     }
-    logScale(scaler.onQueue(waiting));
-    if (!held.has(label)) say(`${DOING[job.kind]} ${job.commit?.slice(0, 10) ?? `the base branch${job.base_branch ? `, ${job.base_branch}` : ''}`}`);
-    let result = await runJob(job, { ...opts, signal: stop.signal, confirm, ...(job.proven && { takePlace }) }, say);
     end();
-    // Without a place nothing ran here, so there is nothing to learn from how long it took.
-    if (token) logScale(scaler.onFinish(token, result));
     if (dropped) {
       say('dropped: the board no longer needs it');
       return;
     }
     // A run cut short by a shutdown says nothing about the work, unless it had already landed.
-    if (opts.signal?.aborted && !result.merged_sha && !result.pull_request) result = { status: 'retry', busy: true, checks: [], message: 'The runner was stopped.' };
+    if (opts.signal?.aborted && !result.merged_sha && !result.pull_request) result = stopped;
     // What this run of the checks was, so that a merge later knows whether it can rest on it.
     const timeoutMs = timeoutMsOf(opts);
     const ran = ['verify', 'merge'].includes(job.kind) ? { identity: client.identity, setup_command: job.setup_command, ...(timeoutMs !== null && { timeout_ms: timeoutMs }) } : {};
@@ -1387,13 +1430,13 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
     try {
       while (!opts.signal?.aborted && !fatal && !loopEnded) {
         logScale(scaler.checkLoad());
-        // When idle, one claim is enough; once work is running, fill up to the current limit.
-        while (!exhausted && !opts.signal?.aborted && !fatal && !loopEnded && (running.size === 0 ? claiming.size === 0 : scaler.canStartMore(claiming.size))) {
+        // When idle, one claim is enough; once work is running, fill up to the current limit. Not while a job waits here for a place.
+        while (!exhausted && !opts.signal?.aborted && !fatal && !loopEnded && (running.size === 0 ? claiming.size === 0 : places.open && scaler.canStartMore(claiming.size))) {
           startClaim({ scout: false });
         }
         // In auto continuous mode, when a job is already running and the computer has room, keep one scout
         // listening so a newly arriving job starts right away instead of waiting for the running job to finish.
-        if (!opts.once && !opts.signal?.aborted && !fatal && !loopEnded && scaler.canScout(claiming.size)) {
+        if (!opts.once && !opts.signal?.aborted && !fatal && !loopEnded && places.open && scaler.canScout(claiming.size)) {
           startClaim({ scout: true });
         }
         if (opts.once && exhausted && running.size === 0 && claiming.size === 0) break;
@@ -1451,7 +1494,8 @@ Options:
                            $KANBAN_RUNNER_TOKEN, which keeps it out of the list of running programs)
   --director-key <key>     For --enable, on boards that have one (default: $KANBAN_DIRECTOR_KEY)
   --check-timeout <min>    Minutes one check may take (default: 20)
-  --concurrency <n|auto>   Jobs at a time (default: auto; merges are always one at a time per project)
+  --concurrency <n|auto>   Jobs at a time (default: auto; merges are always one at a time per project). What fails beside others runs
+                           again alone before it counts
   --work-dir <dir>         Where checkouts go (default: ~/.cache/ai-kanban/runner)
   --name <name>            Name on the board (default: runner). On a team board it's the token's
   --until-loop-ends        Exit when the named projects' loops are over

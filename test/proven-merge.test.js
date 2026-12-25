@@ -137,6 +137,34 @@ test('a check that failed before on the same commit runs again at the merge, inc
   assert.deepEqual(fs.readFileSync(notes, 'utf8').split('\n').filter(Boolean).map((folder) => folder.split('-')[0]), ['verify', 'verify', 'verify', 'merge']);
 });
 
+test('a check that failed before on the same commit runs again at the merge, also when the list of checks has changed since', async () => {
+  const dir = fs.mkdtempSync(path.join(workDir, 'list-'));
+  const notes = path.join(dir, 'ran');
+  // Fails the first two times (the run and its second try) and passes from then on.
+  const check = { name: 'test', command: `basename "$PWD" >> '${notes}'; test "$(wc -l < '${notes}')" -gt 2`, required: true };
+  const repo = await project('LIST', { merge_queue: true, checks: [check] });
+  const { key: task, commit } = await work(repo, 'LIST', { 'b.txt': 'b\n' });
+  await run('LIST', s, { machineId: HERE });
+  assert.equal((await get(task)).status, 'todo');
+  await change('LIST', { checks: [check, { name: 'lint', command: 'true', required: true }] });
+  assert.equal((await s.call('POST', `/api/tasks/${task}/claim`, {}, 'ann')).status, 200);
+  assert.equal((await s.call('POST', `/api/tasks/${task}/submit`, { summary: 'again', commit }, 'ann')).status, 200);
+  await run('LIST', s, { machineId: HERE });
+  const [first, second] = jobsOf(task);
+  assert.deepEqual([first.status, second.status, first.checks === second.checks], ['failed', 'passed', false]);
+  assert.equal((await review(task, 'accept')).status, 200);
+  await run('LIST', s, { machineId: HERE });
+  const done = await get(task);
+  assert.deepEqual([done.status, done.merge.proven_by], ['done', undefined]);
+  assert.deepEqual(fs.readFileSync(notes, 'utf8').split('\n').filter(Boolean).map((folder) => folder.split('-')[0]), ['verify', 'verify', 'verify', 'merge']);
+});
+
+test('a check that failed beside others and passed alone runs again at the merge', async () => {
+  const it = await accepted('BESIDE');
+  s.app.kanban.q("UPDATE runner_jobs SET result = json_set(result, '$.checks[0].beside_others', json('{\"passed\":false,\"duration_ms\":1}')) WHERE task_id = ?").run(s.app.kanban.taskRow(it.task).id);
+  await ranAgain(it, 'BESIDE');
+});
+
 test('a merge that failed on another machine makes the original machine run the checks again', async () => {
   const dir = fs.mkdtempSync(path.join(workDir, 'two-'));
   const notes = path.join(dir, 'ran');

@@ -6,10 +6,13 @@
 // - up by 1 when jobs wait, load per CPU is at or below UP_LOAD_PER_CPU, past cooldown, and under max.
 //   From 2 on, only after as many as may run have run for COOLDOWN_MS: the load is an average over the
 //   last minute, so before that it tells nothing about them
-// - down by 1 when load per CPU is above DOWN_LOAD_PER_CPU, a check that passed took MAX_SLOWDOWN times
-//   as long side by side as alone, or a check fails side by side and passes when run again
+// - down by 1 when load per CPU is above DOWN_LOAD_PER_CPU, or a check that passed took MAX_SLOWDOWN times
+//   as long side by side as alone
+// - to 1 when a check fails side by side and passes alone. Its project's checks then run with nothing beside
+//   them for APART_MS, and twice as long each time it happens again: two of them may want the same port
 //
 // A claim can wait long for a job, so whether the job starts beside others is asked when it comes (admit).
+// Every job that may run checks takes a place first (createPlaces), whatever the number is and whoever set it.
 //
 // Measured on a 10-CPU Mac running 9 representative ai-kanban test files (see KB-154 handoff):
 // 1x: 216.55s wall (load 18.94 -> peak 35.29, 0.28 jobs/min, 140/140 passed)
@@ -18,14 +21,23 @@
 // UP_LOAD_PER_CPU = 3.0 allows stepping up on this busy Mac (2x started at 2.75/CPU); DOWN_LOAD_PER_CPU = 4.5
 // stays steady through 2x's 4.16/CPU peak and steps back down when 3x drives load past 45 toward 62.62.
 import os from 'node:os';
+import { rest } from './board-fetch.js';
 
 export const UP_LOAD_PER_CPU = 3.0;
 export const DOWN_LOAD_PER_CPU = 4.5;
 export const MAX_SLOWDOWN = 1.6;
 export const COOLDOWN_MS = 60_000;
+export const APART_MS = 60 * 60_000;
+const APART_MAX_MS = 24 * 60 * 60_000;
 const SAMPLES_KEEP = 8;
 // One check ends and the next takes its place: a gap this short is no break.
 const HANDOVER_MS = 5_000;
+// How often a job that waits for a place looks for one.
+const LOOK_AGAIN_MS = 250;
+// The kinds of job that run checks. The others only push.
+const CHECKS = ['verify', 'merge', 'base'];
+// Work that is accepted, or passed and has to get to its reviewer. The board hands it out first too (claimWithQueue in src/runner-jobs.js).
+const FIRST = ['merge', 'pull_request', 'share'];
 
 const median = (list) => {
   if (!list?.length) return null;
@@ -69,6 +81,8 @@ export function createScaler({
   let fewerSince = null;
   // `${project}:${checkName}` -> how long it took alone, the last few times that it passed
   const alone = new Map();
+  // project -> {times, until}: its checks failed side by side and passed alone, so until then nothing runs beside them.
+  const apart = new Map();
 
   const readLoad = () => {
     const val = Number(loadavg());
@@ -78,6 +92,22 @@ export function createScaler({
   // Windows returns 0 for os.loadavg(); treat 0 as no pressure reported.
   const hasRoom = (load) => load === 0 || load / cpus <= upLoadPerCpu;
   const overloaded = (load) => load > 0 && load / cpus > downLoadPerCpu;
+
+  // Whether one runs that nothing may run beside.
+  const oneAlone = () => [...running].some((r) => r.alone);
+
+  // Whether a job may start now: {ok, grow, why}. grow: only with a limit of one more. Changes nothing, so it can be asked again and again.
+  const room = (wantsAlone) => {
+    if (running.size === 0) return { ok: true };
+    if (oneAlone()) return { ok: false, why: 'one of them has to run alone' };
+    if (wantsAlone) return { ok: false, why: 'this one has to run alone' };
+    if (!auto) return running.size < limit ? { ok: true } : { ok: false, why: `${limit} at a time, ${reason}` };
+    const load = readLoad();
+    if (overloaded(load)) return { ok: false, why: loadWas(load, cpus) };
+    if (running.size < limit) return { ok: true };
+    if (running.size === limit && mayGrow(load)) return { ok: true, grow: true };
+    return { ok: false, why: hasRoom(load) ? `${limit} at a time, ${reason}` : loadWas(load, cpus) };
+  };
 
   const recount = () => {
     if (running.size < limit) {
@@ -112,7 +142,7 @@ export function createScaler({
 
   // Whether one more than the limit may run, as things are now. Up to 2 at once it doesn't wait for the load of the first (see the measurement).
   const mayGrow = (load) => {
-    if (!auto || limit >= cap || now() < cooldownUntil || !hasRoom(load)) return false;
+    if (!auto || limit >= cap || now() < cooldownUntil || oneAlone() || !hasRoom(load)) return false;
     return limit === 1 || (running.size >= limit && now() - fullSince >= cooldownMs);
   };
   const stepUp = (why, load) => setLimit(limit + 1, `raised when ${why}${load > 0 ? ` and ${loadWas(load, cpus)}` : ''}`);
@@ -127,7 +157,7 @@ export function createScaler({
   // Only a check that passed ran to its end: one that failed or was cut off says nothing about how long it takes. Each run is judged by
   // itself, so a slow round isn't held against the ones after it.
   const compareDurations = (job, peakActive, result) => {
-    if (!['verify', 'base', 'merge'].includes(job?.kind) || !Array.isArray(result?.checks)) return null;
+    if (!CHECKS.includes(job?.kind) || !Array.isArray(result?.checks)) return null;
     let worst = null;
     for (const c of result.checks) {
       if (c?.passed !== true || !(c.duration_ms > 0)) continue;
@@ -142,9 +172,6 @@ export function createScaler({
     }
     return worst && tooMany(peakActive, `${worst.name} took ${worst.ratio.toFixed(1)} times as long side by side as alone`);
   };
-
-  const failedSideBySidePassedAgain = (job, peakActive, result) =>
-    job?.kind === 'verify' && peakActive >= 2 && Array.isArray(result?.checks) && result.checks.some((c) => !c.passed && c.rerun?.passed === true);
 
   return {
     get limit() {
@@ -168,15 +195,27 @@ export function createScaler({
     state() {
       return { at_once: limit, auto, max: cap, reason, changed_at: changedAt };
     },
-    // Asked when a claim brings a job, however long the claim has waited. Alone it always starts. Beside others it starts when the limit has
-    // a place for it as things are now, or can go up by one now. {ok, change, why}: why not.
-    admit() {
-      if (!auto || running.size === 0) return { ok: true, change: null };
-      const load = readLoad();
-      if (overloaded(load)) return { ok: false, change: checkLoad(), why: loadWas(load, cpus) };
-      if (running.size < limit) return { ok: true, change: null };
-      if (running.size === limit && mayGrow(load)) return { ok: true, change: stepUp('another job arrived', load) };
-      return { ok: false, change: null, why: hasRoom(load) ? `${limit} at a time, ${reason}` : loadWas(load, cpus) };
+    // Asked when a claim brings a job, however long the claim has waited. With nothing beside it, it always starts. Beside others it starts
+    // when the limit has a place for it as things are now, or can go up by one now, and never when it or one of them has to run alone.
+    // {ok, change, why}: why not.
+    admit(wantsAlone = false) {
+      const { ok, grow, why } = room(wantsAlone);
+      if (ok) return { ok, change: grow ? stepUp('another job arrived', readLoad()) : null };
+      return { ok, change: checkLoad(), why };
+    },
+    // The same question without lowering or raising anything, for whoever asks until the answer is yes.
+    hasPlace: (wantsAlone = false) => room(wantsAlone).ok,
+    // Whether this project's checks have to run with nothing beside them for now.
+    apart: (project) => now() < (apart.get(project)?.until ?? 0),
+    // A check of this project failed when `ran` ran side by side, and passed alone. Returns {minutes, change}: for how long the project's
+    // checks run alone now. Two that failed in the same round count once.
+    clashed(project, ran, name) {
+      const times = (apart.get(project)?.times ?? 0) + (this.apart(project) ? 0 : 1);
+      const ms = Math.min(APART_MAX_MS, APART_MS * 2 ** (times - 1));
+      apart.set(project, { times, until: now() + ms });
+      cooldownUntil = now() + cooldownMs;
+      const change = auto && limit > 1 ? setLimit(1, `lowered when ${name} failed with ${ran} side by side and passed alone`) : null;
+      return { minutes: Math.round(ms / 60_000), change };
     },
     // Updates the number of queued jobs waiting on the board and adjusts the limit if needed.
     onQueue(nextWaiting) {
@@ -189,33 +228,67 @@ export function createScaler({
       }
       return null;
     },
-    // Marks a job as running and bumps peakActive on every concurrent job so alone vs side-by-side is exact.
-    onStart(job) {
-      const token = { job, peakActive: running.size + 1 };
+    // Marks a job as running and bumps peakActive on every concurrent job so alone vs side-by-side is exact. alone: nothing may start beside it.
+    onStart(job, alone = false) {
+      const token = { job, alone, peakActive: running.size + 1 };
       running.add(token);
       for (const r of running) r.peakActive = Math.max(r.peakActive, running.size);
       recount();
       return token;
     },
-    // Records how a job finished and adjusts the limit if checks slowed down or flaked side by side.
+    // Records how a job finished and adjusts the limit if checks slowed down side by side.
     onFinish(token, result) {
       running.delete(token);
       recount();
       if (!auto || result?.status === 'retry' || result?.status === 'not_here') return null;
-      if (failedSideBySidePassedAgain(token.job, token.peakActive, result)) {
-        return tooMany(token.peakActive, 'a check failed side by side and passed when run again');
-      }
       return compareDurations(token.job, token.peakActive, result) ?? checkLoad();
     },
     checkLoad,
     // Whether another worker should claim a job right now.
     canStartMore(pendingClaims = 0) {
-      return running.size + pendingClaims < limit && !(auto && running.size > 0 && overloaded(readLoad()));
+      return running.size + pendingClaims < limit && !oneAlone() && !(auto && running.size > 0 && overloaded(readLoad()));
     },
     // Whether one extra worker should wait on claim while as many run as may, so a newly arriving job
     // starts right away when the computer has room instead of waiting for a running job to end.
     canScout(pendingClaims = 0) {
       return pendingClaims === 0 && running.size === limit && mayGrow(readLoad());
+    },
+  };
+}
+
+// Hands out the places among the jobs that run at once. When there is none, accepted work waits here for the next one, and so does a job
+// that has to run alone. Nothing else starts before those: handed back to the board, they would find the place taken each time they return.
+export function createPlaces(scaler, { onChange = () => {} } = {}) {
+  const line = [];
+  return {
+    // Whether nobody waits here. While somebody does, no more work is to be asked for.
+    get open() {
+      return line.length === 0;
+    },
+    // {token}: it has a place, until scaler.onFinish(token). {why}: there is none, and it isn't one that waits. {}: `signal` ended the wait.
+    // wait: whatever it is, it waits. alone: nothing may run beside it, also when its project's checks can run side by side.
+    async take(job, { signal, wait = false, alone = false } = {}) {
+      const turn = { first: FIRST.includes(job.kind) };
+      const behind = turn.first ? line.findIndex((t) => !t.first) : -1;
+      line.splice(behind === -1 ? line.length : behind, 0, turn);
+      try {
+        for (let asked = false; !signal?.aborted; ) {
+          const wantsAlone = alone || (CHECKS.includes(job.kind) && scaler.apart(job.project));
+          let why = 'others wait for one already';
+          if (line[0] === turn && (!asked || scaler.hasPlace(wantsAlone))) {
+            asked = true;
+            const place = scaler.admit(wantsAlone);
+            onChange(place.change);
+            if (place.ok) return { token: scaler.onStart(job, wantsAlone) };
+            why = place.why;
+          }
+          if (!wait && !turn.first && !wantsAlone) return { why };
+          await rest(LOOK_AGAIN_MS, signal);
+        }
+        return {};
+      } finally {
+        line.splice(line.indexOf(turn), 1);
+      }
     },
   };
 }

@@ -80,6 +80,23 @@ test('a check that passed when it was run again is no sighting', async () => {
   assert.deepEqual(await count(), [1]);
 });
 
+test('a check that failed only beside other checks is no sighting, and one that failed alone after that is', async () => {
+  const fail = await failing('BESIDE', { ...MERGES, checks: [check('test', 'npm test'), check('lint', 'npm run lint')] });
+  const before = { beside_others: { passed: false, exit_code: 1, duration_ms: 5 } };
+  const lint = (passed, more) => ({ name: 'lint', passed, exit_code: passed ? 0 : 1, duration_ms: 5, output_tail: '', ...more });
+  const failed = (more) => ({ name: 'test', passed: false, exit_code: 1, duration_ms: 5, output_tail: 'no', ...more });
+  // The work goes back for "test". "lint" only had bad company.
+  for (let i = 1; i <= 3; i++) {
+    await fail({}, { checks: [failed(), lint(true, before)] });
+    assert.deepEqual(await seen('BESIDE'), [[ruleFor('test', 'npm test'), i]]);
+  }
+  await fail({}, { checks: [failed({ fails_on_base: true }), lint(false, before)] });
+  assert.deepEqual(await seen('BESIDE'), [[ruleFor('test', 'npm test'), 3], [ruleFor('lint', 'npm run lint'), 1]]);
+  // Both at once: it failed beside others, then alone, and the base branch fails it too.
+  await fail({}, { checks: [failed({ fails_on_base: true }), lint(false, { ...before, fails_on_base: true })] });
+  assert.deepEqual((await seen('BESIDE')).map(([, n]) => n), [3, 1]);
+});
+
 test('a check that fails on the base branch too is no sighting, and one that only the work fails is', async () => {
   const own = 'test ! -e bad.txt';
   const checks = [check('old', 'grep -qx ok ok.txt'), check('own', own)];

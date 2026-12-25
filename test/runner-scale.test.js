@@ -10,13 +10,13 @@ import { runnerKit, workDir } from './runner-helpers.js';
 import { loadAgents } from '../scripts/agents.js';
 import { parseLeadArgs } from '../scripts/lead.js';
 import { parseBridgeArgs, runAgents } from '../scripts/loop-bridge.js';
-import { parseRunnerArgs, runJob, runRunner, runnerClient } from '../scripts/runner.js';
+import { parseRunnerArgs, runnerClient } from '../scripts/runner.js';
 import { createScaler, DOWN_LOAD_PER_CPU, UP_LOAD_PER_CPU } from '../scripts/runner-scale.js';
 import { runnerDoes } from '../public/activity.js';
 import { esc } from '../public/markdown.js';
 
 let s;
-const { project, run, get, work, review } = runnerKit(() => s);
+const { project, run, get, work, review, keepsGoing } = runnerKit(() => s);
 before(async () => {
   s = await startServer();
 });
@@ -40,7 +40,7 @@ test('CLI defaults to automatic checks at once, with optional --concurrency / --
   assert.deepEqual(parseLeadArgs(['.', '--checks', '2'], {}).bridge, ['--checks', '2']);
 });
 
-test('scaler grows when jobs wait and load has room, and shrinks on load, slowdown, or flake', () => {
+test('scaler grows when jobs wait and load has room, and shrinks on load, slowdown, or a failure that passes alone', () => {
   let now = 1_000;
   let load = 10; // 1.0/CPU on 10 CPUs
   const sc = createScaler({ cpus: 10, max: 3, loadavg: () => load, now: () => now, cooldownMs: 60_000 });
@@ -78,23 +78,23 @@ test('scaler grows when jobs wait and load has room, and shrinks on load, slowdo
   assert.equal(slow.reason, 'lowered when test took 2.1 times as long side by side as alone');
   sc.onFinish(t2, { status: 'passed', checks: [{ name: 'test', passed: true, duration_ms: 2100 }] });
 
-  // Recover after cooldown, then side-by-side failure that passes on rerun -> scales down immediately
+  // Recover after cooldown. Checks that fail side by side say nothing by themselves.
   now += 61_000;
   assert.equal(sc.onQueue(2)?.to, 2);
-  const f1 = sc.onStart(soloJob);
-  const f2 = sc.onStart(soloJob);
-  const flake = sc.onFinish(f1, { status: 'failed', checks: [{ name: 'test', passed: false, duration_ms: 900, rerun: { passed: true, duration_ms: 850 } }] });
-  assert.deepEqual([flake.from, flake.to], [2, 1]);
-  assert.match(flake.reason, /failed side by side and passed when run again/);
-  sc.onFinish(f2, { status: 'passed', checks: [{ name: 'test', passed: true, duration_ms: 900 }] });
+  assert.deepEqual(round(sc, [took(900, { passed: false }), took(900)]), [null, null]);
+  assert.equal(sc.limit, 2);
 
-  // Genuine failure (rerun also failed) does NOT step down
-  now += 61_000;
-  assert.equal(sc.onQueue(2)?.to, 2);
-  const r1 = sc.onStart(soloJob);
-  const r2 = sc.onStart(soloJob);
-  assert.equal(sc.onFinish(r1, { status: 'failed', checks: [{ name: 'test', passed: false, duration_ms: 900, rerun: { passed: false, duration_ms: 900 } }] }), null);
-  sc.onFinish(r2, { status: 'passed', checks: [{ name: 'test', passed: true, duration_ms: 900 }] });
+  // One that passes alone after that: down to 1, and nothing beside this project's checks for an hour, then two, up to a day.
+  const flake = sc.clashed('APP', 2, 'test');
+  assert.deepEqual([flake.minutes, flake.change.from, flake.change.to], [60, 2, 1]);
+  assert.equal(flake.change.reason, 'lowered when test failed with 2 side by side and passed alone');
+  assert.deepEqual(sc.clashed('APP', 2, 'test'), { minutes: 60, change: null }, 'the other one of the same round');
+  assert.deepEqual([sc.apart('APP'), sc.apart('OTHER')], [true, false]);
+  for (const minutes of [120, 240, 480, 960, 1440, 1440]) {
+    now += 24 * 3_600_000;
+    assert.equal(sc.apart('APP'), false);
+    assert.equal(sc.clashed('APP', 2, 'test').minutes, minutes);
+  }
 
   // Windows loadavg === 0 allows scaling up
   const win = createScaler({ cpus: 4, loadavg: () => 0, now: () => now });
@@ -245,16 +245,17 @@ test('a job that a waiting claim brings gets its place by how things are then', 
     assert.equal(sc.limit, 1);
   }
 
-  // Down for a check that passed when run again: a second later there is room by the load, but not yet by the clock.
+  // Down for a check that passed alone: a second later there is room by the load, but not yet by the clock.
   load = 10;
   now += 61_000;
   assert.equal(sc.admit().change.to, 2);
   const second = sc.onStart(job);
-  assert.equal(sc.onFinish(second, took(900, { passed: false, rerun: { passed: true } })).to, 1);
+  sc.onFinish(second, { status: 'retry' });
+  assert.equal(sc.clashed('ANY', 2, 'test').change.to, 1);
   now += 1_000;
   const refused = sc.admit();
   assert.deepEqual([refused.ok, sc.limit], [false, 1]);
-  assert.match(refused.why, /1 at a time, lowered when a check failed side by side/);
+  assert.match(refused.why, /1 at a time, lowered when test failed with 2 side by side/);
   now += 60_000;
   assert.equal(sc.admit().ok, true);
 
@@ -272,67 +273,24 @@ test('a job that a waiting claim brings gets its place by how things are then', 
   const fixed = createScaler({ fixed: 2, cpus: 10, loadavg: () => 99 });
   fixed.onStart(job);
   assert.deepEqual([fixed.canStartMore(), fixed.admit().ok], [true, true]);
-});
+  fixed.onStart(job);
+  const over = fixed.admit();
+  assert.deepEqual([fixed.canStartMore(), over.ok, over.why], [false, false, '2 at a time, set to 2'], 'and never more');
 
-// A runner that keeps going, like the one of npm run lead, so its claims wait for work. Each check runs until it is let go.
-async function keepsGoing(key, scaler) {
-  const dir = fs.mkdtempSync(path.join(workDir, 'going-'));
-  const events = path.join(dir, 'events.log');
-  fs.writeFileSync(events, '');
-  const script = path.join(dir, 'check.mjs');
-  fs.writeFileSync(
-    script,
-    `import fs from 'node:fs';
-const id = fs.readFileSync('id.txt', 'utf8').trim();
-const say = (what) => fs.appendFileSync(${JSON.stringify(events)}, what + ' ' + id + '\\n');
-say('start');
-while (!fs.existsSync(${JSON.stringify(dir)} + '/go-' + id)) await new Promise((r) => setTimeout(r, 20));
-say('end');`,
-  );
-  const repo = await project(key, { checks: [{ name: 'test', command: `node ${script}`, required: true }] });
-  const stop = new AbortController();
-  const opts = { url: s.base, projects: [key], name: 'runner', workDir, checkTimeoutMinutes: 1, waitSeconds: 25, signal: stop.signal, scaler };
-  const client = runnerClient(opts);
-  // How many claims the board has open: those wait for a job.
-  let open = 0;
-  const claim = client.claim;
-  client.claim = (...args) => {
-    open++;
-    return claim(...args).finally(() => open--);
-  };
-  const log = [];
-  const over = runRunner(opts, { client, log: (line) => log.push(line) });
-  const said = () => fs.readFileSync(events, 'utf8').trim().split('\n');
-  const until = async (what, holds) => {
-    for (let i = 0; i < 800; i++) {
-      if (await holds()) return;
-      await sleep(25);
-    }
-    assert.fail(`${what} didn't happen:\n${said().join('\n')}\n${log.join('\n')}`);
-  };
-  return {
-    log,
-    said,
-    until,
-    submit: (id) => work(repo, key, { 'id.txt': `${id}\n` }),
-    letGo: (id) => fs.writeFileSync(path.join(dir, `go-${id}`), ''),
-    waits: () => until('a waiting claim', async () => open === 1 && (await sleep(100), open === 1)),
-    started: (id) => until(`the start of ${id}`, () => said().includes(`start ${id}`)),
-    // The job came: it was started or handed back.
-    answered: (task, id) => until(`an answer to ${id}`, () => said().includes(`start ${id}`) || log.some((l) => l.startsWith(`${task}: retry`))),
-    // What was handed back is offered again after a few seconds. Not to wait for that here.
-    offerNow: () => s.app.kanban.q("UPDATE runner_jobs SET not_before = NULL WHERE status = 'queued'").run(),
-    end: async () => {
-      for (const id of ['a', 'b', 'c']) fs.writeFileSync(path.join(dir, `go-${id}`), '');
-      stop.abort();
-      await over;
-    },
-  };
-}
+  // One that has to run alone starts beside nothing, and nothing starts beside it.
+  const apart = createScaler({ cpus: 10, max: 3, loadavg: () => 5, now: () => now });
+  const usual = apart.onStart(job);
+  assert.deepEqual([apart.hasPlace(), apart.hasPlace(true), apart.admit(true).ok], [true, false, false]);
+  apart.onFinish(usual, took(900));
+  assert.equal(apart.admit(true).ok, true);
+  apart.onStart(job, true);
+  assert.deepEqual([apart.canStartMore(), apart.canScout(), apart.admit().ok, apart.onQueue(5)], [false, false, false, null]);
+});
 
 test('at limit 1, a job that comes after the load rose does not start beside the one that runs', async () => {
   let load = 5;
   const r = await keepsGoing('WAIT1', createScaler({ cpus: 10, max: 3, loadavg: () => load }));
+  r.start();
   try {
     await r.submit('a');
     await r.started('a');
@@ -361,6 +319,7 @@ test('at limit 2, a claim that waits already does not bring a second check once 
   let load = 5;
   const scaler = createScaler({ cpus: 10, max: 2, loadavg: () => load });
   const r = await keepsGoing('WAIT2', scaler);
+  r.start();
   try {
     await r.submit('a');
     await r.started('a');
@@ -486,7 +445,7 @@ test('the bridge of npm run loop runs checks in parallel without any option when
       runnerLookMs: 30,
       runner: { workDir, checkTimeoutMinutes: 1, waitSeconds: 0, scaler: createScaler({ cpus: 10, max: 2, loadavg: () => 2 }) },
     },
-    { agents, signal: stop.signal, retryMs: 20, log: (tag, m) => log.push(`${tag}: ${m}`), sleep: () => sleep(20) },
+    { agents, signal: stop.signal, retryMs: 20, log: (tag, m) => log.push(`${tag}: ${m}`), deps: { sleep: () => sleep(20) } },
   );
   for (let i = 0; i < 400; i++) {
     const [s1, s2] = await Promise.all([get(one.key), get(two.key)]);
@@ -556,8 +515,8 @@ test('merges into one branch still land one at a time even when multiple checks 
   assert.ok(lines[2].includes('both'), 'second merge runs on top of the first');
 });
 
-// A merge whose files passed already runs no check (KB-128): it takes no place among those that run, and what it took says nothing about a check.
-test('a merge takes a place among the checks that run at once only if it has to run them', async () => {
+// Whether a merge can rest on an earlier run (KB-128) is known only once it has merged. By then the place it needs would be taken.
+test('a merge takes a place among the checks that run at once before anything else, also when it ends up running none', async () => {
   // Its own name: the board keeps the last limit that a runner of one name said.
   const HERE = { name: 'placer', machineId: 'this-machine' };
   // A scaler that notes what is asked of it, and refuses a place as often as it is told to.
@@ -581,13 +540,13 @@ test('a merge takes a place among the checks that run at once only if it has to 
   };
 
   const same = await accepted('PLACESAME');
-  const none = watched();
-  await run('PLACESAME', s, { ...HERE, scaler: none.scaler });
+  const free = watched();
+  await run('PLACESAME', s, { ...HERE, scaler: free.scaler });
   assert.equal((await get(same.task)).status, 'done');
   assert.equal(same.ran(), 1);
-  assert.deepEqual(none.asked, []);
+  assert.deepEqual(free.asked, ['admit', 'start merge', 'finish']);
 
-  // Other files: it has to run the check, and first waits for a place.
+  // Other files: it has to run the check. And it waits here until it gets a place.
   const moved = await accepted('PLACEMOVED');
   moved.repo.commit({ 'other.txt': 'landed in between\n' }, 'other');
   const busy = watched(2);
@@ -595,17 +554,6 @@ test('a merge takes a place among the checks that run at once only if it has to 
   assert.equal((await get(moved.task)).status, 'done');
   assert.equal(moved.ran(), 2);
   assert.deepEqual(busy.asked, ['admit', 'admit', 'admit', 'start merge', 'finish']);
-
-  // A runner that keeps going hands such a merge back: nothing runs and nothing lands.
-  const full = await accepted('PLACEFULL');
-  const base = full.repo.commit({ 'other.txt': 'landed in between\n' }, 'other');
-  const opts = { url: s.base, projects: ['PLACEFULL'], workDir, checkTimeoutMinutes: 1, apiKey: '', runnerKey: '', ...HERE };
-  const job = await runnerClient(opts).claim(0);
-  assert.ok(job.proven);
-  const back = { status: 'retry', busy: true, checks: [], message: 'No room.' };
-  assert.deepEqual(await runJob(job, { ...opts, takePlace: async () => back }), back);
-  assert.equal(full.ran(), 1);
-  assert.equal(full.repo.git('rev-parse', 'main'), base);
 });
 
 test('the board shows a lower limit at once, and a claim that waits since before does not bring the old one back', async () => {

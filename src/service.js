@@ -11,7 +11,7 @@ import { matchAllSafe, REGEX_BUDGET_MS } from './safe-regex.js';
 import { ApiError, agentName, csv, flag, interruption, list, now, num, obj, oneOf, requireAgent, same, text } from './validate.js';
 import { PullFollower } from './pull-follow.js';
 import { GIT_HOSTS, gitHost, landsLater, taskBranch } from './pull-request.js';
-import { RunnerJobs } from './runner-jobs.js';
+import { RunnerJobs, asProof } from './runner-jobs.js';
 import { TaskNews } from './news.js';
 import { Scores, normProvider } from './scores.js';
 import { Bets, isBet } from './bets.js';
@@ -1240,6 +1240,7 @@ function runnerChecksNote(checks, optional = []) {
 function reviewInstructions(task) {
   const h = task.handoff ?? {};
   const ran = h.proof?.checks?.map((c) => c.name) ?? [];
+  const unsteady = (h.proof?.checks ?? []).filter((c) => c.failed_beside_others).map((c) => c.name);
   const thinner = (h.test_changes ?? []).filter((t) => t.deleted || t.removed > t.added).map((t) => t.file);
   return (
     `Review ${task.key} (submitted by ${h.submitted_by ?? task.assignee}). ` +
@@ -1252,6 +1253,9 @@ function reviewInstructions(task) {
         : task.accepted_work
           ? 'Run the project checks. '
           : 'Inspect the handoff, diff, criteria evidence, verify steps, and run the project checks. ') +
+    (unsteady.length
+      ? `${unsteady.join(', ')} failed first, while other checks ran beside it, and passed alone. Mostly two of them wanted the same port or the computer was busy, but look whether something in this change can race. `
+      : '') +
     (h.no_code ? 'It says no files changed, so nothing was checked: make sure that is right for this task. ' : '') +
     (thinner.length ? `It removes more test code than it adds (${thinner.slice(0, 5).join(', ')}): make sure no check was weakened to pass. ` : '') +
     ((h.files ?? []).some(isPageFile)
@@ -3851,7 +3855,7 @@ export class Kanban {
     const known = this.q("SELECT * FROM runner_jobs WHERE id = ? AND status = 'passed'").get(jobId);
     if (!known) return;
     const { checks: ran, signed, machine, owner } = JSON.parse(known.result);
-    handoff.proof = { job_id: known.id, commit: known.commit_sha, at: known.finished_at, signed: signed === true, ...(machine && { machine }), ...(owner && { owner }), checks: ran.map(({ name, passed, duration_ms }) => ({ name, passed, duration_ms })) };
+    handoff.proof = { job_id: known.id, commit: known.commit_sha, at: known.finished_at, signed: signed === true, ...(machine && { machine }), ...(owner && { owner }), checks: ran.map(asProof) };
     this.q('UPDATE tasks SET handoff = ? WHERE id = ?').run(JSON.stringify(handoff), row.id);
     this.jobs.requestShare(row, handoff, actor);
   }
