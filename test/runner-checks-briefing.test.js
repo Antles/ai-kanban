@@ -74,7 +74,7 @@ test('with verification on and a runner online, building briefings and prompts n
   assert.doesNotMatch(textPrompt.split('## Checks to run yourself')[0], /npm run lint/, 'optional check is not listed under runner checks');
   assert.doesNotMatch(textPrompt, /## Checks that must pass/);
   assert.match(textPrompt, /## Checks to run yourself\nThe runner doesn't run this:\n- lint: `npm run lint`/);
-  assert.match(textPrompt, /run only the tests that cover your change and lint \(`npm run lint`\) \(the runner doesn't run it\), and fix what fails/);
+  assert.match(textPrompt, /Make the change, run only the tests that cover your change and the checks to run yourself, and fix what fails\./);
   assert.doesNotMatch(textPrompt, /Make the change, run the checks, and fix what fails/);
   assert.doesNotMatch(textPrompt, /submit with that commit|\bsubmit\b/i, 'text-protocol agents do not submit to the board');
 

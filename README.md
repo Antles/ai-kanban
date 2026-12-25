@@ -263,7 +263,8 @@ Tasks are tracked on the AI Kanban board (project key `APP`), not in this repo. 
 - If the task is flagged `rework`, review sent it back: the latest comment is the feedback. Address every point.
 - Post progress and findings with `add_comment`, and tick criteria with `check_criteria` as you meet them, with
   evidence (test name, command output, file:line). Never tick `[director]` items; say how I can check them.
-- Run the `checks` listed in the briefing and report them in `submit_for_review`.
+- Run the `checks` listed in the briefing and report them in `submit_for_review`. If the briefing has `runner_checks`, a runner
+  runs the ones it names on what you submit: run only what it asks of you.
 - When finished, `submit_for_review` with a summary, branch, commit, changed files, exact steps to verify and what you didn't test.
   Attach screenshots of anything visual. Don't move tasks to `done` yourself.
 - If I ask you to review, take tasks from `get_review_queue` that you didn't submit, verify them against their
