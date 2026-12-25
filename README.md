@@ -522,7 +522,7 @@ The board also counts trouble in its own records, without a model: work that is 
 that get stuck, checks that keep failing, long waits, and claims that run out. If other projects on the board use what this one makes,
 name them in the project's settings, and their history counts too.
 
-When there is nothing left to build, the lead **looks for evidence** itself: three turns, each with one question. Two of them search the web
+When an agent has nothing to build, the lead **looks for evidence** itself: three turns, each with one question. Two of them search the web
 for what people like your users complain about, miss or do today. The others use your product, or read its code or the board's history.
 Another agent opens every source and tries to prove the findings wrong. Research needs agents that a command here starts, not a session that
 you opened.
@@ -536,7 +536,14 @@ the lead can then tell what the product does already. Without internet, research
 From findings that hold, the lead picks up to three **bets**, or none.
 A bet says who it helps, what should change, how anyone can see that, and what would make us stop. Another agent then tries to show that
 it is wrong, and measures how things are today. Only a bet that gets through that has tasks. Something big first becomes its smallest
-version. Known bugs can go straight to To Do. You can stop any bet in the Lead view, and you never have to approve one.
+version. Known bugs can go straight to To Do: up to three with one or two agents that build, five with three and six with four.
+You can stop any bet in the Lead view, and you never have to approve one.
+
+**It doesn't wait for the last work to be finished.** As soon as less is ready than its agents could build, it looks and chooses again, while
+the last tasks are still being tested, reviewed or merged. Whoever chooses sees those tasks with their files, can't pick the same thing again, and is
+told to prefer other files. It still needs new evidence that has been checked, at most three bets are open at a time, and it waits while a bet
+hasn't been challenged or planned yet. It also waits while six finished tasks (or three for each agent that builds, if that is more) are waiting
+for their tests, review or merge, since more would only make that queue longer.
 
 **It rests when nothing is worth doing:** for 6 hours at first, and up to 48 if that happens again and again. The board says until when and why.
 A finding you add, or a task you put in To Do, is taken up at once. When all agents are out of usage it waits for the first to come back.

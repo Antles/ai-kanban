@@ -216,16 +216,41 @@ test('a review goes before a challenge, a challenge before building, and buildin
   assert.equal((await ask(key, 'ann')).action, 'plan', 'the bet is accepted, so its tasks are planned while bob\'s work waits for a review');
 });
 
-test('while a review is open, the agent that waits for it gets no look', async () => {
+test('while a review is open, the agent that has nothing to build looks for what comes next, and the lead doesn\'t rest', async () => {
   const key = await lead({ config: { look_turns: 1 } });
   await ok(s.director('POST', '/api/tasks', { project: key, title: 'Do', status: 'todo' }));
   await act(key, 'ann', await ask(key, 'ann'), s);
   const open = await ask(key, 'bob');
   assert.equal(open.action, 'review');
+  const look = await ask(key, 'ann');
+  assert.equal(look.action, 'look');
+  assert.match((await leadOf(key)).now, /Building: 0 to do, 0 in progress, 1 in review\. ann is looking for evidence\./);
+  await ok(s.call('POST', `/api/lead/turns/${look.lead_turn.id}/answer`, { answer: { looked_into: 'The forum', findings: [], not_found: 'Anything new' } }, 'ann'));
   const { action, reason } = await ask(key, 'ann');
   assert.deepEqual([action, /review 1 task/.test(reason)], ['wait', true], reason);
+  assert.deepEqual(restsOf(key), [], 'with work under way it waits, and that is no rest');
   await act(key, 'bob', open, s);
-  assert.equal((await ask(key, 'ann')).action, 'look');
+  await ask(key, 'ann');
+  assert.deepEqual(restsOf(key).map((r) => r.why), ['nothing'], 'once the board is empty it is');
+});
+
+test('a choice is fruitless only once its fixes are given up on, not while they are still being checked', async () => {
+  const key = await lead({ config: { look_turns: 0 } });
+  const { ref } = (await report(key)).finding;
+  const bug = await ok(s.director('POST', '/api/tasks', { project: key, title: 'It stops', type: 'bug' }));
+  await ok(s.director('PATCH', `/api/projects/${key}/findings/${ref}`, { state: 'holds', reason: 'Seen' }));
+  const turn = await ask(key, 'ann');
+  assert.equal(turn.action, 'choose');
+  await ok(s.call('POST', `/api/lead/turns/${turn.lead_turn.id}/answer`, { answer: { nothing: 'Only a fix', fixes: [{ task: bug.key, caused_by: 'unknown' }] } }, 'ann'));
+  // As if a bet of that choice had been dropped, so that only the fix is left of it.
+  s.app.kanban.q("UPDATE lead_turns SET answer = json_remove(answer, '$.nothing') WHERE id = ?").run(turn.lead_turn.id);
+  await act(key, 'ann', await ask(key, 'ann'), s);
+  assert.equal((await ok(s.call('GET', `/api/tasks/${bug.key}`))).status, 'review');
+  await ask(key, 'ann');
+  assert.deepEqual(restsOf(key), []);
+  s.app.kanban.q("UPDATE tasks SET status = 'backlog', shelved = 1, assignee = NULL WHERE id = ?").run(s.app.kanban.taskRow(bug.key).id);
+  await ask(key, 'ann');
+  assert.deepEqual(restsOf(key).map((r) => r.why), ['nothing']);
 });
 
 // ------------------------------------------------------------------- stuck

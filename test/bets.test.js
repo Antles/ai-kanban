@@ -1,10 +1,13 @@
 // Bets: what a lead builds because it expects it to help users. docs/design/lead.md, section 6.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { buildTurnPrompt } from '../scripts/loop-bridge.js';
 import { applyPlan, buildTextPrompt } from '../scripts/text-protocol.js';
 import { leadHtml } from '../public/lead.js';
 import { startServer } from './helpers.js';
+import { runnerKit } from './runner-helpers.js';
 
 let s;
 let n = 0;
@@ -794,4 +797,250 @@ test('MCP shows one bet in full', async () => {
   assert.equal(list.counts.proposed, 1);
   assert.equal((await s.call('GET', `/api/projects/${key}/bets?state=odd`)).status, 400);
   assert.equal((await s.call('GET', `/api/projects/${key}/bets/B-009`)).status, 404);
+});
+
+// ------------------------------------------------------------------- while other work is under way (KB-153)
+
+const kit = runnerKit(() => s);
+
+test('the lead goes on choosing while work waits for the runner, a review, its merge, or a person who is in the way of that', async () => {
+  const key = 'BERUN';
+  const repo = await kit.project(key, { merge_queue: true });
+  await s.director('PATCH', `/api/projects/${key}/brief`, BRIEF);
+  assert.equal((await s.director('POST', `/api/projects/${key}/loop/start`, { mode: 'lead', participants: TWO, config: { look_turns: 0 } })).status, 200);
+  const { key: ref } = await kit.work(repo, key, { 'a.txt': 'by the lead\n' });
+  const chooses = async (when) => {
+    assert.equal((await next(key, 'ann')).action, 'wait', `${when}: with nothing new to choose from it waits`);
+    await finding(key);
+    const turn = await next(key, 'ann');
+    assert.equal(turn.action, 'choose', `${when}: ${JSON.stringify(turn).slice(0, 400)}`);
+    assert.deepEqual(turn.under_way.tasks.map((t) => [t.key, t.status, t.files]), [[ref, 'review', ['a.txt']]], 'the files come from git');
+    assert.equal((await answer(turn, 'ann', { nothing: 'Not worth it' })).status, 200);
+  };
+  await chooses('the runner has not tried it');
+  await kit.run(key);
+  assert.equal((await next(key, 'bob')).task.key, ref);
+  await chooses('it is being reviewed');
+  assert.equal((await kit.review(ref, 'accept')).status, 200);
+  await chooses('it waits for its merge');
+  fs.writeFileSync(path.join(repo.dir, 'a.txt'), 'by a person, not committed\n');
+  await kit.run(key);
+  assert.match((await next(key, 'bob')).reason, /Nothing can move: .*isn't merged/);
+  await chooses('a person has work in the file');
+  // Nothing moves and nothing is worth doing: it rests, so that it looks again later, and people still see what the merge waits for.
+  assert.equal((await next(key, 'ann')).action, 'wait');
+  assert.equal(s.app.kanban.rests.current(s.app.kanban.projectRow(key).id).why, 'nothing');
+  const { now, rest } = await leadOf(key);
+  assert.deepEqual([/^Building: 0 to do, 0 in progress, 1 in review\..*a\.txt/s.test(now), rest], [true, null], now);
+});
+
+const TEAM = [{ agent: 'ann', roles: ['plan', 'implement'] }, { agent: 'cat', roles: ['plan', 'implement'] }, { agent: 'bob', roles: ['review'] }];
+const handIn = async (ref, agent, extra = {}) => {
+  assert.equal((await post(`/api/tasks/${ref}/claim`, {}, agent)).status, 200);
+  const res = await post(`/api/tasks/${ref}/submit`, { summary: 'Ready', ...extra }, agent);
+  assert.equal(res.status, 200, res.body.error);
+};
+
+test('with an agent free and nothing ready to build, the lead chooses again although other tasks are still being built and checked', async () => {
+  const { key, epic } = await accepted({ participants: TEAM });
+  const [first, second] = [await task(key, epic), await task(key, epic)];
+  await handIn(first.key, 'ann');
+  assert.equal((await next(key, 'ann')).task.key, second.key, 'what is ready is built first');
+  const fresh = await finding(key);
+  const turn = await next(key, 'cat');
+  assert.equal(turn.action, 'choose', JSON.stringify(turn).slice(0, 300));
+  assert.deepEqual([(await taskOf(first.key)).status, (await taskOf(second.key)).status], ['review', 'in_progress']);
+  assert.match((await leadOf(key)).now, /1 in progress, 1 in review\. cat is choosing what to build next\./);
+  // It is a normal choice: another agent challenges the new bet, while the first one goes on.
+  assert.equal((await answer(turn, 'cat', choice([bet(fresh, { title: 'Lists load at once' })], { no_research: 'Nobody could look' }))).status, 200);
+  assert.equal((await next(key, 'bob')).task.key, first.key, 'the review comes first');
+  assert.equal((await post(`/api/tasks/${first.key}/review`, { verdict: 'accept', comment: 'Tried it' }, 'bob')).status, 200);
+  await answer(await next(key, 'bob'), 'bob', verdict('accept'));
+  assert.deepEqual((await leadOf(key)).bets.open.map((b) => [b.ref, b.state]), [['B-001', 'accepted'], ['B-002', 'accepted']]);
+});
+
+test('what waits for another task is not ready, and what is ready is built before more is chosen', async () => {
+  const { key, epic } = await accepted();
+  const first = await task(key, epic);
+  await task(key, epic, { depends_on: [first.key] });
+  await handIn(first.key, 'ann');
+  await finding(key);
+  const ready = await task(key);
+  assert.equal((await next(key, 'ann')).task.key, ready.key);
+  await post(`/api/tasks/${ready.key}/submit`, { summary: 'Ready' }, 'ann');
+  assert.equal((await next(key, 'ann')).action, 'choose');
+});
+
+test('an agent that only plans chooses more while less is ready than the others can build', async () => {
+  const { key } = await lead({ kinds: ['use'], participants: [{ agent: 'ann', roles: ['plan'] }, { agent: 'cat', roles: ['implement'] }, { agent: 'dan', roles: ['implement'] }, { agent: 'bob', roles: ['review'] }] });
+  const both = [await task(key), await task(key)];
+  assert.equal((await next(key, 'ann')).action, 'wait', 'one for each');
+  await post(`/api/tasks/${both[0].key}/claim`, {}, 'cat');
+  await post(`/api/projects/${key}/loop/resting`, { agent: 'dan', until: new Date(Date.now() + 3_600_000).toISOString(), reason: 'usage limit' }, 'dan');
+  assert.equal((await next(key, 'ann')).action, 'wait', 'dan is out of usage, and there is one for cat');
+  await post(`/api/tasks/${both[1].key}/claim`, {}, 'cat');
+  assert.equal((await next(key, 'ann')).action, 'choose');
+});
+
+test('nothing more is chosen while a bet waits for its challenge or its tasks, or while a long queue waits to be checked', async () => {
+  const { key } = await proposed();
+  await finding(key);
+  const other = await task(key);
+  await handIn(other.key, 'ann');
+  const waits = await next(key, 'ann');
+  assert.equal(waits.action, 'wait', 'nobody knows yet how much the bet brings');
+  const turns = [await next(key, 'bob'), await next(key, 'bob')];
+  assert.deepEqual(turns.map((t) => t.action), ['review', 'review'], 'reviews come first');
+  await post(`/api/tasks/${other.key}/review`, { verdict: 'accept', comment: 'Tried it' }, 'bob');
+  await answer(await next(key, 'bob'), 'bob', verdict('accept'));
+  assert.equal((await next(key, 'ann')).why, 'bet', 'its tasks are planned before more is chosen');
+  const queue = [];
+  for (let i = 0; i < 6; i++) queue.push((await task(key, 'B-001')).key);
+  for (const ref of queue) await handIn(ref, 'ann');
+  assert.match((await next(key, 'ann')).reason, /review 6 task/);
+  assert.equal((await next(key, 'bob')).task.key, queue[0]);
+  assert.equal((await post(`/api/tasks/${queue[0]}/review`, { verdict: 'accept', comment: 'Tried it' }, 'bob')).status, 200);
+  assert.equal((await next(key, 'ann')).action, 'choose');
+});
+
+test('a choice beside other work needs checked evidence that the last one did not see, and that is not being dealt with', async () => {
+  const { key, epic } = await accepted({ kinds: ['research', 'use'] });
+  await handIn((await task(key, epic)).key, 'ann');
+  assert.equal((await next(key, 'ann')).action, 'wait', 'the last choice saw all there is');
+  await finding(key, { state: 'new' });
+  assert.equal((await next(key, 'ann')).action, 'wait', 'nobody has checked it');
+  const dealt = await finding(key);
+  const bug = await task(key, undefined, { type: 'bug' });
+  await s.director('PATCH', `/api/projects/${key}/findings/${dealt}`, { same_as: bug.key });
+  await handIn(bug.key, 'ann');
+  await s.director('PATCH', `/api/projects/${key}/findings/F-003`, { state: 'wrong', reason: 'Looked' });
+  assert.equal((await next(key, 'ann')).action, 'wait', 'a task about it is in review');
+  await finding(key);
+  assert.equal((await next(key, 'ann')).action, 'choose');
+});
+
+test('the choosing turn sees what is under way with its files, and none of it can be chosen again', async () => {
+  const { key, refs, epic } = await accepted({ kinds: ['research', 'code', 'code'], participants: TEAM }, {}, undefined);
+  // B-001 rests on all three, so a new pair is what is there to choose from.
+  const [free, fixed] = [await finding(key), await finding(key, { kind: 'code' })];
+  const handed = await task(key, epic, { context: ['docs/a.md'] });
+  await handIn(handed.key, 'ann', { files: ['src/report.js', 'a.js', 'b.js', 'c.js', 'd.js', 'e.js', 'f.js', 'g.js'] });
+  const named = await task(key, undefined, { type: 'bug', title: 'The list is slow', description: 'See `src/list.js`, and https://example.com/src/other.js for more' });
+  await s.director('PATCH', `/api/projects/${key}/findings/${fixed}`, { same_as: named.key });
+  await post(`/api/tasks/${named.key}/claim`, {}, 'ann');
+  const [waiting, open] = [(await post('/api/tasks', { project: key, title: 'A bug that waits', type: 'bug' }, 'ann')).body.key, (await post('/api/tasks', { project: key, title: 'Another bug', type: 'bug', context: ['docs/lists.md'] }, 'ann')).body.key];
+  await s.director('PATCH', `/api/projects/${key}/findings/${refs[1]}`, { same_as: waiting });
+
+  const turn = await next(key, 'cat');
+  assert.equal(turn.action, 'choose', JSON.stringify(turn).slice(0, 300));
+  assert.deepEqual(turn.findings.map((f) => f.ref), [free]);
+  assert.deepEqual(turn.under_way.tasks, [
+    { key: handed.key, status: 'review', title: handed.title, bet: 'B-001', files: ['src/report.js', 'a.js', 'b.js', 'c.js', 'd.js', 'e.js'], more_files: 2 },
+    { key: named.key, status: 'in_progress', title: 'The list is slow', findings: [fixed], files: ['src/list.js'] },
+  ]);
+  assert.deepEqual(turn.under_way.bets.map((b) => [b.ref, b.state, b.rests_on]), [['B-001', 'accepted', refs]]);
+  assert.match(turn.under_way.bets[0].measure, /Count the reports/);
+  assert.deepEqual(turn.open_work.map((t) => t.key).sort(), [waiting, open].sort(), 'what is under way is not offered as open work');
+  assert.match(turn.guidance, /Don't choose any of it again.*Prefer what changes other files.*neither result would say anything/s);
+  const prompt = buildTextPrompt(turn, { project: key, agent: 'cat' });
+  assert.match(prompt, new RegExp(`## Under way\\n- ${handed.key} \\(review, B-001\\): .*Files: src/report\\.js, .* and 2 more\\n- ${named.key} \\(in_progress, ${fixed}\\): .*Files: src/list\\.js\\n- B-001 \\(accepted, rests on`));
+
+  const refused = async (body, reason) => {
+    const res = await answer(turn, 'cat', body);
+    assert.equal(res.status, 400);
+    assert.match(res.body.error, reason);
+  };
+  const only = { nothing: 'Only fixes' };
+  const how = { title: 'It works', criteria: ['It does'], caused_by: 'unknown' };
+  await refused(choice([bet(refs[0])]), new RegExp(`evidence: ${refs[0]} is under way already: B-001 rests on it`));
+  await refused(choice([bet(fixed)]), new RegExp(`evidence: ${fixed} is under way already: ${named.key} is about it, and isn't finished`));
+  await refused({ ...only, fixes: [{ finding: refs[2], ...how }] }, new RegExp(`fixes\\[0\\]: ${refs[2]} is under way already: B-001 rests on it`));
+  await refused({ ...only, fixes: [{ task: named.key }] }, new RegExp(`${named.key} is in in_progress already`));
+  await refused({ ...only, fixes: [{ task: waiting, caused_by: 'unknown' }] }, new RegExp(`${waiting} is about ${refs[1]}, which is under way already: B-001 rests on it`));
+  const fine = await answer(turn, 'cat', { ...only, fixes: [{ finding: free, ...how, context: ['src/slow.js'] }, { task: open, caused_by: 'unknown', context: ['src/list.js', 'docs/lists.md'] }] });
+  assert.equal(fine.status, 200, fine.body.error);
+  const made = await Promise.all(fine.body.fixes.map(taskOf));
+  assert.deepEqual(made.map((t) => t.context), [['src/slow.js'], ['docs/lists.md', 'src/list.js']], 'what was there to read stays');
+  const { tasks } = s.app.kanban.bets.underWay(s.app.kanban.projectRow(key).id);
+  assert.deepEqual(made.map((t) => tasks.find((u) => u.key === t.key).files), made.map((t) => t.context), 'the next choice sees which files they are about');
+});
+
+test('with very much under way, the choosing turn still has room for the evidence', async () => {
+  const { key, epic } = await accepted();
+  const first = await task(key, epic);
+  const long = Array.from({ length: 9 }, (_, i) => `src/${'deep/'.repeat(20)}file-${i}.js`);
+  for (let i = 0; i < 60; i++) await task(key, undefined, { depends_on: [first.key], context: long, title: `Part ${i} ${'of the list '.repeat(10)}` });
+  await handIn(first.key, 'ann');
+  for (let i = 0; i < 20; i++) await finding(key, { claim: `${i} ${'What people miss in it. '.repeat(20)}` });
+  const turn = await next(key, 'ann');
+  assert.equal(turn.action, 'choose');
+  assert.equal(turn.under_way.tasks[0].key, first.key, 'what is furthest comes first');
+  assert.equal(turn.under_way.tasks.length + turn.under_way.more_tasks, 61);
+  assert.ok(JSON.stringify(turn.under_way).length < 14_000 && turn.findings.length >= 15, `${JSON.stringify(turn.under_way).length} characters, ${turn.findings.length} findings`);
+  assert.ok(JSON.stringify(turn).length < 40_000);
+});
+
+test('a finding that was joined with another one is not chosen a second time under the other number', async () => {
+  const { key, refs, epic } = await accepted({ kinds: ['use'] }, {}, { no_research: 'Nobody could look' });
+  await handIn((await task(key, epic)).key, 'ann');
+  const [into, free] = [await finding(key), await finding(key)];
+  await s.director('PATCH', `/api/projects/${key}/findings/${refs[0]}`, { same_as: into });
+  const turn = await next(key, 'ann');
+  assert.deepEqual(turn.findings.map((f) => f.ref), [free]);
+  assert.match((await answer(turn, 'ann', choice([bet(into)], { no_research: 'None' }))).body.error, new RegExp(`${into} is under way already: B-001 rests on it`));
+});
+
+test('two bets are not measured by the same count while one of the results is still to come', async () => {
+  const { key, refs } = await lead({ kinds: ['use', 'use', 'use'] });
+  // Findings that a rule counted, without waiting for a history that shows them.
+  sql("UPDATE findings SET rule = 'expired:' || number WHERE project_id = (SELECT id FROM projects WHERE key = ?)", key);
+  const counted = (ref, by, extra) => bet(ref, { measured_in: 'history', check_after_days: 7, counted_by: by, ...extra });
+  const why = { no_research: 'The history shows it' };
+  const turn = await next(key, 'ann');
+  assert.match((await answer(turn, 'ann', choice([counted(refs[0], refs[2]), counted(refs[1], refs[2])], why))).body.error, /two of them have the same counted_by/);
+  assert.equal((await answer(turn, 'ann', choice([counted(refs[0], refs[2])], why))).status, 200);
+  for (const state of ['accepted', 'built']) {
+    sql('UPDATE bets SET state = ?, awaits = NULL WHERE project_id = (SELECT id FROM projects WHERE key = ?)', state, key);
+    const problems = [];
+    s.app.kanban.bets.read(s.app.kanban.projectRow(key), counted(refs[1], refs[2]), '', problems);
+    assert.match(problems.join('; '), /counted_by: B-001 is measured by the same count, and its result isn't in yet/, state);
+  }
+  sql("UPDATE bets SET state = 'helped' WHERE project_id = (SELECT id FROM projects WHERE key = ?)", key);
+  const problems = [];
+  s.app.kanban.bets.read(s.app.kanban.projectRow(key), counted(refs[1], refs[2]), '', problems);
+  assert.deepEqual(problems, []);
+});
+
+test('the number of fixes in one choice follows the number of agents that build', async () => {
+  const builders = (count) => Array.from({ length: count }, (_, i) => ({ agent: `b${i}`, roles: ['implement'] }));
+  for (const [count, most] of [[1, 3], [2, 3], [3, 5], [4, 6], [6, 9]]) {
+    const { key } = await lead({ participants: [{ agent: 'ann', roles: ['plan'] }, { agent: 'bob', roles: ['review'] }, ...builders(count)] });
+    const bugs = [];
+    for (let i = 0; i <= most; i++) bugs.push({ task: (await post('/api/tasks', { project: key, title: `Bug ${i}`, type: 'bug' }, 'ann')).body.key, caused_by: 'unknown' });
+    const turn = await next(key, 'ann');
+    assert.match(turn.guidance, new RegExp(`${count} agents? builds? here, so name up to ${most} as fixes`));
+    assert.match((await answer(turn, 'ann', { nothing: 'Only fixes', fixes: bugs })).body.error, new RegExp(`fixes: at most ${most},`));
+    const res = await answer(turn, 'ann', { nothing: 'Only fixes', fixes: bugs.slice(0, most) });
+    assert.equal(res.status, 200, res.body.error);
+    assert.equal(res.body.fixes.length, most);
+  }
+});
+
+test('whoever challenges a bet or plans its tasks sees what else is under way', async () => {
+  const { key, epic } = await accepted({ participants: [...TEAM, { agent: 'dan', roles: ['review'] }] });
+  const first = await task(key, epic, { scope: ['src/report.js'], context: ['docs/a.md'] });
+  await handIn(first.key, 'ann');
+  const fresh = await finding(key);
+  await answer(await next(key, 'cat'), 'cat', choice([bet(fresh)], { no_research: 'None' }));
+  assert.equal((await next(key, 'bob')).action, 'review');
+  const challenge = await next(key, 'dan');
+  assert.equal(challenge.action, 'challenge');
+  assert.deepEqual([challenge.under_way.tasks.map((t) => t.key), challenge.under_way.bets.map((b) => b.ref)], [[first.key], ['B-001']], 'and not the bet itself');
+  assert.match(challenge.guidance, /would change what another bet in there measures/);
+  assert.equal((await answer(challenge, 'dan', verdict('accept'))).status, 200);
+  const plan = await next(key, 'cat');
+  assert.equal(plan.why, 'bet');
+  assert.deepEqual(plan.under_way.tasks.map((t) => t.files), [['src/report.js']]);
+  assert.match(plan.instructions, /Name in each task's context the files that it will change.*the files of a task in under_way, let the later one depend on the other/s);
+  assert.match(buildTextPrompt(plan, { project: key, agent: 'cat' }), /## Under way\n- .*Files: src\/report\.js/);
 });

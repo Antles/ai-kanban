@@ -329,19 +329,20 @@ export class Lead {
     return this.hand(project, this.kanban.bets.challengeFor(project, asked.name), asked) ?? this.hand(project, this.kanban.results.checkFor(project, asked), asked) ?? this.hand(project, this.kanban.looks.checkFor(project, asked), asked);
   }
 
-  // After building: rework what was sent back. With nothing left to work on (idle), look for evidence, and once that is checked, choose what
-  // comes next. With nothing to choose from, rest. In a tx.
+  // After building: rework what was sent back. With less ready than the agents could build (wanting), look for evidence, and once that is
+  // checked, choose what comes next, also while the last work is still being checked. With nothing to choose from, rest, once nothing on the
+  // board can move by itself either (idle). In a tx.
   decide(project, asked) {
-    const { name, roles, participants, idle, looks } = asked;
+    const { name, roles, participants, idle, wanting, looks } = asked;
     if (!roles.includes('plan') || this.briefStep(project.id)) return null;
     const revise = this.hand(project, this.kanban.bets.reviseFor(project, name, participants), asked);
-    if (revise || !idle || this.kanban.bets.busy(project.id).length || !this.kanban.bets.canBeJudged(project, [name], participants)) return revise;
+    if (revise || !wanting || this.kanban.bets.unsettled(project.id).length || !this.kanban.bets.canBeJudged(project, [name], participants)) return revise;
     this.kanban.rests.afterFruitless(project, asked.ts);
     const look = this.hand(project, this.kanban.looks.lookFor(project, asked), asked);
     if (look || this.kanban.looks.waiting(project, participants, looks)) return look;
     const choose = this.kanban.bets.chooseStep(project.id);
     if (choose) return this.hand(project, choose, asked);
-    this.kanban.rests.forWantOfIdeas(project, looks, asked.ts);
+    if (idle) this.kanban.rests.forWantOfIdeas(project, looks, asked.ts);
     return null;
   }
 
@@ -640,12 +641,16 @@ export class Lead {
     const rows = this.briefRows(project.id);
     const mode = JSON.parse(loop?.config ?? '{}').mode === 'lead' ? 'lead' : 'goal';
     const status = loop?.status ?? 'idle';
+    // A rest for want of ideas stops nothing that is on the board. While there is something, that is what people see.
+    const held = this.kanban.rests.current(project.id);
+    const { todo, in_progress: doing, review } = this.kanban.boardSummary(project.id);
+    const rest = held?.why === 'nothing' && todo + doing + review ? null : held;
     const turns = this.q('SELECT * FROM lead_turns WHERE project_id = ? ORDER BY id DESC LIMIT 20').all(project.id);
     return {
       project: project.key,
       mode,
       status,
-      ...(mode === 'lead' && status === 'running' && { now: this.now(project.id), rest: this.kanban.rests.format(this.kanban.rests.current(project.id)), out_of_usage: this.kanban.rests.outOfUsage(loop) }),
+      ...(mode === 'lead' && status === 'running' && { now: this.now(project.id), rest: this.kanban.rests.format(rest), out_of_usage: this.kanban.rests.outOfUsage(loop) }),
       ...(mode === 'lead' && { spent: this.kanban.rests.spent(project.id, this.kanban.loopConfig(loop)) }),
       ...(loop?.stop_reason && { stop_reason: loop.stop_reason }),
       // settled: nothing is left to draft or check in it.
@@ -660,7 +665,13 @@ export class Lead {
   now(projectId) {
     const { todo, in_progress: doing, review } = this.kanban.boardSummary(projectId);
     const rest = this.kanban.rests.current(projectId);
-    if (!['budget', 'usage'].includes(rest?.why) && !this.briefStep(projectId) && todo + doing + review) return `Building: ${todo} to do, ${doing} in progress, ${review} in review.${this.kanban.jobs.sayHeld(projectId)}`;
+    if (!['budget', 'usage'].includes(rest?.why) && !this.briefStep(projectId) && todo + doing + review) return `Building: ${todo} to do, ${doing} in progress, ${review} in review.${this.meanwhile(projectId)}${this.kanban.jobs.sayHeld(projectId)}`;
     return this.waiting(projectId);
+  }
+
+  // Who prepares the next work while the last is still under way, in words, or ''.
+  meanwhile(projectId) {
+    const turns = this.q("SELECT kind, agent, about FROM lead_turns WHERE project_id = ? AND status = 'running' AND kind IN ('look', 'choose', 'challenge') ORDER BY id").all(projectId);
+    return turns.map((t) => ` ${t.agent} is ${KINDS[t.kind].doing(JSON.parse(t.about))}.`).join('');
   }
 }

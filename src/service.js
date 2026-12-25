@@ -267,6 +267,9 @@ function contextPath(ref) {
   return p && !p.startsWith('-') && !p.startsWith('/') ? p : null;
 }
 
+// Files that a text names by their path: "src/a.js", and not a web address.
+const FILES_NAMED = /(?<![\w:/.@-])(?:[\w.@-]+\/)+[\w.@-]*\.[a-z][a-z0-9]{0,7}\b/gi;
+
 // An ID from outside the board (a backlog doc's "T07"), unique per project.
 function normExternalId(value) {
   if (value === undefined) return undefined;
@@ -1558,6 +1561,15 @@ export class Kanban {
       ...(dangling.length && { dangling_references: dangling }),
       ...(referenceError && { reference_error: referenceError }),
     };
+  }
+
+  // The files that a task is about, as far as the board knows: what was handed in, or else its scope, or else what it says to read and what
+  // its text names.
+  filesOf(row) {
+    const handed = JSON.parse(row.handoff ?? 'null')?.files ?? [];
+    const scope = handed.length ? handed : JSON.parse(row.scope);
+    if (scope.length) return scope;
+    return [...new Set([...JSON.parse(row.context).map(contextPath).filter(Boolean), ...(`${row.title}\n${row.description}`.match(FILES_NAMED) ?? [])])];
   }
 
   // Problems a worker would hit later, reported to whoever writes the task (warnings, never errors):
@@ -5939,7 +5951,10 @@ export class Kanban {
             this.bets.planned(bet);
             return plan('bet', { bet: bet.id }, `bet ${bet.id}`);
           }
-          const step = leadStep(this.lead.decide(project, { ...asked, idle: allActiveDrained && !fresh.active_plan_agent }));
+          // Not while somebody plans, who is about to bring work, nor before the first check is in.
+          const mayGoOn = !fresh.active_plan_agent && !first;
+          const wanting = mayGoOn && (allActiveDrained || this.bets.wantsMore(project.id, summary, participants));
+          const step = leadStep(this.lead.decide(project, { ...asked, wanting, idle: allActiveDrained || Boolean(stuck) }));
           if (step) return step;
         }
 

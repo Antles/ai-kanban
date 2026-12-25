@@ -24,7 +24,7 @@ How a loop goes from building what somebody asked for to deciding what is worth 
 | 2. Check the draft | `review`, another agent | What it doubts, and the alternatives with their addresses |
 | 3. Look, 3 turns by default, 2 of them research | `plan` | Findings |
 | 4. Check the findings | `review`, another agent | Each one holds, holds partly (with a narrower wording) or is wrong |
-| 5. Choose | `plan` | One to three bets, up to three fixes, or nothing, with the reason |
+| 5. Choose | `plan` | One to three bets, up to three fixes (more with three or more agents that build), or nothing, with the reason |
 | 6. Challenge | `review`, another agent | Accept, change or drop, and the starting point, measured |
 | 7. Plan the bet's tasks, with the loop's `plan` turn | `plan` | Tasks in the bet's epic |
 | 8. Build, review, prove, land | as today | Merged work |
@@ -44,12 +44,21 @@ Steps 1 and 2 only run when the brief is empty, and come before everything else,
 4. Rethink tasks that keep failing (as today)
 5. Build (as today)
 6. Plan the tasks of an accepted bet, or revise a bet that the challenge sent back
-7. When To Do, In Progress and Review are empty: the next step of the cycle
+7. When less is ready than the agents could build: the next step of the cycle
 8. Rest, or wait for the others
 
-So work that exists is always finished before the lead looks for more. Revising a bet comes after building on purpose: fixes that are ready shouldn't wait for an idea that isn't. It doesn't wait for the columns to be empty, so an agent that can't build anything takes it at once.
+So whoever can build or review does that before the lead looks for more. Revising a bet comes after building on purpose: fixes that are ready shouldn't wait for an idea that isn't. It doesn't wait for the columns to be empty, so an agent that can't build anything takes it at once.
 
-**A cycle ends** when its bets are built, stopped or dropped. The next one starts right away. Results don't hold it up, because some can only be checked days later. There are two exceptions, and in both the lead rests first (section 8): when nothing was worth choosing, and when nothing of what was chosen got through. Without the second one, a lead whose ideas are all turned down would go around at full price.
+**The next cycle doesn't wait for the last one** (KB-153). At first it did: the lead only looked and chose with To Do, In Progress and Review empty. In the first 6.5 hours on this project, the runner spent 174 of 389 minutes on tests, one after another, and the two agents that build waited 75 and 85 minutes for it. So now the lead goes on as soon as fewer tasks are ready than there are agents that build and can work now.
+
+- **Ready** is a task in To Do that nothing blocks. What waits for a check, a review, a merge, a person or another task isn't, and neither is what somebody builds already.
+- **It holds back** while a bet still has to be challenged or planned, because nobody knows yet how much work that brings; while somebody plans; and before the first check is in.
+- **It also holds back while a long queue waits in Review:** six tasks, or three for each agent that builds if that is more. When the runner is the slowest part, more work would only wait longer, and more of it would have to be done again on a newer base.
+- **What is under way is shown to whoever chooses** (`under_way`), with the files of each task: those handed in, or else its scope, or else what its context and its text name. The board refuses a finding that an open bet rests on or that an unfinished task is about, also under another number. Preferring other files is only asked for, because the files of work that isn't handed in are a guess. For the same reason a chosen task names its files in `context` and not in `scope`, which would hold up its review when the guess was wrong.
+- **A choice still needs evidence that the last one didn't see,** and that isn't being dealt with already.
+- **It rests for want of ideas only when nothing on the board can move by itself.** Until then it waits. A pull request that stays open for days therefore doesn't keep it from looking again. While there is something on the board, the Lead view shows that and not the rest. A choice of which nothing got through still leads to a rest at once.
+
+**A cycle ends** when its choice is made, and its bets go on by themselves. Results don't hold it up, because some can only be checked days later. There are two exceptions, and in both the lead rests first (section 8): when nothing was worth choosing, and when nothing of what was chosen got through. Without the second one, a lead whose ideas are all turned down would go around at full price.
 
 ## 3. How it relates to the loop
 
@@ -63,7 +72,7 @@ So work that exists is always finished before the lead looks for more. Revising 
 | | Goal | Lead |
 |---|---|---|
 | What it works from | The goal | The brief. A goal can still be written, and is then shown as "what the Director wants most" |
-| When the columns are empty | A planning turn: more tasks, or "it's done" | The next step of the cycle |
+| When the columns are empty | A planning turn: more tasks, or "it's done" | The next step of the cycle, which also comes earlier: when less is ready than the agents could build |
 | Proposing completion | Ends the loop once another agent agrees | Refused (409), with how to stop the lead |
 | `max_iterations` | Pauses the loop | Not used |
 | `auto_triage_backlog` | As set | Not used. The backlog is only touched by the choosing turn |
@@ -190,12 +199,13 @@ In the trial, everything that was built came from the board's history. That is o
 
 **Further rules**
 
-- **Known bugs aren't bets.** The choosing turn may move up to three to To Do as fixes. In the trial, a small known bug pushed out a better idea because it was easier to check.
+- **Known bugs aren't bets.** The choosing turn may move some to To Do as fixes: one and a half for each agent that builds, rounded up, and at least three. In the trial, a small known bug pushed out a better idea because it was easier to check.
 - **A bug that the choosing turn sees itself,** and that no finding or task names, becomes a finding about the code (`bugs_seen`, three at most). It isn't a fix or a task yet: another agent checks it like any other, and a later choice can name it as a fix. The reason: the turn reads the code with the findings beside it, and in a real run it saw that the list showed oldest first where the README promised newest first. With nowhere to put that but `not_picked`, the bug was lost until some later look happened to see it. A side effect that a check names goes the same way. Turned down: making it a task at once, since then nobody but the agent that saw it has looked. One that can't be written down as a finding doesn't send the choice back, which would cost another call of the model. It is kept in `not_picked`.
 - **A fix is a bug task or a finding from inside.** A finding from research never is: what it points to needs a bet. The guidance of the turn says so beforehand, because an answer that the board refuses costs another call.
 - **A competitor having something isn't evidence.** A bet that rests only on that is sent back.
 - **What the product does today** has to be said for each research finding that nobody compared with the code (`here`). Without it the bet is refused.
-- **At most three open bets,** counted from proposed to built. Bets that wait for their result don't count, or a project that rarely releases would block its lead.
+- **At most three open bets,** counted from proposed to built, however many agents there are. Bets that wait for their result don't count, or a project that rarely releases would block its lead.
+- **Bets must not blur each other's result.** Whoever chooses sees what each open bet, and each one that waits for its result, should change and how that is measured, and leaves a bet for later that would change the same. Whoever challenges looks at that too. The board can only tell in one case, and refuses it: two bets with the same `counted_by`. That more bets run side by side is why their number doesn't grow with the agents. What else landed between the two versions is told to whoever checks the result, as before (section 7).
 - **Nothing** is a good answer. It is recorded with its reason, and the lead rests.
 
 **The challenge** comes before anything is built. A bet can only be accepted while every finding that it rests on still holds. The other agent gets the bet, its findings and the code. It asks: does the evidence carry this? Is there a smaller version? Is it on the board already? Does it only copy? What did the lead turn down too quickly? The first four have a yes or no, and the board refuses to accept a bet against them. So a bet that only copies can't be accepted by mistake. The challenge also measures the starting point, since it is there anyway and didn't propose the bet, and a bet isn't accepted without one. The project's reviewer rule applies, against everyone who wrote a version of the bet.
@@ -414,8 +424,8 @@ Loop agents run commands unattended. Text from strangers can try to give them or
 | Look: use the product, read the code | No | Yes | No |
 | Check findings from use and code | No | Yes | Only those findings |
 | Look: history, and checking it | No | No | As files in the folder |
-| Choose, or revise a bet | No | No | Findings, bets, open work, as text |
-| Challenge, check a result: `measured_in` the product | No | Yes | The bet and its findings, as text |
+| Choose, or revise a bet | No | No | Findings, bets, open work and what is under way, as text |
+| Challenge, check a result: `measured_in` the product | No | Yes | The bet and its findings, as text. For a challenge also what is under way |
 | Trial of two versions | No | Yes | No: only the brief and a user's task |
 | Challenge, check a result: `measured_in` the history | No | No | The same, and the history as files in the folder |
 | Plan, build, review | As today | As today | As today |
