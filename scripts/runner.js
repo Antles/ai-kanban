@@ -1066,7 +1066,7 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
         try {
           const out = await client.finish(job.id, { ...result, lease: job.lease });
           if (!result.held) say(`${result.status}${out.next ? ` (${out.next})` : ''}${['retry', 'not_here'].includes(result.status) ? `: ${result.message}` : ''}`);
-          else if (held.get(label) !== result.message) say(`waits: ${result.message}. ${result.fix}`);
+          else if (held.get(label) !== result.message) say(`waits: ${result.message}${result.fix ? `. ${result.fix}` : ''}`);
           if (result.held) held.set(label, result.message);
           else held.delete(label);
           break;

@@ -81,6 +81,8 @@ Each version says what changed and whether you need to do anything when you upgr
   reviews a copy of the submitted commit.
 - With pull requests, the check before a loop ends looked at the base branch as last fetched when the git host couldn't be reached. It waits now.
 - When the answer to a new task got lost on the way, `npm run loop` made the planned task a second time.
+- The short answers of the MCP tools left out what the runner still has to do. Accepting work that waits to be merged looked as if nothing
+  had happened. `submit_for_review` now says where the checks are (`verification`), and `review_task` where the merge or pull request is (`merge`).
 
 ### Upgrading
 
