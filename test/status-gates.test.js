@@ -341,19 +341,38 @@ test("deleting attachments: agents get 403 on another agent's task and on review
   }
 });
 
-test('agents run the plan: they start, complete and delete sprints, and delete milestones', async () => {
+test('agents run the plan, but deleting a sprint or a milestone is the Director\'s', async () => {
+  const first = (await agent('POST', '/api/projects/SG/sprints', { name: 'First sprint' })).body;
   const sprint = (await agent('POST', '/api/projects/SG/sprints', { name: 'Agent sprint' })).body;
   const milestone = (await agent('POST', '/api/projects/SG/milestones', { name: 'Agent milestone' })).body;
   const scheduled = await task();
-  await agent('PATCH', `/api/tasks/${scheduled}`, { sprint: sprint.id, milestone: milestone.id });
+  await agent('PATCH', `/api/tasks/${scheduled}`, { sprint: first.id, milestone: milestone.id });
 
-  assert.equal((await s.rpc('update_sprint', { sprint: sprint.id, status: 'active' })).status, 'active');
-  assert.equal((await agent('PATCH', `/api/sprints/${sprint.id}`, { status: 'completed', carry_over_to: null })).body.status, 'completed');
+  assert.equal((await s.rpc('update_sprint', { sprint: first.id, status: 'active' })).status, 'active');
+  const completed = (await agent('PATCH', `/api/sprints/${first.id}`, { status: 'completed', carry_over_to: sprint.id })).body;
+  assert.deepEqual([completed.status, completed.carried_to], ['completed', 'Agent sprint']);
 
-  assert.deepEqual((await agent('DELETE', `/api/sprints/${sprint.id}`)).body, { deleted: 'Agent sprint', tasks_unscheduled: true });
-  assert.deepEqual((await agent('DELETE', `/api/milestones/${milestone.id}`)).body, { deleted: 'Agent milestone', tasks_detached: true });
+  // Not even the agent that made them, and not in a hands-off project either.
+  const links = async () => {
+    const { body } = await s.call('GET', `/api/tasks/${scheduled}`);
+    return [body.key, body.sprint, body.milestone];
+  };
+  for (const hands_off of [false, true]) {
+    await s.director('PATCH', '/api/projects/SG', { hands_off });
+    for (const [what, path] of [['sprint', `/api/sprints/${sprint.id}`], ['milestone', `/api/milestones/${milestone.id}`]]) {
+      const res = await agent('DELETE', path);
+      assert.deepEqual([res.status, res.body.error], [403, `Only the Director can delete a ${what} (from the board). To propose it, ask_director on your task.`]);
+      assert.equal((await s.call('GET', path)).status, 200, `the ${what} is still there`);
+    }
+    assert.deepEqual(await links(), [scheduled, 'Agent sprint', 'Agent milestone'], 'and so are its tasks');
+  }
+  await s.director('PATCH', '/api/projects/SG', { hands_off: false });
+  const { body: log } = await s.call('GET', '/api/activity?project=SG&limit=500');
+  assert.ok(!log.some((a) => /^(sprint|milestone)_deleted$/.test(a.action)), 'nothing was logged as deleted');
+
+  assert.deepEqual((await s.director('DELETE', `/api/sprints/${sprint.id}`)).body, { deleted: 'Agent sprint', tasks_unscheduled: true });
+  assert.deepEqual((await s.director('DELETE', `/api/milestones/${milestone.id}`)).body, { deleted: 'Agent milestone', tasks_detached: true });
   assert.equal((await s.call('GET', `/api/sprints/${sprint.id}`)).status, 404);
   assert.equal((await s.call('GET', `/api/milestones/${milestone.id}`)).status, 404);
-  const kept = (await s.call('GET', `/api/tasks/${scheduled}`)).body;
-  assert.deepEqual([kept.key, kept.sprint, kept.milestone], [scheduled, null, null], 'the task itself stays');
+  assert.deepEqual(await links(), [scheduled, null, null], 'the task itself stays');
 });

@@ -4647,8 +4647,10 @@ export class Kanban {
     return milestone;
   }
 
-  deleteMilestone(ref, actor) {
+  // Agents fill and close sprints and milestones, but the plan is the Director's, so only they delete one.
+  deleteMilestone(ref, actor, { role = 'agent' } = {}) {
     const row = this.milestoneRow(ref);
+    if (role !== 'director') throw directorOnly('delete a milestone');
     const project = this.q('SELECT key FROM projects WHERE id = ?').get(row.project_id).key;
     this.tx(() => {
       this.q('DELETE FROM milestones WHERE id = ?').run(row.id);
@@ -4998,8 +5000,10 @@ export class Kanban {
     return result;
   }
 
-  deleteSprint(ref, actor) {
+  // The Director's, like deleting a milestone.
+  deleteSprint(ref, actor, { role = 'agent' } = {}) {
     const row = this.sprintRow(ref);
+    if (role !== 'director') throw directorOnly('delete a sprint');
     const project = this.q('SELECT key FROM projects WHERE id = ?').get(row.project_id).key;
     this.tx(() => {
       this.q('DELETE FROM sprints WHERE id = ?').run(row.id);

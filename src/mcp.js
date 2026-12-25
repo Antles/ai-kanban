@@ -994,7 +994,7 @@ Project loops: loop_start/loop_update (hands_off), then loop_next_turn (wait_sec
 Only a task's holder ticks, submits or moves it; subagents pass agent: "<name>".
 hands_off projects: done is refused; submit, and another agent calls claim_review + review_task. Questions don't park; use check_prerequisites, answer_question, create_decision.
 You run sprints: start the next planned one if none is active; complete it when done.
-Director only (403; propose with ask_director): review verdicts (unless hands_off), "human" criteria, prerequisites, project settings, unlock labels (unless hands_off), needs_review, forced claims.
+Director only (403; propose with ask_director): review verdicts (unless hands_off), "human" criteria, prerequisites, project settings, unlock labels (unless hands_off), needs_review, forced claims, deleting sprints or milestones.
 If the briefing has a workspace, work only there. Stay inside the task's scope and never touch protected_paths unless unlocked: true (always, in hands_off). update_task widens the scope.
 Drift (context_drift, stale_context, missing_context, dangling_references): read what changed, then recheck_context with a note and update: {...} to fix the task. ask_director only if it changes what they asked for.
 When docs disagree or a choice is the Director's, ask_director with options and a recommendation. A blocking question parks the task, but you keep the claim: do other work; claim_next_task hands it back once answered. Follow list_decisions.
