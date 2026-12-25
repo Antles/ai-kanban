@@ -437,6 +437,7 @@ test('a task that changed while an agent worked that only answers at the end: it
     [{ criteria: ['Blue'] }, ['Red'], /criteria\[0\] now reads: "Blue" \(before: "Red"\)/],
     [{ description: 'Only on phones' }, ['Red'], /The description was edited\. New in it: "Only on phones"/],
     [{ description: 'Only on phones' }, [], /The description was edited\. New in it: "Only on phones"/],
+    [{ scope: ['src/**'] }, ['Red'], /The scope is now: "src\/\*\*"/],
   ]) {
     const { key } = (await s.call('POST', '/api/tasks', { project: 'MOVED', title: 'T', status: 'todo', criteria })).body;
     const prompts = [];
@@ -466,6 +467,85 @@ test('a task that changed while an agent worked that only answers at the end: it
     assert.ok(task.criteria.every((c) => c.done));
     assert.equal(repo.git('show', `${task.handoff.commit}:${key}.txt`), 'turn 2');
   }
+});
+
+test('comments and ticks by others take no finished work from an agent that only answers at the end: they go to the reviewer with it', async () => {
+  const { worker, log } = await setup('NICE', { ann: '', bob: '' });
+  const comment = (key) => s.call('POST', `/api/tasks/${key}/comments`, { body: 'Nice,\ngo on' }, 'bob');
+  const tick = (key) => s.director('POST', `/api/tasks/${key}/criteria`, { items: [1] });
+  const human = { text: 'Feels right', owner: 'human' };
+  for (const [name, criteria, change, news] of [
+    // With a criterion to tick, its answer has the news. Without one, the first submit is refused with it.
+    ['comment', ['A'], comment, ['- New comment by bob: "Nice,\n  go on"']],
+    ['comment, nothing to tick', [], comment, ['- New comment by bob: "Nice,\n  go on"']],
+    ['tick', ['A', human], tick, ['- criteria[1] was ticked: "Feels right" [by human]']],
+    ['both', ['A', human], async (key) => [await comment(key), await tick(key)], ['- New comment by bob: "Nice,\n  go on"', '- criteria[1] was ticked: "Feels right" [by human]']],
+    ['nothing', ['A'], async () => {}, []],
+  ]) {
+    const { key } = (await s.director('POST', '/api/tasks', { project: 'NICE', title: name, status: 'todo', criteria })).body;
+    let turns = 0;
+    const run = async (_, { cwd }) => {
+      await change(key);
+      fs.writeFileSync(path.join(cwd, `${key}.txt`), `turn ${++turns}\n`);
+      return { code: 0, stdout: 'SUMMARY: done\nCRITERION 1: seen', stderr: '' };
+    };
+    await worker('ann', { opts: { once: true }, run }).work();
+    const task = await kit.get(key);
+    assert.deepEqual([task.status, turns], ['review', 1], `${name}: ${log.join('\n')}`);
+    assert.ok(task.criteria.every((c) => c.done), name);
+    const [summary, ...told] = task.handoff.summary.split('\n\n');
+    assert.equal(summary, 'done');
+    if (!news.length) assert.deepEqual(told, []);
+    else assert.deepEqual([told.length, /^\*\*For the reviewer:\*\*/.test(told[0]), told[1]], [2, true, news.join('\n')], name);
+  }
+});
+
+test('a comment that comes between the tick and the submit is passed on too, and a new wording still sends the work back', async () => {
+  const { worker, opts, log } = await setup('LATE', { ann: '', bob: '' });
+  for (const [change, status] of [
+    [(key) => s.call('POST', `/api/tasks/${key}/comments`, { body: 'Late' }, 'bob'), 'review'],
+    [(key) => s.director('PATCH', `/api/tasks/${key}`, { criteria: ['B'] }), 'todo'],
+  ]) {
+    const { key } = (await s.director('POST', '/api/tasks', { project: 'LATE', title: 'T', status: 'todo', criteria: ['A'] })).body;
+    await s.director('PATCH', `/api/tasks/${key}`, { priority: 'urgent' });
+    const real = boardApi(opts, 'ann');
+    let submits = 0;
+    const api = async (method, at, body, more) => {
+      if (at.endsWith('/submit') && !submits++) {
+        await s.call('POST', `/api/tasks/${key}/comments`, { body: 'First' }, 'bob');
+        await change(key);
+      }
+      return real(method, at, body, more);
+    };
+    const run = async (_, { cwd }) => {
+      fs.writeFileSync(path.join(cwd, `${key}.txt`), 'x');
+      return { code: 0, stdout: 'SUMMARY: done\nCRITERION 1: seen', stderr: '' };
+    };
+    await worker('ann', { opts: { once: true }, api, run }).work();
+    const task = await kit.get(key);
+    assert.equal(task.status, status, log.join('\n'));
+    if (status === 'review') assert.match(task.handoff.summary, /- New comment by bob: "First"\n- New comment by bob: "Late"$/);
+    else assert.match(task.checkpoint.body, /criteria\[0\] now reads: "B" \(before: "A"\).*New comment by bob: "First"/);
+  }
+});
+
+test('work that goes back because the task was reworded says nothing about the task or the agent, however often', async () => {
+  const { worker, log } = await setup('WORDY', { ann: '', bob: '' });
+  const { key } = (await s.director('POST', '/api/tasks', { project: 'WORDY', title: 'T', status: 'todo', criteria: ['Version 0'] })).body;
+  const state = {};
+  let turns = 0;
+  // More often than either the board (3) or the worker (5) puts up with turns that come to nothing.
+  const run = async (_, { cwd }) => {
+    turns++;
+    if (turns <= 6) await s.director('PATCH', `/api/tasks/${key}`, { criteria: [`Version ${turns}`] });
+    else state.stopping = true;
+    fs.writeFileSync(path.join(cwd, 'w.txt'), `turn ${turns}\n`);
+    return { code: 0, stdout: 'SUMMARY: done\nCRITERION 1: seen', stderr: '' };
+  };
+  const { ended } = await worker('ann', { run }).work(state);
+  const task = await kit.get(key);
+  assert.deepEqual([ended, turns, task.status, task.escalation], ['asked', 7, 'review', undefined], log.join('\n'));
+  assert.deepEqual(task.activity.filter((a) => a.action === 'released').map((a) => a.detail.interrupted), Array(6).fill('changed'));
 });
 
 test('mentioning a usage limit in work that succeeded is not one', async () => {

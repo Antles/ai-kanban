@@ -2230,8 +2230,7 @@ export class Kanban {
     const task = this.tx(() => {
       const row = this.taskRow(ref);
       missingBefore = this.formatTask(row).missing_fields ?? [];
-      // Before the edit, which may write over what somebody else changed. Closing the task has a refusal of its own (assertClosable).
-      if (patch.status === undefined) news = this.news.take(row, actor, role);
+      news = this.newsBeforeEdit(row, patch, actor, role);
       return this.applyTaskPatch(row, patch, actor, { role });
     });
     if (patch.context !== undefined) await this.recordNewBaselines([task]);
@@ -2241,6 +2240,12 @@ export class Kanban {
     const planning = touchedText || ['context', 'scope', 'labels'].some((f) => patch[f] !== undefined) ? await this.planningWarnings(task.id) : [];
     const out = withWarnings(touchedText ? this.withGlossaryWarnings(task) : task, [...(cleared.length ? [readinessWarning(task.missing_fields, task.status)] : []), ...planning]);
     return withNews(out, news);
+  }
+
+  // What others changed, for the holder that edits its task: said before the edit, which may write over it. Closing the task has a refusal of
+  // its own (assertClosable).
+  newsBeforeEdit(row, patch, actor, role) {
+    return patch.status !== undefined && normStatus(patch.status) === 'done' ? [] : this.news.take(row, actor, role);
   }
 
   // The required fields a task lacks (or an estimate that isn't allowed); epics are never held to them.
@@ -3331,6 +3336,7 @@ export class Kanban {
       const key = taskKey(row);
       const { items, description } = extractChecklist(row.description);
       if (!items.length) throw new ApiError(400, `${key}'s description has no "- [ ]" checklist lines to convert`);
+      const news = this.news.take(row, actor, role);
       const before = readCriteria(row.criteria);
       const criteria = withExtracted(before, items, role);
       this.q('UPDATE tasks SET criteria = ?, description = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(criteria), description, now(), row.id);
@@ -3338,7 +3344,7 @@ export class Kanban {
         changes: { description: 'edited', criteria: [criteriaSummary(before), criteriaSummary(criteria)] },
       });
       this.news.own(row, this.taskRow(row.id), actor, role);
-      return { ...this.formatTask(this.taskRow(row.id)), extracted: items.length };
+      return withNews({ ...this.formatTask(this.taskRow(row.id)), extracted: items.length }, news);
     });
     this.emit('task.updated', task.project, task.key);
     return task;
@@ -4400,9 +4406,11 @@ export class Kanban {
               throw new ApiError(400, 'cannot turn a task into an epic (or back) by import');
             }
             const { type, ...patch } = base;
-            const after = this.applyTaskPatch(this.taskRow(existing.id), type === 'epic' ? patch : base, actor, { role });
+            const row = this.taskRow(existing.id);
+            const news = this.newsBeforeEdit(row, base, actor, role);
+            const after = this.applyTaskPatch(row, type === 'epic' ? patch : base, actor, { role });
             ids.set(externalId, existing.id);
-            (after.updated_at !== existing.updated_at ? out.updated : out.unchanged).push({ key: after.key, external_id: externalId });
+            (after.updated_at !== existing.updated_at ? out.updated : out.unchanged).push(withNews({ key: after.key, external_id: externalId }, news));
           } else {
             const status = base.status ?? (base.type === 'epic' ? 'todo' : undefined);
             const id = this.insertTask({ ...base, status, project: project.key, external_id: externalId }, actor, undefined, {
@@ -4434,9 +4442,9 @@ export class Kanban {
           const id = ids.get(externalId);
           const before = this.q('SELECT updated_at FROM tasks WHERE id = ?').get(id).updated_at;
           const after = this.applyTaskPatch(this.taskRow(id), links, actor, { role });
-          const entry = { key: after.key, external_id: externalId };
-          if (after.updated_at !== before && out.unchanged.some((u) => u.external_id === externalId)) {
-            out.unchanged = out.unchanged.filter((u) => u.external_id !== externalId);
+          const entry = out.unchanged.find((u) => u.external_id === externalId);
+          if (after.updated_at !== before && entry) {
+            out.unchanged = out.unchanged.filter((u) => u !== entry);
             out.updated.push(entry);
           }
         } catch (err) {

@@ -24,6 +24,8 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    answers with `changed_by_others`: what is different in its criteria, description, scope and comments since you read it, with the new
    text. You are told once, so act on it right away. Ticking a criterion that was reworded is a 409 the first time, and so is submitting
    (or moving to `done`) with changes you haven't been told about. Nothing is saved then: check your work against the list, then call again.
+   If a script of yours sends heartbeats in the background, let it send `by_program: true` (HTTP only). A plain heartbeat uses the news up, and you never see
+   it. Of two sessions that work under one name, only the first to call is told, so give each its own name.
 3. **Read the whole briefing.** A claim returns the task with its `agent_brief` (the project's standing
    instructions), acceptance `criteria`, `context` (files and docs to read first), comments and attachments.
    `upstream` holds what each task it depends on handed over (summary, files, commit, final review): build on

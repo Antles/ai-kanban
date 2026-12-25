@@ -143,6 +143,58 @@ test("the holder's own edits are no news to it, and don't hide what others chang
   assert.equal((await DOORS.REST.submit(key)).status, 200);
 });
 
+test("the holder's edit doesn't hide what the Director changed in the same field, however the edit is made", async () => {
+  const theirs = 'The description was edited. New in it: "Use the new API.". 1 line of the old one is gone [by human]';
+  const edits = {
+    'REST, with a status': (key) => rest('PATCH', `/api/tasks/${key}`, { status: 'in_progress', description: 'Mine' }),
+    'MCP, with a status': (key) => mcp('update_task', { task: key, status: 'in_progress', description: 'Mine' }),
+    'recheck_context': (key) => mcp('recheck_context', { task: key, note: 'Read it', update: { description: 'Mine' } }),
+    'an import': async (key) => {
+      const { status, body } = await s.call('POST', `/api/projects/${key.split('-')[0]}/import`, { tasks: [{ external_id: 'T1', description: 'Mine', depends_on: [] }] }, 'ann');
+      assert.deepEqual([body.updated.length, body.updated[0].key], [1, key]);
+      return { status, news: body.updated[0].changed_by_others };
+    },
+  };
+  for (const [name, change] of Object.entries(edits)) {
+    const key = await held({ external_id: 'T1' });
+    await edit(key, { description: 'Use the new API.' });
+    const { status, news } = await change(key);
+    assert.deepEqual([status, news], [200, [theirs]], name);
+    assert.equal((await get(key)).description, 'Mine', name);
+    assert.deepEqual(await DOORS.MCP.submit(key), { status: 200, news: undefined }, `${name}: and its own words are no news to it`);
+  }
+});
+
+test('a checklist that the Director wrote into the description is told, also when the holder turns it into criteria', async () => {
+  const key = await held({ criteria: [] });
+  await edit(key, { description: 'Show the list.\nFast.\n- [ ] One' });
+  const { news } = await rest('POST', `/api/tasks/${key}/criteria/extract`, {});
+  assert.deepEqual(news, ['The description was edited. New in it: "Fast.\n- [ ] One" [by human]']);
+  assert.equal((await DOORS.REST.submit(key)).status, 200);
+});
+
+test('closing with an edit is refused once, whatever the status is called', async () => {
+  const key = await held({ settings: { hands_off: false }, criteria: [] });
+  await edit(key, { description: 'Use the new API.' });
+  const close = () => rest('PATCH', `/api/tasks/${key}`, { status: 'Done', description: 'Mine' });
+  const first = await close();
+  assert.deepEqual([first.status, first.news.length], [409, 1]);
+  assert.deepEqual([(await get(key)).status, (await get(key)).description], ['in_progress', 'Use the new API.']);
+  assert.equal((await close()).status, 200);
+});
+
+test('whoever has the page open hears that the agent was told, also when it was told by a refusal', async (t) => {
+  const key = await held();
+  await edit(key, { description: 'Changed' });
+  const { kanban } = s.app;
+  const { onChange } = kanban;
+  const heard = [];
+  kanban.onChange = (event, ...rest) => (heard.push(event), onChange(event, ...rest));
+  t.after(() => (kanban.onChange = onChange));
+  assert.equal((await DOORS.REST.submit(key)).status, 409);
+  assert.deepEqual(heard.map((e) => [e.type, e.task]), [['task.updated', key]]);
+});
+
 test('recheck_context passes on what others changed, with an update and without', async () => {
   const key = await held();
   await edit(key, { description: 'New goal' });

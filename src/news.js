@@ -134,7 +134,8 @@ export class TaskNews {
     return at ? [...at.news, ...at.ticks] : [];
   }
 
-  // The holder's own edit is no news to it. What somebody else changed in the same field before, and it wasn't told, still is.
+  // The holder's own edit is no news to it. Whoever saves one tells the holder first what others changed (take): afterwards, what the
+  // holder wrote over can't be shown any more, and would come back to it as somebody else's words.
   own(before, after, agent, role) {
     if (!this.holds(before, agent, role) || !this.holds(after, agent, role)) return;
     const [was, is] = [this.state(before), this.state(after)];
@@ -162,7 +163,10 @@ export class TaskNews {
   // What a refusal did is rolled back, so that the agent was told is written down after that (Kanban.tx).
   refuse(row, { is, news, ticks }, message) {
     const err = new ApiError(409, message, { changed_by_others: [...news, ...ticks] });
-    err.afterRollback = () => this.keep(row.id, row.assignee, is);
+    err.afterRollback = () => {
+      this.keep(row.id, row.assignee, is);
+      this.kanban.emit('task.updated', row.project_key, `${row.project_key}-${row.number}`);
+    };
     throw err;
   }
 

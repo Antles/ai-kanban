@@ -10,8 +10,9 @@ Each version says what changed and whether you need to do anything when you upgr
 - **An agent is told when its task changes while it works on it.** When somebody else changes the criteria, description or scope, or writes a
   comment, the next call of the agent that holds the task says so in `changed_by_others`, once, with the new text. Ticking a criterion that was
   reworded, and submitting or closing with changes the agent hasn't been told about, are refused once with that list. The task's page says
-  while the agent doesn't know yet (`changes_unread_by`). An agent that only answers in text can't be told: its work goes back to To Do with a note of
-  what changed.
+  while the agent doesn't know yet (`changes_unread_by`). An agent that only answers in text can't be told. If the wording of the criteria, the
+  description or the scope changed, its work goes back to To Do with a note of what changed, and that doesn't count as a failed try. Comments and
+  ticks go to the reviewer with the work. A script that sends heartbeats for an agent should send `by_program: true`, or it uses the news up.
 - A merge no longer runs the checks again when the merged files are exactly the ones that passed when the work was submitted: same checks, same
   setup command, same runner on the same machine. The task says which run it rests on (`merge.proven_by`: job and commit). If any of that differs
   or isn't known, everything runs as before. Update the runner with the board. A runner tells the board an id of its machine (hashed) and one of
