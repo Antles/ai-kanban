@@ -8,6 +8,7 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { MIGRATIONS } from '../src/db.js';
 import { DockerBoard, Later } from '../scripts/board-docker.js';
 import { thisProcess } from '../scripts/processes.js';
@@ -527,6 +528,19 @@ test('what a board did by itself is told apart from what somebody did', () => {
   assert.equal(said.count, 1);
   assert.match(said.brief[0], /^\d\d:\d\d  ann handed in APP-1$/);
   assert.match(said.long, /Handed in as commit abc:\n\nAll of it/);
+});
+
+test('the command is locked until a cut-off update can lose nothing, also when the lead starts it', async () => {
+  // Without a PATH there is no Docker and no git, so that nothing could happen here if the lock were gone.
+  for (const env of [{}, { KANBAN_DELIVERY: '1', KANBAN_PROJECT: 'APP', KANBAN_COMMIT: 'abc' }]) {
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('../scripts/update-board.js', import.meta.url))], { env: { ...env, PATH: '' } });
+    let said = '';
+    for (const out of [child.stdout, child.stderr]) out.on('data', (d) => (said += d));
+    const code = await new Promise((resolve) => child.on('close', resolve));
+    assert.match(said, /This command isn't ready yet, and nothing was changed/);
+    // Something in the way, and no fault of what was delivered.
+    assert.equal(code, 75);
+  }
 });
 
 describe('updating a board', { concurrency: 4 }, () => tests.forEach((args) => single(...args)));

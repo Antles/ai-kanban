@@ -842,13 +842,14 @@ Get the new version and start it: `git pull && docker compose up -d --build`, or
 in full or not at all. If it fails, the board stops, your data is as it was, and the version you had before can still use it.
 Afterwards, stop each `npm run loop` and `npm run lead` that still runs, and start it again: an older one can lose an agent's turn on a newer board.
 
-**Or let one command do it, with proof,** if you run the board with Docker from a clone of its repo and work on it, or let agents work on it:
+**One command will do it, with proof, but isn't ready yet:** if it is cut off, for example by a power cut, it could lose what was done since. Until that is put
+right it only says so and changes nothing. It is for people who run the board with Docker from a clone of its repo and work on it, or let agents work on it:
 
 ```sh
 npm run update-board
 ```
 
-It brings what is on the main branch (of `origin`, if there is one) to the board that runs from this folder:
+This is how it will bring what is on the main branch (of `origin`, if there is one) to the board that runs from this folder:
 
 1. It looks through the new lines, commit messages and pull requests for keys, and for names of your other projects.
 2. It runs every test, on Linux with the oldest Node that is supported and on your machine.

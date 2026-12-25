@@ -677,7 +677,7 @@ export function parseUpdateArgs(argv = process.argv.slice(2), env = process.env)
   return opts;
 }
 
-const USAGE = `Brings what is on the main branch to your board, if that runs in Docker from this folder.
+const USAGE = `Brings what is on the main branch to your board, if that runs in Docker from this folder. IT ISN'T READY YET, and only says so for now.
 
   npm run update-board -- [options]
 
@@ -694,10 +694,16 @@ version and the data from before, and this says what agents had done meanwhile. 
 To have the lead do it after each reviewed merge into the main branch: in the project's settings, under "After a merge into the main branch,
 run", write npm run update-board. Only the Director can.`;
 
+// KB-181 takes this out.
+const NOT_YET = `This command isn't ready yet, and nothing was changed. If an update is cut off, for example by a power cut, it could lose what was done on the board
+since, or leave it down. Until that is put right, update by hand: README, "Upgrading, and going back".`;
+
 async function main() {
   outliveReader();
   const opts = parseUpdateArgs();
   if (opts.help) return console.log(USAGE), 0;
+  // Only the proof runs it for now (test/proof/update-board.js), on a board of its own. Later, so that a lead that starts it makes no bug of it.
+  if (process.env.KANBAN_UPDATE_PROOF !== '1') throw new Later(NOT_YET);
   const stop = new AbortController();
   onStop(['SIGINT', 'SIGTERM', 'SIGHUP'], () => {
     const note = readNote(filesOf(HERE));
