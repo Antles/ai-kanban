@@ -708,6 +708,56 @@ test('with 500 tasks in the backlog, what a choosing turn sends stays under 40,0
   assert.ok(prompt.length < 40_000, `${prompt.length} characters`);
 });
 
+// A lead with `count` checked findings of about 850 characters, a dozen built bets, 30 open tasks and a long brief.
+async function crowded(count = 12) {
+  const { key } = await lead({ kinds: [] });
+  const words = (word, size) => `${word} `.repeat(size).slice(0, size).trim();
+  for (const part of ['users', 'value', 'different', 'alternatives']) await s.director('PATCH', `/api/projects/${key}/brief`, { [part]: words('builders', 1500) });
+  const refs = [];
+  for (let i = 0; i < count; i++) refs.push(await finding(key, { title: `Seen ${n++} ${words(`zebra${i}`, 80)}`, claim: words(`apple${i}`, 450), affects: words('users', 190) }));
+  const id = s.app.kanban.projectRow(key).id;
+  const at = new Date(Date.now() - 3_600_000).toISOString();
+  const terms = JSON.stringify({ helps: 'h', expected: words('return', 250), measure: words('count', 300), measured_in: 'history', check_after_days: 30, gives_up_when: 'g', turns: 5 });
+  for (let i = 1; i <= 12; i++) sql("INSERT INTO bets (project_id, number, kind, title, terms, state, authors, created_at, updated_at, accepted_at, built_at) VALUES (?, ?, 'change', ?, ?, 'built', '[\"ann\"]', ?, ?, ?, ?)", id, i, `Bet ${i} ${words('better', 100)}`, terms, at, at, at, at);
+  for (let i = 0; i < 30; i++) {
+    s.app.kanban.insertTask({ project: key, title: `Task ${i} ${words('build', 100)}`, status: 'todo', scope: Array.from({ length: 6 }, (_, j) => `src/some/folder/of/the/product/file-${i}-${j}.js`) }, 'ann');
+  }
+  sql("UPDATE tasks SET status = 'in_progress' WHERE project_id = ?", id);
+  return { key, refs };
+}
+
+test('with much under way, a choosing turn still gets findings in full and stays within its limit', async () => {
+  const { key } = await crowded();
+  const turn = await next(key, 'ann');
+  assert.equal(turn.action, 'choose');
+  assert.ok(turn.findings.length >= 8, `${turn.findings.length} findings`);
+  assert.ok(turn.findings.every((f) => f.claim.length >= 440 && f.affects.length >= 185 && !f.claim.endsWith('…')), 'not clipped');
+  assert.equal(turn.left_out?.findings ?? 0, 12 - turn.findings.length);
+  assert.ok(turn.under_way.bets.length + (turn.under_way.more_bets ?? 0) === 12);
+  assert.ok((turn.under_way.tasks?.length ?? 0) + (turn.under_way.more_tasks ?? 0) === 30);
+  const size = JSON.stringify(turn).length;
+  assert.ok(size <= 36_000, `${size} characters`);
+  assert.doesNotMatch(buildTextPrompt(turn, { project: key, agent: 'ann' }), /undefined/);
+});
+
+test("a finding that was left out of a choosing turn isn't seen, and is offered before the lead rests", async () => {
+  const { key, refs } = await crowded(30);
+  const offered = new Set();
+  for (let round = 0; offered.size < refs.length; round++) {
+    assert.ok(round < 6, `${offered.size} of ${refs.length} after ${round} turns`);
+    const turn = await next(key, 'ann');
+    assert.equal(turn.action, 'choose', `after ${offered.size} findings: ${turn.action} ${turn.reason}`);
+    assert.ok(JSON.stringify(turn).length <= 36_000);
+    const fresh = turn.findings.filter((f) => !offered.has(f.ref));
+    assert.equal(fresh.length, Math.min(turn.findings.length, refs.length - offered.size), 'those not seen come first');
+    for (const f of turn.findings) offered.add(f.ref);
+    const res = await answer(turn, 'ann', { nothing: 'The evidence is thin' });
+    assert.equal(res.status, 200, res.body.error);
+  }
+  assert.ok(offered.size === 30);
+  assert.notEqual((await next(key, 'ann')).action, 'choose', 'all of it is seen now');
+});
+
 test('the lead hears which other running loops use the same agents', async () => {
   const { key } = await lead();
   const { key: other } = await lead();

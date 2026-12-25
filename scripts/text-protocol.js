@@ -70,7 +70,7 @@ const underWayText = ({ tasks = [], more_tasks: more, bets = [], more_bets: more
   bullets([
     ...tasks.map((t) => `${t.key} (${[t.status, t.bet, ...(t.findings ?? [])].filter(Boolean).join(', ')}): ${t.title}. ${has(t.files) ? `Files: ${t.files.join(', ')}${t.more_files ? ` and ${t.more_files} more` : ''}` : 'Its files are not known yet'}`),
     ...(more ? [`and ${more} more task${more === 1 ? '' : 's'}`] : []),
-    ...bets.map((b) => `${b.ref} (${b.state}, rests on ${b.rests_on.join(', ') || 'nothing any more'}): ${b.title}. Should change: ${b.expected}. Measured by: ${b.measure}`),
+    ...bets.map((b) => `${b.ref} (${b.state}, rests on ${b.rests_on.join(', ') || 'nothing any more'}): ${b.title}. ${b.expected ? `Should change: ${b.expected}. ` : ''}Measured by: ${b.measure}`),
     ...(moreBets ? [`and ${moreBets} more bet${moreBets === 1 ? '' : 's'}`] : []),
   ]);
 // Who can build, and what the unfinished work waits for: the facts for how much to take on.

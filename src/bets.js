@@ -18,7 +18,7 @@ const UNDER_WAY = "'todo', 'in_progress', 'review'";
 const NO_LONGER = { new: 'nobody has checked it', wrong: 'it was wrong', dismissed: 'it was put away' };
 // How much one choice takes on is for the agent that chooses. This only keeps a broken answer from filling the board.
 const MOST_AT_ONCE = 50;
-// What is under way, as a choosing turn gets it. It isn't cut to make room, so it is short, and says how much it leaves out.
+// What is under way, as a choosing turn gets it. It is short, is made shorter when it would crowd out the findings, and says what it leaves out.
 const MAX_UNDER_WAY = { tasks: 40, files: 6, tasks_size: 12_000, bets: 20, bets_size: 7_000 };
 const MAX_BUGS_SEEN = 3;
 // What a big bet may build before its smallest version has helped, and what one follow-up may take.
@@ -30,8 +30,13 @@ const MAX_PLANS = 2;
 const MAX_FAILURES = 2;
 const AGAIN_MS = 60 * 60_000;
 const MAX_CHECK_DAYS = 90;
-// What one choosing turn may weigh, in characters. The longest list is cut until it fits.
+// What one choosing turn may weigh, in characters. The longest list is cut until it fits, but the findings only after everything else once
+// they are down to MIN_FINDINGS.
 const MAX_MATERIAL = 36_000;
+const MIN_FINDINGS = 8;
+// What is kept free beside those findings for the other lists, before what is under way is made shorter. And for the names of the fields.
+const ROOM_FOR_LISTS = 3_000;
+const ROOM_FOR_NAMES = 300;
 const MOST = { findings: 30, open_work: 30, earlier_bets: 15, decisions: 20 };
 // D-018: research counts most as evidence, then what users report.
 const KIND_ORDER = ['research', 'report', 'use', 'code', 'history'];
@@ -397,14 +402,24 @@ export class Bets {
     return out;
   }
 
-  // Whether there is a finding to choose from: checked since then, or back after it was put away, and not being dealt with already. One that
+  // The findings that no choice has seen: checked since the last one, or back after it was put away, or left out of it for length. One that
   // was only seen once more is nothing new.
-  choosable(projectId, since = '') {
+  unseen(projectId) {
+    const last = this.lastTurn(projectId, 'done');
+    const since = last?.started_at ?? '';
+    const left = (last && JSON.parse(last.about).unseen) || [];
     const found = this.q(
-      "SELECT id FROM findings WHERE project_id = ? AND state IN ('holds', 'partly') AND same_as IS NULL AND (json_extract(checked, '$.at') > ? OR json_extract(dismissed, '$.back_at') > ?)",
-    ).all(projectId, since, since);
-    const taken = found.length ? this.taken(projectId) : null;
-    return found.some((f) => !taken.has(f.id));
+      `SELECT id FROM findings WHERE project_id = ? AND state IN ('holds', 'partly') AND same_as IS NULL
+       AND (json_extract(checked, '$.at') > ? OR json_extract(dismissed, '$.back_at') > ? OR id IN (SELECT value FROM json_each(?)))`,
+    ).all(projectId, since, since, JSON.stringify(left));
+    return new Set(found.map((f) => f.id));
+  }
+
+  // Whether there is a finding to choose from, and not being dealt with already: any that holds, or only one of `among`.
+  choosable(projectId, among = null) {
+    const ids = [...(among ?? this.q("SELECT id FROM findings WHERE project_id = ? AND state IN ('holds', 'partly') AND same_as IS NULL").all(projectId).map((f) => f.id))];
+    const taken = ids.length ? this.taken(projectId) : null;
+    return ids.some((id) => !taken.has(id));
   }
 
   unfinished(projectId) {
@@ -426,7 +441,7 @@ export class Bets {
     return `${later.by} chooses again once ${later.at_most_unfinished ? `at most ${plural(later.at_most_unfinished, 'task')} ${later.at_most_unfinished === 1 ? 'is' : 'are'} unfinished` : 'every task is finished'}: ${line(later.why, 300).replace(/([^.!?…])$/, '$1.')}`;
   }
 
-  // Whether to choose now: {kind, about}, {wait} or null. There has to be checked evidence that the last choice didn't see, or that it left for
+  // Whether to choose now: {kind, about}, {wait} or null. There has to be checked evidence that no choice has seen, or that the last one left for
   // later. idle: nothing on the board can move by itself, so waiting for that to get less would be waiting for good.
   chooseStep(projectId, { idle = false } = {}) {
     const running = this.running(projectId);
@@ -438,7 +453,7 @@ export class Bets {
     const until = failed.length >= MAX_FAILURES && Date.parse(failed.at(-1).ended_at) + AGAIN_MS;
     if (until > Date.now()) return { wait: `Choosing came to nothing ${failed.length} times (${failed.at(-1).note}). It is tried again at ${clock(until)}.` };
     const since = last?.started_at ?? '';
-    if (!this.choosable(projectId, since) && !this.kanban.results.news(projectId, since)) {
+    if (!this.choosable(projectId, this.unseen(projectId)) && !this.kanban.results.news(projectId, since)) {
       if (!this.putOff(projectId)) return null;
       const waits = !idle && this.sayPutOff(projectId);
       if (waits) return { wait: waits };
@@ -532,6 +547,37 @@ export class Bets {
     };
   }
 
+  // The same with about `over` characters less. The bets lose words first, as "earlier_bets" lists them too, then the tasks lose file names,
+  // and only then entries go: built bets, tasks, and last the bets that are still open.
+  shorter(underWay, over) {
+    const short = structuredClone(underWay);
+    const { tasks = [], bets = [] } = short;
+    const target = JSON.stringify(short).length - over;
+    const long = () => JSON.stringify(short).length > target;
+    const each = (list, cut) => {
+      for (let i = list.length - 1; i >= 0 && long(); i--) cut(list[i]);
+    };
+    const drop = (list, more, may = () => true) => {
+      while (list.length && may(list.at(-1)) && long()) {
+        list.pop();
+        short[more] = (short[more] ?? 0) + 1;
+      }
+    };
+    each(bets, (b) => delete b.expected);
+    each(bets, (b) => (b.measure = line(b.measure, 100)));
+    each(tasks, (t) => {
+      if (t.files.length < 2) return;
+      t.more_files = (t.more_files ?? 0) + t.files.length - 1;
+      t.files = t.files.slice(0, 1);
+    });
+    drop(bets, 'more_bets', (b) => b.state === 'built');
+    drop(tasks, 'more_tasks');
+    drop(bets, 'more_bets');
+    if (!tasks.length) delete short.tasks;
+    if (!bets.length) delete short.bets;
+    return short;
+  }
+
   // The open tasks that nobody has begun and that have most to do with these findings, bugs and urgent ones a little earlier.
   openWork(projectId, findings) {
     const tasks = this.q(
@@ -588,13 +634,17 @@ export class Bets {
     const taken = this.taken(id);
     const underWay = this.underWay(id);
     const found = this.q('SELECT * FROM findings WHERE project_id = ? AND state IN (\'holds\', \'partly\') AND same_as IS NULL ORDER BY updated_at DESC, id DESC').all(id).filter((f) => !taken.has(f.id));
-    const work = this.openWork(id, found.slice(0, MOST.findings));
+    // What no choice has seen comes first, so that what is left out for length now gets its turn later.
+    const unseen = this.unseen(id);
+    const fresh = (f) => (unseen.has(f.id) ? 0 : 1);
+    const given = [...found].sort((a, b) => fresh(a) - fresh(b)).slice(0, MOST.findings).sort((a, b) => fresh(a) - fresh(b) || rank(a) - rank(b));
+    const work = this.openWork(id, given);
     const past = this.q('SELECT * FROM bets WHERE project_id = ? ORDER BY number DESC').all(id);
     const decisions = this.kanban.listDecisions(project.key);
     const goal = this.kanban.loopRow(id)?.goal;
     const all = { findings: found, open_work: work, earlier_bets: past, decisions };
     const lists = {
-      findings: found.slice(0, MOST.findings).sort((a, b) => rank(a) - rank(b)).map((f) => this.evidence(f)),
+      findings: given.map((f) => this.evidence(f)),
       open_work: work.slice(0, MOST.open_work),
       earlier_bets: past.slice(0, MOST.earlier_bets).map((b) => ({ ref: betRef(b.number), title: b.title, state: b.state, kind: b.kind, from: [...new Set(this.evidenceOf(b).map((f) => f.kind))], ...this.kanban.results.short(b), ...(b.ended && { why: line(JSON.parse(b.ended).why, 240) }) })),
       decisions: decisions.slice(0, MOST.decisions).map((d) => ({ id: d.id, title: line(d.title, 160), decision: line(d.decision, 240) })),
@@ -603,14 +653,26 @@ export class Bets {
     const rest = { ...(goal && { goal: goal.length > 2000 ? `${goal.slice(0, 1999)}…` : goal }), team: this.team(id), ...(underWay && { under_way: underWay }), ...(track.length && { results_by_evidence: track }), ...shares };
     const size = (x) => JSON.stringify(x).length;
     const sizes = Object.fromEntries(Object.entries(lists).map(([k, v]) => [k, size(v)]));
-    let total = used + size(rest) + Object.values(sizes).reduce((a, b) => a + b, 0);
-    while (total > MAX_MATERIAL && Object.values(lists).some((l) => l.length)) {
-      const [longest] = Object.keys(lists).filter((k) => lists[k].length).sort((a, b) => sizes[b] - sizes[a]);
+    const beside = () => used + size(rest) + ROOM_FOR_NAMES;
+    const over = beside() + size(lists.findings.slice(0, MIN_FINDINGS)) + ROOM_FOR_LISTS - MAX_MATERIAL;
+    if (underWay && over > 0) rest.under_way = this.shorter(underWay, over);
+    let total = beside() + Object.values(sizes).reduce((a, b) => a + b, 0);
+    while (total > MAX_MATERIAL) {
+      let from = Object.keys(lists).filter((k) => lists[k].length > (k === 'findings' ? MIN_FINDINGS : 0));
+      // With one finding left, a later choice still gets to the others.
+      if (!from.length && lists.findings.length > 1) from = ['findings'];
+      if (!from.length) break;
+      const [longest] = from.sort((a, b) => sizes[b] - sizes[a]);
       const cut = size(lists[longest].pop()) + 1;
       sizes[longest] -= cut;
       total -= cut;
     }
     const left = Object.fromEntries(Object.entries(lists).filter(([k, l]) => all[k].length > l.length).map(([k, l]) => [k, all[k].length - l.length]));
+    const shown = given.slice(0, lists.findings.length);
+    const missed = new Set(unseen);
+    for (const f of shown) missed.delete(f.id);
+    this.q("UPDATE lead_turns SET about = json_set(about, '$.unseen', json(?)) WHERE id = ?").run(JSON.stringify([...missed]), row.id);
+    lists.findings = shown.map((f, i) => [f, lists.findings[i]]).sort(([a], [b]) => rank(a) - rank(b)).map(([, said]) => said);
     return { ...rest, ...lists, ...(Object.keys(left).length && { left_out: left }) };
   }
 
