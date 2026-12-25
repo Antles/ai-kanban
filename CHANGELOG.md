@@ -12,8 +12,9 @@ Each version says what changed and whether you need to do anything when you upgr
   or at a merge). The task says which run it rests on (`merge.proven_by`: job and commit). If any of that differs or isn't known, everything runs
   as before. Update the runner with the board. A runner tells the board an id of its machine (hashed), one of its own kept in its work folder, and
   its check time limit; where the system has no machine id (many containers), everything runs as before. The runner's environment isn't compared:
-  if you restart a runner with different environment variables, change a setting (or pass a different `--check-timeout`) if the checks must run
-  again. A check that passes only by chance (without having failed on that commit before), or that reads git history, gets no second run.
+  if you restart a runner with different environment variables, change the setup command or the checks (or pass a different `--check-timeout`)
+  if the checks must run again. A check that passes only by chance (without having failed on that commit before), or that reads git history,
+  gets no second run.
 - Long briefings reach Claude Code agents in the tool's answer, not as a file: `claim_task`, `claim_next_task`, `claim_review` and
   `loop_next_turn` declare a limit of 100,000 characters (Claude Code's own is 50,000). Nothing for you to do; an agent that is already
   connected gets it when it reconnects.

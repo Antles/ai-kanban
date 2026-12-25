@@ -69,7 +69,7 @@ function normIdentity(value) {
   return machine && runner ? { machine, runner } : null;
 }
 // How long the runner lets each check run, or null when it doesn't say.
-const normTimeout = (value) => (value === undefined || value === null ? null : num(value, 'timeout_ms', { min: 1, max: 24 * 60 * 60_000, integer: true }));
+const normTimeout = (value) => (value === undefined || value === null ? null : num(value, 'timeout_ms', { min: 1, integer: true }));
 const named = (names) => names.map((n) => `"${n}"`).join(', ');
 
 // How one run of a check went.

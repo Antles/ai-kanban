@@ -100,6 +100,17 @@ test('another time limit runs everything again', async () => {
   await ranAgain(it, 'TIMEOUT', { machineId: HERE, checkTimeoutMinutes: 2 });
 });
 
+test('a time limit above 24 hours is accepted and still lets a matching merge skip', async () => {
+  const it = await accepted('LONGTO', { opts: { machineId: HERE, checkTimeoutMinutes: 1500 } });
+  const [verify] = jobsOf(it.task);
+  assert.equal(JSON.parse(verify.result).timeout_ms, 1500 * 60_000);
+  await run('LONGTO', s, { machineId: HERE, checkTimeoutMinutes: 1500 });
+  const done = await get(it.task);
+  assert.equal(done.status, 'done', JSON.stringify(done.merge));
+  assert.deepEqual(it.runs(), ['verify']);
+  assert.deepEqual(done.merge.proven_by, { job_id: verify.id, commit: it.commit });
+});
+
 test('a check that failed before on the same commit runs again at the merge, including after a KB-144 rerun pass', async () => {
   const dir = fs.mkdtempSync(path.join(workDir, 'flaky-'));
   const notes = path.join(dir, 'ran');
