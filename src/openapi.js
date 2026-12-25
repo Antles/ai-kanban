@@ -930,7 +930,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/lead': {
         parameters: [projectKey],
-        get: { summary: 'The project lead: its mode and status, what it is doing (now), the brief with who wrote each part (ready: it has all it needs; settled: nothing in it is left to draft or check), and its latest turns', responses: { 200: json({ type: 'object' }), ...errors } },
+        get: { summary: 'The project lead: its mode and status, what it is doing (now), the brief with who wrote each part (ready: it has all it needs; settled: nothing in it is left to draft or check), its latest turns, and whether finished work goes to users by itself (delivers: the project has a deliver_command) and how the last time went (delivery: {commit, state: running|done|failed|later, tasks, reason, said, task, again_at}, or null)', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/brief': {
         parameters: [projectKey],

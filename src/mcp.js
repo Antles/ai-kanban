@@ -244,6 +244,7 @@ const write = (fn, opts) => async (k, a, actor) => {
   return a.verbose ? after : compact(after, before, opts);
 };
 
+const withoutOutput = ({ delivery, ...lead }) => ({ ...lead, delivery: delivery && { ...delivery, said: undefined } });
 const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 const pick = (obj, keys) => Object.fromEntries(keys.filter((k) => obj[k] !== undefined).map((k) => [k, obj[k]]));
 const TASK_KEYS = Object.keys(taskFields);
@@ -773,9 +774,10 @@ const TOOLS = [
   },
   {
     name: 'get_lead',
-    description: "A project's lead: its brief (who the product is for), what it is doing, its bets and latest turns.",
+    description: "A project's lead: its brief (who the product is for), what it is doing, its bets and latest turns, and how bringing its work to users went.",
     inputSchema: schema({ project, finding: str('One finding or bet in full instead: F-012, B-003') }, ['project']),
-    run: (k, a) => (!a.finding ? k.lead.get(a.project) : (isBet(a.finding) ? k.bets : k.findings).get(a.project, a.finding)),
+    // What a command printed is on the page, and in the task that puts it right.
+    run: (k, a) => (!a.finding ? withoutOutput(k.lead.get(a.project)) : (isBet(a.finding) ? k.bets : k.findings).get(a.project, a.finding)),
   },
   {
     name: 'update_brief',

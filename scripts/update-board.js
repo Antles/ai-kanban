@@ -168,12 +168,12 @@ class Folder {
 }
 
 // The text of the pull requests that brought these commits: [{where, text}], and why not if that can't be seen.
-async function pullTexts(repo, subjects, hosts) {
+async function pullTexts(repo, subjects, whole, hosts) {
   const named = subjects.flatMap((s) => {
     const merge = /^Merge pull request #(\d+) from [^/\s]+\/(\S+)/.exec(s);
     return merge ? [{ number: Number(merge[1]), branch: merge[2] }] : [];
   });
-  if (!named.length) return { texts: [] };
+  if (!named.length) return { texts: [], ...(/^See merge request /m.test(whole) && { problem: 'this can only read those on GitHub. Look at the merge requests yourself' }) };
   try {
     const url = (await git(repo, ['remote', 'get-url', 'origin'])).stdout;
     const host = await HOSTS.github.connect(url, { ...hosts?.github, dir: repo });
@@ -295,7 +295,7 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
     const words = wordsToKeep({ projects: others, secrets, allow: opts.allow });
     const lines = addedLines((await git(repo, ['diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', was, to])).stdout).map((l) => ({ where: `${l.file}:${l.line}`, text: l.text }));
     const commits = (await git(repo, ['log', '--format=%h%x1f%B%x1e', `${was}..${to}`])).stdout.split('\x1e').map((c) => c.trim()).filter(Boolean).map((c) => c.split('\x1f'));
-    const pulls = await pullTexts(repo, commits.map(([, text]) => text.split('\n')[0]), hosts ?? saved.hosts);
+    const pulls = await pullTexts(repo, commits.map(([, text]) => text.split('\n')[0]), commits.map(([, text]) => text).join('\n'), hosts ?? saved.hosts);
     // A name that the version before has too is no news.
     const known = async (word) => (await git(repo, ['grep', '-q', '-i', '-F', '-e', word, was], { allowFail: true })).ok;
     const found = await lookThrough(lines, words, known);
@@ -350,8 +350,7 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
       const at = Date.now();
       const [older, newer] = await Promise.all([copies.open('old', place.image), copies.open('new', image)]);
       await Promise.all([older.ready(), newer.ready()]);
-      const [was, is] = await Promise.all([older.facts(), newer.facts()]);
-      const other = differences(was, is);
+      const { was, is, other } = await bothAre(older, newer, differences);
       if (other.length) throw new Stop(`On a copy of your data, the new version changes what is on the board:\n  ${other.join('\n  ')}`);
       const tasks = Object.values(is.projects).reduce((sum, p) => sum + Object.entries(p).reduce((n, [k, v]) => (['comments', 'attachments'].includes(k) ? n : n + v), 0), 0);
       note(`${plural(Object.keys(is.projects).length, 'project')} and ${plural(tasks, 'task')} are the same in every column${is.version === was.version ? '' : `, and the database went from version ${was.version} to ${is.version}`}`);
@@ -360,13 +359,14 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
       const running = was.loops.filter((l) => l.status === 'running');
       // The time counts from when both were up.
       await pause(Math.max(0, opts.watch * 1000 - (Date.now() - at)));
-      const [then, now] = await Promise.all([older.facts(), newer.facts()]);
-      for (const l of running) {
-        const [a, b] = [then, now].map((f) => f.loops.find((x) => x.project === l.project));
-        if (a.status !== b?.status) throw new Stop(`After ${opts.watch} seconds without agents, the loop of ${l.project} is ${b?.status}${b?.stop_reason ? ` (${b.stop_reason})` : ''} in the new version, and ${a.status} in the one that runs now`);
-      }
-      const gone = then.claims.filter((c) => !now.claims.some((x) => x.task === c.task && x.assignee === c.assignee && x.reviewer === c.reviewer));
-      if (gone.length) throw new Stop(`After ${opts.watch} seconds, ${gone[0].task} is no longer with ${gone[0].reviewer ?? gone[0].assignee} in the new version, but still is in the one that runs now`);
+      const { was: then, other: later } = await bothAre(older, newer, (old, fresh) => [
+        ...running.flatMap((l) => {
+          const [a, b] = [old, fresh].map((f) => f.loops.find((x) => x.project === l.project));
+          return a.status === b?.status ? [] : [`the loop of ${l.project} is ${b?.status}${b?.stop_reason ? ` (${b.stop_reason})` : ''} in the new version, and ${a.status} in the one that runs now`];
+        }),
+        ...old.claims.filter((c) => !fresh.claims.some((x) => x.task === c.task && x.assignee === c.assignee && x.reviewer === c.reviewer)).map((c) => `${c.task} is no longer with ${c.reviewer ?? c.assignee} in the new version, but still is in the one that runs now`),
+      ]);
+      if (later.length) throw new Stop(`After ${opts.watch} seconds without agents, ${later.join('; ')}`);
       note(running.length ? `${plural(running.length, 'running loop')} and ${plural(then.claims.length, 'claim')}: the same in both versions after ${opts.watch} seconds` : `no loop runs now. ${plural(then.claims.length, 'claim')}: the same in both versions after ${opts.watch} seconds`);
       await asAgents({ older, newer, running, claims: then.claims });
       const [sound, before] = await Promise.all([newer.facts({ check: true }), older.facts({ check: true })]);
@@ -378,6 +378,16 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
     }
     const left = await place.left();
     if (left.length) throw new Stop(`The try left something behind: ${left.join(', ')}`);
+  }
+
+  // Two boards don't do everything in the same moment, such as giving back a claim that ran out. So what differs is looked at again before it counts.
+  async function bothAre(older, newer, compare) {
+    for (let tries = 1; ; tries++) {
+      const [was, is] = await Promise.all([older.facts(), newer.facts()]);
+      const other = compare(was, is);
+      if (!other.length || tries === 4) return { was, is, other };
+      await pause(1500);
+    }
   }
 
   // What agents do first on a board that was away: say that they are still there, and ask for a turn. In both versions, since a refusal can be right.
@@ -426,8 +436,9 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
       save({ backup, before });
       aside = await place.openAside(image);
       await aside.ready();
-      const is = await aside.facts();
-      const other = differences(before, is);
+      const is = await aside.facts({ since: { activity: before.last, at: new Date(at).toISOString() } });
+      // A claim can run out in just these seconds, and then its task is somewhere else too.
+      const other = is.done.some((a) => a.actor === 'system' && /claim_expired$/.test(a.action)) ? unexplained(before, is) : differences(before, is);
       if (other.length) throw new Stop(`The new version changes what is on the board:\n  ${other.join('\n  ')}`);
       await aside.end();
       aside = null;

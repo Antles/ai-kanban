@@ -71,9 +71,9 @@ function deliveryHtml({ delivers, delivery: d, project }, { ago, fullDate, taskL
   const at = d.ended_at ?? d.started_at;
   const words = {
     running: `${n} on the way to your users.`,
-    done: `Your users have ${n} more.`,
+    done: `${n} reached your users.`,
     failed: `${n} didn’t reach your users: ${esc(d.reason || 'the command failed')}`,
-    later: `${n} can’t reach your users now: ${esc(d.reason || 'nobody said why')} It is tried again ${d.again_at ? `at about <time datetime="${esc(d.again_at)}">${esc(fullDate(d.again_at))}</time>` : 'later'}.`,
+    later: `${n} can’t reach your users now: ${esc(d.reason || 'nobody said why.')} It is tried again ${d.again_at ? `at about <time datetime="${esc(d.again_at)}">${esc(fullDate(d.again_at))}</time>` : 'later'}.`,
   }[d.state];
   return `<div class="review-card" data-delivery><h3>To your users</h3>
     <p><span class="${cls}">${label}</span> ${words}</p>
