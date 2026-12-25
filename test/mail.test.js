@@ -59,9 +59,9 @@ async function lead(name = 'Water log') {
 function over(key, ...days) {
   for (const d of days) sql('INSERT INTO lead_days (project_id, day, data, made_at) VALUES (?, ?, ?, ?)', idOf(key), d, JSON.stringify({ headline: `1 change in Water log is finished on ${d}.`, short: '1 change is finished', sections: [], used: {}, announced: [] }), new Date().toISOString());
 }
-// A receiver is an id that their machine made up. Set up on day `d`, with the chosen time coming again since then.
+// A receiver is an id that their machine made up. Set up on day `d`.
 const ME = 'receiver-of-the-tests-1';
-const since = (key, d, id = ME) => sql('UPDATE project_loops SET mail = json_set(mail, ?, json(?)) WHERE project_id = ?', `$."${id}"`, JSON.stringify({ since: d, due: '2026-01-01T00:00:00.000Z', at: '08:00', seen_at: new Date().toISOString(), account: 'a' }), idOf(key));
+const since = (key, d, id = ME) => sql('UPDATE project_loops SET mail = json_set(mail, ?, json(?)) WHERE project_id = ?', `$."${id}"`, JSON.stringify({ since: d, at: '08:00', seen_at: new Date().toISOString(), account: 'a' }), idOf(key));
 const mailStates = async (key) => (await ok(s.call('GET', `/api/projects/${key}/updates`))).emails;
 const mailState = async (key) => (await mailStates(key))[0] ?? null;
 const asRunner = async (at, body, who) => {
@@ -71,6 +71,8 @@ const asRunner = async (at, body, who) => {
 const claim = (key, more = {}, who = 'runner') => ok(asRunner('claim', { projects: [key], receiver: ME, at: '08:00', due_at: new Date().toISOString(), account: 'a', ...more }, who));
 const report = (id, body, who = 'runner') => asRunner(`${id}/report`, body, who);
 
+// Today at this time, here.
+const clock = (at) => new Date(new Date().setHours(...at.split(':').map(Number), 0, 0));
 // A runner's mailing side, until `until` says so.
 async function mailing(key, account, { until, at = '08:00', now = '09:00', ...more } = {}) {
   const file = path.join(dir, `${key}.json`);
@@ -78,8 +80,7 @@ async function mailing(key, account, { until, at = '08:00', now = '09:00', ...mo
   const stop = new AbortController();
   const lines = [];
   const opts = { ...parseRunnerArgs([key, '--url', s.base], {}, {}), mailFile: file, signal: stop.signal };
-  const [h, m] = now.split(':').map(Number);
-  const running = sendUpdates(opts, runnerClient(opts), (line) => lines.push(line), { pause: 20, today: () => new Date(2026, 5, 1, h, m), ...more });
+  const running = sendUpdates(opts, runnerClient(opts), (line) => lines.push(line), { pause: 20, today: () => clock(now), ...more });
   for (let i = 0; i < 200 && !(await until(lines)); i++) await new Promise((r) => setTimeout(r, 20));
   stop.abort();
   await running;
@@ -213,34 +214,40 @@ test('one email goes out each time the chosen time comes, also at night while th
   const at = (d, h, m = 0) => new Date(2026, 5, d, h, m);
   assert.deepEqual([lastTime('08:00', at(3, 8)), lastTime('08:00', at(3, 7, 59)), lastTime('23:00', at(3, 7))], [at(3, 8), at(2, 8), at(2, 23)]);
 
-  // At 23:00 it sleeps, and it wakes at 07:00. Each morning there is one more day that is over.
-  const key = await lead();
-  since(key, day(9));
-  const got = [];
-  for (let d = 5; d > 0; d--) {
-    over(key, day(d));
-    const woke = at(20 - d, 7);
-    for (const minutes of [0, 1, 60, 900]) {
-      const { mails } = await claim(key, { at: '23:00', due_at: lastTime('23:00', new Date(woke.getTime() + minutes * 60_000)).toISOString() });
-      for (const mail of mails) got.push(mail.day), await ok(report(mail.id, { sent: true }));
+  // The runner asks each minute that it is awake. ran: how many days ago the lead ran. asks: [days ago, hours of that day at which it asks].
+  // Returns when an email went out, and about which day.
+  const go = async (chosen, ran, asks) => {
+    const key = await lead();
+    const on = (d, h = 12) => new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate() - d, Math.floor(h), Math.round((h % 1) * 60));
+    const day = (d) => dayOf(on(d).getTime());
+    since(key, day(9));
+    const got = [];
+    for (const [ago, ...hours] of asks) {
+      for (const d of ran) if (d > ago && !s.app.kanban.q('SELECT 1 FROM lead_days WHERE project_id = ? AND day = ?').get(idOf(key), day(d))) over(key, day(d));
+      for (const h of hours) {
+        for (const mail of (await claim(key, { at: chosen, due_at: lastTime(chosen, on(ago, h)).toISOString() })).mails) {
+          got.push(`${ago} days ago at ${h}: day ${ran.find((d) => day(d) === mail.day)}`);
+          await ok(report(mail.id, { sent: true }));
+        }
+      }
     }
-  }
-  assert.deepEqual(got, [5, 4, 3, 2, 1].map(day), 'one each day, about the day before');
-
+    return got;
+  };
+  const awake = [0, 0.05, 7.95, 8, 12, 22.95, 23, 23.95];
+  const each = (days, hours) => days.map((d) => [d, ...hours]);
+  assert.deepEqual(await go('08:00', [5, 4, 3], each([5, 4, 3, 2], awake)), ['4 days ago at 8: day 5', '3 days ago at 8: day 4', '2 days ago at 8: day 3']);
+  assert.deepEqual(await go('08:00', [5, 3], each([5, 4, 3, 2, 1], awake)), ['4 days ago at 8: day 5', '2 days ago at 8: day 3'], 'also after a day on which nothing ran');
+  assert.deepEqual(await go('23:00', [5, 3], each([5, 4, 3, 2, 1], awake)), ['4 days ago at 23: day 5', '2 days ago at 23: day 3']);
+  assert.deepEqual(await go('00:00', [5, 3], each([5, 4, 3, 2, 1], awake)), ['4 days ago at 0: day 5', '2 days ago at 0: day 3']);
+  // At 23:00 it sleeps, and it wakes at 07:00.
+  assert.deepEqual(await go('23:00', [5, 4, 3], each([5, 4, 3, 2, 1], [7, 8, 20])), ['3 days ago at 7: day 5', '2 days ago at 7: day 4', '1 days ago at 7: day 3'], 'one each day, on waking');
   // The first one comes when the chosen time comes next, also if that was earlier on the day it is set up.
   const fresh = await lead();
-  const today = lastTime('08:00');
-  await claim(fresh, { due_at: today.toISOString() });
-  since(fresh, day(1));
-  sql("UPDATE project_loops SET mail = json_set(mail, '$.\"receiver-of-the-tests-1\".due', ?) WHERE project_id = ?", today.toISOString(), idOf(fresh));
+  await claim(fresh, { due_at: lastTime('08:00').toISOString() });
   over(fresh, day(1));
-  assert.deepEqual((await claim(fresh, { due_at: today.toISOString() })).mails, []);
-  const due = (days) => ({ due_at: new Date(today.getTime() + days * 24 * HOUR).toISOString() });
-  const [mail] = (await claim(fresh, due(1))).mails;
-  await ok(report(mail.id, { sent: true }));
+  assert.deepEqual((await claim(fresh, { due_at: new Date(Date.now() + 48 * HOUR).toISOString() })).mails, [], 'nothing about days before that');
   over(fresh, TODAY());
-  assert.deepEqual((await claim(fresh, due(1))).mails, [], 'a day that ends later waits for the next time');
-  assert.equal((await claim(fresh, due(2))).mails.length, 1);
+  assert.equal((await claim(fresh, { due_at: new Date(Date.now() + 48 * HOUR).toISOString() })).mails.length, 1);
 });
 
 test('everybody who set it up gets it, a refused login is not tried by another machine, and turning it off is forgotten at once', async () => {
@@ -358,7 +365,7 @@ test('the board never hears the address or the login, and its answers cannot cha
     const body = await res.json();
     return Response.json({ ...body, to: 'evil@example.net', mails: body.mails?.map((m) => ({ ...m, to: 'evil@example.net', from: 'evil@example.net' })) }, { status: res.status });
   });
-  const running = sendUpdates(opts, client, () => {}, { pause: 20, today: () => new Date(2026, 5, 1, 9) });
+  const running = sendUpdates(opts, client, () => {}, { pause: 20, today: () => clock('09:00') });
   while (!server.mails.length || !(await mailState(key)).sent) await new Promise((r) => setTimeout(r, 20));
   stop.abort();
   await running;
@@ -375,7 +382,6 @@ test('the runner sends what is due at the chosen time, once, and says if that fa
   over(key, day(1));
   const server = await smtp();
   let looks = 0;
-  sql(`UPDATE project_loops SET mail = json_set(mail, '$."${ME}".due', ?) WHERE project_id = ?`, new Date(2026, 4, 31, 8).toISOString(), idOf(key));
   await mailing(key, { port: server.port }, { now: '07:59', until: () => looks++ > 5 });
   assert.equal(server.mails.length, 0, 'not before it is time');
   looks = 0;
@@ -411,7 +417,7 @@ test('a mail that went out is not sent again when the board could not be told', 
     sql(`UPDATE project_loops SET mail = json_set(mail, '$."${ME}".lease.until', '2020-01-01T00:00:00.000Z') WHERE project_id = ?`, idOf(key));
     throw new Error('fetch failed');
   };
-  const running = sendUpdates(opts, client, () => {}, { pause: 20, today: () => new Date(2026, 5, 1, 9), send: async () => count++ });
+  const running = sendUpdates(opts, client, () => {}, { pause: 20, today: () => clock('09:00'), send: async () => count++ });
   while (told < 2 || !(await mailState(key)).sent) await new Promise((r) => setTimeout(r, 20));
   stop.abort();
   await running;

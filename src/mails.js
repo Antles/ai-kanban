@@ -36,8 +36,7 @@ export class Mails {
     return this.kanban.q(sql);
   }
 
-  // {<receiver>: {at, since, due, account, seen_at, sent?, problem?, lease?}}. since: their first day. due: the chosen time that the last
-  // email went out for.
+  // {<receiver>: {at, since, account, seen_at, sent?, problem?, lease?}}. since: their first day.
   read(projectId) {
     return JSON.parse(this.q('SELECT mail FROM project_loops WHERE project_id = ?').get(projectId)?.mail ?? '{}');
   }
@@ -58,8 +57,8 @@ export class Mails {
   }
 
   // body: {projects, receiver, at: "08:00" where the runner is, due_at: when that time last came, account: changes when the login does}.
-  // Returns {mails: [{id, project, day, subject, text, html}]}: one for each project at most, about every day since the last one. One for each
-  // time that the chosen time comes, so a machine that slept through it sends it on waking.
+  // Returns {mails: [{id, project, day, subject, text, html}]}: one for each project at most, about every day since the last one. A day is told
+  // from the first chosen time after it ended: never at midnight, and on waking by a machine that slept through that time.
   claim(runnerName, input = {}, { token = null, base = '' } = {}) {
     const me = this.kanban.jobs.identity(requireAgent(runnerName), token).key;
     const receiver = receiverOf(input?.receiver);
@@ -80,16 +79,16 @@ export class Mails {
       const was = all[receiver];
       if (!was && Object.keys(all).length >= MAX_RECEIVERS) throw new ApiError(409, `${key} sends its updates to ${MAX_RECEIVERS} people already`);
       // Days from before it was set up stay on the board, and the first email comes when the chosen time comes next.
-      const mail = { since: this.kanban.updates.today(project.id), due: dueAt, ...was, at, seen_at: now(), account };
+      const mail = { since: this.kanban.updates.today(project.id), ...was, at, seen_at: now(), account };
       if (was && was.account !== account && mail.problem) mail.problem = { ...mail.problem, next: now() };
       const taken = mail.lease && Date.parse(mail.lease.until) > Date.now();
       const waits = mail.problem && Date.parse(mail.problem.next) > Date.now();
-      const days = this.q('SELECT day FROM lead_days WHERE project_id = ? AND data IS NOT NULL AND day >= ? AND day > ? ORDER BY day DESC LIMIT ?').all(project.id, mail.since, mail.sent?.day ?? '', LONGEST).map((r) => r.day);
-      if (dueAt > mail.due && days.length && !taken && !waits) {
+      const days = this.q('SELECT day FROM lead_days WHERE project_id = ? AND data IS NOT NULL AND day >= ? AND day > ? ORDER BY day DESC LIMIT ?').all(project.id, mail.since, mail.sent?.day ?? '', LONGEST).map((r) => r.day).filter((d) => this.kanban.updates.span(project.id, d).until <= dueAt);
+      if (days.length && !taken && !waits) {
         const [day] = days;
         const from = days.at(-1);
         const update = this.kanban.updates.get(key, day, from < day ? { from } : {});
-        mail.lease = { id: crypto.randomUUID(), by: me, day, due: dueAt, until: new Date(Date.now() + LEASE_MS).toISOString() };
+        mail.lease = { id: crypto.randomUUID(), by: me, day, until: new Date(Date.now() + LEASE_MS).toISOString() };
         mails.push({ id: mail.lease.id, project: key, day, ...mailOf(update, { base }) });
       }
       saves.push([project.id, { ...all, [receiver]: mail }]);
@@ -106,11 +105,11 @@ export class Mails {
     const all = row && this.read(row.project_id);
     const mail = all?.[row.receiver];
     if (!mail || mail.lease.by !== me || !this.kanban.access.admits(row.project_id)) throw new ApiError(404, `No email of yours has the id ${id}. It was handed out again since, or is done`);
-    const { day, due } = mail.lease;
+    const { day } = mail.lease;
     mail.lease = null;
     const why = input?.sent === true ? null : oneOf(input?.why ?? 'away', MAIL_TROUBLE, 'why');
     const said = why && text(input?.problem, 'problem', { max: 500, required: true });
-    if (!why || why === 'unsure') Object.assign(mail, { sent: { day, at: now(), ...(why && { unsure: said }) }, due, problem: null });
+    if (!why || why === 'unsure') Object.assign(mail, { sent: { day, at: now(), ...(why && { unsure: said }) }, problem: null });
     else {
       const tries = (mail.problem?.tries ?? 0) + 1;
       const again = why === 'login' ? AGAIN_LOGIN_MIN : AGAIN_MIN;

@@ -611,6 +611,18 @@ test('a page about yesterday counts what was finished then, and what the board k
   assert.deepEqual(section(await update(key, TODAY()), 'changed').map((i) => i.text), ['A calendar. Users have it now (v3).']);
 });
 
+test('a task that is finished in the same millisecond as the result before it counts for the next part', async () => {
+  const key = await lead();
+  const b = await bet(key, 'A calendar');
+  await done(key, 'One month', { epic: b.epic });
+  await next(key, 'ann');
+  await check(key, 'not_enough', { after: { is: '14 commands', how: 'counted' }, follow_up: 'More' });
+  await done(key, 'The other months', { epic: b.epic });
+  sql('UPDATE tasks SET completed_at = (SELECT stage_since FROM bets WHERE project_id = tasks.project_id) WHERE project_id = ? AND title = ?', idOf(key), 'The other months');
+  sql("UPDATE bets SET results = json_set(results, '$[0].at', stage_since) WHERE project_id = ?", idOf(key));
+  assert.match(section(await update(key, TODAY()), 'changed')[0].text, /Since then 1 task of its follow-up is done\.$/);
+});
+
 test('a task that was finished before it was put into a bet counts there too', async () => {
   const key = await lead();
   const b = await bet(key, 'A calendar');
@@ -621,6 +633,12 @@ test('a task that was finished before it was put into a bet counts there too', a
   const u = await update(key);
   assert.deepEqual(section(u, 'changed').map((i) => i.text), ['A calendar. 1 task done so far.']);
   assert.match(section(u, 'next')[0].text, /Being built: 1 of 2 tasks done\.$/);
+  // But not on a page about days on which that bet didn't exist yet.
+  const noon = Date.parse(startOf(TODAY())) - 12 * HOUR;
+  sql('UPDATE tasks SET completed_at = ? WHERE project_id = ? AND number = ?', new Date(noon).toISOString(), idOf(key), Number(early.split('-')[1]));
+  const { updates } = s.app.kanban;
+  const before = updates.build(s.app.kanban.projectRow(key), updates.span(idOf(key), dayOf(noon - 24 * HOUR), dayOf(noon)));
+  assert.deepEqual(section(before, 'changed').map((i) => i.text), ['Early.']);
 });
 
 test('a bet that users got and that somebody stopped, on a day without work, is told without counting tasks', async () => {

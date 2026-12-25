@@ -228,7 +228,8 @@ export class Updates {
     const at = { project, from, until, cut: (words, n) => clip(words, Math.round(n * scale)), first: (words, n) => first(words, Math.round(n * scale)) };
     const tasks = this.q("SELECT * FROM tasks WHERE project_id = ? AND type <> 'epic' AND status = 'done' AND completed_at >= ? AND completed_at < ? ORDER BY completed_at, id").all(project.id, from, until);
     const now = this.q('SELECT * FROM bets WHERE project_id = ? ORDER BY number').all(project.id);
-    const bets = now.map((b) => this.asOf(b, until));
+    // One that was accepted after that is none of theirs, though a task that was finished by then may have been put into it since.
+    const bets = now.filter((b) => !(b.accepted_at >= until)).map((b) => this.asOf(b, until));
     // Of each bet the last one: a bet that helped twice is one that helped.
     const results = bets.flatMap((b) => JSON.parse(b.results).filter((r) => r.at >= from && r.at < until).slice(-1).map((r) => ({ bet: b, ...r }))).sort((a, b) => (a.at < b.at ? -1 : 1));
     const told = new Set(); // results that are said where the change itself is
@@ -318,9 +319,7 @@ export class Updates {
       if (result) {
         told.add(result);
         const line = this.resultOf(at, result, mine);
-        // What was finished for the next part since then.
-        const since = mine.filter((t) => t.completed_at > result.at).length;
-        const next = !since ? '' : state === 'built' ? ` Since then ${lower(It)} was built.${hands}` : some ? ` Since then ${plural(since, 'task')} of ${follows ? 'its follow-up' : 'the rest'} ${since === 1 ? 'is' : 'are'} done.` : '';
+        const next = !done ? '' : state === 'built' ? ` Since then ${lower(It)} was built.${hands}` : some ? ` Since then ${plural(done, 'task')} of ${follows ? 'its follow-up' : 'the rest'} ${done === 1 ? 'is' : 'are'} done.` : '';
         items.unshift({ ...line, text: `${line.text}${next}` });
         continue;
       }
