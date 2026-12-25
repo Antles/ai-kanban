@@ -723,7 +723,13 @@ export const MIGRATIONS = [
   END;`,
 
   // KB-129: how long a heartbeat asked to keep the claim, in milliseconds, so a long check isn't cut short and sleep still doesn't count.
-  `ALTER TABLE heard ADD COLUMN hold_ms INTEGER;`,
+  // Clear heard whenever a claim changes or ends (assignee, review_assignee or status) so a hold never carries over to the next claim.
+  `ALTER TABLE heard ADD COLUMN hold_ms INTEGER;
+  CREATE TRIGGER heard_clear_on_claim_change AFTER UPDATE OF assignee, review_assignee, status ON tasks
+    WHEN NEW.assignee IS NOT OLD.assignee OR NEW.review_assignee IS NOT OLD.review_assignee OR NEW.status IS NOT OLD.status
+  BEGIN
+    DELETE FROM heard WHERE task_id = NEW.id;
+  END;`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

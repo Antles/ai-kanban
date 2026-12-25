@@ -45,7 +45,8 @@ export class Awake {
 }
 
 // When the agent on each task was last heard, for one that works for a long time without writing anything on the board. Like a Map of task id
-// to milliseconds, but it outlives the board: after a restart an agent has as long as before.
+// to milliseconds, but it outlives the board: after a restart an agent has as long as before. A DB trigger clears a task's row whenever its
+// assignee, review_assignee or status changes, so a hold never carries over to the next claim.
 export class Heard {
   constructor(kanban) {
     this.q = (sql) => kanban.q(sql);

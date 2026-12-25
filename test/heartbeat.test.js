@@ -274,3 +274,115 @@ test('the guide and MCP instructions explain heartbeat in the loop section', asy
   assert.ok(instrLoopLine, 'has Project loops line');
   assert.match(instrLoopLine, /heartbeat \(minutes: 60\)/);
 });
+
+test('a Director move, stopped bet, or reassign/unassign after expiry refuses tick and submit, while comments and ordinary edits still allow reclaim', async () => {
+  await setupProject('HB9', 30);
+
+  // 1. Director moves task from todo to backlog after expiry.
+  const moved = await makeTask('HB9', 'Moved to backlog', ['done']);
+  await s.rpc('claim_task', { task: moved }, 'ann');
+  backdate(moved, 31);
+  s.app.kanban.reclaimExpiredClaims(s.app.kanban.projectRow('HB9').id);
+  await s.director('PATCH', `/api/tasks/${moved}`, { status: 'backlog' });
+
+  const movedTick = await s.call('POST', `/api/tasks/${moved}/criteria`, { items: [0], evidence: 'ok' }, 'ann');
+  assert.equal(movedTick.status, 409);
+  assert.match(movedTick.body.error, /expired.*changed since/i);
+  const movedSubmit = await s.call('POST', `/api/tasks/${moved}/submit`, { summary: 'done' }, 'ann');
+  assert.equal(movedSubmit.status, 409);
+  assert.match(movedSubmit.body.error, /expired.*changed since/i);
+  const movedRow = (await s.call('GET', `/api/tasks/${moved}`)).body;
+  assert.equal(movedRow.status, 'backlog');
+  assert.equal(movedRow.assignee, null);
+
+  // 2. Stopped bet (letGoOfTasks) moves task to backlog with shelved = 1, logged as updated.
+  const epic = (await s.director('POST', '/api/tasks', { project: 'HB9', title: 'Bet epic', type: 'epic' })).body;
+  const betTask = (await s.director('POST', '/api/tasks', { project: 'HB9', title: 'Bet work', status: 'todo', epic: epic.key, criteria: ['done'] })).body.key;
+  await s.rpc('claim_task', { task: betTask }, 'ann');
+  backdate(betTask, 31);
+  s.app.kanban.reclaimExpiredClaims(s.app.kanban.projectRow('HB9').id);
+  s.app.kanban.letGoOfTasks(epic.id, { note: 'Bet stopped', madeSince: '2000-01-01T00:00:00.000Z', by: 'human', ts: new Date().toISOString() });
+
+  const betTick = await s.call('POST', `/api/tasks/${betTask}/criteria`, { items: [0], evidence: 'ok' }, 'ann');
+  assert.equal(betTick.status, 409);
+  const betSubmit = await s.call('POST', `/api/tasks/${betTask}/submit`, { summary: 'done' }, 'ann');
+  assert.equal(betSubmit.status, 409);
+  const betDb = s.app.kanban.taskRow(betTask);
+  assert.equal(betDb.status, 'backlog');
+  assert.equal(betDb.shelved, 1);
+  assert.equal(betDb.assignee, null);
+
+  // 3. Assigned to bob and unassigned again after expiry.
+  const bounced = await makeTask('HB9', 'Reassigned and cleared', ['done']);
+  await s.rpc('claim_task', { task: bounced }, 'ann');
+  backdate(bounced, 31);
+  s.app.kanban.reclaimExpiredClaims(s.app.kanban.projectRow('HB9').id);
+  await s.director('PATCH', `/api/tasks/${bounced}`, { assignee: 'bob' });
+  await s.director('PATCH', `/api/tasks/${bounced}`, { assignee: null });
+
+  const bouncedTick = await s.call('POST', `/api/tasks/${bounced}/criteria`, { items: [0], evidence: 'ok' }, 'ann');
+  assert.equal(bouncedTick.status, 409);
+  const bouncedSubmit = await s.call('POST', `/api/tasks/${bounced}/submit`, { summary: 'done' }, 'ann');
+  assert.equal(bouncedSubmit.status, 409);
+  assert.equal((await s.call('GET', `/api/tasks/${bounced}`)).body.assignee, null);
+
+  // 4. Comment and ordinary title edit after expiry still allow ann to auto-reclaim.
+  const edited = await makeTask('HB9', 'Edited only', ['done']);
+  await s.rpc('claim_task', { task: edited }, 'ann');
+  backdate(edited, 31);
+  s.app.kanban.reclaimExpiredClaims(s.app.kanban.projectRow('HB9').id);
+  await s.director('POST', `/api/tasks/${edited}/comments`, { body: 'still checking?' });
+  await s.director('PATCH', `/api/tasks/${edited}`, { title: 'Edited only (renamed)' });
+
+  const editedTick = await s.rpc('check_criteria', { task: edited, items: [0], evidence: 'passed' }, 'ann');
+  assert.equal(editedTick.error, undefined);
+  assert.equal(editedTick.reclaimed, true);
+  assert.equal(editedTick.status, 'in_progress');
+  assert.equal((await s.call('GET', `/api/tasks/${edited}`)).body.assignee, 'ann');
+});
+
+test('reassignment and changes verdict clear active heartbeat holds so the next claim expires at the normal TTL', async () => {
+  await setupProject('HB10', 30);
+
+  // 1. Director reassigns ann -> bob via PATCH while ann holds a 240m heartbeat.
+  const reassigned = await makeTask('HB10', 'Reassigned hold', ['done']);
+  await s.rpc('claim_task', { task: reassigned }, 'ann');
+  await s.rpc('heartbeat', { task: reassigned, minutes: 240 }, 'ann');
+  assert.equal(s.app.kanban.beats.hold(s.app.kanban.taskRow(reassigned).id)?.hold_ms, 240 * 60_000);
+
+  // Ordinary edits/comments keep the hold alive.
+  await s.director('PATCH', `/api/tasks/${reassigned}`, { title: 'Reassigned hold (edited)' });
+  await s.director('POST', `/api/tasks/${reassigned}/comments`, { body: 'ping' });
+  assert.equal(s.app.kanban.beats.hold(s.app.kanban.taskRow(reassigned).id)?.hold_ms, 240 * 60_000);
+
+  // Reassigning clears it immediately so bob expires at the normal 30m TTL.
+  await s.director('PATCH', `/api/tasks/${reassigned}`, { assignee: 'bob' });
+  assert.equal(s.app.kanban.beats.hold(s.app.kanban.taskRow(reassigned).id), null);
+  backdate(reassigned, 31);
+  s.app.kanban.reclaimExpiredClaims(s.app.kanban.projectRow('HB10').id);
+  const reassignedAfter = (await s.call('GET', `/api/tasks/${reassigned}`)).body;
+  assert.equal(reassignedAfter.assignee, null);
+  assert.equal(reassignedAfter.status, 'todo');
+
+  // 2. Reviewer holds a 240m heartbeat, then gives a changes verdict; author's rework claim expires at the normal 30m TTL.
+  const reworked = await makeTask('HB10', 'Rework hold', ['done']);
+  await s.rpc('claim_task', { task: reworked }, 'ann');
+  await s.rpc('check_criteria', { task: reworked, items: [0], evidence: 'ok' }, 'ann');
+  await s.rpc('submit_for_review', { task: reworked, summary: 'ready' }, 'ann');
+
+  await s.rpc('claim_task', { task: reworked }, 'bob');
+  await s.rpc('heartbeat', { task: reworked, minutes: 240 }, 'bob');
+  assert.equal(s.app.kanban.beats.hold(s.app.kanban.taskRow(reworked).id)?.hold_ms, 240 * 60_000);
+
+  const verdict = await s.rpc('review_task', { task: reworked, verdict: 'changes', feedback: 'fix it' }, 'bob');
+  assert.equal(verdict.error, undefined);
+  assert.equal(s.app.kanban.beats.hold(s.app.kanban.taskRow(reworked).id), null);
+
+  await s.rpc('claim_task', { task: reworked }, 'ann');
+  assert.equal(s.app.kanban.beats.hold(s.app.kanban.taskRow(reworked).id), null);
+  backdate(reworked, 31);
+  s.app.kanban.reclaimExpiredClaims(s.app.kanban.projectRow('HB10').id);
+  const reworkedAfter = (await s.call('GET', `/api/tasks/${reworked}`)).body;
+  assert.equal(reworkedAfter.assignee, null);
+  assert.equal(reworkedAfter.status, 'todo');
+});

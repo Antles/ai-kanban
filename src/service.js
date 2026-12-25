@@ -2561,7 +2561,6 @@ export class Kanban {
           at: ts,
         });
       this.q('UPDATE tasks SET assignee = NULL, status = ?, checkpoint = ?, updated_at = ? WHERE id = ?').run(next, note, ts, row.id);
-      this.beats.delete(row.id);
       this.placeInColumn(projectId, next, row.id);
       this.log(projectId, row.id, taskKey(row), 'system', 'claim_expired', {
         previous_assignee: row.assignee,
@@ -2578,7 +2577,6 @@ export class Kanban {
     for (const row of reviews) {
       if (!isExpired(row.id, row.review_claimed_at ?? row.updated_at)) continue;
       this.q('UPDATE tasks SET review_assignee = NULL, review_claimed_at = NULL, updated_at = ? WHERE id = ?').run(ts, row.id);
-      this.beats.delete(row.id);
       this.log(projectId, row.id, taskKey(row), 'system', 'review_claim_expired', {
         previous_reviewer: row.review_assignee,
         ttl_minutes: ttlMinutes,
@@ -2686,7 +2684,6 @@ export class Kanban {
       });
     }
     const ts = now();
-    if (!same(row.review_assignee, agent)) this.beats.delete(row.id);
     this.q('UPDATE tasks SET review_assignee = ?, review_claimed_at = ?, updated_at = ? WHERE id = ?').run(agent, ts, ts, row.id);
     this.log(row.project_id, row.id, key, agent, 'review_claimed', {
       review_assignee: [row.review_assignee ?? null, agent],
@@ -2825,7 +2822,6 @@ export class Kanban {
     this.bets.assertMayMove(row, status);
     const ts = now();
     const stamps = statusTimestamps(row, status, ts);
-    if (!same(row.assignee, agent)) this.beats.delete(row.id);
     this.q(
       'UPDATE tasks SET shelved = 0, assignee = ?, status = ?, started_at = ?, completed_at = ?, updated_at = ? WHERE id = ?',
     ).run(agent, status, stamps.started_at, stamps.completed_at, ts, row.id);
@@ -2999,16 +2995,33 @@ export class Kanban {
     return null;
   }
 
-  // Non-null when row is unassigned because actor's own claim expired and nobody else took or moved it since.
+  // Non-null when row is unassigned because actor's own claim expired and nobody else took, moved or shelved it since.
   canReclaimExpired(row, actor) {
-    if (row.assignee || !actor || !['todo', 'backlog'].includes(row.status)) return null;
-    const last = this.q(
+    if (row.assignee || row.shelved || !actor || !['todo', 'backlog'].includes(row.status)) return null;
+    const events = this.q(
       `SELECT actor, action, detail, created_at FROM activity
-       WHERE task_id = ? AND action IN ('claimed', 'released', 'claim_expired', 'submitted', 'reviewed', 'shelved')
-       ORDER BY id DESC LIMIT 1`,
-    ).get(row.id);
-    if (!last || last.action !== 'claim_expired') return null;
-    return same(JSON.parse(last.detail).previous_assignee, actor) ? last : null;
+       WHERE task_id = ? AND action IN ('claimed', 'released', 'claim_expired', 'submitted', 'reviewed', 'shelved', 'escalated', 'rework_unpinned', 'merged', 'updated')
+       ORDER BY id DESC`,
+    ).all(row.id);
+    for (const ev of events) {
+      if (ev.action === 'updated') {
+        const changes = (() => {
+          try {
+            return JSON.parse(ev.detail)?.changes;
+          } catch {
+            return null;
+          }
+        })();
+        // Ordinary edits (title, description, labels, etc.) may follow an expiry; status, assignee or shelved changes must not be undone.
+        if (changes && (Object.hasOwn(changes, 'status') || Object.hasOwn(changes, 'assignee') || Object.hasOwn(changes, 'shelved'))) {
+          return null;
+        }
+        continue;
+      }
+      if (ev.action !== 'claim_expired') return null;
+      return same(JSON.parse(ev.detail).previous_assignee, actor) ? ev : null;
+    }
+    return null;
   }
 
   reclaimExpiredIfOurs(row, actor, role = 'agent') {
@@ -3131,7 +3144,6 @@ export class Kanban {
       if (row.status === 'review' && !status && row.review_assignee && (row.review_assignee === name || force || role === 'director')) {
         const ts = now();
         this.q('UPDATE tasks SET review_assignee = NULL, review_claimed_at = NULL, updated_at = ? WHERE id = ?').run(ts, row.id);
-        this.beats.delete(row.id);
         this.log(row.project_id, row.id, key, name ?? 'anonymous', 'review_released', {
           review_assignee: [row.review_assignee, null],
         });
@@ -3155,7 +3167,6 @@ export class Kanban {
         // No checkpoint keeps the note; an empty one ("") clears it.
         `UPDATE tasks SET assignee = NULL, review_assignee = NULL, review_claimed_at = NULL, status = ?, started_at = ?, completed_at = ?, updated_at = ?${note === undefined ? '' : ', checkpoint = ?'} WHERE id = ?`,
       ).run(next, stamps.started_at, stamps.completed_at, ts, ...(note === undefined ? [] : [note]), row.id);
-      this.beats.delete(row.id);
       if (next !== row.status) this.placeInColumn(row.project_id, next, row.id);
       this.unshelve(row, next, role);
       this.log(row.project_id, row.id, key, name ?? 'anonymous', 'released', {
@@ -3187,6 +3198,16 @@ export class Kanban {
       const key = taskKey(row);
       const reclaimed = !row.assignee ? this.reclaimExpiredIfOurs(row, actor, role) : null;
       const current = reclaimed ? this.taskRow(row.id) : row;
+      if (!current.assignee && role !== 'director') {
+        const expired = this.expiredClaimFor(current, actor);
+        if (expired) {
+          throw new ApiError(
+            409,
+            `${key} isn't claimed by ${actor}: your claim expired at ${expired.created_at}, and the task changed since. Claim it again (claim_task ${key}) if it should still be worked on.`,
+            { assignee: null, expired_at: expired.created_at },
+          );
+        }
+      }
       this.assertTaskHolder(current, actor, role);
       const criteria = readCriteria(current.criteria);
       if (!criteria.length) throw new ApiError(400, `${key} has no acceptance criteria`);
@@ -3298,6 +3319,14 @@ export class Kanban {
       if (row.status === 'done') throw new ApiError(409, `${key} is already done`);
       if (role !== 'director' && !row.assignee) {
         if (allowExpired && this.canReclaimExpired(row, actor)) return key;
+        const expired = this.expiredClaimFor(row, actor);
+        if (expired) {
+          throw new ApiError(
+            409,
+            `${key} isn't claimed by ${actor}: your claim expired at ${expired.created_at}, and the task changed since. Claim it again (claim_task ${key}) if it should still be worked on.`,
+            { assignee: null, expired_at: expired.created_at },
+          );
+        }
         throw new ApiError(409, `${key} isn't claimed. Claim it first (claim_task ${key}), then submit.`);
       }
       this.assertTaskHolder(row, actor, role);
@@ -3341,7 +3370,6 @@ export class Kanban {
         // The resume note is about unfinished work; once it's submitted, it would only mislead a rework briefing.
         `UPDATE tasks SET status = 'review', handoff = ?, rework = 0, checkpoint = NULL, review_assignee = NULL, review_claimed_at = NULL, started_at = ?, completed_at = ?, updated_at = ? WHERE id = ?`,
       ).run(JSON.stringify(handoff), stamps.started_at, stamps.completed_at, handoff.submitted_at, row.id);
-      this.beats.delete(row.id);
       if (row.status !== 'review') this.placeInColumn(row.project_id, 'review', row.id);
       this.unshelve(row, 'review', role);
       this.requestProof(row, handoff, actor);
