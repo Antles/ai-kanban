@@ -3,7 +3,7 @@
 Thanks for helping. You need Node 22.13 or newer and git. There is nothing to install and no build step.
 
 ```bash
-npm test                 # everything, about half a minute
+npm test                 # everything, about a minute and a half on a quiet Mac (about four under heavy load)
 npm run demo             # a whole loop with pretend agents, no API keys; watch it on the board
 npm run demo -- --exit   # the same at full speed, checked, as CI runs it
 npm run proof            # a team of two on two machines, in containers; needs Docker and openssl, about five minutes
