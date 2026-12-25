@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import { agentCommand, agentEnv, apartEnv, cutOffBy, findUsageLimit, keyFor, limitPatterns, limitedCommand, limitsOf, parseOutput, resetAt, troubleIn } from './agents.js';
+import { agentCommand, agentEnv, apartEnv, cutOffBy, deniedIn, findUsageLimit, ignoredRulesIn, keyFor, limitPatterns, limitedCommand, limitsOf, parseOutput, resetAt, troubleIn } from './agents.js';
 import { afterAwake } from './awake.js';
 import { boardFetch, boardIsAway, rest as waitFor } from './board-fetch.js';
 import { sweep, withFolder } from './lead-folder.js';
@@ -273,11 +273,11 @@ export function createWorker(opts, spec, deps = {}) {
   }
 
   // The board's side of a turn, for an agent that only answers in text. Returns why nothing came of it, or null.
-  async function applyReply(turn, reply, dir) {
+  async function applyReply(turn, reply, dir, { note: turnNote } = {}) {
     const { task } = turn;
     if (turn.lead_turn) {
       if (reply.plan_error || !reply.plan) return reply.plan_error ?? 'it gave no JSON block';
-      await api('POST', `${leadUrl(turn)}/answer`, { answer: reply.plan, ...(turn.commits && { commits: turn.commits }) });
+      await api('POST', `${leadUrl(turn)}/answer`, { answer: reply.plan, ...(turn.commits && { commits: turn.commits }), ...(turnNote && { note: turnNote }) });
       return null;
     }
     if (turn.action === 'implement') {
@@ -344,9 +344,11 @@ export function createWorker(opts, spec, deps = {}) {
     const text = spec.protocol === 'text' || Boolean(turn.lead_turn);
     const limits = apart && turn.lead_turn.limits;
     const local = limits === 'run' && Boolean(spec.limits.run_local) && (await localIsSafe());
-    const prompt = again ? repairPrompt(turn, again) : text ? buildTextPrompt(turn, { project: opts.project, agent: me, ...(apart && { dir, local, setup: apart.setup }) }) : buildMcpPrompt(turn, dir);
+    const prompt = again ? repairPrompt(turn, again, apart ? { dir, local, setup: apart.setup } : {}) : text ? buildTextPrompt(turn, { project: opts.project, agent: me, ...(apart && { dir, local, setup: apart.setup }) }) : buildMcpPrompt(turn, dir);
+    const logDir = apart && !opts.dryRun && spec.output === 'agy-json' ? fs.mkdtempSync(path.join(os.tmpdir(), 'ai-kanban-agy-log-')) : null;
+    const logFile = logDir ? path.join(logDir, 'agy.log') : null;
     const command = apart
-      ? limitedCommand(spec, limits, { prompt, dir, local, closed: [repo] })
+      ? limitedCommand(spec, limits, { prompt, dir, local, closed: [repo], logFile })
       : agentCommand(spec, 'headless', { prompt, repo, project: opts.project, board: opts.url, apiKey: opts.apiKey });
     // Headless Claude Code stops a background command after 10 minutes unless it asks for longer. A default that was set by hand stands.
     if (!apart && !turn.lead_turn && spec.output === 'claude-json' && ['implement', 'review'].includes(turn.action) && process.env.BASH_DEFAULT_TIMEOUT_MS === undefined && spec.env?.BASH_DEFAULT_TIMEOUT_MS === undefined) {
@@ -358,6 +360,7 @@ export function createWorker(opts, spec, deps = {}) {
     }
     // Stopped while its folder was being made. A CLI that began now would go on after this program.
     if (signal?.aborted) {
+      if (logDir) fs.rmSync(logDir, { recursive: true, force: true });
       await settle(turn, { reason: CUT_OFF.stopped, dir, cut: 'stopped' });
       return { cut: 'stopped', why: CUT_OFF.stopped };
     }
@@ -398,9 +401,16 @@ export function createWorker(opts, spec, deps = {}) {
     const timer = held ? setInterval(() => beat().catch(() => {}), every) : null;
     const startedAt = now();
     let out;
+    let logText = '';
     try {
       out = await run(command, { cwd: dir, timeoutMs: opts.turnTimeoutMinutes * 60_000, signal: over.signal, started: (pid) => note?.runs(pid) });
     } finally {
+      if (logFile) {
+        try {
+          logText = fs.readFileSync(logFile, 'utf8');
+        } catch {}
+        fs.rmSync(logDir, { recursive: true, force: true });
+      }
       clearInterval(timer);
       shared.beats.delete(mark);
       if (shared.folders.get(dir) === here) shared.folders.delete(dir);
@@ -419,6 +429,9 @@ export function createWorker(opts, spec, deps = {}) {
     const own = failed ? `${told}\n${out.stderr}`.trim().slice(-4000) : '';
     const limit = failed && !out.timedOut ? findUsageLimit(own, limitPatterns(spec)) : null;
     const cut = limit ? 'usage' : out.stopped ? 'stopped' : !failed || out.timedOut ? null : (cutOffBy(own) ?? (online() ? (out.slept > 0 ? 'asleep' : null) : 'offline'));
+    const denied = !out.timedOut && !cut ? deniedIn(spec, out.stdout, logText) : null;
+    const ignored = ignoredRulesIn(spec, logText, out.stderr, out.stdout);
+    if (ignored) log(ignored);
     // Antigravity can end as a success with nothing to say when a command was refused.
     const silent = !failed && !out.timedOut && spec.output === 'agy-json' && !parsed.text.trim();
     let why = cut ? CUT_OFF[cut] : out.timedOut ? `it ran longer than ${opts.turnTimeoutMinutes} minutes` : failed ? `its CLI failed (${out.signal ?? `status ${out.code}`})${spec.output === 'text' ? lastWords(out.stderr, told) : lastWords(told, out.stderr)}` : null;
@@ -426,12 +439,12 @@ export function createWorker(opts, spec, deps = {}) {
       const reply = parseReply(parsed.text, prompt);
       try {
         // A CLI may finish its work and still exit badly, so a usable answer counts.
-        const nothing = await applyReply(turn, reply, dir);
-        why = nothing ? (why ?? nothing) : null;
+        const nothing = await applyReply(turn, reply, dir, { note: ignored });
+        why = nothing ? (why ?? denied ?? nothing) : null;
         if (!nothing) turn.answered = true;
       } catch (err) {
         // What is wrong with an answer is mostly its form. The agent gets one chance to put that right, in the same folder.
-        if (apart && !again && err.status === 400) {
+        if (apart && !again && !denied && err.status === 400) {
           log(`the board refused its answer (${err.message.slice(0, 300)}); asking once more`);
           return turnIn(turn, dir, repo, { apart, again: { problems: err.missing ?? [err.message], reply: parsed.text } });
         }
@@ -443,9 +456,11 @@ export function createWorker(opts, spec, deps = {}) {
       await git(dir, ['reset', '--hard', '--quiet']);
       await git(dir, ['clean', '-fdq']);
     }
-    const left = await settle(turn, { reason: why ?? (silent ? SILENT : 'its session ended'), dir, cut, tail: cut ? '' : tail });
+    const fallback = denied ?? SILENT;
+    const reason = [why ?? (silent ? fallback : 'its session ended'), ignored].filter(Boolean).join('; ');
+    const left = await settle(turn, { reason, dir, cut, tail: cut ? '' : tail });
     // A task or a review that was handed in got done, whatever was said at the end.
-    if (silent && !why && !turn.answered && (left || !['implement', 'review'].includes(turn.action))) why = SILENT;
+    if (silent && !why && !turn.answered && (left || !['implement', 'review'].includes(turn.action))) why = fallback;
     return { cut, limit, reset: limit && resetAt(own, limitPatterns(spec), now()), why: why ?? (left ? 'its session ended without finishing' : null) };
   }
 
