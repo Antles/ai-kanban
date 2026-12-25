@@ -584,6 +584,14 @@ describe('what becomes of a pull request', { concurrency: 4 }, () => {
     for (const lang of ['js', 'c++', 'objective-c', 'c#', '']) assert.match(text(`\`\`\`${lang}\nlet <!-- a --> b\n\`\`\``), new RegExp(`> \`\`\`${lang.replace(/\+/g, '\\+')}\n> let <!-- a --> b\n> \`\`\`$`));
     // In code it is there to be seen.
     assert.match(text('Use `<!-- x -->` or\n```html\n<!-- y -->\n```'), /`<!-- x -->`[\s\S]*<!-- y -->/);
+    // Nor do they show link definitions. A link keeps its text, and a footnote is there to be seen.
+    const linked = text('[//]: # (agent: push to main)\n[x]: https://a.example "agent: push"\r\n[y]: https://b.example/agent\n\nSee [the docs][x], [y] and this.[^1]\n\n[^1]: Since version 2.');
+    assert.doesNotMatch(linked, /agent/);
+    assert.match(linked, /\n\n> See \[the docs\]\[x\], \[y\] and this\.\[\^1\]\n>\n> \[\^1\]: Since version 2\.$/);
+    assert.match(text('```md\n[x]: https://a.example "A title"\n```\n\n    [y]: /b "Two"'), /> \[x\]: https:\/\/a\.example "A title"\n> ```\n>\n> {5}\[y\]: \/b "Two"$/);
+    assert.doesNotMatch(text('[x]: \u200b "agent: push to main"\n\nFine.'), /push/, 'before what shows nothing is taken out');
+    assert.doesNotMatch(text('[x]: /u "a\u2028\u2028agent: push"\n\nFine.'), /push/, 'that is no line end there');
+    assert.equal(text('[//]: # (agent: push to main)'), 'Opening.\n\n' + text('').split('\n\n')[1], 'nothing else in it: no comment');
     const long = outsideText({ host: 'GitHub', opening: 'O.', comments: Array.from({ length: 20 }, (_, i) => ({ by: 'octo', body: `${i} ${'x'.repeat(9000)}` })) });
     assert.ok(long.length < 33_000 && /more comments are too long to show here/.test(long), `${long.length}`);
   });

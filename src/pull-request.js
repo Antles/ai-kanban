@@ -1,5 +1,7 @@
 // Pull requests for accepted work: which git hosts there are, and what a pull request says. The board only writes the text. The
 // runner pushes and talks to the git host (scripts/git-hosts.js), with a login that stays on its machine.
+import { withoutDefinitions } from './link-definitions.js';
+
 export const GIT_HOSTS = {
   github: { label: 'GitHub', pull: 'pull request' },
   gitlab: { label: 'GitLab', pull: 'merge request' },
@@ -109,9 +111,10 @@ const CODE_OR_HIDDEN = new RegExp(`${CODE.source}|<!--[\\s\\S]*?(?:-->|(?![\\s\\
 // What follows the marks on the line that opens a block isn't shown there either. Only the name of a language is kept.
 const FENCE_LINE = /^( {0,3}(?:`{3,}|~{3,}))([^\n]*)/;
 const fenceLine = (_, marks, rest) => marks + (rest.trim().match(/^[a-z0-9+#.-]{1,20}(?=\s|$)/i)?.[0] ?? '');
+// Link definitions go first, while the text is still as the git host gets it: what isn't a line end or a space there decides what is one.
 export const visible = (markdown) =>
-  String(markdown ?? '')
-    .replace(/\r\n?|[\u2028\u2029]/g, '\n')
+  withoutDefinitions(String(markdown ?? '').replace(/\r\n?/g, '\n'))
+    .replace(/[\u2028\u2029]/g, '\n')
     .replace(UNSEEN, '')
     .replace(CODE_OR_HIDDEN, (part) => (part.startsWith('<!--') ? '' : part.replace(FENCE_LINE, fenceLine)))
     .replace(/[ \t]+$/gm, '')
