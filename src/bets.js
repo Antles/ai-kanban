@@ -402,12 +402,17 @@ export class Bets {
     return out;
   }
 
-  // The findings that no choice has seen: checked since the last one, or back after it was put away, or left out of it for length. One that
-  // was only seen once more is nothing new.
-  unseen(projectId) {
+  // The findings that no choice has settled: checked since the last one, or back after it was put away, or left out of it for length, or shown
+  // to it and answered with "later". One that was only seen once more is nothing new. waiting: a "later" still waits, and those that the last
+  // choice left out or put off wait with it.
+  unseen(projectId, { waiting = false } = {}) {
     const last = this.lastTurn(projectId, 'done');
     const since = last?.started_at ?? '';
-    const left = (last && JSON.parse(last.about).unseen) || [];
+    let left = [];
+    if (last && !waiting) {
+      const { unseen = [], shown = [] } = JSON.parse(last.about);
+      left = JSON.parse(last.answer).later ? [...unseen, ...shown] : unseen;
+    }
     const found = this.q(
       `SELECT id FROM findings WHERE project_id = ? AND state IN ('holds', 'partly') AND same_as IS NULL
        AND (json_extract(checked, '$.at') > ? OR json_extract(dismissed, '$.back_at') > ? OR id IN (SELECT value FROM json_each(?)))`,
@@ -441,7 +446,7 @@ export class Bets {
     return `${later.by} chooses again once ${later.at_most_unfinished ? `at most ${plural(later.at_most_unfinished, 'task')} ${later.at_most_unfinished === 1 ? 'is' : 'are'} unfinished` : 'every task is finished'}: ${line(later.why, 300).replace(/([^.!?…])$/, '$1.')}`;
   }
 
-  // Whether to choose now: {kind, about}, {wait} or null. There has to be checked evidence that no choice has seen, or that the last one left for
+  // Whether to choose now: {kind, about}, {wait} or null. There has to be checked evidence that no choice has settled, or that the last one left for
   // later. idle: nothing on the board can move by itself, so waiting for that to get less would be waiting for good.
   chooseStep(projectId, { idle = false } = {}) {
     const running = this.running(projectId);
@@ -453,8 +458,9 @@ export class Bets {
     const until = failed.length >= MAX_FAILURES && Date.parse(failed.at(-1).ended_at) + AGAIN_MS;
     if (until > Date.now()) return { wait: `Choosing came to nothing ${failed.length} times (${failed.at(-1).note}). It is tried again at ${clock(until)}.` };
     const since = last?.started_at ?? '';
-    if (!this.choosable(projectId, this.unseen(projectId)) && !this.kanban.results.news(projectId, since)) {
-      if (!this.putOff(projectId)) return null;
+    const waiting = Boolean(this.putOff(projectId));
+    if (!this.choosable(projectId, this.unseen(projectId, { waiting })) && !this.kanban.results.news(projectId, since)) {
+      if (!waiting) return null;
       const waits = !idle && this.sayPutOff(projectId);
       if (waits) return { wait: waits };
     }
@@ -669,9 +675,10 @@ export class Bets {
     }
     const left = Object.fromEntries(Object.entries(lists).filter(([k, l]) => all[k].length > l.length).map(([k, l]) => [k, all[k].length - l.length]));
     const shown = given.slice(0, lists.findings.length);
-    const missed = new Set(unseen);
-    for (const f of shown) missed.delete(f.id);
-    this.q("UPDATE lead_turns SET about = json_set(about, '$.unseen', json(?)) WHERE id = ?").run(JSON.stringify([...missed]), row.id);
+    // Only what was there to choose from can have been left out: a finding that a task is about didn't miss out for length.
+    const ids = shown.map((f) => f.id);
+    const missed = found.filter((f) => unseen.has(f.id) && !ids.includes(f.id)).map((f) => f.id);
+    this.q("UPDATE lead_turns SET about = json_set(about, '$.shown', json(?), '$.unseen', json(?)) WHERE id = ?").run(JSON.stringify(ids), JSON.stringify(missed), row.id);
     lists.findings = shown.map((f, i) => [f, lists.findings[i]]).sort(([a], [b]) => rank(a) - rank(b)).map(([, said]) => said);
     return { ...rest, ...lists, ...(Object.keys(left).length && { left_out: left }) };
   }
