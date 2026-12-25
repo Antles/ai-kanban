@@ -61,6 +61,7 @@ Each version says what changed and whether you need to do anything when you upgr
 - The loop window no longer swaps out an agent that is waiting on the board. Some CLIs fold repeated `loop_next_turn` calls into one
   line, so the screen barely changes. It now takes a still screen and no such call for `--stall-minutes`.
 - Text that a git host doesn't show, on the line that opens a block of code, no longer reaches agents with a pull request's comments.
+  Nor do link definitions (`[//]: # (like this)`), which are often used as hidden comments. A link that uses one keeps its text.
 - A merge that would touch a file somebody has uncommitted work in now waits for that person, and the board says so. Before, the work was sent back
   after five tries as if something were wrong with it. A file that git ignores isn't written over any more either.
 - A merge that puts a file or a link in place of a submodule deleted the submodule's folder, with ignored files in it such as an `.env`, and
