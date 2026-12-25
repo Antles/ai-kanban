@@ -91,7 +91,8 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    without asking for a label. Protected files you change are listed in the handoff (`protected_changes`) for the
    reviewer, so say in your summary why. As a reviewer, check those changes were needed and are right.
 12. **Autonomous Project Loops.** In `hands_off` projects, you can start or update a loop with `loop_start` / `loop_update` (`POST /api/projects/:key/loop/start`, `PATCH /api/projects/:key/loop`). When a project loop is running (`loop_status`), call `loop_next_turn` (`POST /api/projects/:key/loop/next`)
-   with `wait_seconds` (0-60) to receive your next turn (`verify_completion`, `review`, `implement`, `plan`, `wait`, or `stop`).
+   with `wait_seconds` to receive your next turn (`verify_completion`, `review`, `implement`, `plan`, `wait`, or `stop`).
+   Use `wait_seconds: 55`. The server takes 0-240, but no real client has been shown to hold a call that long.
    Complete the turn, then call `loop_next_turn` again. When planning and no work remains against the project goal, call
    `loop_complete` (`mode: "propose"`); another agent will receive a `verify_completion` turn and call `loop_complete` (`mode: "verify"`).
    Stopping for a reason that isn't the task's fault (no usage left, signed out, no connection)? Over HTTP, `release` takes `interrupted` with that

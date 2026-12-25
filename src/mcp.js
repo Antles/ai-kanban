@@ -704,12 +704,12 @@ const TOOLS = [
   {
     name: 'loop_next_turn',
     description:
-      'Get next loop turn: verify_completion, review, implement, plan, wait, or stop; or a lead_turn, answered with lead_answer. Pass wait_seconds (0-60) to long-poll.',
+      'Get next loop turn: verify_completion, review, implement, plan, wait, or stop; or a lead_turn, answered with lead_answer. Long-poll: wait_seconds 55 (240 is unproven).',
     inputSchema: schema(
       {
         project,
         agent: str('Agent name'),
-        wait_seconds: { type: 'number', minimum: 0, maximum: 60 },
+        wait_seconds: { type: 'number', minimum: 0, maximum: 240 },
         milestone: str('Milestone'),
         epic: str('Epic'),
         sprint: str('Sprint'),

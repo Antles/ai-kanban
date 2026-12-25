@@ -1058,6 +1058,10 @@ const MAX_HANDED_BACK = 3;
 const MAX_IDLE_PLANS = 3;
 // How long work is held for a better-placed agent (a fresh pair of eyes, another provider) before anyone gets it.
 const PREFERENCE_MS = 10 * 60_000;
+// The longest a loop_next_turn call is held, and how often the next step is worked out again meanwhile: a claim that expires and a
+// rest that ends wake nobody, and the agent in the call counts as here (seen) only when its step is worked out.
+const LOOP_WAIT_MAX_S = 240;
+const LOOP_RECHECK_MS = 25_000;
 
 function normParticipants(value) {
   if (value === undefined) return undefined;
@@ -5422,14 +5426,14 @@ export class Kanban {
   // In order: audit a proposed completion, review, rethink failing tasks, implement, plan, wait.
   async nextLoopTurn(projectKey, agent, options = {}, signal) {
     const name = requireAgent(agent);
-    const waitSeconds = Math.min(60, Math.max(0, Number(options.wait_seconds) || 0));
+    const waitSeconds = Math.min(LOOP_WAIT_MAX_S, Math.max(0, Number(options.wait_seconds) || 0));
     const deadline = Date.now() + waitSeconds * 1000;
     const wantLabels = csv(options.labels);
     const wantTypes = csv(options.types).map((t) => oneOf(t, TYPES, 'type'));
 
     while (true) {
-      if (signal?.aborted) return { action: 'wait', reason: 'The request was cancelled.', retry_after_seconds: 2 };
       await this.results.lookForTags(projectKey);
+      if (signal?.aborted) return { action: 'wait', reason: 'The request was cancelled.', retry_after_seconds: 2 };
       let autoPaused = false;
       const nextStep = () => {
         const project = this.projectRow(projectKey);
@@ -5771,7 +5775,7 @@ export class Kanban {
       // _kind === 'wait'
       const remainingMs = deadline - Date.now();
       if (remainingMs > 0) {
-        await this.waitForChange(step.projectKey, remainingMs, signal);
+        await this.waitForChange(step.projectKey, Math.min(remainingMs, LOOP_RECHECK_MS), signal);
         continue;
       }
       return {
