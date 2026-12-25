@@ -7,6 +7,10 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### New
 
+- **Several checks at once.** The runner, also the one that `npm run lead` and `npm run loop` start, finds out by itself how many checks to
+  run side by side: more when work waits and the computer has room, fewer when the load gets high, checks get slow, or one fails and passes
+  when run again. The log, the Loop view and the activity say how many and why. Merges into one branch still go one at a time. Nothing for
+  you to do. To fix the number, use `--checks <n>`, or `--concurrency <n>` with `npm run runner`, which did one at a time until now.
 - A merge no longer runs the checks again when the merged files are exactly the ones that passed when the work was submitted: same checks, same
   setup command, same runner on the same machine. The task says which run it rests on (`merge.proven_by`: job and commit). If any of that differs
   or isn't known, everything runs as before. Update the runner with the board. A runner tells the board an id of its machine (hashed) and one of

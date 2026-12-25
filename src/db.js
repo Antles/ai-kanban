@@ -730,6 +730,18 @@ export const MIGRATIONS = [
   BEGIN
     DELETE FROM heard WHERE task_id = NEW.id;
   END;`,
+
+  // KB-154: how many checks a runner runs at once, whether it picks that itself, and why it last changed.
+  `CREATE TABLE runner_scale (
+    name       TEXT NOT NULL,
+    token_id   INTEGER NOT NULL DEFAULT 0,
+    at_once    INTEGER NOT NULL,
+    auto       INTEGER NOT NULL DEFAULT 1,
+    max        INTEGER NOT NULL,
+    reason     TEXT,
+    changed_at TEXT NOT NULL,
+    PRIMARY KEY (name, token_id)
+  );`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.
