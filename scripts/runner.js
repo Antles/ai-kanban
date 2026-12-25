@@ -356,11 +356,15 @@ export async function fromHost(job, refs, opts = {}) {
   await overNetwork(job.repo_path, host)(['fetch', '-q', '--no-tags', '--no-recurse-submodules', 'origin', ...refs]);
 }
 
-// With pull requests, the shared base branch is the git host's. Its copy here is as new as the last fetch; checking the base itself needs
-// a new one.
-async function hostBase(job, opts, log) {
+// With pull requests, the shared base branch is the git host's. Its copy here is as new as the last fetch. Checking the base itself needs a
+// new one: what was fetched last may be long past, so without the git host that check waits.
+async function hostBase(job, opts) {
   const name = job.base_branch.replace(/^origin\//, '');
-  if (job.kind === 'base') await fromHost(job, [`+refs/heads/${name}:refs/remotes/origin/${name}`], opts).catch((err) => log(`checking origin/${name} as it was last fetched: ${err.message}`));
+  if (job.kind === 'base') {
+    await fromHost(job, [`+refs/heads/${name}:refs/remotes/origin/${name}`], opts).catch((err) => {
+      throw Object.assign(new Error(`${name} couldn't be fetched from the git host, so it isn't checked: ${err.message}`), { held: true, fix: err.fix });
+    });
+  }
   return (await revParse(job.repo_path, `origin/${name}`)) ? `origin/${name}` : job.base_branch;
 }
 
@@ -481,13 +485,15 @@ const refused = (job, home, out) => ({
 
 // Moves the base branch to the tested merge. Where it's checked out the files have to follow, so that goes
 // through a fast-forward, which refuses rather than overwrite anyone's uncommitted work. Returns why it couldn't, or null.
-async function land(job, baseSha, mergedSha) {
+async function land(job, baseSha, mergedSha, opts) {
   const ref = `refs/heads/${job.base_branch}`;
   const moved = { busy: true, message: `${job.base_branch} moved while the merge was being tested.` };
   if ((await revParse(job.repo_path, ref)) !== baseSha) return moved;
   // The checks took a while, and somebody may have begun something since.
   const theirs = await inTheWay(job, baseSha, mergedSha);
   if (theirs) return { held: true, ...theirs };
+  // Another machine may have the job by now: its token was revoked, or it wasn't heard from. Without the board's word it doesn't land.
+  if (opts.confirm && !(await opts.confirm())) return { busy: true, message: "The board didn't say that this merge is still wanted." };
   const home = await homeOf(job.repo_path, job.base_branch);
   if (home) {
     // Without their own settings for merges: with autostash, git would put back what they had staged as if they hadn't.
@@ -552,7 +558,7 @@ async function merge(job, opts, log) {
         return { status: 'failed', checks, base_sha: baseSha, ...(broken.length === failed.length && { base_broken: broken }) };
       }
       if (!already) {
-        const not = await land(job, baseSha, mergedSha);
+        const not = await land(job, baseSha, mergedSha, opts);
         if (not) return { status: 'retry', checks: [], ...not };
         log(`landed on ${job.base_branch} as ${mergedSha.slice(0, 10)}`);
       }
@@ -852,7 +858,7 @@ export async function runJob(job, opts, log = () => {}) {
     if (listed) job = { ...job, repo_path: listed, base_branch: ['pull_request', 'share'].includes(job.kind) ? job.base_branch : await new GitReader(listed).baseRef(job.base_branch) };
     else if (job.repo_source === 'runner') return { status: 'retry', checks: [], message: `This runner has no folder for ${job.project}.` };
     if (!job.repo_path || !fs.existsSync(job.repo_path)) return report({ status: 'retry', checks: [], message: `The runner can't see ${job.repo_path ?? 'a repo_path'}.` });
-    if (job.git_host && !['pull_request', 'share'].includes(job.kind)) job = { ...job, base_branch: await hostBase(job, opts, log) };
+    if (job.git_host && !['pull_request', 'share'].includes(job.kind)) job = { ...job, base_branch: await hostBase(job, opts) };
     const lacks = await lacking(job, opts, log);
     if (lacks) return report(lacks);
     if (job.kind === 'verify') return report(await verify(job, opts, log));
@@ -861,7 +867,7 @@ export async function runJob(job, opts, log = () => {}) {
     if (job.kind === 'share') return report(await share(job, opts, log));
     return report(await checkBase(job, opts, log));
   } catch (err) {
-    return report({ status: 'retry', checks: [], message: err.message.slice(0, 2000), ...(err.fix && { fix: err.fix }), ...(err.wait && { wait_seconds: Math.ceil(err.wait / 1000) }), ...(err.pushed && { pull_request: err.pushed }) });
+    return report({ status: 'retry', checks: [], message: err.message.slice(0, 2000), ...(err.fix && { fix: err.fix }), ...(err.held && { held: true }), ...(err.wait && { wait_seconds: Math.ceil(err.wait / 1000) }), ...(err.pushed && { pull_request: err.pushed }) });
   }
 }
 
@@ -1032,15 +1038,20 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
       const stop = new AbortController();
       const onAbort = () => stop.abort();
       opts.signal?.addEventListener('abort', onAbort, { once: true });
-      // The board takes a job back when it's cancelled (the agent resubmitted): stop working on it.
+      // The board takes a job back when it's cancelled (the agent resubmitted) or handed to another machine, and refuses a token that was
+      // revoked: stop working on it. Resolves with whether the board said that the job is still this runner's.
       let dropped = false;
       const confirm = () =>
-        client.heartbeat(job.id, job.lease).catch((err) => {
-          if (err.status === 409) {
-            dropped = true;
-            stop.abort();
-          }
-        });
+        client.heartbeat(job.id, job.lease).then(
+          () => true,
+          (err) => {
+            if ([401, 403, 404, 409].includes(err.status)) {
+              dropped = true;
+              stop.abort();
+            }
+            return false;
+          },
+        );
       const beat = setInterval(confirm, HEARTBEAT_MS);
       let result = await runJob(job, { ...opts, signal: stop.signal, confirm }, say);
       clearInterval(beat);
@@ -1055,7 +1066,7 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
         try {
           const out = await client.finish(job.id, { ...result, lease: job.lease });
           if (!result.held) say(`${result.status}${out.next ? ` (${out.next})` : ''}${['retry', 'not_here'].includes(result.status) ? `: ${result.message}` : ''}`);
-          else if (held.get(label) !== result.message) say(`waits: ${result.message}. ${result.fix}`);
+          else if (held.get(label) !== result.message) say(`waits: ${result.message}${result.fix ? `. ${result.fix}` : ''}`);
           if (result.held) held.set(label, result.message);
           else held.delete(label);
           break;

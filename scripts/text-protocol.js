@@ -1,6 +1,8 @@
 // The loop for agent CLIs that can't talk to the board. The bridge puts everything a turn needs into one
 // prompt, the agent works in the folder it's started in and ends with a few marked lines, and the bridge
 // does the board's side: ticks criteria, commits, submits, posts the verdict, creates the planned tasks.
+import { randomUUID } from 'node:crypto';
+
 const FENCE = '```';
 const has = (list) => Array.isArray(list) && list.length > 0;
 const section = (title, body) => (body ? `## ${title}\n${body}` : '');
@@ -318,7 +320,8 @@ export async function applyPlan(plan, { project, board, epic }) {
     for (const t of batch) {
       const depends = (Array.isArray(t.depends_on) ? t.depends_on : []).map((d) => keys.get(d) ?? d).filter((d) => !refs.has(d));
       try {
-        const made = await board('POST', '/api/tasks', { project, status: 'todo', ...pick(t, PLAN_FIELDS), ...(epic && { epic }), ...(depends.length && { depends_on: depends }) });
+        // request_id: sent again when the answer got lost, and then the board has this task already.
+        const made = await board('POST', '/api/tasks', { request_id: randomUUID(), project, status: 'todo', ...pick(t, PLAN_FIELDS), ...(epic && { epic }), ...(depends.length && { depends_on: depends }) });
         created.push(made.key);
         if (t.ref) keys.set(t.ref, made.key);
       } catch (err) {

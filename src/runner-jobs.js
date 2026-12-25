@@ -469,8 +469,9 @@ export class RunnerJobs {
     return { host: settings.pull_requests, branch: taskBranch(task.key), ...(job.kind === 'pull_request' && pullRequestText(task)), ours: [...new Set([...(pushed ? [pushed] : []), ...tried])], ...(number && host === settings.pull_requests && state !== 'merged' && { follows: number }), settled: this.kanban.pulls.settled(row.id, settings.pull_requests), since: row.created_at };
   }
 
+  // The last to land, which isn't always the last to be queued: a merge that waits lets later ones go first.
   landedElsewhere(job) {
-    const last = this.q("SELECT token_id, result FROM runner_jobs WHERE project_id = ? AND kind = 'merge' AND status = 'passed' ORDER BY id DESC LIMIT 1").get(job.project_id);
+    const last = this.q("SELECT token_id, result FROM runner_jobs WHERE project_id = ? AND kind = 'merge' AND status = 'passed' ORDER BY finished_at DESC, id DESC LIMIT 1").get(job.project_id);
     return last && last.token_id !== job.token_id ? JSON.parse(last.result).merged_sha : null;
   }
 
@@ -638,7 +639,7 @@ export class RunnerJobs {
         this.kanban.log(job.project_id, job.task_id, this.keyOf(job), 'runner', 'merge_held', { message: result.message, ...(result.fix && { fix: result.fix }) });
       }
       this.requeue(job, { notBefore, result: JSON.stringify(result), ...((result.held || result.busy) && { attempts: job.attempts - 1 }) });
-      return { status: 'queued', next: `retry after ${notBefore}`, ...((pulls || result.held) && { task: this.keyOf(job) }) };
+      return { status: 'queued', next: `retry after ${notBefore}`, ...((pulls || result.held) && job.task_id && { task: this.keyOf(job) }) };
     }
     const status = outcome === 'passed' ? 'passed' : 'failed';
     const close = (as) =>

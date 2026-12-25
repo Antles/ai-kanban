@@ -257,7 +257,9 @@ thing team mode exists to stop.
 - **Questions about the code** go the same way: to a machine of whoever the work belongs to, then to the others for a commit or
   branch it lacks. While the owner's machines are away, "it doesn't exist" from the others isn't believed.
 - **One job, one machine.** Handing out is one transaction, and each time gives the job a new `lease`, which comes back with the result. A
-  result with an old lease is refused, also from the same machine. Revoking or replacing a runner's token frees its jobs at once.
+  result with an old lease is refused, also from the same machine. Revoking or replacing a runner's token frees its jobs at once. A runner
+  asks once more just before it lands a merge, and without a yes it doesn't land (KB-115).
+- **A check of the base branch needs the base branch as it is.** If the git host can't be reached, the check that ends a loop waits.
 - **The shared base branch lives on the git host.** With several machines, a local `main` on one of them isn't shared, and
   copying it around would be a git host of our own. So a project worked on from several machines needs a git host to merge:
   accepted work becomes a pull request (KB-78, KB-79). A project with no git host merges into the local base branch, as

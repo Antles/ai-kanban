@@ -2001,7 +2001,19 @@ export class Kanban {
     };
   }
 
+  // The task that this agent's request made already, when it is sent again because the answer got lost.
+  madeBy(input, actor) {
+    const request = text(input.request_id, 'request_id', { max: 64 });
+    if (!request || !input.project) return null;
+    const made = this.q(
+      "SELECT task_id FROM activity WHERE project_id = ? AND actor = ? AND action = 'created' AND task_id IS NOT NULL AND json_extract(detail, '$.request_id') = ?",
+    ).get(this.projectRow(input.project).id, actor, request);
+    return made ? this.formatTask(this.taskRow(made.task_id)) : null;
+  }
+
   async createTask(input, actor, options) {
+    const made = input?.request_id && this.madeBy(input, actor);
+    if (made) return made;
     return (await this.createTasks([input], actor, options))[0];
   }
 
@@ -2174,7 +2186,7 @@ export class Kanban {
     if (needsReview) this.q('UPDATE tasks SET needs_review = 1 WHERE id = ?').run(id);
     if (input.caused_by) this.q('UPDATE tasks SET caused_by_id = ? WHERE id = ?').run(this.causeRow(input.caused_by, project.id).id, id);
     if (input.depends_on !== undefined) this.setDependencies(id, csv(input.depends_on).map(resolve));
-    this.log(project.id, id, `${project.key}-${project.next_number}`, actor, 'created', { title, status });
+    this.log(project.id, id, `${project.key}-${project.next_number}`, actor, 'created', { title, status, ...(input.request_id && { request_id: text(input.request_id, 'request_id', { max: 64 }) }) });
     return id;
   }
 

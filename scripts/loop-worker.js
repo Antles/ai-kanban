@@ -179,6 +179,12 @@ export async function putAt(dir, branch, commit, log = () => {}) {
   await git(dir, ['checkout', '-q', '-B', branch, commit]);
 }
 
+// Whether a folder has exactly this commit's files: nothing newer, older or not committed.
+async function isAt(dir, commit) {
+  const [head, wanted] = (await git(dir, ['rev-parse', 'HEAD', `${commit}^{commit}`])).stdout.split('\n');
+  return head === wanted && !(await dirty(dir));
+}
+
 // Commits whatever an agent left behind in its worktree, and returns the head.
 export async function commitAll(dir, message, agent) {
   if (await dirty(dir)) {
@@ -442,6 +448,11 @@ export function createWorker(opts, spec, deps = {}) {
       const commit = await catchUp(repo, turn, opts, log);
       const dir = await ensureWorkspace(repo, task.repo.base_branch, task.workspace);
       if (commit) await putAt(dir, task.workspace.branch, commit, log);
+      // What putAt leaves as it is would be reviewed in place of the submitted work. That is read in a copy of its own.
+      if (turn.action === 'review' && commit && !(await isAt(dir, commit))) {
+        log(`${task.workspace.branch} here has other work than the submitted ${commit.slice(0, 10)}, which is reviewed in a copy`);
+        return withCheckout(repo, commit, READ_DIR, 'review', (copy) => turnIn({ ...turn, copy: true }, copy, opts.aside ? copy : repo));
+      }
       return turnIn(turn, dir, repo);
     }
     const plain = !task && !opts.dryRun;
