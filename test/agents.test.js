@@ -7,12 +7,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { startServer, tempRepo } from './helpers.js';
 import { runnerKit } from './runner-helpers.js';
-import { BUILTIN_AGENTS, agentCommand, agentSpec, ensureMcp, loadAgents, parseAgentList, parseOutput, tokenVar } from '../scripts/agents.js';
+import { BUILTIN_AGENTS, agentCommand, agentSpec, deniedIn, ensureMcp, ignoredRulesIn, loadAgents, parseAgentList, parseOutput, tokenVar } from '../scripts/agents.js';
 import { parseBridgeArgs, runAgents } from '../scripts/loop-bridge.js';
 import { launchGeminiLoop, parseLaunchArgs } from '../scripts/launch-gemini-loop.js';
 import { boardClient } from '../scripts/loop-agent-runner.js';
 import { boardApi, createWorker, putAt, runCli } from '../scripts/loop-worker.js';
-import { applyPlan, buildTextPrompt, parseReply } from '../scripts/text-protocol.js';
+import { applyPlan, buildTextPrompt, parseReply, repairPrompt } from '../scripts/text-protocol.js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kanban-agents-'));
 let s;
@@ -734,4 +734,104 @@ test('a task’s folder goes to the submitted commit, but never over work that i
   } finally {
     repo.remove();
   }
+});
+
+test('Antigravity stream-json output, denied tool details, and ignored permission rules are read', () => {
+  const agy = builtin.gemini;
+  const okStream = [
+    JSON.stringify({ event: 'init', conversation_id: 'c1', init: { cwd: '/tmp/d' } }),
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'DONE', step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file', parameters: { Path: '/tmp/d/ok.txt' } } } }),
+    JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'hello\n', usage: { input_tokens: 100, output_tokens: 10, cache_read_tokens: 20 } } }),
+  ].join('\n');
+  assert.deepEqual(parseOutput(agy, okStream), { text: 'hello\n', error: false, usage: { input_tokens: 100, output_tokens: 10, cached_tokens: 20 } });
+  assert.equal(deniedIn(agy, okStream, ''), null);
+  assert.equal(ignoredRulesIn(agy, ''), null);
+
+  // read_file denied with ERROR state
+  const readDenied = [
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'DONE', step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file', parameters: { Path: '/tmp/d/ok.txt' } } } }),
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 4, state: 'ERROR', step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file', parameters: { Path: '/etc/hosts' }, error: { type: 'TOOL_ERROR', message: 'permission check failed for read_file "/private/etc/hosts": user denied permission' } } } }),
+    JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', usage: { input_tokens: 50, output_tokens: 5 }, denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }] } }),
+  ].join('\n');
+  const readLog = 'I1225 05:26:23.500207 978 tool_confirmation_manager.go:222] Print mode: soft-denying tool confirmation "ReadFile" at step 4';
+  assert.equal(deniedIn(agy, readDenied, readLog), 'it stopped because read_file (/etc/hosts) was refused');
+
+  // run_command soft-denied with DONE state, matched by step index in log
+  const cmdDenied = [
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'touch /tmp/outside.txt' } } } }),
+    JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', denied_actions: [{ action: 'command', display_name: 'Bash' }] } }),
+  ].join('\n');
+  const cmdLog = 'I1225 05:26:48.176054 956 tool_confirmation_manager.go:222] Print mode: soft-denying tool confirmation "Bash" at step 2';
+  assert.equal(deniedIn(agy, cmdDenied, cmdLog), 'it stopped because run_command (touch /tmp/outside.txt) was refused');
+
+  // Plain JSON fallback and log-only fallback
+  assert.equal(deniedIn(agy, JSON.stringify({ status: 'SUCCESS', response: '', denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }] }), ''), 'it stopped because ReadFile was refused');
+  assert.equal(deniedIn(agy, JSON.stringify({ status: 'SUCCESS', response: '' }), readLog), 'it stopped because ReadFile was refused');
+  assert.equal(deniedIn(builtin.claude, readDenied, readLog), null);
+
+  // Ignored permission rules warning from agy 1.5.19 log format, deduplicated
+  const warnLog = [
+    'W1225 05:26:21.122481 244 permissions.go:216] Invalid "unsandboxed" permission rules found; they are ignored and grant nothing:',
+    '  ~/.gemini/antigravity-cli/settings.json:',
+    '    • unsandboxed(*)',
+    '',
+    'Fix: replace "unsandboxed" with "command" (e.g. command(git status)), or remove the rule.',
+  ].join('\n');
+  assert.equal(ignoredRulesIn(agy, warnLog, warnLog), 'Gemini (Antigravity) ignored invalid permission rule: unsandboxed(*)');
+  assert.equal(ignoredRulesIn(agy, 'Invalid "foo" permission rules found; they are ignored.'), 'Gemini (Antigravity) ignored invalid permission rule: foo');
+  assert.equal(ignoredRulesIn(builtin.claude, warnLog), null);
+});
+
+test('a refused Antigravity lead turn names the tool and target, and ignored rules reach the lead and daily update', async () => {
+  const { opts, log } = await setup('AGYDENY', { ann: '', bob: '' });
+  await s.director('POST', '/api/projects/AGYDENY/loop/start', { mode: 'lead' });
+  const parts = Object.fromEntries(['users', 'value', 'different', 'signals', 'off_limits', 'in_hands_when'].map((p) => [p, p === 'in_hands_when' ? 'merged' : `The ${p}`]));
+  const answerStream = JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: `\`\`\`json\n${JSON.stringify({ parts })}\n\`\`\`` } });
+  const deniedStream = [
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'ERROR', step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file', parameters: { Path: '/etc/hosts' }, error: { type: 'TOOL_ERROR', message: 'permission check failed' } } } }),
+    JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }] } }),
+  ].join('\n');
+  const warn = 'W1225 05:26:21 1 permissions.go:216] Invalid "future_rule" permission rules found; they are ignored and grant nothing:\n    • future_rule(*)';
+  const deniedLog = 'I1225 05:26:23 1 tool_confirmation_manager.go:222] Print mode: soft-denying tool confirmation "ReadFile" at step 2';
+
+  let logPathSeen = null;
+  let turnNum = 0;
+  const run = async (command) => {
+    turnNum++;
+    const logIdx = command.args.indexOf('--log-file');
+    assert.ok(logIdx >= 0, 'passes --log-file to agy');
+    logPathSeen = command.args[logIdx + 1];
+    assert.ok(!command.args[command.args.indexOf('--settings') + 1].includes('unsandboxed(*)'), 'no unsandboxed(*)');
+    if (turnNum === 1) {
+      fs.writeFileSync(logPathSeen, `${warn}\n${deniedLog}\n`);
+      return { code: 0, stdout: deniedStream, stderr: '' };
+    }
+    fs.writeFileSync(logPathSeen, `${warn}\n`);
+    return { code: 0, stdout: answerStream, stderr: '' };
+  };
+  const spec = { ...builtin.gemini, agent: 'ann', bin: process.execPath };
+  await createWorker({ ...opts, once: true }, spec, { run, log: (m) => log.push(m), sleep: async () => {} }).work();
+  assert.equal(fs.existsSync(logPathSeen), false, 'temp log dir is cleaned up');
+  let lead = (await s.call('GET', '/api/projects/AGYDENY/lead')).body;
+  assert.deepEqual([lead.turns[0].status, lead.turns[0].note], ['failed', 'it stopped because read_file (/etc/hosts) was refused; Gemini (Antigravity) ignored invalid permission rule: future_rule(*)']);
+  assert.match(log.join('\n'), /ignored invalid permission rule: future_rule\(\*\)/);
+
+  // Second turn succeeds, but still records the ignored permission rule warning on the turn and in the daily update.
+  await createWorker({ ...opts, once: true }, spec, { run, log: (m) => log.push(m), sleep: async () => {} }).work();
+  lead = (await s.call('GET', '/api/projects/AGYDENY/lead')).body;
+  assert.deepEqual([lead.turns[0].status, lead.turns[0].note], ['done', 'Gemini (Antigravity) ignored invalid permission rule: future_rule(*)']);
+  const update = (await s.call('GET', '/api/projects/AGYDENY/updates/latest')).body;
+  const wrong = update.sections.find((sec) => sec.id === 'wrong').items.map((i) => i.text).join(' | ');
+  assert.match(wrong, /ann reported a problem with its limits: Gemini \(Antigravity\) ignored invalid permission rule: future_rule\(\*\)/);
+});
+
+test('confined turn prompts and repair prompts name the folder that may be read', () => {
+  const folder = '/tmp/ai-kanban-lead-abc123';
+  const base = { question: 'Q?', guidance: 'G.', answer_format: { ok: true }, lead_turn: { limits: 'read', folder: ['code'] } };
+  const prompt = buildTextPrompt(base, { project: 'KB', agent: 'antigravity', dir: folder });
+  assert.match(prompt, new RegExp(`read files inside ${folder} only`));
+  assert.match(prompt, new RegExp(`Don't ask for files outside ${folder}`));
+  const repair = repairPrompt(base, { problems: ['missing ok'], reply: '{}' }, { dir: folder });
+  assert.match(repair, new RegExp(`Work only in ${folder}`));
+  assert.match(repair, new RegExp(`read files inside ${folder} only`));
 });
