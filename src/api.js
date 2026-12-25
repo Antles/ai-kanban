@@ -248,7 +248,9 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
       role: ctx.role,
     }),
   );
-  router.post('/api/tasks/:ref/heartbeat', (ctx) => kanban.heartbeat(ctx.params.ref, ctx.body.agent ?? ctx.actor));
+  router.post('/api/tasks/:ref/heartbeat', (ctx) =>
+    kanban.heartbeat(ctx.params.ref, ctx.body.agent ?? ctx.actor, { minutes: ctx.body.minutes }),
+  );
   router.post('/api/tasks/:ref/criteria', (ctx) => kanban.checkCriteria(ctx.params.ref, ctx.body, as(ctx), { role: ctx.role }));
   router.post('/api/tasks/:ref/criteria/extract', (ctx) => kanban.extractCriteria(ctx.params.ref, as(ctx), { role: ctx.role }));
   router.post('/api/tasks/:ref/context/recheck', (ctx) => kanban.recheckContext(ctx.params.ref, ctx.body, as(ctx), { role: ctx.role }));

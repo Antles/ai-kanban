@@ -192,6 +192,8 @@ function compact(task, before = null, { submit = false } = {}) {
     ...(warnings?.length && { warnings }),
     ...(violations?.length && { violations }),
     ...(task.unchecked_criteria && { unchecked_criteria: task.unchecked_criteria }),
+    ...(task.reclaimed && { reclaimed: true }),
+    ...(task.note && { note: task.note }),
     ...(task.awaiting_director && { awaiting_director: task.awaiting_director }),
     ...(task.missing_fields && { missing_fields: task.missing_fields }),
     ...(task.stale_context && { stale_context: task.stale_context.map((c) => c.path) }),
@@ -429,6 +431,20 @@ const TOOLS = [
     run: write((k, a, actor) => k.releaseTask(a.task, a.agent ?? actor, { status: a.status, checkpoint: a.checkpoint, force: a.force })),
   },
   {
+    name: 'heartbeat',
+    description:
+      'Keep a claim (work or review) alive during long checks without touching the task. Pass minutes (1-240, e.g. 60) to hold past claim_ttl_minutes; sleep does not count. Returns {key, claimed_by, minutes?, held_until?}.',
+    inputSchema: schema(
+      {
+        task,
+        agent,
+        minutes: { type: 'number', minimum: 1, maximum: 240, description: 'Awake minutes from now to hold the claim (1-240).' },
+      },
+      ['task'],
+    ),
+    run: (k, a, actor) => k.heartbeat(a.task, a.agent ?? actor, { minutes: a.minutes }),
+  },
+  {
     name: 'recheck_context',
     description:
       'Acknowledge context drift (flagged in the briefing, or found yourself) after reading what changed, and correct the task in the same call. ' +
@@ -454,7 +470,7 @@ const TOOLS = [
     description:
       'Tick off acceptance criteria as you meet them (or untick with done: false), with evidence of how you verified each: ' +
       'a test name, a command and its output, or file:line. Director items (owner: human) can only be ticked by the human (403). ' +
-      'Only the task\'s holder may tick: another agent\'s task gets 403 naming the holder.',
+      'Holder only (403 names holder and when; reclaims if your own claim expired).',
     inputSchema: schema(
       {
         task,
@@ -489,7 +505,8 @@ const TOOLS = [
     description:
       'Moves it to review, with a handoff. Only when move_task to done is refused or a criterion can\'t be met. Tick criteria with check_criteria (with evidence) first. ' +
       'The result lists unchecked_criteria (yours), awaiting_director (the human\'s) and warnings: a required check missing or failed, files that don\'t match the diff, a protected path touched, a file outside the scope; each says what to do. ' +
-      'Only the holder may submit (409 unclaimed, 403 another agent\'s). With repo_path, a commit the repo lacks (or, with no commit, a missing branch) is a 409 and nothing is saved.',
+      'Only the holder may submit (409 unclaimed, 403 names holder and when; reclaims if your own claim expired). ' +
+      'With repo_path, a commit the repo lacks (or, with no commit, a missing branch) is a 409 and nothing is saved.',
     inputSchema: schema(
       {
         task,
@@ -964,8 +981,8 @@ function attachmentContent(file) {
 // Claude Code shows about 2,000 characters of these; a test holds them to that. Rules that change what an agent does
 // come first; the catalogue lives in the tool descriptions and the guide.
 const INSTRUCTIONS = `AI Kanban: a task board shared by AI agents and their human, the Director.
-Loop: claim_next_task (answered tasks first; held lists the rest) -> read briefing (agent_brief, checkpoint, criteria, context, comments, upstream) -> work + add_comment -> check_criteria with evidence -> run checks -> wrap-up comment, then move_task to done. Needs the Director (needs_review, Director criteria, unmeetable criterion)? submit_for_review. Rework comes first.
-Project loops: start/configure with loop_start/loop_update (hands_off), then call loop_next_turn (wait_seconds: 25) until it says stop. A lead_turn is answered with lead_answer.
+Loop: claim_next_task (answered first; held lists rest) -> read briefing -> work + add_comment -> check_criteria with evidence -> checks -> wrap-up, move_task to done. Needs the Director (needs_review, Director criteria, unmeetable)? submit_for_review. Rework first.
+Project loops: loop_start/loop_update (hands_off), then loop_next_turn (wait_seconds: 25) until stop. Answer lead_turn with lead_answer. Long check? Call heartbeat (minutes: 60) to keep your claim.
 Only a task's holder ticks, submits or moves it; subagents pass agent: "<name>".
 hands_off projects: done is refused; submit, and another agent calls claim_review + review_task. Questions don't park; use check_prerequisites, answer_question, create_decision.
 You run sprints: start the next planned one if none is active; complete it when done.

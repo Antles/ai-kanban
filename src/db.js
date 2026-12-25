@@ -721,6 +721,9 @@ export const MIGRATIONS = [
   BEGIN
     INSERT OR IGNORE INTO bet_commits (epic_id, commit_sha, at) SELECT t.epic_id, NEW.commit_sha, NEW.created_at FROM tasks t WHERE t.id = NEW.task_id AND EXISTS (SELECT 1 FROM bets WHERE epic_id = t.epic_id);
   END;`,
+
+  // KB-129: how long a heartbeat asked to keep the claim, in milliseconds, so a long check isn't cut short and sleep still doesn't count.
+  `ALTER TABLE heard ADD COLUMN hold_ms INTEGER;`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

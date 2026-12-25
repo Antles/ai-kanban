@@ -53,8 +53,16 @@ export class Heard {
   get(taskId) {
     return this.q('SELECT at FROM heard WHERE task_id = ?').get(taskId)?.at;
   }
-  set(taskId, at) {
-    this.q('INSERT INTO heard (task_id, at) VALUES (?, ?) ON CONFLICT (task_id) DO UPDATE SET at = excluded.at').run(taskId, at);
+  hold(taskId) {
+    return this.q('SELECT at, hold_ms FROM heard WHERE task_id = ?').get(taskId) ?? null;
+  }
+  set(taskId, at, holdMs = null) {
+    this.q(
+      'INSERT INTO heard (task_id, at, hold_ms) VALUES (?, ?, ?) ON CONFLICT (task_id) DO UPDATE SET at = excluded.at, hold_ms = excluded.hold_ms',
+    ).run(taskId, at, holdMs);
+  }
+  delete(taskId) {
+    this.q('DELETE FROM heard WHERE task_id = ?').run(taskId);
   }
   clear() {
     this.q('DELETE FROM heard').run();
