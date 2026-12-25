@@ -2,6 +2,7 @@
 // kind of trouble. What it counts becomes one finding, with a sighting for every event. One bad day isn't a pattern, so each rule has a
 // minimum and wants it on two days. Reading the same history again adds nothing.
 import { OUTSIDE, line } from './findings.js';
+import { isPageFile } from './page-files.js';
 import { visible } from './pull-request.js';
 import { now } from './validate.js';
 
@@ -424,19 +425,37 @@ export class History {
       `SELECT t.number, t.title, t.type, t.priority, t.status, t.shelved, t.assignee, t.created_at, t.completed_at, c.number AS cause, e.number AS epic FROM tasks t
        LEFT JOIN tasks c ON c.id = t.caused_by_id LEFT JOIN tasks e ON e.id = t.epic_id WHERE t.project_id = ? AND t.updated_at >= ? ORDER BY t.id DESC`,
     ).all(project.id, since);
-    const events = (p) => this.q('SELECT id, task_key, actor, action, detail, created_at FROM activity WHERE project_id = ? AND created_at >= ? ORDER BY id DESC').all(p.id, since);
+    const events = (p) => this.q('SELECT id, task_id, task_key, actor, action, detail, created_at FROM activity WHERE project_id = ? AND created_at >= ? ORDER BY id DESC').all(p.id, since);
+    // For each task's last "submitted" line: what its stored handoff says, which can be filled in after submitting, and so isn't in the
+    // event. A task without a handoff has no numbers.
+    const counted = (p, rows) => {
+      const handed = new Map(
+        this.q(
+          `SELECT t.id, t.handoff, (SELECT COUNT(*) FROM attachments a WHERE a.task_id = t.id AND a.mime LIKE 'image/%'
+           AND a.created_by = json_extract(t.handoff, '$.submitted_by') COLLATE NOCASE) AS images FROM tasks t WHERE t.project_id = ? AND t.handoff IS NOT NULL`,
+        ).all(p.id).map((t) => [t.id, { page_files: new Set((JSON.parse(t.handoff).files ?? []).filter(isPageFile)).size, images: t.images }]),
+      );
+      // The newest come first, so the first one met is the last.
+      return rows.map((e) => {
+        if (e.action !== 'submitted') return [e, {}];
+        const numbers = handed.get(e.task_id);
+        handed.delete(e.task_id);
+        return [e, numbers ?? {}];
+      });
+    };
+    const numbered = 'a task\'s last "submitted" line also has page_files (how many files of its handoff are html, css, jsx, tsx, vue or svelte, or js under a public/ folder) and images (how many images the agent that submitted it attached to the task); a task without a handoff has neither';
     const comments = this.q('SELECT t.number, c.author, c.body, c.created_at FROM comments c JOIN tasks t ON t.id = c.task_id WHERE t.project_id = ? AND c.created_at >= ? ORDER BY c.id DESC').all(project.id, since);
     const key = (n) => (n ? `${project.key}-${n}` : undefined);
     const made = [
       ['tasks.jsonl', 'the tasks that changed: key, title, type, priority, status, who has it, when it was made and finished, caused_by (for a bug: the finished task it came from), epic, shelved (given up on)', lines(tasks.map((t) => ({ task: key(t.number), title: words(t.title), type: t.type, priority: t.priority, status: t.status, by: t.assignee ?? undefined, created_at: t.created_at, completed_at: t.completed_at ?? undefined, caused_by: key(t.cause), epic: key(t.epic), ...(t.shelved && { shelved: true }) })))],
-      ['events.jsonl', 'what happened: at, task, by, action and its detail. "submitted" has the summary of the work, "reviewed" the verdict (accepted or changes_requested), the round and the feedback', lines(events(project).map((e) => ({ at: e.created_at, task: e.task_key ?? undefined, by: e.actor, action: e.action, detail: words(JSON.parse(e.detail)) })))],
+      ['events.jsonl', `what happened: at, task, by, action and its detail. "submitted" has the summary of the work, "reviewed" the verdict (accepted or changes_requested), the round and the feedback; ${numbered}`, lines(counted(project, events(project)).map(([e, numbers]) => ({ at: e.created_at, task: e.task_key ?? undefined, by: e.actor, action: e.action, ...numbers, detail: words(JSON.parse(e.detail)) })))],
       ['comments.jsonl', 'comments on tasks: at, task, by, text', lines(comments.map((c) => ({ at: c.created_at, task: key(c.number), by: c.author, text: words(c.body) })))],
       ...this.users(project).map((p) => [
         `used-by-${p.key}.jsonl`,
-        `what happened in ${p.key}, whose agents use what ${project.key} makes: at, task, by, action, verdict and round. Its words are left out, so use its numbers`,
-        lines(events(p).map((e) => {
+        `what happened in ${p.key}, whose agents use what ${project.key} makes: at, task, by, action, verdict and round; ${numbered}. Its words and file names are left out, so use its numbers`,
+        lines(counted(p, events(p)).map(([e, numbers]) => {
           const { verdict, round } = JSON.parse(e.detail);
-          return { at: e.created_at, task: e.task_key ?? undefined, by: e.actor, action: e.action, ...(typeof verdict === 'string' && { verdict }), ...(Number.isFinite(round) && { round }) };
+          return { at: e.created_at, task: e.task_key ?? undefined, by: e.actor, action: e.action, ...(typeof verdict === 'string' && { verdict }), ...(Number.isFinite(round) && { round }), ...numbers };
         })),
       ]),
     ];

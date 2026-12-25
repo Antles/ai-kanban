@@ -604,6 +604,47 @@ test('of a project that uses this one, the files say what happened and when, wit
   assert.match(file.text, /"action":"reviewed","verdict":"changes_requested","round":2/);
 });
 
+test('a task\'s last "submitted" line says how many page files and images of its submitter there are, and no file name', async () => {
+  const user = await lead();
+  const key = await lead({ settings: { user_projects: [user] } });
+  const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  const attach = (task, agent, filename, mime) => s.app.kanban.addAttachment(task, { filename, mime, data: png }, agent);
+  const create = async (project) => (await s.call('POST', '/api/tasks', { project, title: 'Page', status: 'todo' }, 'ann')).body.key;
+  const submit = async (task, files) => {
+    await s.call('POST', `/api/tasks/${task}/claim`, {}, 'ann');
+    const res = await s.call('POST', `/api/tasks/${task}/submit`, { summary: 'Done', files }, 'ann');
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+  };
+  const pages = ['index.html', 'a/b.css', 'x.jsx', 'x.tsx', 'x.vue', 'x.svelte', 'public/app.js', 'web/public/js/deep.js'];
+  const others = ['src/app.js', 'publicity/app.js', 'README.md', 'public/data.json', 'page.html.js'];
+  for (const project of [user, key]) {
+    const task = await create(project);
+    await submit(task, ['old.html']);
+    assert.equal((await s.director('POST', `/api/tasks/${task}/review`, { verdict: 'changes', feedback: 'Again' })).status, 200);
+    await submit(task, []);
+    // As when the board fills them in once it can read the code.
+    s.app.kanban.q("UPDATE tasks SET handoff = json_set(handoff, '$.files', json(?)) WHERE id = ?").run(JSON.stringify([...pages, ...others]), s.app.kanban.taskRow(task).id);
+    attach(task, 'ann', 'shot.png', 'image/png');
+    attach(task, 'Ann', 'shot.jpg', 'image/jpeg');
+    attach(task, 'bob', 'theirs.png', 'image/png');
+    attach(task, 'ann', 'log.txt', 'text/plain');
+    // Submitted once, and there is no handoff: neither number.
+    const bare = s.app.kanban.taskRow(await create(project));
+    s.app.kanban.log(bare.project_id, bare.id, `${project}-${bare.number}`, 'ann', 'submitted', { summary: 'Long ago' });
+  }
+  const files = s.app.kanban.history.files(s.app.kanban.projectRow(key));
+  const text = (name) => files.find((f) => f.path === `board-history/${name}`).text;
+  for (const name of ['events.jsonl', `used-by-${user}.jsonl`]) {
+    const rows = text(name).split('\n').map((l) => JSON.parse(l));
+    const numbers = rows.filter((e) => 'page_files' in e || 'images' in e);
+    assert.deepEqual(numbers.map((e) => [e.action, e.page_files, e.images]), [['submitted', pages.length, 2]], name);
+    assert.equal(rows.filter((e) => e.action === 'submitted').length, 3, name);
+    assert.equal(rows.findLast((e) => e.task === numbers[0].task && e.action === 'submitted').page_files, pages.length, 'on the last one');
+  }
+  assert.doesNotMatch(text(`used-by-${user}.jsonl`), /index|html|shot|theirs|public|\.js/);
+  assert.match(text('README.md'), /page_files[\s\S]*images[\s\S]*page_files/);
+});
+
 test('a bet can be measured in the history without a rule: the challenge gets the files, no commands and no web', async () => {
   const key = await lead({ config: { look_turns: 0 } });
   const { finding } = (await s.director('POST', `/api/projects/${key}/findings`, { kind: 'use', ...seen() })).body;
