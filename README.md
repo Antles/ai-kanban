@@ -433,6 +433,7 @@ finished goal. The run stops when a *different* agent than the one proposing it 
 
 - **Proof, not claims.** The runner checks out the exact commit an agent submitted into a clean folder, runs the required
   checks there, and sends failing work straight back with the output. Work can't be reviewed or finished without a pass.
+  A check that fails is run once more, only to tell the agent whether the same commit can also pass.
   The board itself still never runs anything.
 - **One folder per task, one merge at a time.** Every task gets its own branch and git worktree, so agents don't trip over
   each other. Accepted work is merged onto the current base, tested as merged, and only then lands. If the base branch

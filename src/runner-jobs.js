@@ -61,19 +61,39 @@ const inBrief = (said) => {
 const readJson = (value, fallback) => (value ? JSON.parse(value) : fallback);
 const named = (names) => names.map((n) => `"${n}"`).join(', ');
 
+// How one run of a check went.
+function normRun(r, field) {
+  if (typeof r.passed !== 'boolean') throw new ApiError(400, `${field}.passed must be true or false`);
+  return {
+    passed: r.passed,
+    ...(Number.isInteger(r.exit_code) && { exit_code: r.exit_code }),
+    ...(r.timed_out === true && { timed_out: true }),
+    duration_ms: Math.round(num(r.duration_ms, `${field}.duration_ms`, { fallback: 0 })),
+  };
+}
+
+// rerun: how a check that failed did when it ran once more on the same commit. Older runners don't, and it isn't always possible.
 function normResults(value) {
   return list(value, 'checks', 60).map((raw, i) => {
-    const r = obj(raw, `checks[${i}]`);
-    if (typeof r.passed !== 'boolean') throw new ApiError(400, `checks[${i}].passed must be true or false`);
+    const field = `checks[${i}]`;
+    const r = obj(raw, field);
     return {
-      name: text(r.name, `checks[${i}].name`, { max: 100, required: true }),
-      passed: r.passed,
-      ...(Number.isInteger(r.exit_code) && { exit_code: r.exit_code }),
-      ...(r.timed_out === true && { timed_out: true }),
-      duration_ms: Math.round(num(r.duration_ms, `checks[${i}].duration_ms`, { fallback: 0 })),
+      name: text(r.name, `${field}.name`, { max: 100, required: true }),
+      ...normRun(r, field),
+      ...(r.rerun && { rerun: normRun(obj(r.rerun, `${field}.rerun`), `${field}.rerun`) }),
       output_tail: String(r.output_tail ?? '').slice(-OUTPUT_TAIL),
     };
   });
+}
+
+// For the events: the failed checks with how long the first run took, and how the second one went.
+const failedChecks = (checks) => checks.filter((c) => !c.passed).map(({ name, duration_ms, timed_out, rerun }) => ({ name, duration_ms, ...(timed_out && { timed_out }), ...(rerun && { rerun }) }));
+
+// What an agent reads above the output of a check that failed. where: what it ran on.
+function failedLine({ name, timed_out: late, rerun }, where) {
+  if (!rerun) return `\`${name}\` failed on ${where}${late ? ' (timed out)' : ''}:`;
+  if (rerun.passed) return `\`${name}\` failed on ${where}, then passed when it was run again on the same commit. That can be chance, but the product can still be at fault, for example when two things race:`;
+  return `\`${name}\` failed on ${where} both times it was run${rerun.timed_out ? ' (the second time it timed out)' : ''}:`;
 }
 
 // What the runner says about the branch it pushed and its pull request.
@@ -722,7 +742,7 @@ export class RunnerJobs {
     if (result.base_broken?.length && this.baseWasGood(job.project_id) && !String(row.external_id ?? '').startsWith(FIX_PREFIX)) {
       const fix = this.baseFixTask(row.project_id, result);
       this.insert(row.project_id, row.id, job.kind, { commit: job.commit_sha, checks: JSON.parse(job.checks), by: job.requested_by, waitsFor: fix.id });
-      this.kanban.log(row.project_id, row.id, key, 'runner', 'waiting_on_base', { fix: fix.key, checks: result.base_broken });
+      this.kanban.log(row.project_id, row.id, key, 'runner', 'waiting_on_base', { fix: fix.key, checks: result.base_broken, failed_checks: failedChecks(result.checks) });
       return { status, task: key, next: `waits for ${fix.key}` };
     }
     this.bounce(job, row, key, handoff, result);
@@ -750,7 +770,7 @@ export class RunnerJobs {
     }
     for (const c of failed) {
       lines.push(
-        `\`${c.name}\` failed on ${job.kind === 'merge' ? 'the merge with the base branch' : `\`${short(job.commit_sha)}\``}${c.timed_out ? ' (timed out)' : ''}:`,
+        failedLine(c, job.kind === 'merge' ? 'the merge with the base branch' : `\`${short(job.commit_sha)}\``),
         `\`\`\`\n${c.output_tail.slice(-2500).replaceAll('```', "'''") || '(no output)'}\n\`\`\``,
       );
     }
@@ -767,6 +787,7 @@ export class RunnerJobs {
     this.kanban.log(row.project_id, row.id, key, 'runner', job.kind === 'verify' ? 'verify_failed' : 'merge_failed', {
       commit: job.commit_sha,
       failed: failed.map((c) => c.name),
+      ...(job.kind === 'verify' && { failed_checks: failedChecks(failed) }),
       ...(claimed.length && { claimed_passed: claimed }),
       ...(result.conflicts?.length && { conflicts: result.conflicts }),
       ...(result.message && { message: notPushed ? inBrief(result.message) : result.message.slice(0, 300) }),

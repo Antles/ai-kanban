@@ -55,6 +55,9 @@ Each version says what changed and whether you need to do anything when you upgr
   only, and the login stays on your machine.
 - **The rest of a big bet waits until an update has named it,** so that you can stop it first. Nothing waits for an answer.
 - A handoff has a field for what wasn't tested (`untested`). The reviewer, the run report and the daily update show it.
+- **A check that fails on submitted work runs once more,** on the same commit in a new checkout. The work goes back either way, and its agent reads whether
+  the second run passed: that can be chance, or a fault that only shows sometimes. The activity feed says it too. Not after a check that timed
+  out or a setup command that failed, and not for merges. An older runner works as before, without the second run.
 
 ### Fixed
 

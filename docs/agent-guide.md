@@ -146,9 +146,10 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    - `caused_by` on a finding or a fix is the finished task that brought the fault in. Look it up with `git blame`, and say `unknown` rather
      than guess.
 13. **Proof.** In a project with `verification`, a runner checks out the exact commit you submit into a clean folder and
-   runs the required checks. If one fails, the task comes back to you with the output, whatever you reported. So commit
-   everything, pass the commit's hash, and run the checks on a clean tree first. Work that changes no files says so with
-   `no_code: true`. A task shows up for review once its commit has passed; reviewers judge what checks can't: does
+   runs the required checks. If one fails, the task comes back to you with the output, whatever you reported. A check that
+   failed is run once more on the same commit, and the message says how that went: if it passed then, the work still comes
+   back, since the product can be at fault, for example when two things race. So commit everything, pass the commit's
+   hash, and run the checks on a clean tree first. Work that changes no files says so with `no_code: true`. A task shows up for review once its commit has passed; reviewers judge what checks can't: does
    it do what was asked, and do the tests test it. With `merge_queue`, don't merge yourself: accepting a task queues
    the merge, and it's done once the merge has passed the checks. If it conflicts, the task comes back: merge the base
    branch into yours, resolve, and submit again. With `pull_requests`, never push and never open one yourself: the

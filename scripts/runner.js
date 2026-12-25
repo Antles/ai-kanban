@@ -263,24 +263,54 @@ export function runCommand(command, cwd, { timeoutMs, signal } = {}) {
   });
 }
 
-// Runs the setup and every check in a checkout. A broken setup fails every check that needed it.
+const limits = (opts) => ({ timeoutMs: opts.checkTimeoutMinutes * 60_000, signal: opts.signal });
+
+// Runs the setup command in a checkout. Returns how it failed, or null.
+async function setUp(job, dir, opts, log) {
+  if (!job.setup_command) return null;
+  log(`setup: ${job.setup_command}`);
+  const setup = await runCommand(job.setup_command, dir, limits(opts));
+  return setup.passed ? null : setup;
+}
+
+async function runCheck({ name, command }, dir, opts, log) {
+  const result = await runCommand(command, dir, limits(opts));
+  log(`${name}: ${result.passed ? 'passed' : result.timed_out ? 'timed out' : 'FAILED'} (${(result.duration_ms / 1000).toFixed(1)} s)`);
+  return { name, ...result };
+}
+
+// Runs the setup and every check in a checkout. A broken setup fails every check that needed it, with not_run: the check itself never ran.
 async function runChecks(job, dir, opts, log) {
-  const timeoutMs = opts.checkTimeoutMinutes * 60_000;
   const results = [];
   if (!job.checks.length) return results;
-  if (job.setup_command) {
-    log(`setup: ${job.setup_command}`);
-    const setup = await runCommand(job.setup_command, dir, { timeoutMs, signal: opts.signal });
-    if (!setup.passed) {
-      return job.checks.map((c) => ({ ...setup, name: c.name, output_tail: `The setup command failed (${job.setup_command}), so this didn't run.\n${setup.output_tail}` }));
-    }
-  }
-  for (const check of job.checks) {
-    const result = await runCommand(check.command, dir, { timeoutMs, signal: opts.signal });
-    log(`${check.name}: ${result.passed ? 'passed' : result.timed_out ? 'timed out' : 'FAILED'} (${(result.duration_ms / 1000).toFixed(1)} s)`);
-    results.push({ name: check.name, ...result });
-  }
+  const broken = await setUp(job, dir, opts, log);
+  if (broken) return job.checks.map((c) => ({ ...broken, name: c.name, not_run: true, output_tail: `The setup command failed (${job.setup_command}), so this didn't run.\n${broken.output_tail}` }));
+  for (const check of job.checks) results.push(await runCheck(check, dir, opts, log));
   return results;
+}
+
+// Runs the checks that failed on a submitted commit once more, in a new checkout, and notes on each how that went (`rerun`). They stay failed:
+// it only tells the agent and the board whether the same commit can also pass. One that timed out would take as long again. Whatever goes
+// wrong in here says nothing about the work, so the first results stand as they are.
+async function runAgain(job, failed, opts, log) {
+  const again = failed.filter((c) => !c.timed_out && !c.not_run);
+  const stopped = () => Boolean(opts.signal?.aborted);
+  if (!again.length || stopped()) return;
+  log(`running again on the same commit: ${again.map((c) => c.name).join(', ')}`);
+  try {
+    await withCheckout(job.repo_path, job.commit, opts.workDir, 'verify', async (dir) => {
+      if (stopped()) return;
+      if (await setUp(job, dir, opts, log)) throw new Error('the setup command failed this time');
+      for (const result of again) {
+        if (stopped()) return;
+        const { name, output_tail: _, ...rerun } = await runCheck(job.checks.find((c) => c.name === result.name), dir, opts, log);
+        // One that was cut off has no result.
+        if (!stopped()) result.rerun = rerun;
+      }
+    });
+  } catch (err) {
+    if (!stopped()) log(`the checks couldn't be run again: ${err.message}`);
+  }
 }
 
 // Test files the change made smaller or deleted: a common way to make a check "pass".
@@ -316,7 +346,10 @@ async function verify(job, opts, log) {
   const checks = await withCheckout(repo, job.commit, opts.workDir, 'verify', (dir) => runChecks(job, dir, opts, log));
   const failed = checks.filter((c) => !c.passed);
   if (failed.length) {
-    const broken = baseSha ? await brokenOnBase(job, baseSha, failed, opts, log) : [];
+    await runAgain(job, failed, opts, log);
+    // What can pass on this commit doesn't come from a broken base branch.
+    const canPass = failed.every((c) => c.rerun?.passed);
+    const broken = baseSha && !canPass ? await brokenOnBase(job, baseSha, failed, opts, log) : [];
     // Only when every failure is the base's own: one failure of its own is enough to send the work back.
     return { status: 'failed', checks, base_sha: baseSha, ...(broken.length === failed.length && { base_broken: broken }) };
   }
