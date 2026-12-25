@@ -564,7 +564,8 @@ export const OUTPUT_PARSERS = {
       text: String(r.response ?? r.error ?? ''),
       error: Boolean(r.status) && r.status !== 'SUCCESS',
       trouble: String(r.error ?? (r.status && r.status !== 'SUCCESS' ? (r.response ?? '') : '')),
-      usage: { input_tokens: Math.max(0, n(u.input_tokens) - n(u.cache_read_tokens)), output_tokens: n(u.output_tokens), cached_tokens: n(u.cache_read_tokens) },
+      // Its input_tokens leave the cache reads out already.
+      usage: { input_tokens: n(u.input_tokens), output_tokens: n(u.output_tokens), cached_tokens: n(u.cache_read_tokens) },
     };
   },
   'gemini-json': (out) => {

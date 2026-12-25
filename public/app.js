@@ -1747,9 +1747,9 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
     case 'merge_held':
       return `can't merge${task} yet: ${esc(a.detail.message)}`;
     case 'base_verified':
-      return `checked the base branch${a.detail.commit ? ` at ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}` : ''}: all passed`;
+      return `checked the base branch${a.detail.commit ? ` at ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}` : ''}${on(a.detail)}: all passed`;
     case 'base_failed':
-      return `found the base branch failing ${a.detail.checks.filter((c) => !c.passed).map((c) => esc(c.name)).join(', ') || 'its checks'}; the fix is ${taskLink(a.detail.fix)}`;
+      return `found the base branch failing ${a.detail.checks.filter((c) => !c.passed).map((c) => esc(c.name)).join(', ') || 'its checks'}${on(a.detail)}; the fix is ${taskLink(a.detail.fix)}`;
     case 'escalated':
       return `sent${task} back to planning: it was ${esc(a.detail.reason)}`;
     case 'shelved':
@@ -3367,7 +3367,7 @@ function bindTaskModal() {
       saveDescription();
     } else if (action === 'copy') {
       navigator.clipboard?.writeText(state.task.key).then(() => toast(`Copied ${state.task.key}`));
-    } else if (['request-changes', 'cancel-changes', 'accept', 'send-back'].includes(action)) {
+    } else if (['request-changes', 'cancel-changes', 'accept', 'send-back', 'retry-pull'].includes(action)) {
       reviewAction(action, state.task.key, e.target.closest('.review-actions'));
     } else if (action === 'clear-checkpoint') {
       patchTask({ checkpoint: null });
@@ -4547,7 +4547,7 @@ function scoreboardHtml(board) {
         .map(
           (a) => `<tr><td><span class="who">${avatar(a.agent)}${esc(a.agent)}</span>${a.provider ? ` <span class="muted small">${esc(a.provider)}</span>` : ''}</td>
             <td>${a.accepted} of ${a.submissions}</td><td>${percent(a.first_pass_rate)}</td>
-            <td${a.false_claims ? ' class="bad"' : ''}>${a.false_claims}</td><td${a.escaped_bugs ? ' class="bad"' : ''}>${a.escaped_bugs}</td>
+            <td${a.false_claims ? ' class="bad"' : ''}>${a.false_claims}</td><td${a.escaped_bugs ? ' class="bad"' : ''}>${a.escaped_bugs ?? '<span class="muted" title="Not known: no bug says which task it came from">—</span>'}</td>
             <td>${a.missed_in_review} of ${a.reviews}</td><td>${a.tokens ? compact(a.tokens) : '<span class="muted">n/a</span>'}</td>
             ${paid ? `<td>${a.cost_per_accepted === null ? '<span class="muted">n/a</span>' : usd(a.cost_per_accepted)}</td>` : ''}</tr>`,
         )

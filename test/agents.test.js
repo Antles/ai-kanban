@@ -141,6 +141,9 @@ test('output is read as each CLI really prints it, with cached tokens kept apart
   assert.deepEqual(codex, { text: 'OK', error: false, usage: { input_tokens: 8243, output_tokens: 5, cached_tokens: 9472 } });
   const agy = read('gemini', '{"status":"SUCCESS","response":"OK\\n","usage":{"input_tokens":12375,"output_tokens":23,"thinking_tokens":21,"cache_read_tokens":0}}');
   assert.deepEqual(agy, { text: 'OK\n', error: false, usage: { input_tokens: 12375, output_tokens: 23, cached_tokens: 0 } });
+  // What it counts as input leaves the cache reads out already, so nothing is taken off.
+  const cached = read('gemini', '{"status":"SUCCESS","response":"OK","usage":{"input_tokens":900,"output_tokens":5,"cache_read_tokens":40000}}');
+  assert.deepEqual(cached.usage, { input_tokens: 900, output_tokens: 5, cached_tokens: 40000 });
   // Anything that isn't what we expect is still text, never a crash.
   for (const name of Object.keys(builtin)) assert.equal(read(name, 'Segmentation fault').text.includes('Segmentation fault'), true, name);
 });

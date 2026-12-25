@@ -95,6 +95,15 @@ Each version says what changed and whether you need to do anything when you upgr
   `KANBAN_API_KEY`, as before. If one of them used `API_KEY` for something else, put it in that agent's `env` in `agents.json`.
 - On a personal board, any agent could delete a sprint or a milestone over HTTP. Only you can now, from the board, as it was on team boards already.
   Agents get a 403 that tells them to ask you. They still create, fill, start and complete sprints, and create and close milestones.
+- The token counts of Antigravity showed no fresh input.
+- The check before a loop ends left out the checks that depend on paths. It now runs those for what the loop's tasks changed.
+- The scoreboard counted any task that came from another as an escaped bug. Only bugs count now, and it shows "—" when no bug says where
+  it came from.
+- "Try again now" did nothing in the task window.
+- After a change from the merge queue to pull requests, work that still waited was merged here. It becomes a pull request now.
+- A job that had moved to another machine was shown on the old one, and the activity feed didn't say which machine checked the base branch.
+- Joining a team with an account you had left an empty page when it failed.
+- A turn of Antigravity that ended with an empty answer, as after a refused command, could pass as done.
 
 ### Upgrading
 
