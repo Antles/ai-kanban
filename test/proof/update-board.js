@@ -1,7 +1,7 @@
 // Tries scripts/update-board.js with Docker, on a board of its own beside the one that you use: another Compose project, name, port and volumes, which
 // are all removed at the end. The tests (test/update-board.test.js) do the same without Docker, and more of it.
 //
-//   node test/proof/update-board.js            about three minutes. Only the committed files count.
+//   node test/proof/update-board.js            about two minutes. Only the committed files count.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -38,12 +38,22 @@ const commit = (files, message) => {
   git('commit', '-qm', message);
   return git('rev-parse', 'HEAD');
 };
-const update = (...args) =>
+// stopAt: Ctrl-C once it is in this phase (scripts/update-note.js), after so many ms.
+const update = ({ stopAt = null, after = 0, watch = 6 } = {}) =>
   new Promise((resolve) => {
-    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'scripts/update-board.js', '--watch', '6', ...args], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'scripts/update-board.js', '--watch', String(watch)], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let said = '';
     for (const out of [child.stdout, child.stderr]) out.on('data', (d) => (process.stdout.write(d), (said += d)));
-    child.on('exit', (code) => resolve({ code, said }));
+    const looking = setInterval(() => {
+      let phase = null;
+      try {
+        ({ phase } = JSON.parse(fs.readFileSync(path.join(repo, 'data', 'update.json'), 'utf8')));
+      } catch {} // It isn't there, or is being written.
+      if (!stopAt || phase !== stopAt) return;
+      clearInterval(looking);
+      setTimeout(() => (console.log(`   (Ctrl-C, ${after} ms after it was in the phase "${stopAt}")`), child.kill('SIGINT')), after);
+    }, 5);
+    child.on('exit', (code) => (clearInterval(looking), resolve({ code, said })));
   });
 const mine = () => {
   const list = (args) => docker(...args, '--format', '{{json .}}').split('\n').filter(Boolean).map((l) => JSON.parse(l));
@@ -53,6 +63,7 @@ const running = () => docker('inspect', '--format', '{{.Image}} {{.State.Status}
 const version = () => Number(docker('exec', name, 'node', '--disable-warning=ExperimentalWarning', '-e', "const {DatabaseSync}=require('node:sqlite');console.log(new DatabaseSync('/data/kanban.db',{readOnly:true}).prepare('PRAGMA user_version').get().user_version)"));
 
 let others;
+let lead;
 try {
   others = docker('ps', '--format', '{{.ID}} {{.Names}}');
   say('A board of this version, in use');
@@ -77,7 +88,6 @@ try {
   const [imageBefore] = running().split(' ');
   const schema = version();
 
-  say('An update, while an agent works on it');
   const migration = (t) => t.replace(/\n\];\n/, '\n  `CREATE TABLE added (id INTEGER PRIMARY KEY);`,\n];\n');
   const good = commit({ 'src/db.js': migration }, 'Something better');
   // The board runs from this folder, which still has the version from before.
@@ -86,6 +96,27 @@ try {
   git('init', '-q', '--bare', path.join(home, 'origin'));
   git('remote', 'add', 'origin', path.join(home, 'origin'));
   git('push', '-q', 'origin', 'next:main');
+
+  say('Ctrl-C while the lead finishes its turns: the lead makes room a moment later, and nothing is exchanged');
+  const file = path.join(repo, 'data', 'leads', `ai-kanban.lead.app.${port}.json`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ url: `http://127.0.0.1:${port}`, key: 'APP', repo, chosen: 'claude' }));
+  lead = spawn(process.execPath, ['-e', `
+    const fs = require('node:fs'); const file = ${JSON.stringify(file)}; const save = (more) => fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), ...more }));
+    save({ pid: process.pid, started: Math.round(performance.timeOrigin) });
+    process.on('SIGINT', () => setTimeout(() => save({ waits_for_update: process.pid }), 1500));
+    setInterval(() => {}, 1000);`], { stdio: 'ignore' });
+  let out = await update({ stopAt: 'leads', after: 700, watch: 2 });
+  assert.equal(out.code, 75);
+  assert.match(out.said, /Stopped at step 7 of 8\. It was stopped\. Nothing on your board has changed\./);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).waits_for_update, lead.pid, 'the lead had made room before it looked again');
+  assert.equal(running(), `${imageBefore} running`);
+  assert.equal(git('rev-parse', 'HEAD'), first);
+  assert.deepEqual(mine(), []);
+  lead.kill('SIGKILL');
+  fs.rmSync(file);
+
+  say('An update, while an agent works on it. Ctrl-C while the version is exchanged changes nothing about it');
   let beats = 0;
   let busy = true;
   const working = (async () => {
@@ -94,10 +125,11 @@ try {
       await pause(250);
     }
   })();
-  let out = await update();
+  out = await update({ stopAt: 'exchange' });
   busy = false;
   await working;
   assert.equal(out.code, 0);
+  assert.match(out.said, /The version is being exchanged\. This ends by itself/);
   for (let step = 1; step <= 8; step++) assert.match(out.said, new RegExp(`^${step}/8  `, 'm'));
   assert.equal(version(), schema + 1);
   assert.equal(git('rev-parse', 'HEAD'), good);
@@ -116,7 +148,7 @@ try {
   assert.equal(out.code, 0);
   assert.match(out.said, /The board runs \w+ already/);
 
-  say('A version that goes wrong once people are on it');
+  say('A version that goes wrong once people are on it. Ctrl-C on the way back changes nothing about that either');
   const harm = `\nif (!process.env.KANBAN_TRY && process.env.HOSTNAME && (await import('node:os')).networkInterfaces().eth0) setTimeout(() => app.kanban.tx(() => { app.kanban.db.exec("UPDATE project_loops SET status = 'paused', stop_reason = 'It got that wrong'"); app.kanban.log(1, null, null, 'system', 'loop_paused', {}); }), 3000);\n`;
   const bad = commit({ 'src/db.js': (t) => migration(t).replace(/added \(id INTEGER PRIMARY KEY\);`,\n\];/, 'more (id INTEGER PRIMARY KEY);`,\n];'), 'src/index.js': (t) => t + harm }, 'Something worse');
   git('push', '-q', 'origin', 'main');
@@ -129,9 +161,11 @@ try {
       if (await call('POST', '/api/tasks/APP-1/comments', { body: 'The other half' }, 'ann').then(() => true, () => false)) return;
     }
   })();
-  out = await update();
+  out = await update({ stopAt: 'restored' });
   await opened;
   assert.equal(out.code, 1);
+  assert.match(out.said, /The version is being exchanged\. This ends by itself/);
+  assert.doesNotMatch(out.said, /MAY BE DOWN/);
   assert.match(out.said, /The loop of APP is paused, and nobody did that: It got that wrong/);
   assert.match(out.said, /The board is back on the version from before, with its data/);
   assert.match(out.said, /ann wrote a comment on APP-1/);
@@ -149,6 +183,7 @@ try {
   assert.equal(docker('ps', '--format', '{{.ID}} {{.Names}}').split('\n').filter((l) => !l.endsWith(name)).join('\n'), others, 'your own containers are as they were');
   say('All of it worked');
 } finally {
+  lead?.kill('SIGKILL');
   if (fs.existsSync(path.join(repo, '.env'))) sh('docker', ['compose', 'down', '-v', '--remove-orphans'], { stdio: 'ignore' });
   const images = docker('image', 'ls', '--format', '{{.Repository}}:{{.Tag}}', name).split('\n').filter(Boolean);
   if (images.length) docker('image', 'rm', '-f', ...images);

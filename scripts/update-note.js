@@ -2,8 +2,8 @@
 // be out of the way meanwhile, and the next update does, in case this one was killed in the middle.
 //
 // {pid, started, phase, asked: [pids of leads], from, to, image, backup, ...}. phase: "trying" (the board is as it was), "leads" (the same, and
-// the leads finish their turns), "exchange" (the board is away, or runs where nobody can reach it) or "open" (people and agents are on the new
-// version, which is still being watched).
+// the leads finish their turns), "exchange" (the board is away, or runs where nobody can reach it), "open" (people and agents are on the new
+// version, which is still being watched) or "restored" (it is on its way back, and its data is the one from before again).
 import fs from 'node:fs';
 import path from 'node:path';
 import { readJson, writeJson } from './files.js';
@@ -19,6 +19,9 @@ const pause = (ms, signal) =>
 export const readNote = (files) => readJson(fileIn(files));
 export const writeNote = (files, note) => writeJson(fileIn(files), note, { mode: 0o600 });
 export const endNote = (files) => fs.rmSync(fileIn(files), { force: true });
+
+// Whether the board isn't as it was, so that this has to be brought to an end, one way or the other.
+export const inExchange = (note) => ['exchange', 'open', 'restored'].includes(note?.phase);
 
 // The update that is under way, or null.
 export async function underWay(files) {

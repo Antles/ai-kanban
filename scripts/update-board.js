@@ -28,7 +28,7 @@ import { addedLines, lookThrough, wordsToKeep } from './look-through.js';
 import { execChild } from './loop-bridge.js';
 import { isStill, onStop, outliveReader, thisProcess } from './processes.js';
 import { git, parseRunnerArgs, readEnvFile, runCommand, withCheckout } from './runner.js';
-import { endNote, readNote, underWay, writeNote } from './update-note.js';
+import { endNote, inExchange, readNote, underWay, writeNote } from './update-note.js';
 
 const HERE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const filesOf = (repo) => ({ env: path.join(repo, '.env'), data: path.join(repo, 'data') });
@@ -272,20 +272,25 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
   async function finishEarlier() {
     const earlier = readNote(files);
     if (!earlier) return;
-    if (['exchange', 'open', 'restored'].includes(earlier.phase)) {
-      if (earlier.phase === 'open' && !earlier.unfinished && (await place.runs()) && (await place.ready(60).then(() => true, () => false))) {
-        tell(`The last update was cut off after the exchange. The board runs ${short(earlier.to)} and answers, so that stays.`);
-      } else {
-        tell('The last update was cut off in the middle of the exchange. First the board goes back to the version before.');
-        changed = true;
-        const { failed, said } = await goBack(earlier, new Folder(repo, earlier.main));
-        if (failed) throw new Later(said);
-        tell(said);
-        changed = false;
-      }
-    }
+    if (inExchange(earlier)) await place.toTheEnd(() => settle(earlier));
     endNote(files);
+    // If somebody has stopped this meanwhile, it ends here.
     await place.look();
+  }
+
+  async function settle(earlier) {
+    // It is this process's now: leads stay away, and no other update begins.
+    writeNote(files, Object.assign(earlier, { ...thisProcess(), asked: [] }));
+    if (earlier.phase === 'open' && !earlier.unfinished && (await place.runs()) && (await place.ready(60).then(() => true, () => false))) {
+      tell(`The last update was cut off after the exchange. The board runs ${short(earlier.to)} and answers, so that stays.`);
+      return;
+    }
+    tell('The last update was cut off in the middle of the exchange. First the board goes back to the version before.');
+    changed = true;
+    const { failed, said } = await goBack(earlier, new Folder(repo, earlier.main));
+    if (failed) throw new Later(said);
+    tell(said);
+    changed = false;
   }
 
   async function look({ was, to, main, others }) {
@@ -422,13 +427,25 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
     const command = await installed.before();
     save({ phase: 'leads', image });
     const leads = await askLeads(now, save);
-    let aside = null;
     try {
       // While the lead finished its turns, somebody may have begun to work in the folder.
       const blocked = await folder.inTheWay(now.to);
+      // The last moment to stop. No "await" from here to toTheEnd(), or a Ctrl-C in between would go unheard.
+      if (signal?.aborted) throw new Later('It was stopped.');
       if (blocked) throw new Later(blocked);
       save({ phase: 'exchange' });
-      changed = true;
+    } catch (err) {
+      await goOnLeads(leads);
+      throw err;
+    }
+    changed = true;
+    return place.toTheEnd(() => swap({ now, save, folder, image, project, leads, installed, command }));
+  }
+
+  // From here on it ends with the new version or with the old one, and nothing stops it on the way.
+  async function swap({ now, save, folder, image, project, leads, installed, command }) {
+    let aside = null;
+    try {
       save({ main_before: await folder.up(now.to) });
       const at = Date.now();
       await place.stop();
@@ -461,10 +478,6 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
       note(`loops and claims are as before. Agents and people did ${plural(doneSince(sound).count, 'thing')} on it meanwhile`);
     } catch (err) {
       await aside?.end();
-      if (!changed) {
-        await goOnLeads(leads);
-        throw err;
-      }
       tell(`Going back to the version from before. ${err.message.split('\n').slice(0, 2).map((l) => l.trim()).join(' ')}`);
       const { said } = await goBack(now, folder);
       await goOnLeads(leads);
@@ -545,11 +558,7 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
     const at = Date.now();
     let said = at;
     for (const l of mine) {
-      while (!outOfTheWay(l) && (await isStill(l))) {
-        if (signal?.aborted) {
-          await goOnLeads(mine);
-          throw new Later('It was stopped.');
-        }
+      while (!signal?.aborted && !outOfTheWay(l) && (await isStill(l))) {
         if (Date.now() - said > 15 * 60_000) {
           note(`the lead of ${l.key} still has turns that are running, after ${Math.round((Date.now() - at) / 60_000)} minutes`);
           said = Date.now();
@@ -691,9 +700,10 @@ async function main() {
   if (opts.help) return console.log(USAGE), 0;
   const stop = new AbortController();
   onStop(['SIGINT', 'SIGTERM', 'SIGHUP'], () => {
-    const busy = ['exchange', 'open'].includes(readNote(filesOf(HERE))?.phase);
-    console.log(busy ? '\nThe version is being exchanged. This ends by itself in a minute or two, with the new version or the old one.' : '\nStopping…');
-    if (!busy) stop.abort();
+    const note = readNote(filesOf(HERE));
+    console.log(inExchange(note) && note.pid === process.pid ? '\nThe version is being exchanged. This ends by itself in a minute or two, with the new version or the old one.' : '\nStopping…');
+    // An exchange doesn't hear it. If it is that of an earlier update, which is taken back first, this one ends after that.
+    stop.abort();
   });
   await updateBoard(opts, { terminal: Boolean(process.stdin.isTTY && process.stdout.isTTY), signal: stop.signal });
   return 0;

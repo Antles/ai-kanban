@@ -7,7 +7,7 @@ import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DockerBoard, run } from '../scripts/board-docker.js';
+import { DockerBoard, Later, run } from '../scripts/board-docker.js';
 import { readText } from '../scripts/files.js';
 import { tempRepo } from './helpers.js';
 
@@ -84,8 +84,8 @@ export class LocalBoard extends DockerBoard {
   // The board of this commit. live: what is set only for the real board, and not for tries on a copy.
   static async start(repo, commit, { live = {} } = {}) {
     const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'local-board-')));
-    const board = new LocalBoard(async () => assert.fail('no Docker here'), 'local', repo.dir);
-    Object.assign(board, { home, live, programs: new Set(), asked: [], commit: null, created: new Date().toISOString(), port: await freePort(), suite: { passed: true, failed: [], again: [], files: 100, output: '', seconds: 60 } });
+    const board = new LocalBoard('local', repo.dir);
+    Object.assign(board, { docker: async () => assert.fail('no Docker here'), home, live, programs: new Set(), asked: [], commit: null, created: new Date().toISOString(), port: await freePort(), suite: { passed: true, failed: [], again: [], files: 100, output: '', seconds: 60 } });
     board.db = path.join(home, 'live', 'kanban.db');
     fs.mkdirSync(path.dirname(board.db));
     board.url = `http://127.0.0.1:${board.port}`;
@@ -192,5 +192,16 @@ export class LocalBoard extends DockerBoard {
   async end() {
     for (const p of this.programs) await p.end();
     fs.rmSync(this.home, { recursive: true, force: true });
+  }
+}
+
+// Once somebody has stopped the update (place.signal), each of these is refused, as every call to Docker is (run() in board-docker.js). What clears up isn't.
+for (const [from, names] of [[LocalBoard, ['look', 'check', 'tidy', 'build', 'testOnLinux', 'copies', 'keepImage', 'stop', 'beside', 'openAside', 'open', 'ask', 'facts', 'runs', 'ready']], [Program, ['ask', 'facts', 'ready']]]) {
+  for (const name of names) {
+    const real = from.prototype[name];
+    from.prototype[name] = async function (...args) {
+      if ((this.place ?? this).signal?.aborted) throw new Later('It was stopped.');
+      return real.apply(this, args);
+    };
   }
 }

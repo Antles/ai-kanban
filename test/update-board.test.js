@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { MIGRATIONS } from '../src/db.js';
-import { Later } from '../scripts/board-docker.js';
+import { DockerBoard, Later } from '../scripts/board-docker.js';
 import { thisProcess } from '../scripts/processes.js';
 import { differences, doneSince, parseUpdateArgs, unexplained, updateBoard } from '../scripts/update-board.js';
 import { afterUpdate, askedToFinish, readNote, writeNote } from '../scripts/update-note.js';
@@ -92,13 +92,33 @@ async function inUse({ to = 'good', allowed = true, live } = {}) {
   // The next version gets to the main branch.
   git('branch', '-q', 'incoming', versions[to]);
   const lines = [];
-  const update = (opts = {}, more = {}) =>
-    updateBoard({ ...parseUpdateArgs([], {}), commit: versions[to], watch: 2, hold: 1, from: first, ...opts }, {
+  const update = (opts = {}, more = {}) => {
+    place.signal = more.signal;
+    return updateBoard({ ...parseUpdateArgs([], {}), commit: versions[to], watch: 2, hold: 1, from: first, ...opts }, {
       say: (l) => lines.push(l), repo: mine.dir, files, place, login: { isOn: () => false }, leadWait: 100, loopCommand: { before: async () => 'none', after: async () => '' }, ...more,
-    });
+    }).finally(() => (place.signal = undefined));
+  };
   // A main branch without "origin": what is merged there is what is new.
   const merge = () => git('update-ref', 'refs/heads/main', versions[to]);
   return { place, call, git, update, merge, files, said: () => lines.join('\n'), dir: mine.dir };
+}
+// A lead of this board that ends its turns 700 ms after it was asked to. waits: it knows of updates, and otherwise it just ends.
+async function leadOf(b, key, waits, url = b.place.url) {
+  const file = path.join(b.files.data, 'leads', `ai-kanban.lead.${key.toLowerCase()}.${new URL(url).port}.json`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ url, key, repo: `/code/${key}`, chosen: 'claude' }));
+  const program = `
+    const fs = require('node:fs'); const file = ${JSON.stringify(file)};
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), pid: process.pid, started: Math.round(performance.timeOrigin) }));
+    process.on('SIGINT', () => setTimeout(() => {
+      if (!${waits}) process.exit(0);
+      fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), waits_for_update: process.pid }));
+    }, 700));
+    setInterval(() => {}, 1000); console.log('up');`;
+  const child = spawn(process.execPath, ['-e', program], { stdio: ['ignore', 'pipe', 'inherit'] });
+  ends.push(async () => child.kill('SIGKILL'));
+  await once(child.stdout, 'data');
+  return child;
 }
 // The tests of the project itself are not what is tested here.
 const checks = (b) => b.call('PATCH', '/api/projects/APP', { checks: [{ name: 'tests', command: 'true', required: true }] });
@@ -259,10 +279,8 @@ test('when a check fails after people are on it, the board goes back with its da
   assert.equal(b.git('rev-parse', 'HEAD'), first);
 });
 
-test('an update that was killed in the middle of the exchange is taken back first', { timeout: 60_000 }, async () => {
-  const b = await ready();
-  const was = await b.place.facts();
-  // As it is when the machine goes off right after the old board was stopped and its data copied, and the new version has begun to change it.
+// As it is when the machine goes off right after the old board was stopped and its data copied, and the new version has begun to change it.
+async function cutOff(b) {
   await b.place.stop();
   const image = await b.place.build(versions.good);
   const { backup, facts } = await b.place.keepData(image);
@@ -273,6 +291,13 @@ test('an update that was killed in the middle of the exchange is taken back firs
   const gone = spawn('true');
   await once(gone, 'exit');
   writeNote(b.files, { pid: gone.pid, started: 1, phase: 'exchange', asked: [], from: first, to: versions.good, main: 'main', main_before: first, old_image: b.place.image, image, backup, before: facts });
+  b.place.asked.length = 0;
+}
+
+test('an update that was killed in the middle of the exchange is taken back first', { timeout: 60_000 }, async () => {
+  const b = await ready();
+  const was = await b.place.facts();
+  await cutOff(b);
   b.place.suite = { ...b.place.suite, passed: false, failed: ['test/a.test.js'] };
   const err = await failure(b.update());
   assert.match(b.said(), /The last update was cut off in the middle of the exchange\. First the board goes back.*\nThe board is back on the version from before, with its data\. Nobody could reach the new one/);
@@ -310,26 +335,7 @@ test('without a person in front of it, it runs only where the Director has allow
 
 test('leads are asked to finish, wait for the end, and go on: by themselves, or started again if they are of an older version', { timeout: 60_000 }, async () => {
   const b = await ready({ to: 'same-schema' });
-  const leads = path.join(b.files.data, 'leads');
-  fs.mkdirSync(leads, { recursive: true });
-  // Two that end after a moment when asked, as a lead with a turn that runs. The first knows of updates.
-  const program = (file, waits) => `
-    const fs = require('node:fs'); const file = ${JSON.stringify(file)};
-    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), pid: process.pid, started: Math.round(performance.timeOrigin) }));
-    process.on('SIGINT', () => setTimeout(() => {
-      if (!${waits}) process.exit(0);
-      fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), waits_for_update: process.pid }));
-    }, 700));
-    setInterval(() => {}, 1000); console.log('up');`;
-  const start = async (key, waits, url = b.place.url) => {
-    const file = path.join(leads, `ai-kanban.lead.${key.toLowerCase()}.${new URL(url).port}.json`);
-    fs.writeFileSync(file, JSON.stringify({ url, key, repo: `/code/${key}`, chosen: 'claude' }));
-    const child = spawn(process.execPath, ['-e', program(file, waits)], { stdio: ['ignore', 'pipe', 'inherit'] });
-    ends.push(async () => child.kill('SIGKILL'));
-    await once(child.stdout, 'data');
-    return child;
-  };
-  const [knows, older, elsewhere] = [await start('NEW', true), await start('OLD', false), await start('FAR', false, 'http://127.0.0.1:1')];
+  const [knows, older, elsewhere] = [await leadOf(b, 'NEW', true), await leadOf(b, 'OLD', false), await leadOf(b, 'FAR', false, 'http://127.0.0.1:1')];
   const started = [];
   const out = await b.update({}, { startLead: async (l) => (started.push(l.key), assert.equal(readNote(b.files), null, 'the update is over'), '/log') });
   assert.equal(out.done, true);
@@ -339,6 +345,144 @@ test('leads are asked to finish, wait for the end, and go on: by themselves, or 
   assert.equal(elsewhere.exitCode, null, "another board's lead isn't asked");
   assert.match(b.said(), /the lead of NEW goes on by itself/);
   assert.match(b.said(), /the lead of OLD goes on in the background\. What it says is in \/log/);
+});
+
+test('whoever stops it before the exchange keeps the version that runs, also when the lead makes room at that very moment', { timeout: 60_000 }, async () => {
+  const b = await ready({ to: 'same-schema' });
+  const { pid } = b.place.now.child;
+  const stopped = /^Stopped at step 7 of 8\. It was stopped\. Nothing on your board has changed\.$/;
+  // Without a lead, while it looks for /kanban-loop.
+  let stop = new AbortController();
+  let err = await failure(b.update({}, { signal: stop.signal, loopCommand: { before: async () => (stop.abort(), 'none'), after: async () => assert.fail('it went on') } }));
+  assert.ok(err instanceof Later);
+  assert.match(err.message, stopped);
+  await untouched(b, pid);
+  // The leads are out of the way 700 ms after they were asked. It was stopped before that, and looks again after it.
+  const [knows, older] = [await leadOf(b, 'NEW', true), await leadOf(b, 'OLD', false)];
+  stop = new AbortController();
+  const started = [];
+  const running = failure(b.update({}, { signal: stop.signal, leadWait: 2500, startLead: async (l) => (started.push(l.key), '/log') }));
+  while (!/the lead of OLD finishes the turns/.test(b.said())) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(readNote(b.files).phase, 'leads');
+  setTimeout(() => stop.abort(), 200);
+  err = await running;
+  assert.ok(err instanceof Later);
+  assert.match(err.message, stopped);
+  assert.equal(older.exitCode, 0, 'it had made room');
+  assert.equal(knows.exitCode, null);
+  assert.deepEqual(started, ['OLD'], 'the leads go on');
+  assert.match(b.said(), /the lead of NEW goes on by itself/);
+  assert.ok(!b.place.asked.includes('stop'), b.place.asked.join());
+  await untouched(b, pid);
+});
+
+// The signal stays, so this is about all that comes after that moment too.
+const stopsAt = (b, method) => {
+  const stop = new AbortController();
+  const real = b.place[method];
+  b.place[method] = function (...args) {
+    stop.abort();
+    return real.apply(this, args);
+  };
+  return stop.signal;
+};
+
+test('an exchange that has begun goes to its end, whoever stops it', { timeout: 60_000 }, async () => {
+  const b = await ready();
+  const out = await b.update({}, { signal: stopsAt(b, 'toTheEnd') });
+  assert.equal(out.done, true);
+  assert.deepEqual(b.place.asked, ['test 22.13', 'build', 'copies', 'keep', 'stop', 'aside', 'open', 'tidy']);
+  assert.equal((await b.place.facts()).version, NEXT);
+  assert.match(b.said(), /The board runs \w+ now\./);
+  assert.doesNotMatch(b.said(), /It was stopped/);
+  assert.equal(readNote(b.files), null);
+});
+
+test('going back goes to its end too, whoever stops it', { timeout: 60_000 }, async () => {
+  const b = await ready({ to: 'wont-start', live: { LIVE: '1' } });
+  const was = await b.place.facts();
+  const err = await failure(b.update({}, { signal: stopsAt(b, 'putDataBack') }));
+  assert.match(err.message, /No start today/);
+  assert.match(err.message, /The board is back on the version from before, with its data\. Nobody could reach the new one, so nothing is lost\.$/);
+  assert.equal(b.place.running, b.place.image);
+  assert.ok(await b.place.runs());
+  assert.deepEqual(differences(was, await b.place.facts()), []);
+  assert.equal(readNote(b.files), null);
+});
+
+test('whoever stops it while an earlier update is taken back gets the board back, and no new version', { timeout: 60_000 }, async () => {
+  const b = await ready();
+  const was = await b.place.facts();
+  await cutOff(b);
+  const signal = stopsAt(b, 'putDataBack');
+  const { putDataBack } = b.place;
+  let note;
+  b.place.putDataBack = function (...args) {
+    note = readNote(b.files);
+    return putDataBack.apply(this, args);
+  };
+  const err = await failure(b.update({}, { signal }));
+  assert.equal(note.pid, process.pid, 'it is under way again, so leads and other updates wait');
+  assert.ok(err instanceof Later);
+  assert.match(err.message, /^It was stopped\./);
+  assert.match(b.said(), /The board is back on the version from before, with its data/);
+  assert.deepEqual(b.place.asked, ['stop', 'open']);
+  assert.ok(await b.place.runs());
+  assert.deepEqual(differences(was, await b.place.facts()), []);
+  assert.equal(readNote(b.files), null);
+});
+
+test('what is asked of Docker is refused or cut short once somebody has stopped it, and never during the exchange', { timeout: 30_000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pretend-docker-'));
+  const at = (file) => path.join(dir, file);
+  // A board that runs, and needs half a second to stop.
+  fs.writeFileSync(at('running'), 'true\n');
+  fs.writeFileSync(at('container'), JSON.stringify([{ Image: 'old', Name: '/board', Config: { Image: 'board:latest', Labels: { 'com.docker.compose.project': 'mine', 'com.docker.compose.project.config_files': '/code/docker-compose.yml' } }, NetworkSettings: {}, Mounts: [] }]));
+  fs.writeFileSync(at('image'), JSON.stringify([{ Config: {} }]));
+  fs.writeFileSync(at('docker'), `#!/bin/sh
+cd '${dir}'
+case "$*" in
+  version*) echo 29 ;;
+  "ps -a"*) echo "running c1 mine" ;;
+  *State.Running*) cat running ;;
+  "inspect --format {{.Image}}"*) echo new ;;
+  inspect*) cat container ;;
+  "image inspect"*) cat image ;;
+  stop*) sleep 0.5; echo false > running ;;
+  compose*" up "*) sleep 0.2; echo true > running ;;
+  compose*" ps "*) echo c2 ;;
+  exec*) cat > /dev/null; sleep 0.3; echo '{"status":200,"body":{"ok":true}}' ;;
+esac
+`, { mode: 0o755 });
+  const { PATH } = process.env;
+  process.env.PATH = `${dir}${path.delimiter}${PATH}`;
+  try {
+    const stop = new AbortController();
+    const place = await DockerBoard.find('/code', { signal: stop.signal });
+    await place.toTheEnd(async () => {
+      setTimeout(() => stop.abort(), 150);
+      await place.stop();
+      assert.ok(stop.signal.aborted);
+      assert.equal(await place.runs(), false);
+      assert.deepEqual(await place.open('new'), { ok: true });
+      assert.equal((await place.ask('GET', '/api/health')).status, 200);
+      assert.equal((await place.facts()).status, 200);
+    });
+    assert.equal(place.container, 'c2');
+    const stopped = (err) => err instanceof Later && err.message === 'It was stopped.';
+    for (const what of ['look', 'runs', 'facts', 'ready', 'stop']) await assert.rejects(place[what](), stopped, what);
+    await assert.rejects(place.ask('GET', '/api/health'), stopped);
+    assert.equal(fs.readFileSync(at('running'), 'utf8'), 'true\n');
+    // Cut short in the middle: an error too, and not taken for what Docker answered.
+    const later = new AbortController();
+    const other = await DockerBoard.find('/code', { signal: later.signal });
+    setTimeout(() => later.abort(), 150);
+    await Promise.all([assert.rejects(other.stop(), stopped), assert.rejects(other.ask('GET', '/api/health'), stopped)]);
+    assert.equal(fs.readFileSync(at('running'), 'utf8'), 'true\n');
+  } finally {
+    process.env.PATH = PATH;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('a lead stays away while the version is exchanged, and only then', async () => {
