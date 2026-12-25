@@ -995,3 +995,64 @@ test('supervisor: the bridge is judged by how it exits, not by a quiet screen', 
   assert.equal(out.failover, false);
   assert.ok(polls >= 50);
 });
+
+test('supervisor: a still screen is no stall while the agent keeps asking the board for its turn (KB-68)', async () => {
+  await s.director('POST', '/api/projects', { key: 'POLL', name: 'Long poll' });
+  await s.director('POST', '/api/projects/POLL/loop/start', { goal: 'Ship it.', participants: ['claude', 'antigravity'] });
+  // Claude is on a long task, so there is nothing for Gemini to do but wait.
+  const long = (await s.rpc('create_task', { project: 'POLL', agent: 'claude', title: 'A long task', status: 'todo', criteria: ['works'] })).key;
+  await asAgent('claude', 'POST', `/api/tasks/${long}/claim`, {});
+  const cfg = { project: 'POLL', boardUrl: s.base, apiKey: '', cwd: repo.dir, stallMinutes: 15 };
+  const gemini = agentChain(parseLaunchArgs(['POLL'], {}))[0];
+  // Gemini's window never changes. It asks for a turn every 60 s until `lastCall`, and the human quits at `quitAt`.
+  const run = async ({ lastCall, quitAt, ...more }) => {
+    let clock = 0;
+    let called = 0;
+    const child = new EventEmitter();
+    child.kill = () => queueMicrotask(() => child.emit('exit', null, 'SIGTERM'));
+    const out = await runAgent({ ...cfg, ...more }, gemini, 'go', {
+      spawnAgent: () => child,
+      screen: { read: async () => 'loop_next_turn (x12)', setTitle: async () => {} },
+      sleep: async (ms) => {
+        clock += ms;
+        if (clock <= lastCall && clock - called >= 60_000) {
+          called = clock;
+          // The board stamps a call to the millisecond, and these follow each other at once.
+          await new Promise((r) => setTimeout(r, 2));
+          const turn = await asAgent('antigravity', 'POST', '/api/projects/POLL/loop/next', {});
+          assert.equal(turn.body.action, 'wait');
+        }
+        if (clock >= quitAt) child.emit('exit', 0, null);
+      },
+      now: () => clock,
+      reset: () => {},
+      log: () => {},
+    });
+    return { ...out, at: clock };
+  };
+  const hour = 60 * 60_000;
+
+  assert.deepEqual(await run({ lastCall: hour, quitAt: hour }), { failover: false, code: 0, at: hour });
+  // Nor with a stall time shorter than the time between two calls.
+  assert.equal((await run({ lastCall: hour / 4, quitAt: hour / 4, stallMinutes: 0.5 })).failover, false);
+
+  // It hangs after ten minutes of polling: swapped 15 minutes after its last call.
+  const hung = await run({ lastCall: 10 * 60_000, quitAt: hour });
+  assert.equal(hung.why, 'stalled');
+  assert.equal(hung.reason, 'no terminal activity for 15 minutes, and no call for a next turn');
+  assert.equal(hung.at, 25 * 60_000 + 5000); // The last 5 s are for the CLI to stop.
+
+  // One that never calls is swapped after 15 minutes, even though it called in an earlier session.
+  const silent = await run({ lastCall: 0, quitAt: hour });
+  assert.equal(silent.why, 'stalled');
+  assert.equal(silent.at, 15 * 60_000 + 20_000); // The first look at the window comes after 15 s.
+});
+
+test('supervisor: silence is counted anew after the board could not be asked', () => {
+  const watch = createScreenWatch({ stallMs: 900_000 });
+  assert.equal(watch('> ', 0, 'a'), null);
+  assert.equal(watch('> ', 1_200_000, null), null);
+  assert.equal(watch('> ', 1_215_000, 'a'), null);
+  assert.equal(watch('> ', 2_099_000, 'a'), null);
+  assert.equal(watch('> ', 2_100_000, 'a').type, 'stalled');
+});

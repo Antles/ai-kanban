@@ -34,14 +34,26 @@ const STARTING_MS = 5 * 60_000;
 
 // Judges successive snapshots of the window. An agent at work keeps redrawing; one that is out of
 // usage sits on its error. So a usage-limit message on a screen that has been still for quietMs is a
-// limit, and a screen still for stallMs is a stall whatever it says. The words alone never count: an
+// limit, and a screen still for stallMs is a stall whatever it says, unless the agent has asked the board
+// for a turn meanwhile: some CLIs fold a long poll into one line that barely changes. The words alone never count: an
 // agent may be writing a rate limiter. In the same way, a CLI that sits at a menu when it has only just been started waits
 // for an answer. Returns null while the agent looks alive.
-export function createScreenWatch({ quietMs = 90_000, stallMs = 900_000, patterns = USAGE_LIMIT_PATTERNS } = {}) {
+// heard is when the board says the agent last asked for a turn: '' for never, null when the board can't say.
+// Only a change of it counts, so the board's clock needn't agree with this one. beatMs is the least silence
+// for one that has asked before, however short stallMs is: it may wait a minute between two calls.
+export function createScreenWatch({ quietMs = 90_000, stallMs = 900_000, beatMs = 90_000, patterns = USAGE_LIMIT_PATTERNS } = {}) {
   let last = null;
   let changedAt = 0;
   let startedAt = null;
-  return (screen, at) => {
+  let lastHeard = '';
+  let heardAt = -Infinity;
+  return (screen, at, heard) => {
+    // While the board can't be asked, nothing says that the agent is silent.
+    if (heard === null) heardAt = at;
+    else if (heard !== undefined && (heard !== lastHeard || heardAt === -Infinity)) {
+      lastHeard = heard;
+      heardAt = at;
+    }
     if (screen !== last) {
       last = screen;
       changedAt = at;
@@ -52,7 +64,9 @@ export function createScreenWatch({ quietMs = 90_000, stallMs = 900_000, pattern
     if (evidence) return { type: 'limit', evidence };
     const question = quiet >= quietMs && changedAt - startedAt < STARTING_MS ? findQuestion(screen) : null;
     if (question) return { type: 'asking', evidence: question };
-    if (stallMs > 0 && quiet >= stallMs) return { type: 'stalled', minutes: Math.round(quiet / 60_000) };
+    const unheard = at - heardAt;
+    const silent = Math.min(quiet, unheard);
+    if (stallMs > 0 && silent >= stallMs && (!lastHeard || unheard >= beatMs)) return { type: 'stalled', minutes: Math.round(silent / 60_000) };
     return null;
   };
 }
@@ -133,6 +147,15 @@ export function boardClient(cfg, fetchFn = fetch) {
     return { ok: res.ok, status: res.status, data };
   };
   return {
+    // When this agent last asked for its next turn, by the board's clock: '' for never, null when the board can't say.
+    async heard(agent) {
+      try {
+        const res = await call('GET', base);
+        return res.ok ? (res.data.seen?.[agent.toLowerCase()] ?? '') : null;
+      } catch {
+        return null;
+      }
+    },
     // "running", "paused", ... or null when the board can't be reached.
     async status() {
       try {
@@ -232,9 +255,12 @@ export async function runAgent(cfg, entry, prompt, deps = {}) {
   } = deps;
   const pollMs = (cfg.pollSeconds ?? 15) * 1000;
   const patterns = [...USAGE_LIMIT_PATTERNS, ...(entry.usageLimit ?? []).map((p) => new RegExp(p, 'i'))];
+  const stallMs = (cfg.stallMinutes ?? 15) * 60_000;
   const watch = createScreenWatch({
     quietMs: (cfg.quietSeconds ?? 90) * 1000,
-    stallMs: (cfg.stallMinutes ?? 15) * 60_000,
+    stallMs,
+    // A minute between two calls, and the polls that it takes to see them.
+    beatMs: 60_000 + 2 * pollMs,
     patterns,
   });
   const args = entryArgs(entry, prompt);
@@ -281,7 +307,7 @@ export async function runAgent(cfg, entry, prompt, deps = {}) {
     lastScreen = shown;
     // The bridge watches its own agent, and is rightly silent for as long as a turn takes.
     if (entry.unwatched) continue;
-    const verdict = watch(shown, now());
+    const verdict = watch(shown, now(), stallMs > 0 ? await board.heard?.(entry.agent) : undefined);
     // An agent sitting idle after the loop paused, stopped or completed is where it should be.
     if (!verdict || (await board.status()) !== 'running') continue;
 
@@ -296,7 +322,7 @@ export async function runAgent(cfg, entry, prompt, deps = {}) {
     return {
       failover: true,
       why: verdict.type,
-      reason: verdict.type === 'limit' ? `usage limit reached: "${verdict.evidence}"` : `no terminal activity for ${verdict.minutes} minutes`,
+      reason: verdict.type === 'limit' ? `usage limit reached: "${verdict.evidence}"` : `no terminal activity for ${verdict.minutes} minutes, and no call for a next turn`,
     };
   }
 }
