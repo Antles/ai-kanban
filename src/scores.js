@@ -152,8 +152,10 @@ export class Scores {
     const from = text(since, 'since', { max: 40 }) || '';
     const submissions = this.submissions(project.id, from);
     const escaped = this.q(
-      `SELECT b.caused_by_id AS task_id, COUNT(*) AS n FROM tasks b WHERE b.project_id = ? AND b.caused_by_id IS NOT NULL AND b.created_at >= ? GROUP BY b.caused_by_id`,
+      `SELECT b.caused_by_id AS task_id, COUNT(*) AS n FROM tasks b WHERE b.project_id = ? AND b.type = 'bug' AND b.created_at >= ? GROUP BY b.caused_by_id`,
     ).all(project.id, from);
+    // Bugs, but none says where it came from: how many got past a review isn't known.
+    const unrecorded = escaped.length > 0 && escaped.every((e) => e.task_id === null);
     const escapes = new Map(escaped.map((e) => [e.task_id, e.n]));
     const agents = new Map();
     const entry = (name) => {
@@ -184,7 +186,7 @@ export class Scores {
         returned_by_review: settled.filter((s) => s.by === 'review' && s.outcome === 'returned').length,
         failed_merges: settled.filter((s) => s.by === 'merge').length,
         false_claims: settled.filter((s) => s.false_claim).length,
-        escaped_bugs: [...new Set(passed.map((s) => s.task_id))].reduce((n, id) => n + (escapes.get(id) ?? 0), 0),
+        escaped_bugs: unrecorded ? null : [...new Set(passed.map((s) => s.task_id))].reduce((n, id) => n + (escapes.get(id) ?? 0), 0),
         median_minutes: ((m) => (m === null ? null : Math.round(m * 10) / 10))(median(list.map((s) => s.minutes).filter((m) => m !== null))),
       };
     };

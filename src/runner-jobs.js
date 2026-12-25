@@ -168,7 +168,21 @@ export class RunnerJobs {
       now(),
       projectId,
     );
-    return this.insert(projectId, null, 'base', { checks: this.checksFor(this.kanban.settingsFor(projectId)), by });
+    // Checks that depend on paths go by what was finished since the loop started: no single submission stands for the base branch.
+    const since = this.kanban.loopRow(projectId)?.started_at ?? '';
+    const files = this.q("SELECT handoff FROM tasks WHERE project_id = ? AND status = 'done' AND completed_at >= ?")
+      .all(projectId, since)
+      .flatMap((t) => readJson(t.handoff, {}).files ?? []);
+    return this.insert(projectId, null, 'base', { checks: this.checksFor(this.kanban.settingsFor(projectId), files), by });
+  }
+
+  // Someone switched from the merge queue to pull requests: what was still to be merged here becomes a pull request. In a tx.
+  startPushing(projectId) {
+    const waiting = this.q("SELECT * FROM runner_jobs WHERE project_id = ? AND kind = 'merge' AND status IN ('queued', 'running') ORDER BY id").all(projectId);
+    for (const job of waiting) {
+      const row = this.kanban.taskRow(job.task_id);
+      this.requestLanding(row, JSON.parse(row.handoff), job.requested_by);
+    }
   }
 
   // Someone switched pull requests off: nothing more is pushed. Work that waited for it comes up for review again. In a tx.
@@ -867,7 +881,8 @@ export class RunnerJobs {
         requested_by: j.requested_by,
         created_at: j.created_at,
         finished_at: j.finished_at,
-        ...from({ machine: j.runner, owner: j.owner, ...(result?.machine && from(result)) }),
+        // A job that is queued or running again may be with another machine than the one its last result came from.
+        ...from({ machine: j.runner, owner: j.owner, ...(!['queued', 'running'].includes(j.status) && result?.machine && from(result)) }),
         ...this.waiting(j),
         ...(result && { checks: result.checks.map(({ name, passed, duration_ms }) => ({ name, passed, duration_ms })), message: result.message, merged_sha: result.merged_sha, ...(result.fix && { fix: result.fix }), ...(result.pull_request && { pull_request: result.pull_request }) }),
       };
