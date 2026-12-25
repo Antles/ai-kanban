@@ -179,16 +179,23 @@ const verbose = { type: 'boolean', description: 'Return the full task' };
 const TRACKED = [
   'title', 'description', 'status', 'priority', 'type', 'assignee', 'labels', 'parent', 'milestone', 'epic', 'sprint',
   'estimate', 'criteria', 'context', 'scope', 'external_id', 'prerequisites', 'depends_on', 'checkpoint', 'handoff', 'needs_review',
+  'verification', 'merge',
 ];
+// What an agent can use of where the runner is with a task in review: its checks of the commit (verification), and landing
+// accepted work (merge). The commit, the job and each check's result are in get_task.
+const RUNNER_STATE = ['state', 'via', 'host', 'url', 'waits_for', 'waits_for_runner', 'waits_for_machines', 'problem', 'fix', 'retry_at'];
 function compact(task, before = null, { submit = false } = {}) {
   const warnings = submit ? task.handoff?.warnings : task.warnings;
   const violations = submit ? task.handoff?.violations?.map((v) => v.message) : undefined;
   const done = task.criteria?.filter((c) => c.done).length;
+  const { verification, merge } = task.status === 'review' ? task : {};
   return {
     key: task.key,
     status: task.status,
     ...(before ? { changed: TRACKED.filter((f) => JSON.stringify(before[f]) !== JSON.stringify(task[f])) } : { title: task.title }),
     ...(task.criteria?.length && { criteria: `${done}/${task.criteria.length} done` }),
+    ...(verification && { verification: pick(verification, RUNNER_STATE) }),
+    ...(merge && { merge: pick(merge, RUNNER_STATE) }),
     ...(warnings?.length && { warnings }),
     ...(violations?.length && { violations }),
     ...(task.unchecked_criteria && { unchecked_criteria: task.unchecked_criteria }),
@@ -454,7 +461,7 @@ const TOOLS = [
     description:
       'Tick off acceptance criteria as you meet them (or untick with done: false), with evidence of how you verified each: ' +
       'a test name, a command and its output, or file:line. Director items (owner: human) can only be ticked by the human (403). ' +
-      'Only the task\'s holder may tick: another agent\'s task gets 403 naming the holder.',
+      'Only the task\'s holder may tick (403 names the holder).',
     inputSchema: schema(
       {
         task,
@@ -489,7 +496,8 @@ const TOOLS = [
     description:
       'Moves it to review, with a handoff. Only when move_task to done is refused or a criterion can\'t be met. Tick criteria with check_criteria (with evidence) first. ' +
       'The result lists unchecked_criteria (yours), awaiting_director (the human\'s) and warnings: a required check missing or failed, files that don\'t match the diff, a protected path touched, a file outside the scope; each says what to do. ' +
-      'Only the holder may submit (409 unclaimed, 403 another agent\'s). With repo_path, a commit the repo lacks (or, with no commit, a missing branch) is a 409 and nothing is saved.',
+      'With verification, verification.state says where the runner\'s checks are. ' +
+      'Only the holder may submit (409 unclaimed, 403 another agent\'s). With repo_path, a commit (or, without one, a branch) the repo lacks is a 409 and nothing is saved.',
     inputSchema: schema(
       {
         task,
@@ -497,7 +505,7 @@ const TOOLS = [
         summary: str('Markdown: what you changed and why, and what the reviewer should know'),
         untested: str("What you didn't test"),
         branch: str('Git branch with the work'),
-        commit: str('Commit SHA. With repo_path it must exist in that repo (409 otherwise); working in a clone the board can\'t see, leave it out.'),
+        commit: str('Commit SHA. Working in a clone the board can\'t see, leave it out.'),
         files: strList('Files you changed. With repo_path and a commit/branch, leave it out to take it from the git diff; if you list them, the diff is compared.'),
         verify: str('Markdown: exact steps to see it working (page, command, what to look for)'),
         media: strList(
@@ -510,9 +518,9 @@ const TOOLS = [
           items: {
             type: 'object',
             properties: {
-              name: { type: 'string', description: 'The check name from your briefing\'s "checks"' },
+              name: { type: 'string', description: 'As in your briefing' },
               passed: { type: 'boolean' },
-              output_tail: { type: 'string', description: 'The last lines of its output (kept to 4,000 characters)' },
+              output_tail: { type: 'string', description: 'Its last lines (kept to 4,000 characters)' },
             },
             required: ['name', 'passed'],
           },
@@ -567,7 +575,7 @@ const TOOLS = [
     name: 'review_task',
     description:
       'Your verdict on work another agent submitted (hands_off projects; otherwise 403). Check it first: handoff, criteria evidence, the diff, verify steps, checks. ' +
-      'accept moves it to done; changes returns it to its agent as rework. 403 on work you submitted, a needs_review task, or if reviewer_rule wants another vendor or owner. Accepting past a flagged handoff or unticked criteria needs feedback saying why (400).',
+      'accept moves it to done; with merge_queue or pull_requests it stays in review (merge.state) until the runner has checked and merged it, or its pull request is merged. changes returns it to its agent as rework. 403 on work you submitted, a needs_review task, or if reviewer_rule wants another vendor or owner. Accepting past a flagged handoff or unticked criteria needs feedback saying why (400).',
     inputSchema: schema(
       {
         task,
@@ -583,7 +591,7 @@ const TOOLS = [
   {
     name: 'claim_review',
     description:
-      'Atomically claim a review lock (for a task or next available in project) and get its full review briefing (agent_brief, checks, decisions, diff_stat). Hands-off projects.',
+      'Claim the review of a task, or of the next one in project, and get its briefing (agent_brief, checks, decisions, diff_stat). Hands-off projects.',
     inputSchema: schema({ project, task, agent }),
     run: (k, a, actor) => {
       const who = a.agent ?? actor;
@@ -617,7 +625,7 @@ const TOOLS = [
         option: { type: ['integer', 'string'], description: 'Option index or text' },
         answer: str('Answer text'),
         record_decision: { type: 'boolean', description: 'Record as a project Decision (D-001...)' },
-        decision: { type: 'object', properties: { title: str(''), rationale: str(''), tags: strList('') } },
+        decision: { type: 'object', properties: { title: { type: 'string' }, rationale: { type: 'string' }, tags: { type: 'array', items: { type: 'string' } } } },
       },
       ['question_id'],
     ),
