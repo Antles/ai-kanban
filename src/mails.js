@@ -58,7 +58,8 @@ export class Mails {
 
   // body: {projects, receiver, at: "08:00" where the runner is, due_at: when that time last came, account: changes when the login does}.
   // Returns {mails: [{id, project, day, subject, text, html}]}: one for each project at most, about every day since the last one. A day is told
-  // from the first chosen time after it ended: never at midnight, and on waking by a machine that slept through that time.
+  // from the first chosen time after it ended: never at midnight, and on waking by a machine that slept through that time. full: the projects
+  // that send theirs to as many people as they can, without this one.
   claim(runnerName, input = {}, { token = null, base = '' } = {}) {
     const me = this.kanban.jobs.identity(requireAgent(runnerName), token).key;
     const receiver = receiverOf(input?.receiver);
@@ -69,6 +70,7 @@ export class Mails {
     const dueAt = new Date(came).toISOString();
     const account = text(input?.account, 'account', { max: 100 }) || '';
     const mails = [];
+    const full = [];
     const saves = [];
     for (const key of csv(input?.projects).map((p) => p.toUpperCase()).filter((p) => this.kanban.hasProject(p))) {
       const project = this.kanban.projectRow(key);
@@ -77,7 +79,10 @@ export class Mails {
       this.kanban.updates.tick(Date.now(), project.id);
       const all = this.read(project.id);
       const was = all[receiver];
-      if (!was && Object.keys(all).length >= MAX_RECEIVERS) throw new ApiError(409, `${key} sends its updates to ${MAX_RECEIVERS} people already`);
+      if (!was && Object.keys(all).length >= MAX_RECEIVERS) {
+        full.push(key);
+        continue;
+      }
       // Days from before it was set up stay on the board, and the first email comes when the chosen time comes next.
       const mail = { since: this.kanban.updates.today(project.id), ...was, at, seen_at: now(), account };
       if (was && was.account !== account && mail.problem) mail.problem = { ...mail.problem, next: now() };
@@ -94,7 +99,7 @@ export class Mails {
       saves.push([project.id, { ...all, [receiver]: mail }]);
     }
     this.kanban.tx(() => saves.forEach(([id, all]) => this.save(id, all)));
-    return { mails };
+    return { mails, ...(full.length && { full }) };
   }
 
   // {sent: true}, or {problem, why}. Trouble holds up nothing: it is tried again, and the page says why. "unsure" (the mail server took it and

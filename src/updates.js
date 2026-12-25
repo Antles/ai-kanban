@@ -3,7 +3,7 @@
 // one also when every agent is out of usage. When a day is over its update is kept as it is, since what comes next and what needs a person
 // can't be worked out later.
 import { betRef } from './bets.js';
-import { dayOf, startOf } from './calendar.js';
+import { dayOf, startOf, inZone } from './calendar.js';
 import { findingRef } from './findings.js';
 import { duration } from './loop-runs.js';
 import { ApiError, now } from './validate.js';
@@ -197,6 +197,8 @@ export class Updates {
   build(project, span) {
     try {
       const update = this.fitted(project, span);
+      const zone = this.zoneOf(project.id);
+      for (const item of update.sections.flatMap((s) => s.items)) item.text = inZone(item.text, zone);
       const named = update.sections.find((s) => s.id === 'next')?.items.filter((i) => i.named) ?? [];
       return { ...update, announced: named.map((i) => `${project.key}/${i.stop}`) };
     } catch (err) {

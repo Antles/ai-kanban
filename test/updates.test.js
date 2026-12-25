@@ -2,7 +2,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { leadHtml } from '../public/lead.js';
-import { dayOf, periodOf, startOf } from '../src/calendar.js';
+import { dayOf, periodOf, startOf, inZone } from '../src/calendar.js';
 import { MAX_WORDS, MAX_WORDS_LONG, wordsToRead } from '../src/updates.js';
 import { buildTextPrompt, parseReply } from '../scripts/text-protocol.js';
 import { mailOf, pageHtml } from '../src/update-page.js';
@@ -609,6 +609,22 @@ test('a page about yesterday counts what was finished then, and what the board k
   sql("UPDATE bets SET built_at = ?1, in_hands = json_object('how', 'tagged', 'tag', 'v3', 'at', ?1, 'seen', ?2) WHERE project_id = ?3", noon, new Date().toISOString(), id);
   assert.deepEqual(await says(), ["A calendar. Users don't have it yet."]);
   assert.deepEqual(section(await update(key, TODAY()), 'changed').map((i) => i.text), ['A calendar. Users have it now (v3).']);
+});
+
+test('a time in an update is one of the clocks of whoever started the lead', async () => {
+  const key = await lead();
+  const until = new Date(Date.now() + 5 * HOUR).toISOString();
+  sql("INSERT INTO lead_rests (project_id, why, note, started_at, until) VALUES (?, 'usage', 'Every agent is out of usage.', ?, ?)", idOf(key), new Date().toISOString(), until);
+  const said = async () => JSON.stringify((await update(key, TODAY())).sections);
+  assert.match(await said(), new RegExp(`Resting until ${until.slice(0, 16).replace('T', ' ')} UTC`));
+  await ok(s.director('PATCH', `/api/projects/${key}/loop`, { time_zone: 'Asia/Tokyo' }));
+  const u = (await ok(s.call('GET', `/api/projects/${key}/updates/latest`)));
+  const there = new Date(Date.parse(until) + 9 * HOUR).toISOString().slice(0, 16).replace('T', ' ');
+  assert.match(JSON.stringify(u.sections), new RegExp(`Resting until ${there} GMT\\+9`));
+  assert.deepEqual(
+    ['at 2026-07-01 06:41 UTC, or 2026-12-25 06:41 UTC.', '2026-99-99 10:00 UTC', '2026-12-25 06:41 UTCX'].map((w) => inZone(w, 'America/Los_Angeles')),
+    ['at 2026-06-30 23:41 PDT, or 2026-12-24 22:41 PST.', '2026-99-99 10:00 UTC', '2026-12-25 06:41 UTCX'],
+  );
 });
 
 test('a task that is finished in the same millisecond as the result before it counts for the next part', async () => {

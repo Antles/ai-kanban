@@ -331,7 +331,7 @@ test('an agent out of usage rests, and its task goes back without counting again
   const { worker, log } = await setup('LIMIT', { ann: "fs.writeFileSync('wip.txt', 'x'); console.error('You have hit your usage limit. Resets at 5pm.'); process.exit(1);", bob: '' });
   const { key } = (await s.call('POST', '/api/tasks', { project: 'LIMIT', title: 'T', status: 'todo' })).body;
   let slept = 0;
-  let clock = Date.now();
+  let clock = new Date().setHours(12, 0);
   const state = {};
   const w = worker('ann', { now: () => clock, sleep: async (ms) => { slept += ms; clock += ms; if (slept >= 30 * 60_000) state.stopping = true; } });
   assert.equal((await w.work(state)).ended, 'asked');
@@ -341,6 +341,56 @@ test('an agent out of usage rests, and its task goes back without counting again
   assert.equal(task.status, 'todo');
   assert.match(task.checkpoint.body, /ran out of usage\. Its unfinished work is committed on kanban\/limit-1/);
   assert.equal(s.app.kanban.handedBack(s.app.kanban.taskRow(key), ''), 0);
+});
+
+test('unfinished work is still named when the agent runs out again without adding to it, and when it committed that itself', async () => {
+  const run = "console.error('You have hit your usage limit. Resets at 5pm.'); process.exit(1);";
+  // Until the test has seen that it runs.
+  const wait = `fs.writeFileSync('../../runs-' + process.pid, ''); while (!fs.existsSync('../../go')) cp.execSync('sleep 0.05'); ${run}`;
+  const { worker, repo } = await setup('AGAIN', { ann: `if (!fs.existsSync('wip.txt')) fs.writeFileSync('wip.txt', 'x'); ${run}`, bob: `fs.writeFileSync('own.txt', 'x'); cp.execSync('git add -A && git -c user.name=b -c user.email=b@example.com commit -qm own'); ${run}`, cy: run, dan: `fs.writeFileSync('wip.txt', 'x'); ${wait}`, eve: wait });
+  const add = async () => (await s.call('POST', '/api/tasks', { project: 'AGAIN', title: 'T', status: 'todo' })).body.key;
+  const said = async (key) => (await kit.get(key)).checkpoint.body.split('\n')[0];
+  const once = (name) => worker(name, { opts: { once: true } }).work();
+  const key = await add();
+  for (let i = 0; i < 2; i++) {
+    await once('ann');
+    assert.match(await said(key), /ran out of usage\. Its unfinished work is committed on kanban\/again-1\.$/, `time ${i + 1}`);
+    await s.director('POST', '/api/projects/AGAIN/loop/start', { goal: 'g', participants: ['ann', 'bob', 'cy', 'dan', 'eve'] });
+  }
+  assert.equal(repo.git('rev-list', '--count', 'main..kanban/again-1'), '1');
+  await s.director('POST', `/api/tasks/${key}/move`, { status: 'backlog' });
+  const own = await add();
+  await once('bob');
+  assert.match(await said(own), /Its unfinished work is committed on kanban\/again-2\.$/);
+  await s.director('POST', `/api/tasks/${own}/move`, { status: 'backlog' });
+  const none = await add();
+  await once('cy');
+  assert.match(await said(none), /ran out of usage\.$/, 'and nothing where there is nothing');
+  await s.director('POST', `/api/tasks/${none}/move`, { status: 'backlog' });
+  // Where nobody knows what the branch began from, what this turn left behind is all that counts.
+  const more = [await add(), await add()];
+  const both = Promise.all([once('dan'), once('eve')]);
+  while (fs.readdirSync(path.join(repo.dir, '.kanban')).filter((f) => f.startsWith('runs-')).length < 2) await new Promise((r) => setTimeout(r, 20));
+  repo.git('branch', '-m', 'main', 'trunk');
+  fs.writeFileSync(path.join(repo.dir, '.kanban', 'go'), '');
+  await both;
+  const notes = (await Promise.all(more.map(said))).sort();
+  assert.match(notes[0], /^dan .*Its unfinished work is committed on kanban\/again-[45]\.$/);
+  assert.match(notes[1], /^eve .*ran out of usage\.$/);
+});
+
+test('work that was handed in is not called unfinished when the agent runs out before it has changed anything', async () => {
+  const { worker } = await setup('REDO', { ann: "if (fs.existsSync('b.txt')) { console.error('You have hit your usage limit. Resets at 5pm.'); process.exit(1); } fs.writeFileSync('b.txt', 'b'); console.log('SUMMARY: b');", bob: "console.log('VERDICT: changes\\nFEEDBACK: more');" });
+  const { key } = (await s.call('POST', '/api/tasks', { project: 'REDO', title: 'T', status: 'todo' })).body;
+  const once = (name) => worker(name, { opts: { once: true } }).work();
+  await once('ann');
+  await kit.run('REDO');
+  await once('bob');
+  const { handoff, comments } = await kit.get(key);
+  assert.ok(handoff.commit);
+  assert.match(comments.at(-1).body, /more/);
+  await once('ann');
+  assert.match((await kit.get(key)).checkpoint.body.split('\n')[0], /ran out of usage\.$/);
 });
 
 test('mentioning a usage limit in work that succeeded is not one', async () => {

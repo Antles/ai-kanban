@@ -4,10 +4,16 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { boardIsAway } from './board-fetch.js';
 import { writeJson } from './files.js';
 import { MailError, isAddress, sendMail } from './smtp.js';
 
 const LOOK_MS = 60_000;
+const MINUTE = 60_000;
+// What this machine allows, whatever a board hands out, so that a board that is wrong or lies can't get the person's account locked: so many
+// emails each time the chosen time comes, and no try sooner than this after one that failed. A board that works asks for less.
+const MOST = 30;
+const REST_MS = { login: 180 * MINUTE, other: 4 * MINUTE };
 const APP_PASSWORDS = {
   google: 'Make an app password at https://myaccount.google.com/apppasswords (your account needs 2-Step Verification for that)',
   apple: 'Make an app-specific password at https://account.apple.com, under Sign-In and Security',
@@ -87,33 +93,72 @@ function caOf(file) {
   }
 }
 
+// Only what was asked for. The rest of the letter is words, which can't be anything else in a mail (messageOf).
+const isLetter = (mail, projects) =>
+  projects.includes(mail?.project) && /^[A-Z][A-Z0-9]{1,9}$/.test(mail.project) && /^\d{4}-\d\d-\d\d$/.test(mail.day) && [mail.id, mail.subject, mail.text, mail.html].every((v) => typeof v === 'string');
+
 // Sends what is due, until told to stop (opts.signal). opts.mailFile says where the account is, and is read again each time.
-export async function sendUpdates(opts, client, log, { send = sendMail, pause = LOOK_MS, today = () => new Date() } = {}) {
-  const sent = new Set();
+export async function sendUpdates(opts, client, log, { send = sendMail, pause = LOOK_MS, today = () => new Date(), clock = Date.now } = {}) {
+  const went = new Map(); // by receiver and project: {due, day, result} of the last email that went out
+  const rests = new Map(); // by project, or 'login' for the account: {account, until, result}, after a failure
+  const untold = new Map(); // by the email's id: what came of it, until the board has heard it
   let said = '';
-  const say = (line) => {
+  const say = (words) => {
+    const line = words.replace(/[\x00-\x1f\x7f]+/g, ' ');
     if (line && line !== said) log(line);
     said = line;
+  };
+  // Before anything else is asked for: a board that hasn't heard of an email would put its day into the next one too.
+  const tell = async () => {
+    for (const [id, result] of untold) {
+      await client.reportMail(id, result).catch((err) => {
+        // Otherwise it was handed out again since, or is done, and saying so once more changes nothing.
+        if (boardIsAway(err) || [401, 403].includes(err.status)) throw err;
+      });
+      untold.delete(id);
+    }
+  };
+  // What came of it, or null if it isn't tried now.
+  const deliver = async (account, mail, due) => {
+    const key = `${account.id} ${mail.project}`;
+    const last = went.get(key);
+    // The board forgot that it went out, for example since it was put back to an earlier copy. Another day has to wait for the next time.
+    if (last?.due === due) return last.day === mail.day ? last.result : null;
+    if ([...went.values()].filter((w) => w.due === due).length >= MOST) return null;
+    for (const what of ['login', mail.project]) {
+      const rest = rests.get(what);
+      if (rest?.account === account.changed && clock() < rest.until) return what === 'login' ? rest.result : null;
+    }
+    let result = { sent: true };
+    try {
+      await send(account, letterFrom(account, mail, opts.url), { ca: caOf(account.ca) });
+    } catch (err) {
+      // Only what the mail side put in words itself. Another error could quote anything, also the login.
+      result = err instanceof MailError ? { problem: err.message, why: err.why } : { problem: `Something is wrong in the program that sends it (${err.code ?? err.name})`, why: 'away' };
+    }
+    if (result.sent || result.why === 'unsure') went.set(key, { due, day: mail.day, result });
+    else rests.set(result.why === 'login' ? 'login' : mail.project, { account: account.changed, until: clock() + (REST_MS[result.why] ?? REST_MS.other), result });
+    return result;
   };
   while (!opts.signal?.aborted) {
     try {
       const account = readMail(opts.mailFile);
       if (account?.boards.includes(opts.url)) {
-        const projects = opts.projects?.length ? opts.projects : (await client.look()).keys;
-        const { mails } = await client.claimMails({ projects, receiver: account.id, at: account.at, due_at: lastTime(account.at, today()).toISOString(), account: account.changed });
+        await tell();
+        const projects = (opts.projects?.length ? opts.projects : (await client.look()).keys).map((p) => p.toUpperCase());
+        const due = lastTime(account.at, today()).toISOString();
+        const { mails, full = [] } = await client.claimMails({ projects, receiver: account.id, at: account.at, due_at: due, account: account.changed });
+        if (full.length) say(`${full.join(', ')}: as many people as can be get its updates by email already, so yours stay on the board`);
         for (const mail of mails) {
-          const key = `${account.id} ${mail.project} ${mail.day}`;
-          let result = { sent: true };
-          try {
-            // It went out already, and the board didn't hear of it.
-            if (!sent.has(key)) await send(account, letterFrom(account, mail, opts.url), { ca: caOf(account.ca) });
-            sent.add(key);
-          } catch (err) {
-            // Only what the mail side put in words itself. Another error could quote anything, also the login.
-            result = err instanceof MailError ? { problem: err.message, why: err.why } : { problem: `Something is wrong in the program that sends it (${err.code ?? err.name})`, why: 'away' };
-            if (result.why === 'unsure') sent.add(key);
+          if (opts.signal?.aborted) return;
+          if (!isLetter(mail, projects)) {
+            say("The board handed out an email that nobody asked it for. It wasn't sent");
+            continue;
           }
-          await client.reportMail(mail.id, result);
+          const result = await deliver(account, mail, due);
+          if (!result) continue;
+          untold.set(mail.id, result);
+          await tell();
           say(result.sent ? `${mail.project}: sent the update of ${mail.day} by email` : `${mail.project}: ${result.why === 'unsure' ? 'sent the update by email, but nobody confirmed it' : "couldn't send the update by email"}: ${result.problem}`);
         }
       }
@@ -155,7 +200,7 @@ export async function setUpMail({ file, boards, was = null, ask, askHidden, say,
     return name && { host: name, port: Number(number ?? 465) };
   }, 'Like smtp.example.com:465, with the port at the end.'));
   const user = known ? from : (await ask(`Its user name there: [${from}] `)).trim() || from;
-  if (known) say(`${known.how}. Your normal password doesn't work here, and shouldn't be typed here.`);
+  if (known) say(`${known.how}. Your normal password doesn't work here, and shouldn't be typed here. Whoever has an app password can read your mail too, not only send. You can take it back at any time.`);
   const password = (await askHidden('App password (it isn’t shown): ')).trim();
   if (!password) throw new NotSetUp('Nothing was saved.');
   const at = await wanted('When should it arrive? It tells about the day before. [08:00] ', (t) => timeOf(t || '08:00'), 'A time like 07:30, please.');

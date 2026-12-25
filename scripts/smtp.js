@@ -34,6 +34,7 @@ export function headerText(words) {
 }
 
 export function messageOf({ from, to, name, subject, text, html, id, date = new Date() }) {
+  if (!/^[A-Za-z0-9.-]{1,200}$/.test(id)) throw new MailError("That isn't an id for an email", 'refused');
   const edge = `part-${id.replace(/[^A-Za-z0-9]/g, '').slice(0, 40)}`;
   const part = (type, body) => `--${edge}\r\nContent-Type: ${type}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${lines76(body)}\r\n`;
   return [

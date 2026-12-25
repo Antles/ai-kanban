@@ -27,6 +27,15 @@ export const dayOf = (at, zone = '') => {
   const p = partsOf(new Date(at).getTime(), zone);
   return `${p.year}-${p.month}-${p.day}`;
 };
+// A time in words that others put into theirs, like 2026-12-24 06:41 UTC, as the clocks there show it: 2026-12-23 22:41 PST.
+export const inZone = (words, zone = '') =>
+  !zone ? words : words.replace(/(\d{4}-\d\d-\d\d) (\d\d:\d\d) UTC\b/g, (all, day, time) => {
+    const at = Date.parse(`${day}T${time}:00Z`);
+    if (Number.isNaN(at)) return all;
+    const p = partsOf(at, zone);
+    const name = new Intl.DateTimeFormat('en-US', { timeZone: zone, timeZoneName: 'short' }).formatToParts(at).find((x) => x.type === 'timeZoneName').value;
+    return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute} ${name}`;
+  });
 // The first moment of a day, or of one that is `plus` days later.
 export function startOf(day, plus = 0, zone = '') {
   const [y, m, d] = day.split('-').map(Number);

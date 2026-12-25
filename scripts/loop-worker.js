@@ -256,7 +256,9 @@ export function createWorker(opts, spec, deps = {}) {
     if (dir && turn.task.workspace) {
       const before = (await git(dir, ['rev-parse', 'HEAD'])).stdout;
       const head = await commitAll(dir, `${task.key}: work in progress (${me})`, me);
-      if (head !== before) kept = ` Its unfinished work is committed on ${turn.task.workspace.branch}.`;
+      // Also what was committed before, by the agent or in a turn that was cut off too: this note takes the place of the last one.
+      const base = task.repo && (await git(dir, ['merge-base', 'HEAD', task.repo.base_branch], { allowFail: true })).stdout;
+      if ((head !== before || (base && head !== base)) && !(task.handoff?.commit && head.startsWith(task.handoff.commit))) kept = ` Its unfinished work is committed on ${turn.task.workspace.branch}.`;
     }
     await api('POST', `${taskUrl(task.key)}/release`, {
       checkpoint: `${me} stopped without submitting: ${reason}.${kept}${tail ? `\n\nThe end of its output:\n${tail.slice(-1500)}` : ''}`,

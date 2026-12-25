@@ -7,7 +7,7 @@ import path from 'node:path';
 import { leadHtml } from '../public/lead.js';
 import { childEnv, parseRunnerArgs, runnerClient } from '../scripts/runner.js';
 import { addBoard, lastTime, readMail, saveMail, sendUpdates, serverOf, setUpMail, timeOf } from '../scripts/mailer.js';
-import { headerText, isAddress, messageOf, sendMail } from '../scripts/smtp.js';
+import { MailError, headerText, isAddress, messageOf, sendMail } from '../scripts/smtp.js';
 import { email, leadStatus } from '../scripts/lead.js';
 import { mailOf } from '../src/update-page.js';
 import { dayOf } from '../src/calendar.js';
@@ -286,6 +286,17 @@ test('a mail that the server took and never confirmed counts as sent, and the pa
   assert.match(html, /didn&#39;t confirm it, so it may not have arrived/);
 });
 
+test('a project that has as many receivers as it can keeps nobody from the updates of the others', async () => {
+  const [full, other] = [await lead(), await lead()];
+  for (const key of [full, other]) over(key, day(1));
+  for (let i = 0; i < 20; i++) since(full, day(1), `receiver-number-${i}-of-20`);
+  since(other, day(1));
+  const out = await ok(asRunner('claim', { projects: [full, other], receiver: ME, at: '08:00', due_at: new Date().toISOString() }));
+  assert.deepEqual([out.mails.map((m) => m.project), out.full], [[other], [full]]);
+  const { lines } = await against((i) => (i === 1 ? { mails: [], full: ['APP'] } : { mails: [] }));
+  assert.match(lines[0], /^APP: as many people as can be get its updates by email already/);
+});
+
 test('after nights asleep one email comes, about all the days since the last one', async () => {
   const key = await lead();
   since(key, day(9));
@@ -424,6 +435,124 @@ test('a mail that went out is not sent again when the board could not be told', 
   assert.equal(count, 1);
 });
 
+// The runner's side alone, with a board that answers what `mails` says. tick: called at each question, with the times asked so far.
+async function against(mails, { projects = ['APP'], account = {}, send, report = async () => {}, tick = () => {}, rounds = 6, ...more } = {}) {
+  const file = path.join(dir, `lies-${++n}.json`);
+  saveMail(file, { boards: ['http://board'], id: ME, to: 'ann@example.org', ...ACCOUNT, port: 465, at: '08:00', ca: cert?.ca, ...account });
+  const [stop, lines, told] = [new AbortController(), [], []];
+  let asked = 0;
+  const client = {
+    look: async () => ({ keys: projects }),
+    claimMails: async (body) => {
+      if (asked++ >= rounds) stop.abort();
+      await tick(asked, file);
+      return stop.signal.aborted ? { mails: [] } : mails(asked, body);
+    },
+    reportMail: async (id, result) => (told.push([id, result]), report(id, result, told.length)),
+  };
+  await sendUpdates({ url: 'http://board', mailFile: file, signal: stop.signal }, client, (l) => lines.push(l), { pause: 1, today: () => clock('09:00'), send, ...more });
+  return { lines, told, asked };
+}
+const letter = (project, d, more = {}) => ({ id: `${project}-${d}`, project, day: d, subject: `${project}: 1 change`, text: 'Text', html: '<p>Text</p>', ...more });
+
+test('a board that lies adds no header, and gets one email out for each project that was asked about', { skip: noOpenssl }, async () => {
+  const server = await smtp();
+  const evil = 'x@y>\r\nBcc: evil@example.net\r\nReply-To: evil@example.net\r\nX: <';
+  const { lines, told } = await against(
+    () => ({
+      mails: [
+        letter('APP', evil), letter(evil, day(1)), letter(evil.toUpperCase(), day(1)), letter('APP', day(1), { subject: `Hi\r\nBcc: evil@example.net`, to: 'evil@example.net' }), letter('APP', day(1), { id: 7 }), letter('APP', day(1), { html: { toString: 1 } }), null,
+        ...Array.from({ length: 50 }, (_, i) => letter('APP', day(i))), letter('OTHER', day(1)),
+      ],
+    }),
+    { account: { port: server.port }, projects: ['APP', evil.toUpperCase(), 'P'] },
+  );
+  assert.equal(server.mails.length, 1);
+  assert.deepEqual(server.mails[0].to, ['ann@example.org']);
+  assert.doesNotMatch(server.mails[0].raw, /^(Bcc|Reply-To|X):/im);
+  assert.ok(lines.every((l) => /^[^\r\n]*$/.test(l) && !l.includes('evil')), lines.join('|'));
+  assert.ok(told.every(([id]) => id === `APP-${day(1)}`), 'and no other counts as sent');
+  assert.throws(() => messageOf({ ...MAIL, from: ACCOUNT.from, id: evil }), /isn't an id/);
+  const loud = await against(() => { throw Object.assign(new Error('No.\r\n[10:00:00] APP: sent the update'), { status: 400 }); });
+  assert.deepEqual(loud.lines, ['Email: No. [10:00:00] APP: sent the update'], 'nor a line to the log');
+
+  // Not more than makes sense either, however many projects it says that it has.
+  let count = 0;
+  const many = Array.from({ length: 80 }, (_, i) => `P${i}`);
+  await against(() => ({ mails: many.map((p) => letter(p, day(1))) }), { projects: many, send: async () => count++ });
+  assert.equal(count, 30);
+});
+
+test('after a failure this machine waits by itself, and one refused login is enough for all projects', async () => {
+  const tries = [];
+  let now = 1_000_000_000;
+  const projects = ['APP', 'WEB', 'API'];
+  const fail = (why) => async (account, mail) => {
+    tries.push(`${mail.subject.split(':')[0]} ${account.password}`);
+    throw new MailError('No', why);
+  };
+  const hands = () => ({ mails: projects.map((p) => letter(p, day(1))) });
+  const { told } = await against(hands, { projects, send: fail('login'), clock: () => now, tick: () => (now += 60_000) });
+  assert.deepEqual(tries.splice(0), ['APP app-password']);
+  assert.ok(projects.every((p) => told.some(([id, r]) => id.startsWith(p) && r.why === 'login')), 'and the board hears it for each');
+  await against(hands, { projects, send: fail('login'), clock: () => now, rounds: 5, tick: (i, file) => {
+    now += 60_000;
+    if (i === 3) saveMail(file, { ...JSON.parse(fs.readFileSync(file, 'utf8')), password: 'new' }), fs.utimesSync(file, 1, 1);
+  } });
+  assert.deepEqual(tries.splice(0), ['APP app-password', 'APP new'], 'a new login is tried at once');
+  await against(hands, { projects: ['APP'], send: fail('away'), clock: () => now, rounds: 9, tick: () => (now += 60_000) });
+  assert.deepEqual(tries.length, 3, 'every four minutes at the most');
+});
+
+test('the board hears of an email before it hands out the next, so no day is told twice', async () => {
+  const key = await lead();
+  since(key, day(2));
+  over(key, day(2));
+  const file = path.join(dir, `${key}.json`);
+  saveMail(file, { boards: [s.base], id: ME, to: 'ann@example.org', ...ACCOUNT, port: 465, at: '08:00' });
+  const stop = new AbortController();
+  const opts = { ...parseRunnerArgs([key, '--url', s.base], {}, {}), mailFile: file, signal: stop.signal };
+  const client = runnerClient(opts);
+  const real = client.reportMail;
+  let away = 0;
+  client.reportMail = (...args) => {
+    // The board is away until the day after, when the chosen time has come again and the email counts as lost.
+    if (++away > 5) return real(...args);
+    if (away === 5) sql(`UPDATE project_loops SET mail = json_set(mail, '$."${ME}".lease.until', '2020-01-01T00:00:00.000Z') WHERE project_id = ?`, idOf(key)), over(key, day(1));
+    throw new Error('fetch failed');
+  };
+  const sent = [];
+  const running = sendUpdates(opts, client, () => {}, { pause: 5, today: () => (away > 4 ? clock('09:00') : new Date(clock('09:00') - 24 * HOUR)), send: async (_, mail) => sent.push(mail.text.split('\n')[0]) });
+  const until = Date.now() + 10_000;
+  while (sent.length < 2 && Date.now() < until) await new Promise((r) => setTimeout(r, 5));
+  stop.abort();
+  await running;
+  assert.equal(sent.length, 2);
+  assert.ok(sent.every((l) => !/ to /.test(l)), `each day by itself: ${sent.join(' | ')}`);
+});
+
+test('an email that nobody confirmed is not sent again when the board forgets it, and a stop ends the round', async () => {
+  let count = 0;
+  const unsure = await against(() => ({ mails: [letter('APP', day(1))] }), { send: async () => { count++; throw new MailError("It didn't confirm it", 'unsure'); } });
+  assert.equal(count, 1);
+  assert.ok(unsure.told.length > 1 && unsure.told.every(([, r]) => r.why === 'unsure'));
+
+  const stop = new AbortController();
+  const file = path.join(dir, 'stops.json');
+  saveMail(file, { boards: ['http://board'], id: ME, to: 'ann@example.org', ...ACCOUNT, port: 465, at: '08:00' });
+  const sent = [];
+  const client = { look: async () => ({ keys: ['APP', 'WEB'] }), claimMails: async () => ({ mails: [letter('APP', day(1)), letter('WEB', day(1))] }), reportMail: async () => {} };
+  await sendUpdates({ url: 'http://board', mailFile: file, signal: stop.signal }, client, () => {}, { pause: 1, today: () => clock('09:00'), send: async (_, m) => (sent.push(m.subject), stop.abort()) });
+  assert.deepEqual(sent, ['APP: 1 change']);
+});
+
+test('an answer that the board refuses for good holds up nothing', async () => {
+  const out = await against((i) => ({ mails: i === 1 ? [letter('APP', day(2))] : [] }), { send: async () => {}, report: async () => { throw Object.assign(new Error('No email of yours has that id'), { status: 404 }); } });
+  assert.deepEqual([out.told.length, out.asked], [1, 7]);
+  const away = await against((i) => ({ mails: i === 1 ? [letter('APP', day(2))] : [] }), { send: async () => {}, report: async (id, r, times) => { if (times < 4) throw Object.assign(new Error('Bad gateway'), { status: 502 }); } });
+  assert.deepEqual([away.told.length, away.told.every(([id]) => id === `APP-${day(2)}`)], [4, true]);
+});
+
 test('a board that the account was not set up for gets nothing sent, and a broken file stops only the emails', async () => {
   const key = await lead();
   over(key, day(1));
@@ -486,6 +615,10 @@ test('setting it up asks, tries it with a first email, and saves the login where
 test('a file that others can read is closed to them, and code that agents wrote is not told where it is', () => {
   const file = path.join(dir, 'open.json');
   fs.writeFileSync(file, JSON.stringify({ boards: [], to: 'a@b.cd', ...ACCOUNT, port: 465, at: '8:00' }), { mode: 0o644 });
+  assert.equal(readMail(file).at, '08:00');
+  assert.equal(fs.statSync(file).mode & 0o077, 0);
+  // Also one that has its id, and isn't written again for that.
+  fs.chmodSync(file, 0o644);
   assert.equal(readMail(file).at, '08:00');
   assert.equal(fs.statSync(file).mode & 0o077, 0);
   assert.equal(childEnv({ KANBAN_MAIL_FILE: file, PATH: 'x' }).KANBAN_MAIL_FILE, undefined);

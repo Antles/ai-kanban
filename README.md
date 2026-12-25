@@ -558,8 +558,9 @@ every agent is out of usage.
 **By email too,** if you like: `npm run lead -- --email` asks where it should go, for an app password of your email account and at what time, and sends a
 first one to try it. Then one arrives each day, about the day before. The whole update is in the mail, since a link to your own Mac doesn't open on a
 phone. If your Mac sleeps at that time it goes out on waking, and after several days off you get one about all of them. In a team, each of you can set it up. The login is in `data/mail.json` on your
-machine, only for you to read. The board and the agents don't get it, but agents that build run commands as you, so use an app password, which
-opens your mail and nothing else and can be taken back at any time. It is sent over TLS or not at all. Gmail, iCloud, Yahoo and Fastmail are known, others need the name of
+machine, only for you to read. The board and the agents don't get it, but agents that build run commands as you, so use an app password: you
+can take it back at any time without changing your own. It can do more than send, though. Somebody who has it can also read your mail, and with
+some providers your contacts and calendars. It is sent over TLS or not at all. Gmail, iCloud, Yahoo and Fastmail are known, others need the name of
 their server. Personal Outlook.com accounts can't send this way, because Microsoft wants another kind of login, but they can receive it.
 `npm run lead -- --email off` ends it.
 

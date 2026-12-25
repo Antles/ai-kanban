@@ -1123,7 +1123,7 @@ export function buildOpenApi(baseUrl) {
         post: {
           summary: "For a runner whose machine has a mail account: the lead's daily updates that are due, one for each project, about every day since the last one. The board isn't told the address or the login",
           requestBody: body({ type: 'object', required: ['projects', 'receiver', 'at', 'due_at'], properties: { projects: { type: 'array', items: { type: 'string' } }, receiver: { type: 'string', description: 'An id that the machine made up at random for whoever gets the emails. Never an address' }, at: { type: 'string', description: 'When it is sent each day, where the runner is, like 08:00' }, due_at: { type: 'string', description: 'When that time last came. Only days that ended before it are told' }, account: { type: 'string', description: 'Changes when the login does, so that it is tried again at once' } } }),
-          responses: { 200: json({ type: 'object', properties: { mails: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, project: { type: 'string' }, day: { type: 'string' }, subject: { type: 'string' }, text: { type: 'string' }, html: { type: 'string' } } } } } }), ...errors },
+          responses: { 200: json({ type: 'object', properties: { mails: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, project: { type: 'string' }, day: { type: 'string' }, subject: { type: 'string' }, text: { type: 'string' }, html: { type: 'string' } } } }, full: { type: 'array', items: { type: 'string' }, description: 'Projects that send theirs to 20 people already, without this receiver' } } }), ...errors },
         },
       },
       '/api/runner/mails/off': {
