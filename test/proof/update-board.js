@@ -19,7 +19,7 @@ const port = await freePort();
 const KEYS = { api: randomBytes(12).toString('hex'), director: randomBytes(12).toString('hex') };
 // Its own home, so that nothing of yours is replaced (/kanban-loop), but your way to Docker.
 const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(KANBAN_|COMPOSE_)/.test(k))), HOME: path.join(home, 'home'), DOCKER_CONFIG: process.env.DOCKER_CONFIG ?? path.join(os.homedir(), '.docker') };
-const sh = (bin, args, opts = {}) => execFileSync(bin, args, { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts }).trim();
+const sh = (bin, args, opts = {}) => execFileSync(bin, args, { cwd: fs.existsSync(repo) ? repo : home, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts })?.trim();
 const git = (...args) => sh('git', args);
 const docker = (...args) => sh('docker', args);
 const say = (line) => console.log(`\n== ${line}`);
@@ -52,8 +52,9 @@ const mine = () => {
 const running = () => docker('inspect', '--format', '{{.Image}} {{.State.Status}}', name);
 const version = () => Number(docker('exec', name, 'node', '--disable-warning=ExperimentalWarning', '-e', "const {DatabaseSync}=require('node:sqlite');console.log(new DatabaseSync('/data/kanban.db',{readOnly:true}).prepare('PRAGMA user_version').get().user_version)"));
 
-const others = docker('ps', '--format', '{{.ID}} {{.Names}}');
+let others;
 try {
+  others = docker('ps', '--format', '{{.ID}} {{.Names}}');
   say('A board of this version, in use');
   fs.mkdirSync(env.HOME);
   execFileSync('git', ['clone', '-q', HERE, repo], { env });

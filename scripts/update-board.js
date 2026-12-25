@@ -325,7 +325,7 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
     const oldest = /(\d+(?:\.\d+)*)/.exec(JSON.parse((await git(repo, ['show', `${to}:package.json`])).stdout).engines?.node ?? '')?.[1] ?? '22';
     const linux = await place.testOnLinux(to, oldest);
     if (!linux.passed) throw new Stop(`${and(linux.failed)} ${linux.failed.length === 1 ? 'fails' : 'fail'} on Linux with Node ${oldest}, twice:\n${linux.output.slice(-6000)}`);
-    note(`Linux, Node ${oldest}: ${plural(linux.files, 'test file')} passed in ${Math.round(linux.seconds / 60)} minutes${linux.again.length ? `, ${and(linux.again)} only the second time` : ''}`);
+    note(`Linux, Node ${oldest}: ${plural(linux.files, 'test file')} passed in ${plural(Math.max(1, Math.round(linux.seconds / 60)), 'minute')}${linux.again.length ? `, ${and(linux.again)} only the second time` : ''}`);
     const required = project?.checks?.filter((c) => c.required) ?? [];
     const checks = required.length ? required : [{ name: 'tests', command: 'npm test' }];
     await withCheckout(repo, to, saved.workDir, 'update', async (dir) => {
@@ -454,7 +454,7 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
         await goOnLeads(leads);
         throw err;
       }
-      tell(`Going back to the version from before: ${err.message.split('\n')[0]}`);
+      tell(`Going back to the version from before. ${err.message.split('\n').slice(0, 2).map((l) => l.trim()).join(' ')}`);
       const { said } = await goBack(now, folder);
       await goOnLeads(leads);
       // Whatever it was, it came with the new version, and a second try would take the board away again.
@@ -465,7 +465,7 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
     await place.tidy();
     await goOnLeads(leads);
     await delivered(project, now.to);
-    tell(`The board runs ${short(now.to)} now. That took ${Math.max(1, Math.round((Date.now() - from) / 60_000))} minutes in all. To go back by hand: the image ${now.kept} together with the backup ${now.backup}.`);
+    tell(`The board runs ${short(now.to)} now. That took ${plural(Math.max(1, Math.round((Date.now() - from) / 60_000)), 'minute')} in all. To go back by hand: the image ${now.kept} together with the backup ${now.backup}.`);
     return { done: true, from: now.from, to: now.to, backup: now.backup };
   }
 

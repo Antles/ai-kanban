@@ -176,7 +176,7 @@ export class Deliveries {
       return { id: open.id, key: `${project.key}-${open.number}` };
     }
     const { deliver_command: command } = this.kanban.settingsFor(project.id);
-    const task = this.kanban.insertTask(
+    const id = this.kanban.insertTask(
       {
         project: project.key,
         title: 'Fix what keeps finished work from users',
@@ -192,7 +192,7 @@ export class Deliveries {
       undefined,
       { role: 'director' },
     );
-    return { id: this.kanban.taskRow(task.key).id, key: task.key };
+    return { id, key: `${project.key}-${this.q('SELECT number FROM tasks WHERE id = ?').get(id).number}` };
   }
 
   // Gives up on one whose program is gone. What it was doing can be half done, so it is tried again and the command has to sort that out.

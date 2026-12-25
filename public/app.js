@@ -697,6 +697,16 @@ ${['github', 'gitlab']
       <label class="field check"><input type="checkbox" name="verification" ${project.verification ? 'checked' : ''}><span>Prove work with the runner</span></label>
       <label class="field grow"><span>Setup command (runs before the checks in a clean checkout)</span><input name="setup_command" value="${esc(project.setup_command ?? '')}" placeholder="npm ci" spellcheck="false"></label>
     </div>
+${
+      state.auth?.mode === 'team'
+        ? ''
+        : `    <div class="setting-row">
+      <label class="field grow"><span>After a merge into the main branch, run</span><input name="deliver_command" value="${esc(project.deliver_command ?? '')}" placeholder="npm run update-board" spellcheck="false">
+        <small>Leave it empty, and nothing reaches your users by itself. With a command, the project lead brings them finished work: each time work that passed its review is on the main branch, the
+          runner starts this in the repo on its machine, as you. For AI Kanban itself, <code>npm run update-board</code> tests the new version, tries it on a copy of your data, exchanges it, and goes back if
+          something is wrong. Only you can set this, not an agent.</small></label>
+    </div>`
+    }
   </details>`;
 }
 
@@ -809,6 +819,7 @@ function openProjectModal(project) {
               ...(form.elements.verification.checked !== Boolean(project.verification) && { verification: form.elements.verification.checked }),
               ...(data.landing !== landingOf(project) && { merge_queue: data.landing === 'merge', pull_requests: GIT_HOSTS[data.landing] ? data.landing : null }),
               ...((data.setup_command.trim() || null) !== (project.setup_command || null) && { setup_command: data.setup_command.trim() || null }),
+              ...(data.deliver_command !== undefined && (data.deliver_command.trim() || null) !== (project.deliver_command || null) && { deliver_command: data.deliver_command.trim() || null }),
               // Only re-validate the repo when it changed, so an unreachable path doesn't block other edits.
               ...((data.repo_path.trim() || null) !== project.repo_path && { repo_path: data.repo_path.trim() || null }),
               ...(data.repo_source !== (project.repo_source ?? 'disk') && { repo_source: data.repo_source }),
@@ -1781,6 +1792,14 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `finished building ${a.detail.bet}: ${esc(a.detail.title)}`;
     case 'bet_in_hands':
       return a.detail.how === 'tagged' ? `saw that users have ${a.detail.bet}: it is in ${esc(a.detail.tag)}` : `says that users have ${a.detail.bet}`;
+    case 'delivery_started':
+      return `began to bring ${a.detail.tasks} finished ${a.detail.tasks === 1 ? 'task' : 'tasks'} to your users (${esc(a.detail.commit.slice(0, 8))})`;
+    case 'delivered':
+      return `brought ${a.detail.tasks} finished ${a.detail.tasks === 1 ? 'task' : 'tasks'} to your users (${esc(a.detail.commit.slice(0, 8))})`;
+    case 'delivery_failed':
+      return `couldn't bring finished work to your users: ${esc(a.detail.reason || 'the command failed')}`;
+    case 'delivery_waits':
+      return `has to wait before finished work can go to your users: ${esc(a.detail.reason || 'nobody said why')}`;
     case 'bet_goes_on':
       return a.detail.stage === 'rest' ? `found that the smallest version of ${a.detail.bet} helped, so its rest is built: ${esc(a.detail.title)}` : `found that ${a.detail.bet} helps, but not enough, so it gets a follow-up: ${esc(a.detail.title)}`;
     case 'bet_helped':
