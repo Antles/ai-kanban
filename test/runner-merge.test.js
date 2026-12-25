@@ -217,7 +217,7 @@ test('agents that start right after a runner stopped still get one, so accepted 
   const agents = loadAgents({ file });
   const loop = runAgents(
     { ...parseBridgeArgs(['AGAIN', '--agents', 'zed'], {}), url: s.base, waitSeconds: 0, repo: repo.dir, runnerLookMs: 30, runner: { workDir, checkTimeoutMinutes: 1, waitSeconds: 0 } },
-    { agents, log: (tag, m) => log.push(`${tag}: ${m}`), sleep: () => new Promise((r) => setTimeout(r, 20)) },
+    { agents, log: (tag, m) => log.push(`${tag}: ${m}`), deps: { sleep: () => new Promise((r) => setTimeout(r, 20)) } },
   );
   await new Promise((r) => setTimeout(r, 300));
   assert.doesNotMatch(log.join('\n'), /bridge runs one/, 'the one that just stopped still seems to be there');

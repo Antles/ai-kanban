@@ -15,9 +15,10 @@ import { createApp } from '../src/server.js';
 export const cheapPasswords = () => Object.assign(PASSWORD_COST, { N: 1024, r: 8, p: 1 });
 
 // A request to a server in this process, over HTTP but not over the network: the two ends are connected in memory. Over the network each one
-// waits several times for the machine to get back to this process, which takes far longer than the answer when that is busy. What a socket
-// is needed for (live updates, long polls that are cut off, the clients in scripts/) uses fetch and the address in `base`.
-function ask(server, url, { method = 'GET', headers, body } = {}) {
+// waits several times for the machine to get back to this process, which takes far longer than the answer when that is busy. What needs a
+// real connection (live updates, one that is cut off, the clients in scripts/) uses fetch and the address in `base`.
+async function ask(server, url, { method = 'GET', headers, body } = {}) {
+  await new Promise(setImmediate); // As over the network, timers and everybody else get their turn in between.
   return new Promise((resolve, reject) => {
     const [client, socket] = duplexPair();
     socket.remoteAddress = '127.0.0.1';
@@ -34,6 +35,9 @@ function ask(server, url, { method = 'GET', headers, body } = {}) {
 // opts go to createApp (e.g. {directorKey}).
 export async function startServer(opts = {}) {
   const app = createApp({ dbPath: ':memory:', ...opts });
+  // A connection for each request. With Node 26.7, fetch sends the next one on a connection that was quiet only once something else wakes this
+  // process, up to half a second later.
+  app.server.maxRequestsPerSocket = 1;
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${app.server.address().port}`;
 

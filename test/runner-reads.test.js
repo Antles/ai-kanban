@@ -416,6 +416,7 @@ test('a runner that stops says so: questions go to another one, or are answered 
   const asked = reads.ask('LEFT', 'baseRef', [null]);
   assert.equal((await taken).body.reads.length, 1);
   const second = await connect({ LEFT: repo.dir }, { name: 'two' });
+  await until('the other runner', () => reads.machines('LEFT').some((m) => m.name === 'two'));
   await as('one', { leaving: true });
   assert.equal(await asked, 'main', 'the other runner answered');
   await second.stop();
