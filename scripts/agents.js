@@ -46,8 +46,8 @@ const CODEX_READS = 'permissions.lead.filesystem={":root"="read","~"="deny",":tm
 const AGY_READS = 'read_file, list_dir, find_by_name, grep_search';
 const agyAgent = (name, tools) => `---\nname: ${name}\ndescription: Answers one question of the project lead.\ntools: [${tools}]\nexcludeDefaultComponents: true\nmcpServers: []\n---\nYou answer one question. Work in the folder you are in.\n`;
 const agyLimits = (name, { allow, deny = [], ...settings }, ...more) => [
-  '--print', '{prompt}', '{model_args}', '--output-format', 'json', '--add-dir', '{dir}', '--agent', name, ...more, '--settings',
-  { agentMode: '', permissions: { allow, deny: ['mcp(*)', 'unsandboxed(*)', 'execute_url(*)', 'download_url(*)', 'read_url(*)', 'read_file({home})', ...deny] }, ...settings },
+  '--print', '{prompt}', '{model_args}', '--output-format', 'stream-json', '--add-dir', '{dir}', '--agent', name, '{log_args}', ...more, '--settings',
+  { agentMode: '', permissions: { allow, deny: ['mcp(*)', 'execute_url(*)', 'download_url(*)', 'read_url(*)', 'read_file({home})', ...deny] }, ...settings },
 ];
 
 // In a window Codex stops at "Update available" before anything else, when there is a newer one. This leaves that out for the one run.
@@ -444,7 +444,7 @@ const found = (bin, env) => (bin.includes(path.sep) ? [bin] : (env.PATH ?? '').s
 
 // The command for a turn of the lead: {bin, args, env}. dir is the folder it works in, closed what it can't read even with commands: on
 // top of where logins are, the board's own folder (its data, its .env) and the project's real one.
-export function limitedCommand(spec, limits, { prompt, dir, model, local = false, closed = [], home = os.homedir(), env = process.env }) {
+export function limitedCommand(spec, limits, { prompt, dir, model, local = false, closed = [], logFile = null, home = os.homedir(), env = process.env }) {
   const template = spec.limits?.[limits === 'run' && local && spec.limits.run_local ? 'run_local' : limits];
   if (!template) throw new Error(`${spec.label} can't be held to the limits of this turn (${limits})`);
   const chosen = model || spec.model || '';
@@ -460,7 +460,7 @@ export function limitedCommand(spec, limits, { prompt, dir, model, local = false
     if (Array.isArray(arg)) return arg.map(fill);
     return arg !== null && typeof arg === 'object' ? Object.fromEntries(Object.entries(arg).map(([k, v]) => [k, fill(v)])) : arg;
   };
-  const args = template.flatMap((arg) => (arg === '{model_args}' ? (chosen ? spec.model_args : []) : [arg])).map(fill);
+  const args = template.flatMap((arg) => (arg === '{model_args}' ? (chosen ? spec.model_args : []) : arg === '{log_args}' ? (logFile ? ['--log-file', logFile] : []) : [arg])).map(fill);
   return { bin: spec.bin, args: args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))), env: { ...spec.env }, apart: true };
 }
 
@@ -515,6 +515,86 @@ const lastJson = (out) => {
   const at = out.indexOf('{');
   return at < 0 ? null : tryJson(out.slice(at, out.lastIndexOf('}') + 1));
 };
+const agyResult = (out) => {
+  const events = jsonLines(out);
+  const done = events.findLast((e) => e.event === 'result' && e.result && typeof e.result === 'object');
+  return done ? { result: done.result, events } : { result: lastJson(out), events };
+};
+const ASK_KEYS = ['Path', 'AbsolutePath', 'TargetFile', 'DirectoryPath', 'SearchPath', 'CommandLine', 'Command', 'Url', 'URL', 'Query'];
+const shortArg = (params) => {
+  if (!params || typeof params !== 'object') return '';
+  const key = ASK_KEYS.find((k) => typeof params[k] === 'string' && params[k].trim());
+  const val = key ? params[key].trim() : Object.values(params).find((v) => typeof v === 'string' && v.trim()) ?? '';
+  const one = String(val).replace(/\s+/g, ' ').trim();
+  return one.length > 200 ? `${one.slice(0, 199)}…` : one;
+};
+const softDenied = (logText) => [...String(logText ?? '').matchAll(/soft-denying tool confirmation "([^"]+)"(?:\s+at step\s+(\d+))?/gi)].map((m) => ({ name: m[1], step: m[2] === undefined ? null : Number(m[2]) }));
+const isSameTool = (toolName, action, displayName) => {
+  const norm = (s) => String(s ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const t = norm(toolName);
+  if (!t) return false;
+  return Boolean((action && t.includes(norm(action))) || (displayName && t.includes(norm(displayName))));
+};
+
+// What tool a CLI refused, and what it asked for, or null.
+export function deniedIn(spec, out, logText = '') {
+  if (spec.output !== 'agy-json') return null;
+  const { result, events } = agyResult(out);
+  const denied = Array.isArray(result?.denied_actions) ? result.denied_actions : [];
+  const logged = softDenied(logText);
+  if (!denied.length && !logged.length) return null;
+  const tools = events.filter((e) => e.event === 'step_update' && e.step_update?.step_type === 'tool').map((e) => e.step_update);
+  const lastTool = (d, logEntry) => {
+    if (logEntry?.step !== null && logEntry?.step !== undefined) {
+      const byStep = tools.findLast((t) => t.step_index === logEntry.step);
+      if (byStep) return byStep;
+    }
+    const byError = tools.findLast((t) => t.state === 'ERROR' && /denied|permission check failed/i.test(t.tool_info?.error?.message ?? ''));
+    if (byError && (!d || isSameTool(byError.tool_name ?? byError.tool_info?.name, d.action, d.display_name))) return byError;
+    if (d) {
+      const byName = tools.findLast((t) => isSameTool(t.tool_name ?? t.tool_info?.name, d.action, d.display_name));
+      if (byName) return byName;
+    }
+    return tools.at(-1) ?? null;
+  };
+  const items = denied.length ? denied : logged.map((l) => ({ display_name: l.name }));
+  const parts = items.map((d, i) => {
+    const step = lastTool(d, logged[i] ?? logged.at(-1));
+    const tool = step?.tool_name ?? step?.tool_info?.name ?? d.display_name ?? d.action ?? 'a tool';
+    const asked = shortArg(step?.tool_info?.parameters);
+    return asked ? `${tool} (${asked})` : tool;
+  });
+  return `it stopped because ${parts.join(', ')} ${parts.length === 1 ? 'was' : 'were'} refused`;
+}
+
+// Permission rules that the CLI reported as invalid and ignored, or null.
+export function ignoredRulesIn(spec, ...texts) {
+  if (spec.output !== 'agy-json') return null;
+  const rules = [];
+  const seen = new Set();
+  for (const text of texts) {
+    const lines = String(text ?? '').split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/Invalid\s+(?:"([^"]+)"\s+)?permission rules?\s+found;[^\n]*ignored[^\n]*/i);
+      if (!m) continue;
+      const listed = [];
+      for (let j = i + 1; j < lines.length; j++) {
+        const b = lines[j].match(/^\s*[•*-]\s*(.+?)\s*$/);
+        if (b) listed.push(b[1]);
+        else if (!/^\s+\S.*:\s*$/.test(lines[j])) break;
+      }
+      const found = listed.length ? listed : m[1] ? [m[1]] : [lines[i].trim().slice(0, 160)];
+      for (const r of found) {
+        if (!seen.has(r)) {
+          seen.add(r);
+          rules.push(r);
+        }
+      }
+    }
+  }
+  return rules.length ? `${spec.label} ignored invalid permission rule${rules.length === 1 ? '' : 's'}: ${rules.join(', ')}` : null;
+}
+
 const n = (v) => (Number.isFinite(v) && v > 0 ? Math.round(v) : 0);
 
 // Each turns a CLI's output into {text, usage, error, trouble?}. usage counts fresh tokens in input_tokens and cache reads in cached_tokens,
@@ -557,7 +637,7 @@ export const OUTPUT_PARSERS = {
     return { text: [...said, ...errors].join('\n\n'), error: events.some((e) => e.type === 'turn.failed'), trouble: errors.join('\n'), usage };
   },
   'agy-json': (out) => {
-    const r = lastJson(out);
+    const { result: r } = agyResult(out);
     if (!r || !('response' in r || 'usage' in r)) return { text: out };
     const u = r.usage ?? {};
     return {

@@ -85,12 +85,12 @@ function betSections(turn) {
 
 // What a lead turn may touch, in words. The bridge holds the agent to it, so this is to save it from trying. dir: the folder it is in.
 const TOUCH = {
-  web: () => "You can search the web, open pages, and read the files in this folder. You can't run commands or change files.",
-  read: () => "You can read the files in this folder. You can't open web pages, run commands or change files.",
-  run: ({ local }) =>
-    `You can run commands in this folder. They have no internet${
+  web: ({ dir }) => `You can search the web, open pages, and read files inside ${dir} only. You can't run commands or change files. Don't ask for files outside ${dir}: a refused read ends your turn.`,
+  read: ({ dir }) => `You can read files inside ${dir} only. You can't open web pages, run commands or change files. Don't ask for files outside ${dir}: a refused read ends your turn.`,
+  run: ({ local, dir }) =>
+    `You can run commands and read files inside ${dir}. They have no internet${
       local ? ', and may start servers on this machine and call them.' : " and can't start or reach a server, not even on this machine. What needs one you try another way: call the code directly, or without a port."
-    } If that keeps you from seeing something, say so and don't guess.`,
+    } Don't ask for files outside ${dir} or to run commands outside the sandbox. If that keeps you from seeing something, say so and don't guess.`,
 };
 const HOLDS = { code: 'the code, as it is on the base branch', history: "board-history/: what this project's board recorded (start with board-history/README.md)", pages: 'cited-pages/: the web pages that the findings cite, as text, opened just now' };
 const VERSIONS = { before: 'before/: the product without it', after: 'after/: the version that users have now' };
@@ -98,19 +98,20 @@ function touchText({ limits, folder = [], versions = [], setup }, { dir, local, 
   const has = folder.flatMap((f) => (f === 'versions' ? versions.map((v) => VERSIONS[v.folder] ?? `${v.folder}/: one of the two versions`) : HOLDS[f]));
   return [
     `Work in the folder you are in, ${dir}. ${has.length ? `In it: ${has.join('; ')}.` : 'It is empty.'}`,
-    TOUCH[limits]({ local }),
+    TOUCH[limits]({ local, dir }),
     ...(setup && limits === 'run' ? [failed ? `It was to be set up with \`${setup}\`, which failed:\n${failed}` : `${versions.length ? 'Each of them' : 'It'} is set up already (\`${setup}\`).`] : []),
   ].join('\n');
 }
 
 // The second try at an answer that the board refused.
-export const repairPrompt = (turn, { problems, reply }) =>
+export const repairPrompt = (turn, { problems, reply }, at = {}) =>
   [
     `# ${turn.question}`,
     'You answered this a moment ago, and the answer was refused. What is wrong with it:',
     bullets(problems),
     `# Your answer\n${String(reply).slice(-60_000)}`,
-    `# What to do\nPut right what is wrong, and leave the rest as it is. The folder is the one you worked in. If a source has to be opened again for that, open it. Don't make anything up to fill a gap: rather leave a finding out. ${turn.guidance}`,
+    `# What to do\nPut right what is wrong, and leave the rest as it is. ${at.dir ? `Work only in ${at.dir}: read no files outside it.` : 'The folder is the one you worked in.'} If a source has to be opened again for that, open it. Don't make anything up to fill a gap: rather leave a finding out. ${turn.guidance}`,
+    ...(at.dir ? [`# What you can touch\n${touchText(turn.lead_turn, at)}`] : []),
     `# How to end\nEnd with the whole answer as one JSON block of this shape:\n${FENCE}json\n${JSON.stringify(turn.answer_format, null, 2)}\n${FENCE}`,
   ].join('\n\n');
 

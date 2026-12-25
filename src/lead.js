@@ -454,8 +454,9 @@ export class Lead {
       if (problems.length) {
         throw new ApiError(400, `The answer isn't complete, so nothing was saved: ${problems.join('; ')}. Send all of it again`, { missing: problems });
       }
+      const note = text(input.note, 'note', { max: 1000 });
       const { events = [], keep, ...rest } = result;
-      this.end(row, 'done', null, keep ?? answer);
+      this.end(row, 'done', note || null, keep ?? answer);
       return { project: row.project_key, turn: row.id, status: 'done', ...rest, events };
     });
     const { events = [], ...said } = out;
