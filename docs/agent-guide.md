@@ -171,8 +171,10 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
 13. **Proof.** In a project with `verification`, a runner checks out the exact commit you submit into a clean folder and
    runs the required checks. If one fails, the task comes back to you with the output, whatever you reported. A check that
    failed is run once more on the same commit, and the message says how that went: if it passed then, the work still comes
-   back, since the product can be at fault, for example when two things race. So commit everything and pass the commit's
-   hash. When a runner is online, the briefing has `runner_checks`, which names what it will run: run only the tests that
+   back, since the product can be at fault, for example when two things race. A failure while other checks ran beside it is no
+   verdict: everything runs again alone, and only that counts. If it passed then, `verification.checks` says
+   `failed_beside_others`: mostly two checks wanted the same port, but a reviewer looks whether the change can race. So commit
+   everything and pass the commit's hash. When a runner is online, the briefing has `runner_checks`, which names what it will run: run only the tests that
    cover your change, and any optional checks it names, and submit. Without it, run the checks on a clean tree first.
    Work that changes no files says so with `no_code: true`. A task shows up for review once its commit has passed;
    reviewers judge what checks can't: does it do what was asked, and do the tests test it. With `merge_queue`, don't

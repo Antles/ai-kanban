@@ -1709,8 +1709,10 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       }`;
     case 'check_added':
       return `made <code>${esc(a.detail.command)}</code> a check that all work has to pass${task ? `, from${task}` : ''}`;
-    case 'verified':
-      return `ran the checks on ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}${task ? ` for${task}` : ''}${on(a.detail)}: all passed`;
+    case 'verified': {
+      const alone = (a.detail.checks ?? []).filter((c) => c.failed_beside_others).map((c) => esc(c.name));
+      return `ran the checks on ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}${task ? ` for${task}` : ''}${on(a.detail)}: all passed${alone.length ? ` (${alone.join(', ')} only when run alone)` : ''}`;
+    }
     case 'verify_failed': {
       const again = (a.detail.failed_checks ?? []).filter((c) => c.rerun?.passed).map((c) => esc(c.name));
       return `sent back${task}: ${a.detail.failed.length ? `${a.detail.failed.map(esc).join(', ')} failed` : esc(a.detail.message ?? 'it could not be checked')}${

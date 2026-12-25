@@ -113,6 +113,7 @@ function normRun(r, field) {
 }
 
 // rerun: how a check that failed did when it ran once more on the same commit. Older runners don't, and it isn't always possible.
+// beside_others: the check failed first beside other checks, which is no verdict. What it says itself is how it did alone after that.
 function normResults(value) {
   return list(value, 'checks', 60).map((raw, i) => {
     const field = `checks[${i}]`;
@@ -121,16 +122,22 @@ function normResults(value) {
       name: text(r.name, `${field}.name`, { max: 100, required: true }),
       ...normRun(r, field),
       ...(r.rerun && { rerun: normRun(obj(r.rerun, `${field}.rerun`), `${field}.rerun`) }),
+      ...(r.beside_others && { beside_others: normRun(obj(r.beside_others, `${field}.beside_others`), `${field}.beside_others`) }),
       output_tail: String(r.output_tail ?? '').slice(-OUTPUT_TAIL),
     };
   });
 }
 
 // For the events: the failed checks with how long the first run took, and how the second one went.
-const failedChecks = (checks) => checks.filter((c) => !c.passed).map(({ name, duration_ms, timed_out, rerun }) => ({ name, duration_ms, ...(timed_out && { timed_out }), ...(rerun && { rerun }) }));
+const failedChecks = (checks) => checks.filter((c) => !c.passed).map(({ name, duration_ms, timed_out, rerun, beside_others }) => ({ name, duration_ms, ...(timed_out && { timed_out }), ...(rerun && { rerun }), ...(beside_others && { beside_others }) }));
+
+// What a task keeps of a check that the runner ran, without its output. failed_beside_others: it failed first beside other checks, and then
+// passed alone.
+export const asProof = ({ name, passed, duration_ms, beside_others }) => ({ name, passed, duration_ms, ...(beside_others && { failed_beside_others: true }) });
 
 // What an agent reads above the output of a check that failed. where: what it ran on.
-function failedLine({ name, timed_out: late, rerun }, where) {
+function failedLine({ name, timed_out: late, rerun, beside_others: before }, where) {
+  if (!rerun && before) return `\`${name}\` failed on ${where} both times it was run: first beside other checks, then alone${late ? ' (that time it timed out)' : ''}:`;
   if (!rerun) return `\`${name}\` failed on ${where}${late ? ' (timed out)' : ''}:`;
   if (rerun.passed) return `\`${name}\` failed on ${where}, then passed when it was run again on the same commit. That can be chance, but the product can still be at fault, for example when two things race:`;
   return `\`${name}\` failed on ${where} both times it was run${rerun.timed_out ? ' (the second time it timed out)' : ''}:`;
@@ -194,17 +201,17 @@ export class RunnerJobs {
   }
 
   // The run of the checks on submitted work that a merge can rest on, if the merged files turn out to be the ones it ran on: it passed the
-  // same checks on this commit, after the same setup command, with the same time limit, runner and machine, and no earlier verify or merge on
-  // record failed a check on this commit. The run's own record says so, not the settings of today. null when any of that differs or isn't known.
+  // same checks on this commit, after the same setup command, with the same time limit, runner and machine, and no verify or merge on record
+  // failed a check on this commit, whatever the project's checks were then and whether or not others ran beside it. The run's own record says so, not the settings of today. null when any of that differs or isn't known.
   // job: the merge, as handed out. now: {setup, identity, timeoutMs, signed} of it.
   provingRun(job, { setup, identity, timeoutMs = null, signed }) {
     if (job.kind !== 'merge' || job.checks === '[]' || !identity || timeoutMs === null) return null;
     const run = this.latest(job.task_id, 'verify', job.commit_sha);
     if (run?.status !== 'passed' || run.checks !== job.checks) return null;
-    const failed = this.q(
-      "SELECT result FROM runner_jobs WHERE task_id = ? AND commit_sha = ? AND checks = ? AND kind IN ('verify', 'merge') AND status = 'failed'",
-    ).all(job.task_id, job.commit_sha, job.checks);
-    if (failed.some((j) => readJson(j.result, {}).checks?.some((c) => !c.passed))) return null;
+    const ran = this.q(
+      "SELECT result FROM runner_jobs WHERE task_id = ? AND commit_sha = ? AND kind IN ('verify', 'merge') AND result IS NOT NULL",
+    ).all(job.task_id, job.commit_sha);
+    if (ran.some((j) => readJson(j.result, {}).checks?.some((c) => !c.passed || c.beside_others))) return null;
     const was = readJson(run.result, {});
     const sameRunner = run.token_id === job.token_id && (job.token_id !== null || run.runner === job.runner);
     const sameMachine = was.identity?.machine === identity.machine && was.identity?.runner === identity.runner;
@@ -867,7 +874,7 @@ export class RunnerJobs {
       at: ts,
       signed: result.signed === true,
       ...from(result),
-      checks: result.checks.map(({ name, passed, duration_ms }) => ({ name, passed, duration_ms })),
+      checks: result.checks.map(asProof),
     };
     if (status === 'passed' && job.kind === 'verify') {
       handoff.proof = proof;

@@ -218,16 +218,19 @@ test('a result without a second run, as an older runner sends it, is taken as be
 test('the activity feed says which checks passed when they ran again', () => {
   const app = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
   const from = app.indexOf('function describeActivity(');
-  const names = { BRIEF_NAMES: {}, esc: (v) => String(v).replaceAll('<', '&lt;'), taskLink: (key) => key, machineOf: (d) => d.machine };
+  const names = { BRIEF_NAMES: {}, esc: (v) => String(v).replaceAll('<', '&lt;'), taskLink: (key) => key, machineOf: (d) => d.machine, copyCode: (v, shown) => shown };
   const describe = new Function(...Object.keys(names), `${app.slice(from, app.indexOf('\n}\n', from) + 2)}; return describeActivity;`)(...Object.values(names));
   const say = (detail) => describe({ action: 'verify_failed', task: 'APP-1', detail });
   const rerun = (passed) => ({ rerun: { passed, duration_ms: 1 } });
   assert.equal(say({ failed: ['a<b', 'c', 'd'], failed_checks: [{ name: 'a<b', ...rerun(true) }, { name: 'c', ...rerun(false) }, { name: 'd' }] }), 'sent back APP-1: a&lt;b, c, d failed (a&lt;b passed when run again)');
   assert.equal(say({ failed: ['c'], failed_checks: [{ name: 'c', ...rerun(false) }] }), 'sent back APP-1: c failed');
   assert.equal(say({ failed: ['c'] }), 'sent back APP-1: c failed', 'from before there was a second run');
+  const passed = (...checks) => describe({ action: 'verified', task: 'APP-1', detail: { commit: '0123456789', checks } });
+  assert.equal(passed({ name: 'a<b', passed: true, failed_beside_others: true }, { name: 'c', passed: true }), 'ran the checks on 01234567 for APP-1: all passed (a&lt;b only when run alone)');
+  assert.equal(passed({ name: 'c', passed: true }), 'ran the checks on 01234567 for APP-1: all passed');
 });
 
 test('the API says what a runner may send', async () => {
   const { paths } = (await s.call('GET', '/api/openapi.json')).body;
-  assert.match(paths['/api/runner/jobs/{id}/finish'].post.summary, /rerun: \{passed, exit_code\?, timed_out\?, duration_ms\}/);
+  assert.match(paths['/api/runner/jobs/{id}/finish'].post.summary, /rerun: \{passed, exit_code\?, timed_out\?, duration_ms\}.* beside_others, of the same form/);
 });
