@@ -11,6 +11,7 @@
 // where its agent works, so that person's machines are asked first, and a machine that lacks something says so ("not_here") and the next
 // one is asked: that says nothing about the work.
 import crypto from 'node:crypto';
+import { isConflictBounce, mergeStep, reworkNote } from './accepted.js';
 import { detached } from './caller.js';
 import { matchesAny } from './glob.js';
 import { normSeen } from './pull-follow.js';
@@ -68,6 +69,8 @@ function normIdentity(value) {
   const [machine, runner] = ['machine', 'runner'].map((field) => text(given[field], `identity.${field}`, { max: 100 }) || null);
   return machine && runner ? { machine, runner } : null;
 }
+// How long the runner lets each check run, or null when it doesn't say.
+const normTimeout = (value) => (value === undefined || value === null ? null : num(value, 'timeout_ms', { min: 1, integer: true }));
 const named = (names) => names.map((n) => `"${n}"`).join(', ');
 
 // How many checks a runner says it runs at once, and why that last changed.
@@ -191,16 +194,21 @@ export class RunnerJobs {
   }
 
   // The run of the checks on submitted work that a merge can rest on, if the merged files turn out to be the ones it ran on: it passed the
-  // same checks on this commit, after the same setup command, with the same runner on the same machine. The run's own record says so, not the
-  // settings of today. null when any of that differs or isn't known. job: the merge, as handed out. now: {setup, identity, signed} of it.
-  provingRun(job, { setup, identity, signed }) {
-    if (job.kind !== 'merge' || job.checks === '[]' || !identity) return null;
+  // same checks on this commit, after the same setup command, with the same time limit, runner and machine, and no earlier verify or merge on
+  // record failed a check on this commit. The run's own record says so, not the settings of today. null when any of that differs or isn't known.
+  // job: the merge, as handed out. now: {setup, identity, timeoutMs, signed} of it.
+  provingRun(job, { setup, identity, timeoutMs = null, signed }) {
+    if (job.kind !== 'merge' || job.checks === '[]' || !identity || timeoutMs === null) return null;
     const run = this.latest(job.task_id, 'verify', job.commit_sha);
     if (run?.status !== 'passed' || run.checks !== job.checks) return null;
+    const failed = this.q(
+      "SELECT result FROM runner_jobs WHERE task_id = ? AND commit_sha = ? AND checks = ? AND kind IN ('verify', 'merge') AND status = 'failed'",
+    ).all(job.task_id, job.commit_sha, job.checks);
+    if (failed.some((j) => readJson(j.result, {}).checks?.some((c) => !c.passed))) return null;
     const was = readJson(run.result, {});
     const sameRunner = run.token_id === job.token_id && (job.token_id !== null || run.runner === job.runner);
     const sameMachine = was.identity?.machine === identity.machine && was.identity?.runner === identity.runner;
-    return sameRunner && sameMachine && was.setup_command === setup && (was.signed === true || !signed) ? run : null;
+    return sameRunner && sameMachine && was.setup_command === setup && was.timeout_ms === timeoutMs && (was.signed === true || !signed) ? run : null;
   }
 
   // On a team board the reviewer's agent may be on another machine, so submitted work goes to its branch on the project's git host before
@@ -536,6 +544,8 @@ export class RunnerJobs {
     const none = lists && !projects.length;
     const kinds = input.kinds === undefined ? OLD_KINDS : csv(input.kinds).filter((k) => JOB_KINDS.includes(k));
     const deadline = Date.now() + num(input.wait_seconds, 'wait_seconds', { max: 60, fallback: 0 }) * 1000;
+    const identity = normIdentity(input.identity);
+    const timeoutMs = normTimeout(input.timeout_ms);
     // A request that was open when the runner stopped may not be seen to have closed yet. It must not mark the runner online again.
     const stops = this.stops.get(me.key);
     while (true) {
@@ -579,7 +589,7 @@ export class RunnerJobs {
       this.rescaled(shown, runner);
       for (const m of moved) this.kanban.emit('task.moved', m.project, m.key);
       if (id !== null) {
-        const job = await this.payload(id, { identity: normIdentity(input.identity), signed });
+        const job = await this.payload(id, { identity, timeoutMs, signed });
         this.kanban.emit('runner.started', job.project, job.task?.key ?? null, { actor: runner, kind: job.kind });
         return { job, waiting };
       }
@@ -590,12 +600,12 @@ export class RunnerJobs {
   }
 
   // Everything the runner needs to do a job without asking again.
-  async payload(id, { identity, signed }) {
+  async payload(id, { identity, timeoutMs = null, signed }) {
     const job = this.q('SELECT j.*, p.key AS project_key FROM runner_jobs j JOIN projects p ON p.id = j.project_id WHERE j.id = ?').get(id);
     const settings = this.kanban.settingsFor(job.project_id);
     const task = job.task_id ? this.kanban.taskRow(job.task_id) : null;
     const setup = readJson(task?.handoff, null)?.first_check?.setup ?? settings.setup_command;
-    const run = this.provingRun(job, { setup, identity, signed });
+    const run = this.provingRun(job, { setup, identity, timeoutMs, signed });
     return {
       id: job.id,
       kind: job.kind,
@@ -755,6 +765,8 @@ export class RunnerJobs {
     const outcome = oneOf(input.status, JOB_OUTCOMES, 'status');
     const lacks = outcome === 'not_here' ? oneOf(input.lacks, LACKS, 'lacks') : null;
     const me = this.identity(runner, token);
+    const identity = normIdentity(input.identity);
+    const timeoutMs = normTimeout(input.timeout_ms);
     const result = {
       machine: me.name,
       ...(me.owner && { owner: me.owner }),
@@ -779,8 +791,9 @@ export class RunnerJobs {
         ...(t.deleted === true && { deleted: true }),
       })),
       signed,
-      // What the run was, for a later merge to compare with (provingRun). A runner from before this says neither.
-      ...(normIdentity(input.identity) && { identity: normIdentity(input.identity) }),
+      // What the run was, for a later merge to compare with (provingRun). A runner from before this says none of them.
+      ...(identity && { identity }),
+      ...(timeoutMs !== null && { timeout_ms: timeoutMs }),
       ...(input.setup_command !== undefined && { setup_command: text(input.setup_command, 'setup_command', { max: 2000 }) || null }),
     };
     const pull = normPull(input.pull_request);
@@ -807,10 +820,10 @@ export class RunnerJobs {
   // A merge that ran no check, because an earlier run had passed on the same files: its checks are that run's. The files are the runner's
   // word, like a check's result; that such a run is there is looked up again. In a tx.
   restOn(job, id, result) {
-    const run = this.provingRun(job, { setup: result.setup_command, identity: result.identity, signed: result.signed });
+    const run = this.provingRun(job, { setup: result.setup_command, identity: result.identity, timeoutMs: result.timeout_ms ?? null, signed: result.signed });
     if (!run || run.id !== id) throw new ApiError(400, `Job ${job.id} can't rest on job ${id}: run its checks`);
-    // Without their output and times: nothing ran now.
-    result.checks = JSON.parse(run.result).checks.map(({ name, passed }) => ({ name, passed, output_tail: '' }));
+    // Without their output: nothing ran now, so duration_ms is 0.
+    result.checks = JSON.parse(run.result).checks.map(({ name, passed }) => ({ name, passed, duration_ms: 0, output_tail: '' }));
     result.proven_by = { job_id: run.id, commit: run.commit_sha };
   }
 
@@ -917,12 +930,14 @@ export class RunnerJobs {
     // A claim the runner disproved is worth recording: it's the reason proof exists.
     const claimed = failed.map((c) => c.name).filter((n) => (handoff.checks ?? []).some((r) => !r.verified && r.passed && same(r.name, n)));
     const lines = [];
+    // Only accepted work gets as far as a merge or a pull request.
+    const conflictOnly = isConflictBounce('merge_failed', { conflicts: result.conflicts, failed, message: result.message });
     if (result.conflicts?.length) {
-      const base = this.kanban.settingsFor(row.project_id).base_branch?.replace(/^origin\//, '');
-      const how = job.kind === 'pull_request' ? `Run \`git fetch origin\`, merge ${base ? `\`origin/${base}\`` : "origin's base branch"} into your branch` : 'Merge the base branch into your branch';
+      const settings = this.kanban.settingsFor(row.project_id);
+      const pulls = job.kind === 'pull_request';
       lines.push(
-        `Accepted, but it doesn't merge${job.kind === 'pull_request' ? ` with the base branch on ${gitHost(this.kanban.settingsFor(row.project_id).pull_requests).label}` : ''}: conflicts in ${result.conflicts.map((f) => `\`${f}\``).join(', ')}. ` +
-          `${how}, resolve them, rerun the checks, commit, and submit again.`,
+        `Accepted, but it doesn't merge${pulls ? ` with the base branch on ${gitHost(settings.pull_requests).label}` : ''}: conflicts in ${result.conflicts.map((f) => `\`${f}\``).join(', ')}.`,
+        reworkNote({ commit: job.commit_sha, files: result.conflicts }, mergeStep(pulls, settings.base_branch)),
       );
     }
     for (const c of failed) {
@@ -938,6 +953,7 @@ export class RunnerJobs {
       actor: 'runner',
       heading: 'Sent back by the runner',
       feedback: lines.join('\n\n') || 'The runner could not verify this commit.',
+      conflictOnly,
     });
     // It never got to a merge: the git host refused the commits, or somebody else's are on the branch.
     const notPushed = ON_HOST.includes(job.kind) && !result.conflicts?.length;

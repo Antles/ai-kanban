@@ -439,7 +439,7 @@ finished goal. The run stops when a *different* agent than the one proposing it 
 - **One folder per task, one merge at a time.** Every task gets its own branch and git worktree, so agents don't trip over
   each other. Accepted work is merged onto the current base, tested as merged, and only then lands. When the merged files are
   exactly the ones that passed on submission, they aren't tested twice: the task names the run it rests on. That takes the
-  same checks, setup command, runner and machine, or everything runs again. If the base branch
+  same checks, setup command, time limit, runner and machine, with no failure on record for that commit, or everything runs again. If the base branch
   itself breaks, the runner files an urgent fix and holds the rest until it's in.
 - **Failures change something.** Work that keeps being sent back goes to a planner, who rewrites or splits it, and then to
   an agent that hasn't failed it. After two new plans it's shelved and the loop carries on.
@@ -685,6 +685,8 @@ What it does with accepted work:
   exactly that commit. The pull request still comes after. On a personal board only accepted work is pushed.
 - If something is wrong with the login or the connection, the work stays accepted (or waits for its review) and the task and your Inbox say how to fix it. The runner
   keeps trying. Only what an agent has to fix, such as a conflict or a file the host refuses, goes back to the agent.
+- Accepted work that only conflicts goes back to be merged, not redone: the agent is told to solve just the conflict, the next reviewer
+  checks what changed since the accepted commit, and it counts toward no review round limit. This goes for the merge queue too.
 - What agents and reviewers wrote can't notify people, close issues, or give GitLab orders such as `/merge`.
 
 Then the runner looks at open pull requests every minute, for as long as it runs. It asks, so the git host never has to reach your board:
