@@ -402,6 +402,8 @@ export class Updates {
     if (shelved.length) items.push({ text: `Given up after several tries: ${stop(cut(shelved.map((t) => t.title).join('; '), 160))}`, refs: shelved.slice(0, 3).map((t) => this.key(project, t.number)) });
     const failed = this.q("SELECT note, status FROM lead_turns WHERE project_id = ? AND ended_at >= ? AND ended_at < ? AND status = 'failed' ORDER BY id DESC").all(...within);
     if (failed.length) items.push({ text: `${plural(failed.length, 'turn')} of the lead's own came to nothing. The last: ${stop(cut(failed[0].note ?? 'no reason given', 120))}`, refs: [board] });
+    const warned = this.q("SELECT agent, note FROM lead_turns WHERE project_id = ? AND ended_at >= ? AND ended_at < ? AND status = 'done' AND note IS NOT NULL ORDER BY id DESC").all(...within);
+    if (warned.length) items.push({ text: `${warned[0].agent} reported a problem with its limits: ${stop(cut(warned[0].note, 160))}`, refs: [board] });
     const web = this.q("SELECT COUNT(*) AS looks, SUM(COALESCE(json_extract(answer, '$.offline'), 0)) AS offline FROM lead_turns WHERE project_id = ? AND ended_at >= ? AND ended_at < ? AND status = 'done' AND kind = 'look' AND json_extract(about, '$.look') = 'research'").get(...within);
     if (web.offline) items.push({ text: `No page opened at ${web.offline < web.looks ? `${web.offline} of its ${web.looks} looks` : web.looks > 1 ? `any of its ${web.looks} looks` : 'its look'} on the web.`, refs: [board] });
     for (const [why, says] of [['budget', 'its budget was used up'], ['usage', 'no agent could work']]) {

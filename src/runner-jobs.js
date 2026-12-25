@@ -59,6 +59,15 @@ const inBrief = (said) => {
   return line.length > 200 ? `${line.slice(0, 200).replace(/\s\S*$/, '')}…` : line;
 };
 const readJson = (value, fallback) => (value ? JSON.parse(value) : fallback);
+
+// What a runner says it is: the machine it runs on and the installation of the runner there, or null when it can't say both. Its name and
+// its folders are neither: two machines can have the same.
+function normIdentity(value) {
+  if (value === undefined || value === null) return null;
+  const given = obj(value, 'identity');
+  const [machine, runner] = ['machine', 'runner'].map((field) => text(given[field], `identity.${field}`, { max: 100 }) || null);
+  return machine && runner ? { machine, runner } : null;
+}
 const named = (names) => names.map((n) => `"${n}"`).join(', ');
 
 // How many checks a runner says it runs at once, and why that last changed.
@@ -179,6 +188,19 @@ export class RunnerJobs {
       "SELECT id FROM runner_jobs WHERE task_id = ? AND kind = 'verify' AND status = 'passed' AND commit_sha = ? AND checks = ? ORDER BY id DESC LIMIT 1",
     ).get(row.id, handoff.commit_sha, JSON.stringify(checks));
     return passed ? passed.id : this.insert(row.project_id, row.id, 'verify', { commit: handoff.commit_sha, checks, by });
+  }
+
+  // The run of the checks on submitted work that a merge can rest on, if the merged files turn out to be the ones it ran on: it passed the
+  // same checks on this commit, after the same setup command, with the same runner on the same machine. The run's own record says so, not the
+  // settings of today. null when any of that differs or isn't known. job: the merge, as handed out. now: {setup, identity, signed} of it.
+  provingRun(job, { setup, identity, signed }) {
+    if (job.kind !== 'merge' || job.checks === '[]' || !identity) return null;
+    const run = this.latest(job.task_id, 'verify', job.commit_sha);
+    if (run?.status !== 'passed' || run.checks !== job.checks) return null;
+    const was = readJson(run.result, {});
+    const sameRunner = run.token_id === job.token_id && (job.token_id !== null || run.runner === job.runner);
+    const sameMachine = was.identity?.machine === identity.machine && was.identity?.runner === identity.runner;
+    return sameRunner && sameMachine && was.setup_command === setup && (was.signed === true || !signed) ? run : null;
   }
 
   // On a team board the reviewer's agent may be on another machine, so submitted work goes to its branch on the project's git host before
@@ -369,6 +391,26 @@ export class RunnerJobs {
     return !proof || !['queued', 'running'].includes(proof.state);
   }
 
+  // What unfinished work waits for, and since when: [{for: "check"|"review"|"merge"|"person", since, status}]. What somebody builds or could begin
+  // isn't in it. A person: a question, a review that only a person may do, or something in the way that only a person can clear.
+  waitingWork(projectId) {
+    const settings = this.kanban.settingsFor(projectId);
+    const rows = this.q(
+      `SELECT t.*, (SELECT MIN(asked_at) FROM questions WHERE task_id = t.id AND answered_at IS NULL AND blocking = 1) AS asked_at
+       FROM tasks t WHERE t.project_id = ? AND t.type <> 'epic' AND t.status IN ('in_progress', 'review') ORDER BY t.id`,
+    ).all(projectId);
+    return rows.flatMap((row) => {
+      if (row.asked_at) return [{ for: 'person', since: row.asked_at, status: row.status }];
+      if (row.status !== 'review') return [];
+      const { submitted_at: handedIn = row.updated_at } = readJson(row.handoff, {});
+      const merge = this.mergeOf(row);
+      const wait = (what, since = handedIn) => [{ for: what, since, status: row.status }];
+      if (merge) return wait(merge.problem ? 'person' : 'merge', merge.at ?? this.q('SELECT created_at FROM runner_jobs WHERE id = ?').get(merge.job_id)?.created_at);
+      if (!this.reviewable(row, settings)) return wait(this.sharingOf(row)?.problem ? 'person' : 'check');
+      return wait(row.needs_review ? 'person' : 'review', this.proofOf(row, settings)?.at);
+    });
+  }
+
   // ------------------------------------------------------------ runner side
 
   // Who a runner is: its token on a team board, which also says whose it is, else its name.
@@ -537,7 +579,7 @@ export class RunnerJobs {
       this.rescaled(shown, runner);
       for (const m of moved) this.kanban.emit('task.moved', m.project, m.key);
       if (id !== null) {
-        const job = await this.payload(id);
+        const job = await this.payload(id, { identity: normIdentity(input.identity), signed });
         this.kanban.emit('runner.started', job.project, job.task?.key ?? null, { actor: runner, kind: job.kind });
         return { job, waiting };
       }
@@ -548,10 +590,12 @@ export class RunnerJobs {
   }
 
   // Everything the runner needs to do a job without asking again.
-  async payload(id) {
+  async payload(id, { identity, signed }) {
     const job = this.q('SELECT j.*, p.key AS project_key FROM runner_jobs j JOIN projects p ON p.id = j.project_id WHERE j.id = ?').get(id);
     const settings = this.kanban.settingsFor(job.project_id);
     const task = job.task_id ? this.kanban.taskRow(job.task_id) : null;
+    const setup = readJson(task?.handoff, null)?.first_check?.setup ?? settings.setup_command;
+    const run = this.provingRun(job, { setup, identity, signed });
     return {
       id: job.id,
       kind: job.kind,
@@ -563,7 +607,9 @@ export class RunnerJobs {
       base_branch: ON_HOST.includes(job.kind) ? (settings.base_branch?.replace(/^origin\//, '') ?? null) : settings.repo_source === 'disk' && settings.repo_path ? await this.kanban.repoFor(job.project_id).baseRef(settings.base_branch) : settings.base_branch,
       commit: job.commit_sha,
       checks: JSON.parse(job.checks),
-      setup_command: readJson(task?.handoff, null)?.first_check?.setup ?? settings.setup_command,
+      setup_command: setup,
+      // These checks passed already: a merge whose files are the ones of this commit runs none of them again.
+      ...(run && { proven: { job_id: run.id, commit: run.commit_sha } }),
       attempt: job.attempts,
       // Comes back with the result, so that one from an earlier try is told apart.
       lease: job.lease,
@@ -733,6 +779,9 @@ export class RunnerJobs {
         ...(t.deleted === true && { deleted: true }),
       })),
       signed,
+      // What the run was, for a later merge to compare with (provingRun). A runner from before this says neither.
+      ...(normIdentity(input.identity) && { identity: normIdentity(input.identity) }),
+      ...(input.setup_command !== undefined && { setup_command: text(input.setup_command, 'setup_command', { max: 2000 }) || null }),
     };
     const pull = normPull(input.pull_request);
     if (pull) result.pull_request = pull;
@@ -741,6 +790,7 @@ export class RunnerJobs {
       this.touch(runner, null, signed, token);
       if (lacks) return this.passOn(job, me, lacks, result);
       if (outcome === 'passed') {
+        if (input.proven_by !== undefined) this.restOn(job, input.proven_by, result);
         const unproven = JSON.parse(job.checks).filter((c) => !result.checks.some((r) => r.name === c.name && r.passed));
         if (unproven.length) throw new ApiError(400, `Job ${job.id} can't pass without a passing result for ${named(unproven.map((c) => c.name))}`);
         if (job.kind === 'merge' && !result.merged_sha) throw new ApiError(400, 'A passed merge needs merged_sha');
@@ -752,6 +802,16 @@ export class RunnerJobs {
     const { key } = this.q('SELECT p.key FROM runner_jobs j JOIN projects p ON p.id = j.project_id WHERE j.id = ?').get(Number(id));
     this.kanban.emit(out.moved ? 'task.moved' : 'runner.finished', key, out.moved?.key ?? out.task ?? null, { actor: runner });
     return { id: Number(id), status: out.status, ...(out.next && { next: out.next }) };
+  }
+
+  // A merge that ran no check, because an earlier run had passed on the same files: its checks are that run's. The files are the runner's
+  // word, like a check's result; that such a run is there is looked up again. In a tx.
+  restOn(job, id, result) {
+    const run = this.provingRun(job, { setup: result.setup_command, identity: result.identity, signed: result.signed });
+    if (!run || run.id !== id) throw new ApiError(400, `Job ${job.id} can't rest on job ${id}: run its checks`);
+    // Without their output and times: nothing ran now.
+    result.checks = JSON.parse(run.result).checks.map(({ name, passed }) => ({ name, passed, output_tail: '' }));
+    result.proven_by = { job_id: run.id, commit: run.commit_sha };
   }
 
   // Records a job's outcome and moves its task on. In a tx.
@@ -830,7 +890,7 @@ export class RunnerJobs {
       return { status, task: key, next: `${gitHost(host).pull} ${number}` };
     }
     if (status === 'passed') {
-      handoff.merged = { sha: result.merged_sha, base_sha: result.base_sha, at: ts, accepted_by: job.requested_by, ...from(result), checks: proof.checks, signed: proof.signed };
+      handoff.merged = { sha: result.merged_sha, base_sha: result.base_sha, at: ts, accepted_by: job.requested_by, ...from(result), checks: proof.checks, signed: proof.signed, ...(result.proven_by && { proven_by: result.proven_by }) };
       this.kanban.finishMerged(row, handoff, ts);
       return { status, task: key, moved: { project: row.project_key, key }, next: 'done' };
     }
@@ -1002,7 +1062,7 @@ export class RunnerJobs {
         // A job that is queued or running again may be with another machine than the one its last result came from.
         ...from({ machine: j.runner, owner: j.owner, ...(!['queued', 'running'].includes(j.status) && result?.machine && from(result)) }),
         ...this.waiting(j),
-        ...(result && { checks: result.checks.map(({ name, passed, duration_ms }) => ({ name, passed, duration_ms })), message: result.message, merged_sha: result.merged_sha, ...(result.fix && { fix: result.fix }), ...(result.pull_request && { pull_request: result.pull_request }) }),
+        ...(result && { checks: result.checks.map(({ name, passed, duration_ms }) => ({ name, passed, duration_ms })), message: result.message, merged_sha: result.merged_sha, ...(result.fix && { fix: result.fix }), ...(result.pull_request && { pull_request: result.pull_request }), ...(result.proven_by && { proven_by: result.proven_by }) }),
       };
     };
     return {

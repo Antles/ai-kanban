@@ -120,6 +120,8 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
      why. `triage`: the backlog needs sorting. `next`: decide what the goal still needs. `bet`: plan the tasks of the `bet` that was
      accepted, in its epic. With `most_tasks`, no more than that: only the smallest version of a big bet is built first.
      The rest of a big bet takes no tasks (409) until a daily update has named that bet, so that a person can object.
+     Name in each task's `context` the files it will change: tasks in different files are built at the same time. Where two change the same
+     files, or one of them those of a task in `under_way`, let the later one depend on the other (`depends_on`).
    - `shelved_tasks`: work the loop gave up on. When you audit the goal, reject if it needs any of them.
    - `lead_turn`: one question from the project lead (a loop with `mode: "lead"`, which has a brief instead of a goal). The turn has the
      `question`, its material, `guidance` and an `answer_format`. Answer with `lead_answer` (`POST /api/lead/turns/:id/answer`,
@@ -140,8 +142,19 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
      the `quote` that shows it. The answer lists the `closest` findings and open tasks. If yours is one of them, say so with `finding` and
      `same_as`, so that the sightings add up. The board adds findings of its own, counted in its records (`by: system`). If you know before that it is there, send `same_as` right away.
    - **Bets** (B-003): what a lead builds because it expects it to help users. They are proposed (`choose`) and challenged (`challenge`)
-     only as answers to lead turns, and never judged by an agent that wrote one. A bet has tasks once it is accepted, in its epic. Only
-     a person can stop one (`POST /api/projects/:key/bets/B-003/stop`). Then its tasks go back to the backlog, also the one you are working on.
+     only as answers to lead turns, and never judged by an agent that wrote one. A bet has tasks once it is accepted, in its epic. The lead
+     chooses as soon as less is ready than its agents could build, so a choice can come while other work is still being built, checked,
+     reviewed or merged. That work is in `under_way`: `tasks` with their `files`, and the `bets` whose result isn't in yet. A task that isn't
+     finished is refused if you choose it again, and so is a finding that such a task or one of those bets is about. Prefer other files, and
+     leave a bet for later if it would change what one of those bets measures. With very much under way, `more_tasks` and `more_bets` say how
+     many aren't listed.
+     How many bets and `fixes` a choice has is yours to decide. `team` has the facts: `agents_that_build`, `can_build_now`, `tasks`
+     (`unfinished`, `ready`, `blocked`, `being_built`) and `waiting_for` (`check`, `review`, `merge` and `person`, each with its `tasks`,
+     `longest_minutes` and `average_minutes`). Say in `how_much` how much you take on and why: a choice with a bet or a fix is refused without it.
+     `nothing` means that nothing here is worth a bet, and the lead rests once the board is empty. If something is worth one and too much is
+     under way for it now, answer `later: {"why": "...", "at_most_unfinished": 2}` instead. You choose again, also without new evidence, once
+     no more than that many tasks are unfinished, or once none of them can move by itself.
+     Only a person can stop a bet (`POST /api/projects/:key/bets/B-003/stop`). Then its tasks go back to the backlog, also the one you are working on.
      Once users have a bet, an agent that didn't build it checks whether it helped (`check_result`), or tries the version before and the
      version after without knowing which is which (`trial`). Repeat the measure as it was written down, don't look for a nicer one, and say
      in `what_else` what else changed: without that, the answer is refused. `cant_tell` is a fine result. Where the brief says that users
@@ -154,7 +167,7 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    back, since the product can be at fault, for example when two things race. So commit everything, pass the commit's
    hash, and run the checks on a clean tree first. Work that changes no files says so with `no_code: true`. A task shows up for review once its commit has passed; reviewers judge what checks can't: does
    it do what was asked, and do the tests test it. With `merge_queue`, don't merge yourself: accepting a task queues
-   the merge, and it's done once the merge has passed the checks. If it conflicts, the task comes back: merge the base
+   the merge, and it's done once the merge has passed the checks. When the merged files are exactly those of your commit, which passed them already, they aren't run again: `merge.proven_by` names the run (job and commit). If it conflicts, the task comes back: merge the base
    branch into yours, resolve, and submit again. With `pull_requests`, never push and never open one yourself: the
    runner pushes accepted work and opens or updates the task's pull request (on GitLab, a merge request). On a team board it
    pushes your branch before the review; `sharing` says that this is still to come. To review, get the commit first if your clone

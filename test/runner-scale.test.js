@@ -10,7 +10,7 @@ import { runnerKit, workDir } from './runner-helpers.js';
 import { loadAgents } from '../scripts/agents.js';
 import { parseLeadArgs } from '../scripts/lead.js';
 import { parseBridgeArgs, runAgents } from '../scripts/loop-bridge.js';
-import { parseRunnerArgs, runRunner, runnerClient } from '../scripts/runner.js';
+import { parseRunnerArgs, runJob, runRunner, runnerClient } from '../scripts/runner.js';
 import { createScaler, DOWN_LOAD_PER_CPU, UP_LOAD_PER_CPU } from '../scripts/runner-scale.js';
 import { runnerDoes } from '../public/activity.js';
 import { esc } from '../public/markdown.js';
@@ -554,6 +554,58 @@ test('merges into one branch still land one at a time even when multiple checks 
   assert.ok(lines[0].startsWith('start ') && lines[1].startsWith('end '), `merges overlapped:\n${lines.join('\n')}`);
   assert.ok(lines[2].startsWith('start ') && lines[3].startsWith('end '), `merges overlapped:\n${lines.join('\n')}`);
   assert.ok(lines[2].includes('both'), 'second merge runs on top of the first');
+});
+
+// A merge whose files passed already runs no check (KB-128): it takes no place among those that run, and what it took says nothing about a check.
+test('a merge takes a place among the checks that run at once only if it has to run them', async () => {
+  // Its own name: the board keeps the last limit that a runner of one name said.
+  const HERE = { name: 'placer', machineId: 'this-machine' };
+  // A scaler that notes what is asked of it, and refuses a place as often as it is told to.
+  const watched = (refusals = 0) => {
+    const real = createScaler({ cpus: 10, max: 2, loadavg: () => 1 });
+    const asked = [];
+    const scaler = Object.assign(Object.create(real), {
+      admit: () => (asked.push('admit'), refusals-- > 0 ? { ok: false, change: null, why: 'busy' } : real.admit()),
+      onStart: (job) => (asked.push(`start ${job.kind}`), real.onStart(job)),
+      onFinish: (token, result) => (asked.push('finish'), real.onFinish(token, result)),
+    });
+    return { scaler, asked };
+  };
+  const accepted = async (key) => {
+    const notes = path.join(fs.mkdtempSync(path.join(workDir, 'place-')), 'ran');
+    const repo = await project(key, { merge_queue: true, checks: [{ name: 'test', command: `echo ran >> '${notes}'`, required: true }] });
+    const { key: task } = await work(repo, key, { 'b.txt': 'b\n' });
+    await run(key, s, HERE);
+    assert.equal((await review(task, 'accept')).status, 200);
+    return { repo, task, ran: () => fs.readFileSync(notes, 'utf8').split('\n').filter(Boolean).length };
+  };
+
+  const same = await accepted('PLACESAME');
+  const none = watched();
+  await run('PLACESAME', s, { ...HERE, scaler: none.scaler });
+  assert.equal((await get(same.task)).status, 'done');
+  assert.equal(same.ran(), 1);
+  assert.deepEqual(none.asked, []);
+
+  // Other files: it has to run the check, and first waits for a place.
+  const moved = await accepted('PLACEMOVED');
+  moved.repo.commit({ 'other.txt': 'landed in between\n' }, 'other');
+  const busy = watched(2);
+  await run('PLACEMOVED', s, { ...HERE, scaler: busy.scaler });
+  assert.equal((await get(moved.task)).status, 'done');
+  assert.equal(moved.ran(), 2);
+  assert.deepEqual(busy.asked, ['admit', 'admit', 'admit', 'start merge', 'finish']);
+
+  // A runner that keeps going hands such a merge back: nothing runs and nothing lands.
+  const full = await accepted('PLACEFULL');
+  const base = full.repo.commit({ 'other.txt': 'landed in between\n' }, 'other');
+  const opts = { url: s.base, projects: ['PLACEFULL'], workDir, checkTimeoutMinutes: 1, apiKey: '', runnerKey: '', ...HERE };
+  const job = await runnerClient(opts).claim(0);
+  assert.ok(job.proven);
+  const back = { status: 'retry', busy: true, checks: [], message: 'No room.' };
+  assert.deepEqual(await runJob(job, { ...opts, takePlace: async () => back }), back);
+  assert.equal(full.ran(), 1);
+  assert.equal(full.repo.git('rev-parse', 'main'), base);
 });
 
 test('the board shows a lower limit at once, and a claim that waits since before does not bring the old one back', async () => {

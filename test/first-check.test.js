@@ -147,6 +147,8 @@ test('it is only for a lead, and only where there is code', async () => {
 
 test('a lead that waits for a person to commit says so and goes on by itself, however long it takes', async () => {
   const repo = await lead('FU', { checks: [{ name: 'test', command: 'true', required: true }], verification: true, merge_queue: true });
+  // It looks for nothing else to do meanwhile, so that only this is left.
+  assert.equal((await s.director('PATCH', '/api/projects/FU/loop', { config: { look_turns: 0 } })).status, 200);
   const key = await make('FU', 'Change a');
   const after = await make('FU', 'Build on it', { depends_on: [key] });
   assert.equal((await next('FU', 'ann')).task.key, key);

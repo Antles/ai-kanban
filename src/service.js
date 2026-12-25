@@ -68,6 +68,9 @@ export const ATTACHMENT_TYPES = [
 export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 // Maximum awake minutes a single heartbeat call can hold a claim past claim_ttl_minutes (4 hours).
 export const MAX_HEARTBEAT_MINUTES = 240;
+// How long an audit of a proposed completion counts as somebody at work. It can't be claimed or sent heartbeats; this is as long as
+// a bridge lets a turn take by default (--turn-timeout).
+const AUDIT_MINUTES = 90;
 // Who may tick a criterion. "human" items are the Director's to verify (e.g. "readable on your phone").
 export const CRITERION_OWNERS = ['agent', 'human'];
 // Requests from the board UI are the Director (see resolveRole in server.js). Everything else (agents, MCP) is an agent.
@@ -266,6 +269,9 @@ function contextPath(ref) {
   const p = ref.split(/[\s#]/)[0].replace(/^\.\//, '').replace(/[,;:]+$/, '');
   return p && !p.startsWith('-') && !p.startsWith('/') ? p : null;
 }
+
+// Files that a text names by their path: "src/a.js", and not a web address.
+const FILES_NAMED = /(?<![\w:/.@-])(?:[\w.@-]+\/)+[\w.@-]*\.[a-z][a-z0-9]{0,7}\b/gi;
 
 // An ID from outside the board (a backlog doc's "T07"), unique per project.
 function normExternalId(value) {
@@ -1560,6 +1566,15 @@ export class Kanban {
     };
   }
 
+  // The files that a task is about, as far as the board knows: what was handed in, or else its scope, or else what it says to read and what
+  // its text names.
+  filesOf(row) {
+    const handed = JSON.parse(row.handoff ?? 'null')?.files ?? [];
+    const scope = handed.length ? handed : JSON.parse(row.scope);
+    if (scope.length) return scope;
+    return [...new Set([...JSON.parse(row.context).map(contextPath).filter(Boolean), ...(`${row.title}\n${row.description}`.match(FILES_NAMED) ?? [])])];
+  }
+
   // Problems a worker would hit later, reported to whoever writes the task (warnings, never errors):
   // cited rule IDs their source doc lacks, context paths missing on the base branch, and a scope that
   // reaches into a protected path that is locked for it. Only for projects with repo_path.
@@ -2552,20 +2567,23 @@ export class Kanban {
     return projectTtl || loopTtl;
   }
 
+  // Whether a claim taken at baseAt has had no sign of life for ttlMinutes.
+  claimExpired(taskId, baseAt, ttlMinutes) {
+    const heard = this.beats.hold(taskId);
+    const baseMs = typeof baseAt === 'number' ? baseAt : Date.parse(baseAt);
+    const lastAt = Math.max(baseMs, heard?.at ?? 0);
+    // An explicit heartbeat hold (e.g. for a 60-minute check) keeps the claim until its awake duration elapses.
+    if (heard?.hold_ms && this.awake.since(heard.at) < heard.hold_ms) return false;
+    return this.awake.since(lastAt) >= ttlMinutes * 60_000;
+  }
+
   // Auto-releases claims that have gone inactive past claim_ttl_minutes (in_progress tasks, review locks,
   // pinned rework in todo, and active planning locks). Safe to call outside or inside a tx.
   reclaimExpiredClaims(projectId, overrideTtl = null) {
     const ttlMinutes = this.effectiveClaimTtl(projectId, overrideTtl);
     if (!ttlMinutes || ttlMinutes <= 0) return [];
     const quiet = (at) => this.awake.since(at) >= ttlMinutes * 60_000;
-    const isExpired = (taskId, baseAt) => {
-      const heard = this.beats.hold(taskId);
-      const baseMs = typeof baseAt === 'number' ? baseAt : Date.parse(baseAt);
-      const lastAt = Math.max(baseMs, heard?.at ?? 0);
-      // An explicit heartbeat hold (e.g. for a 60-minute check) keeps the claim until its awake duration elapses.
-      if (heard?.hold_ms && this.awake.since(heard.at) < heard.hold_ms) return false;
-      return this.awake.since(lastAt) >= ttlMinutes * 60_000;
-    };
+    const isExpired = (taskId, baseAt) => this.claimExpired(taskId, baseAt, ttlMinutes);
     const project = this.q('SELECT key FROM projects WHERE id = ?').get(projectId);
     if (!project) return [];
     const released = [];
@@ -3787,7 +3805,7 @@ export class Kanban {
     this.placeInColumn(row.project_id, 'done', row.id);
     this.unshelve(row, 'done', 'agent');
     this.firstCheck.adopt(row, handoff);
-    this.log(row.project_id, row.id, taskKey(row), 'runner', 'merged', { sha: handoff.merged.sha, accepted_by: handoff.merged.accepted_by, machine: handoff.merged.machine, owner: handoff.merged.owner, ...(handoff.merged.via && (({ via, host, number, url, merged_by: by }) => ({ via, host, number, url, by }))(handoff.merged)), changes: { status: [row.status, 'done'] } });
+    this.log(row.project_id, row.id, taskKey(row), 'runner', 'merged', { sha: handoff.merged.sha, accepted_by: handoff.merged.accepted_by, machine: handoff.merged.machine, owner: handoff.merged.owner, ...(handoff.merged.proven_by && { proven_by: handoff.merged.proven_by }), ...(handoff.merged.via && (({ via, host, number, url, merged_by: by }) => ({ via, host, number, url, by }))(handoff.merged)), changes: { status: [row.status, 'done'] } });
   }
 
   // Someone fixed what kept a pull request from being opened (a login, say) and doesn't want to wait for the next try.
@@ -5188,6 +5206,8 @@ export class Kanban {
         ).run(project.id, goal, JSON.stringify(participants), JSON.stringify(config), iteration, startedAt, ts);
       }
       this.assertLeadMode(project, existing, 'running', config, participants);
+      // A worker that sat out left when its loop did, so what it said then says nothing about a fresh run. In one that is running, it still waits.
+      if (resetIterations && existing && existing.status !== 'running') this.q("UPDATE project_loops SET out_of_usage = '{}' WHERE project_id = ?").run(project.id);
       if (config.mode === 'lead') this.firstCheck.settle(project);
       this.runs.sync(project.id, { restart: resetIterations });
       this.q("UPDATE project_loops SET plan_state = NULL, seen = '{}' WHERE project_id = ?").run(project.id);
@@ -5432,6 +5452,12 @@ export class Kanban {
       const loop = this.loopRow(project.id);
       const ts = now();
       this.rests.stopClock(project.id, name, ts);
+      // A worker whose audit was cut short gives it back the same way.
+      const proposal = JSON.parse(loop?.completion_proposal ?? 'null');
+      if (loop?.status !== 'completed' && proposal?.audit && same(proposal.audit.agent, name)) {
+        const { audit, ...open } = proposal;
+        this.q('UPDATE project_loops SET completion_proposal = ? WHERE project_id = ?').run(JSON.stringify(open), project.id);
+      }
       if (!loop?.active_plan_agent || !same(loop.active_plan_agent, name)) return { released: false };
       const state = JSON.parse(loop.plan_state ?? 'null');
       if (why && state) {
@@ -5557,10 +5583,14 @@ export class Kanban {
           if (config.mode === 'lead' || !(config.stuck_minutes > 0) || row.active_plan_agent) return [];
           const since = Math.max(Date.parse(row.started_at ?? 0), Date.parse(row.resumed_at ?? 0));
           if (Object.values(JSON.parse(row.seen)).some((at) => Date.parse(at) >= since)) return [];
+          // An agent that said it can't work has a worker that will ask again, so its wait counts from when it said it would be back.
+          const out = JSON.parse(row.out_of_usage);
+          const due = JSON.parse(row.participants || '[]').map((p) => Date.parse(out[p.agent.toLowerCase()]?.until ?? 0));
           // Somebody who works on the board without asking the loop for turns is still somebody at work.
-          const last = Math.max(since, Date.parse(this.lastProgress(row.project_id)?.created_at ?? 0));
+          const last = Math.max(since, Date.parse(this.lastProgress(row.project_id)?.created_at ?? 0), ...due);
           if (this.awake.since(last) < config.stuck_minutes * 60_000) return [];
           if (this.q("SELECT 1 FROM tasks WHERE project_id = ? AND status = 'in_progress'").get(row.project_id)) return [];
+          if (this.beingReviewed(row, config)) return [];
           const project = this.q('SELECT * FROM projects WHERE id = ?').get(row.project_id);
           this.pauseLoop(
             project,
@@ -5571,6 +5601,16 @@ export class Kanban {
         }),
     );
     for (const key of paused) this.emit('loop.updated', key, null, { loop_status: 'paused', actor: 'system' });
+  }
+
+  // Whether a reviewer is on a task, or an auditor on the proposed completion. Neither shows as work in progress.
+  beingReviewed(loop, config) {
+    const audit = JSON.parse(loop.completion_proposal ?? 'null')?.audit;
+    if (audit && this.awake.since(audit.at) < AUDIT_MINUTES * 60_000) return true;
+    const ttl = this.effectiveClaimTtl(loop.project_id, config.claim_ttl_minutes);
+    return this.q("SELECT id, review_claimed_at, updated_at FROM tasks WHERE project_id = ? AND status = 'review' AND review_assignee IS NOT NULL")
+      .all(loop.project_id)
+      .some((t) => !ttl || !this.claimExpired(t.id, t.review_claimed_at ?? t.updated_at, ttl));
   }
 
   // Pauses the loop with the reason on record. In a tx.
@@ -5823,6 +5863,7 @@ export class Kanban {
         const auditable = proposal && (!proposal.proof || proposal.proof.state === 'passed');
         if (auditable && roles.includes('review') && this.reviewers.may(project.id, proposal.proposed_by, name)) {
           const iteration = bump();
+          this.q('UPDATE project_loops SET completion_proposal = ? WHERE project_id = ?').run(JSON.stringify({ ...proposal, audit: { agent: name, at: ts } }), project.id);
           return {
             _kind: 'verify_completion',
             projectKey: project.key,
@@ -5939,7 +5980,10 @@ export class Kanban {
             this.bets.planned(bet);
             return plan('bet', { bet: bet.id }, `bet ${bet.id}`);
           }
-          const step = leadStep(this.lead.decide(project, { ...asked, idle: allActiveDrained && !fresh.active_plan_agent }));
+          // Not while somebody plans, who is about to bring work, nor before the first check is in.
+          const mayGoOn = !fresh.active_plan_agent && !first;
+          const wanting = mayGoOn && (allActiveDrained || this.bets.wantsMore(project.id, summary, participants));
+          const step = leadStep(this.lead.decide(project, { ...asked, wanting, idle: allActiveDrained || Boolean(stuck) }));
           if (step) return step;
         }
 

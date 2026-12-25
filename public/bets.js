@@ -92,11 +92,14 @@ function betHtml(b, view) {
     ${open ? bodyHtml(b, view) : ''}</li>`;
 }
 
+// "Not now" of a choice, and when it is made again.
+const laterText = (l) => l && `${l.why.replace(/([^.!?…])$/, '$1.')} It chooses again once ${l.at_most_unfinished ? `at most ${l.at_most_unfinished} ${l.at_most_unfinished === 1 ? 'task is' : 'tasks are'} unfinished` : 'every task is finished'}.`;
+
 function choiceHtml(c, { ago, fullDate, taskLink }) {
   if (!c) return '';
   const picked = [c.bets.length && c.bets.join(', '), c.fixes.length && `${c.fixes.length === 1 ? 'the fix' : 'the fixes'} ${c.fixes.map(taskLink).join(', ')}`].filter(Boolean).join(' and ');
-  return `<details class="small bet-choice"><summary>The last choice: ${picked || 'nothing'} <span class="muted">${esc(c.by)} · <time title="${fullDate(c.at)}">${ago(c.at)}</time></span></summary>
-    ${line('Why nothing', c.nothing)}${line('What would help most', c.ranking)}${line('Why no research', c.no_research)}
+  return `<details class="small bet-choice"><summary>The last choice: ${picked || (c.later ? 'left for later' : 'nothing')} <span class="muted">${esc(c.by)} · <time title="${fullDate(c.at)}">${ago(c.at)}</time></span></summary>
+    ${line('How much, and why', c.how_much)}${line('Why nothing', c.nothing)}${line('Why not now', laterText(c.later))}${line('What would help most', c.ranking)}${line('Why no research', c.no_research)}
     ${c.not_picked.length ? `<p class="small"><strong>Not picked:</strong></p>${items(c.not_picked.map(esc))}` : ''}</details>`;
 }
 
@@ -115,9 +118,10 @@ function trackHtml({ counts, results_by_evidence: kinds }) {
 export function betsHtml(bets, view) {
   const { open, built, past } = bets;
   const list = (some) => `<ul class="findings">${some.map((b) => betHtml(b, view)).join('')}</ul>`;
-  const none = bets.last_choice?.nothing ? `None right now. ${esc(bets.last_choice.nothing)}` : 'None right now.';
+  const why = bets.last_choice?.nothing ?? laterText(bets.last_choice?.later);
+  const none = why ? `None right now. ${esc(why)}` : 'None right now.';
   return `<div class="review-card"><h2>Bets</h2>
-    <p class="muted small">What the lead builds because it expects it to help the users in the brief. Another agent challenges each one first. At most ${bets.most_open} are open at a time. You can stop any of them.</p>
+    <p class="muted small">What the lead builds because it expects it to help the users in the brief. The lead decides how many it takes on at once. Another agent challenges each one first. You can stop any of them.</p>
     ${open.length ? list(open) : `<p class="muted">${none}</p>`}
     ${choiceHtml(bets.last_choice, view)}
     ${built.length ? `<h3>Built, waiting for a result</h3>${list(built)}` : ''}

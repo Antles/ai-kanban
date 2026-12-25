@@ -150,10 +150,14 @@ export class Rests {
     if (!choice || this.active(project.id, 'nothing')) return;
     const last = this.last(project.id, 'nothing');
     if (last && last.started_at >= choice.ended_at) return;
-    const { nothing, result } = JSON.parse(choice.answer);
-    if (nothing) return;
+    const { nothing, later, result } = JSON.parse(choice.answer);
+    if (nothing || later) return;
     const bets = (result?.bets ?? []).map((ref) => ({ ref, state: this.kanban.bets.row(project.id, ref).state }));
-    const fixes = (result?.fixes ?? []).map((key) => ({ ref: key, state: this.q('SELECT status FROM tasks WHERE project_id = ? AND number = ?').get(project.id, Number(key.split('-')[1]))?.status === 'done' ? 'done' : 'not finished' }));
+    // One that is still being built or checked can still come through.
+    const fixes = (result?.fixes ?? []).map((key) => {
+      const status = this.q('SELECT status FROM tasks WHERE project_id = ? AND number = ?').get(project.id, Number(key.split('-')[1]))?.status ?? 'backlog';
+      return { ref: key, state: status === 'backlog' ? 'not finished' : status };
+    });
     const all = [...bets, ...fixes];
     if (!all.length || all.some((x) => !['dropped', 'stopped', 'not finished'].includes(x.state))) return;
     this.rest(project, { note: `Nothing of the last choice came through: ${all.map((x) => `${x.ref} was ${x.state}`).join(', ')}.`, cycle: choice.cycle }, ts);

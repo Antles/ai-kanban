@@ -15,7 +15,8 @@
 // accepted work, to the task's own branch on "origin", never with force and never to the base branch.
 //
 // Zero dependencies: Node >= 22 built-ins only.
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -120,6 +121,39 @@ export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env,
   }
   opts.url = opts.url.replace(/\/+$/, '');
   return opts;
+}
+
+// ------------------------------------------------------------------- identity
+
+// The operating system's own id of this machine, or null. A host name isn't one: two machines can have the same.
+function machineId() {
+  try {
+    if (process.platform === 'darwin') {
+      const out = execFileSync('/usr/sbin/ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice'], { encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] });
+      return /"IOPlatformUUID" = "([^"]+)"/.exec(out)?.[1] ?? null;
+    }
+    return ['/etc/machine-id', '/var/lib/dbus/machine-id'].map((file) => readText(file).trim()).find(Boolean) ?? null;
+  } catch {
+    return null;
+  }
+}
+let thisMachine;
+
+// What the board compares to know that a run of the checks was on this machine, by this runner: {machine, runner}, or null when one of the two
+// can't be said, and then every check runs. runner: made up once and kept in the work folder, so it lasts over a restart. machine: a hash, so
+// that the id itself doesn't leave here. opts.machineId: instead of the system's, for tests.
+export function identityOf(opts) {
+  const id = opts.machineId === undefined ? (thisMachine ??= machineId()) : opts.machineId;
+  if (!id) return null;
+  const file = path.join(opts.workDir, 'runner-id');
+  try {
+    fs.mkdirSync(opts.workDir, { recursive: true });
+    if (!fs.existsSync(file)) fs.writeFileSync(file, randomUUID(), { flag: 'wx' });
+  } catch {
+    // Another one that started at the same time made it, or the folder can't be written.
+  }
+  const runner = readText(file).trim();
+  return runner ? { machine: createHash('sha256').update(`ai-kanban:${id}`).digest('hex'), runner } : null;
 }
 
 // ------------------------------------------------------------------- git
@@ -681,7 +715,13 @@ async function merge(job, opts, log) {
         const theirs = await inTheWay(job, baseSha, mergedSha);
         if (theirs) return { status: 'retry', held: true, checks: [], ...theirs };
       }
-      const checks = await runChecks(job, dir, opts, log);
+      // Files that are exactly the ones these checks passed on, when the work was submitted, don't have to pass them again.
+      const proven = job.proven && (await treeOf(dir, mergedSha)) === (await treeOf(dir, job.proven.commit)) ? job.proven : null;
+      if (proven) log(`the same files passed the checks already (job ${proven.job_id}, ${proven.commit.slice(0, 10)}): not run again`);
+      // Other files: the checks run, beside others only if there is a place for them.
+      const full = !proven && job.proven ? await opts.takePlace?.() : null;
+      if (full) return full;
+      const checks = proven ? [] : await runChecks(job, dir, opts, log);
       const failed = checks.filter((c) => !c.passed);
       if (failed.length) {
         const broken = await brokenOnBase(job, baseSha, failed, opts, log);
@@ -693,7 +733,7 @@ async function merge(job, opts, log) {
         log(`landed on ${job.base_branch} as ${mergedSha.slice(0, 10)}`);
       }
       await tidy(job, mergedSha);
-      return { status: 'passed', checks, base_sha: baseSha, merged_sha: mergedSha };
+      return { status: 'passed', checks, base_sha: baseSha, merged_sha: mergedSha, ...(proven && { proven_by: proven.job_id }) };
     });
   });
 }
@@ -1025,6 +1065,7 @@ export function runnerClient(opts, fetchFn = fetch) {
     return data;
   };
   const repos = Object.keys(opts.repos ?? {});
+  const identity = opts.workDir ? identityOf(opts) : null;
   // The projects this machine has the code of: those on its list, or without one, those whose folder on the board's disk is here too. A list is
   // what its owner agreed to: of the others only what they name (npm run runner -- APP) is added.
   let here = { at: 0, keys: repos, elsewhere: {} };
@@ -1038,13 +1079,14 @@ export function runnerClient(opts, fetchFn = fetch) {
     return here;
   };
   const claim = async (waitSeconds, scale) => {
-    const data = await call('POST', '/api/runner/claim', { kinds: Object.keys(DOING), projects: opts.projects, repos: (await look()).keys, wait_seconds: waitSeconds, ...(scale && { scale }) }, {}, opts.signal);
+    const data = await call('POST', '/api/runner/claim', { kinds: Object.keys(DOING), projects: opts.projects, repos: (await look()).keys, identity, wait_seconds: waitSeconds, ...(scale && { scale }) }, {}, opts.signal);
     claim[WAITING] = typeof data.waiting === 'number' ? data.waiting : null;
     return data.job ?? null;
   };
   return {
     call,
     look,
+    identity,
     claim,
     claimReads: (waitSeconds) => call('POST', '/api/runner/reads/claim', { projects: repos, wait_seconds: waitSeconds }, {}, opts.signal),
     // Not opts.signal, which is why it is leaving. A board that can't be reached finds out by itself.
@@ -1202,12 +1244,6 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
       logScale(place.change);
       return place;
     };
-    // The claim may have waited for long, and there was room when it began.
-    let place = askForPlace();
-    if (!place.ok && !opts.once) {
-      await finishJob(job, { status: 'retry', busy: true, checks: [], message: `No room for another check beside those that run (${place.why}).` }, label, say);
-      return;
-    }
     const stop = new AbortController();
     const onAbort = () => stop.abort();
     opts.signal?.addEventListener('abort', onAbort, { once: true });
@@ -1232,25 +1268,47 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
       );
     };
     const beat = setInterval(confirm, HEARTBEAT_MS);
-    // With once, nobody comes back for a job that was handed back: it keeps it until there is a place.
-    while (!place.ok && !stop.signal.aborted) {
-      await rest(250, stop.signal);
-      place = askForPlace();
+    const end = () => {
+      clearInterval(beat);
+      opts.signal?.removeEventListener('abort', onAbort);
+    };
+    let token = null;
+    // A place among the checks that run at once: null once it has one, else what to hand the job back with. It is asked for when the checks
+    // are about to run, because a claim may have waited for long. With once, nobody comes back for a job that was handed back: it waits here.
+    const takePlace = async () => {
+      let place = askForPlace();
+      while (!place.ok && opts.once && !stop.signal.aborted) {
+        await rest(250, stop.signal);
+        place = askForPlace();
+      }
+      if (!place.ok) return { status: 'retry', busy: true, checks: [], message: `No room for another check beside those that run (${place.why}).` };
+      token = scaler.onStart(job);
+      return null;
+    };
+    // A merge that may rest on an earlier run takes no place until it turns out that it has to run the checks.
+    if (!job.proven) {
+      const full = await takePlace();
+      if (full) {
+        end();
+        await finishJob(job, full, label, say);
+        return;
+      }
     }
-    const token = scaler.onStart(job);
     logScale(scaler.onQueue(waiting));
     if (!held.has(label)) say(`${DOING[job.kind]} ${job.commit?.slice(0, 10) ?? `the base branch${job.base_branch ? `, ${job.base_branch}` : ''}`}`);
-    let result = await runJob(job, { ...opts, signal: stop.signal, confirm }, say);
-    clearInterval(beat);
-    opts.signal?.removeEventListener('abort', onAbort);
-    logScale(scaler.onFinish(token, result));
+    let result = await runJob(job, { ...opts, signal: stop.signal, confirm, ...(job.proven && { takePlace }) }, say);
+    end();
+    // Without a place nothing ran here, so there is nothing to learn from how long it took.
+    if (token) logScale(scaler.onFinish(token, result));
     if (dropped) {
       say('dropped: the board no longer needs it');
       return;
     }
     // A run cut short by a shutdown says nothing about the work, unless it had already landed.
     if (opts.signal?.aborted && !result.merged_sha && !result.pull_request) result = { status: 'retry', busy: true, checks: [], message: 'The runner was stopped.' };
-    await finishJob(job, result, label, say);
+    // What this run of the checks was, so that a merge later knows whether it can rest on it.
+    const ran = ['verify', 'merge'].includes(job.kind) ? { identity: client.identity, setup_command: job.setup_command } : {};
+    await finishJob(job, { ...result, ...ran }, label, say);
   };
 
   const startClaim = ({ scout = false } = {}) => {
