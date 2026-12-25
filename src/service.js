@@ -1132,7 +1132,7 @@ function mergedWork({ pull_requests: host, base_branch: base }) {
   return `Merged work is on ${branch}, as it is on ${gitHost(host).label}: run \`git fetch origin\` if your clone is behind, and judge that, not what happens to be checked out. `;
 }
 
-function reworkNote(task, previousAuthor, why = 'it was busy with other work') {
+function reworkNote(task, previousAuthor, why = 'busy with other work') {
   const h = task.handoff ?? {};
   const branch = h.branch ?? task.workspace?.branch ?? null;
   const commit = (h.commit_sha ?? h.commit)?.slice(0, 10) ?? null;
@@ -5787,31 +5787,52 @@ export class Kanban {
     return false;
   }
 
-  // Leave the review of rework someone else took over to an agent that didn't build any round, when one is in the loop.
-  leaveReworkReview(row, name, project, participants) {
+  // Leave the review of a task with more than one builder to an agent that didn't build any round,
+  // only while one can work and has been seen recently, and only for PREFERENCE_MS of awake time.
+  leaveReworkReview(row, name, project, participants, loop, seen) {
     if (!participants.length) return false;
     const builders = this.reworkBuilders(row);
     if (builders.length < 2 || !builders.some((b) => this.oneAgent(b, name))) return false;
-    return this.bets.canBeJudged(project, builders, participants);
+    const since = (row.handoff && JSON.parse(row.handoff).submitted_at) ?? row.updated_at;
+    if (this.awake.since(since) >= PREFERENCE_MS) return false;
+    const out = this.rests.outOfUsage(loop);
+    return participants.some(
+      (p) =>
+        p.roles.includes('review') &&
+        this.bets.mayJudge(project, builders, p.agent) &&
+        !out.some((o) => same(o.agent, p.agent)) &&
+        this.awake.since(seen[p.agent.toLowerCase()] ?? 0) < PREFERENCE_MS,
+    );
+  }
+
+  // Whether some agent other than `authors` (including earlier builders and the prospective taker) may review.
+  canReviewRework(project, loop, authors, participants, settings) {
+    if (participants.length) return this.bets.canBeJudged(project, authors, participants);
+    const pool = this.reviewers.candidates(project.id, settings.reviewer_rule);
+    let names = pool?.names;
+    if (!this.reviewers.team()) {
+      const skip = new Set(['system', 'runner', 'anonymous', ...this.reviewers.directors]);
+      const seen = Object.keys(JSON.parse(loop?.seen || '{}')).filter((n) => !skip.has(n.toLowerCase()));
+      const base = names ?? this.q('SELECT DISTINCT actor FROM activity WHERE project_id = ?').all(project.id).map((r) => r.actor).filter((n) => !skip.has(n.toLowerCase()));
+      names = [...new Set([...base, ...seen])];
+    }
+    return names.some((n) => this.bets.mayJudge(project, authors, n));
   }
 
   // Whether `name` may take over a rework task pinned to `row.assignee`.
-  // Fresh-process workers remember nothing between turns, so takeover happens immediately when the author is busy or resting.
+  // Fresh-process workers remember nothing between turns, so takeover happens immediately when the author is busy or can't work.
   // Open sessions keep the rework for the author for PREFERENCE_MS of awake time first.
   checkReworkTakeover(project, loop, row, name, participants, settings) {
     const author = row.assignee;
     const inLoop = !participants.length || participants.some((p) => same(p.agent, author) && p.roles.includes('implement'));
     if (!inLoop) return { ok: false, reason: null };
     const builders = this.reworkBuilders(row);
-    const canReview = participants.length
-      ? this.bets.canBeJudged(project, [...builders, name], participants)
-      : !this.reviewers.lacking(project.id, name, settings.reviewer_rule);
-    if (!canReview) {
+    if (!this.canReviewRework(project, loop, [...builders, name], participants, settings)) {
       return { ok: false, reason: `${taskKey(row)} is kept for ${author} because nobody else would be left to review it.` };
     }
     const busy = this.agentBusy(project, loop, author);
-    const resting = !busy && this.rests.outOfUsage(loop).some((o) => same(o.agent, author));
-    if (!busy && !resting) {
+    const out = !busy && this.rests.outOfUsage(loop).find((o) => same(o.agent, author));
+    if (!busy && !out) {
       return { ok: false, reason: `${taskKey(row)} is kept for ${author} while it is free.` };
     }
     const freshAuthor = Array.isArray(this.looks.known(project.id, author));
@@ -5825,11 +5846,19 @@ export class Kanban {
         };
       }
     }
+    const outWhy = {
+      usage: 'out of usage',
+      asking: 'stopped at a question',
+      signed_out: 'signed out',
+      offline: 'offline',
+      missing: "can't be started",
+      uncapped: 'missing a spending limit',
+    };
     return {
       ok: true,
       previousAuthor: author,
       builders,
-      why: busy ? `${author} was busy with other work` : `${author} was resting (out of usage)`,
+      why: busy ? 'busy with other work' : (outWhy[out.why] ?? "can't work right now"),
     };
   }
 
@@ -5971,7 +6000,7 @@ export class Kanban {
             if (r.needs_review || !matchesFilter(r) || !mayDo(r)) return false;
             if (!this.reviewers.may(project.id, this.latestSubmitter(r), name)) return false;
             if (r.review_assignee && !same(r.review_assignee, name)) return false;
-            return this.jobs.reviewable(r, settings) && !this.leaveReview(r, name, project.id, participants, seen) && !this.leaveReworkReview(r, name, project, participants);
+            return this.jobs.reviewable(r, settings) && !this.leaveReview(r, name, project.id, participants, seen) && !this.leaveReworkReview(r, name, project, participants, fresh, seen);
           });
           if (pick) {
             this.claimReviewRow(pick, name, false, 'agent');

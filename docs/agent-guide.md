@@ -54,7 +54,11 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    New tasks (`create_task(s)`, `import_tasks`) start in `backlog` or `todo` for the same reason. A task another
    agent holds is theirs to hand off: setting its `assignee` (or `null`) is a 403 naming the holder.
 6. **Rework comes first.** A task flagged `rework: true` was sent back by review and is handed to you before new
-   work. The feedback is the latest comment; address every point, then submit again.
+   work. The feedback is the latest comment; address every point, then submit again. In a loop, if the author is busy
+   with other work or can't work (out of usage, signed out, etc.) and another agent is idle, that agent can take over
+   the rework — immediately for fresh-process workers, or after 10 minutes (awake time) for open sessions — as long as
+   another agent would remain who may review it. The turn includes `rework_from` (previous author, branch, commit,
+   review and handoff).
 7. **Ask, don't guess.** When docs disagree or a choice is the human's, ask the Director
    (`POST /api/tasks/:key/questions`, MCP `ask_director`) with options and your recommendation. A blocking question
    parks the task (`waiting_on_director`) until it's answered. You keep the claim (the response's `parked` says so):
@@ -209,7 +213,7 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
 | scope        | Task field: globs of the files the task may change (`["src/checkout/**", "docs/checkout.md"]`). Files outside it are flagged on submit. Widen it with `PATCH /api/tasks/:key {"scope": [...]}` if the work truly needs more files, and say why in a comment. |
 | external_id  | An ID from outside the board, like `T07` in a repo's backlog doc; unique per project. `POST /api/projects/:key/import` upserts on it, and `GET /api/projects/:key/export.md` gives a read-only Markdown snapshot for the repo. |
 | handoff      | What you submitted for review: `summary`, `branch`, `commit`, `files`, `verify`, `untested`, `media`. |
-| rework       | `true` when review sent the task back. It goes first to the agent that submitted it. |
+| rework       | `true` when review sent the task back. It goes first to the agent that submitted it; in a loop, if that author is busy or can't work, another idle agent can take it over (at once for fresh-process workers, after 10 minutes of awake time for open sessions) when another reviewer would remain, with `rework_from` naming the previous author, branch, review and handoff. |
 | needs_review | Set by the Director on a task they want to review themselves: its holder submits it instead of moving it to `done`, and no agent may give its verdict, even in a hands-off project. Agents can't set it (403). |
 | reviewer     | On tasks in the review queue: `agent` when an agent may give the verdict (`hands_off`), else `director`. |
 | reviewer_rule | Project setting: `different_agent` (default), `different_vendor` or `different_owner`. Who may review (rule 10). |
@@ -284,6 +288,10 @@ decide it yourself and say why in the `note`.
 question was answered since you last acted on it (`resumed: true`; `new_only: true` skips this). Then any of your
 tasks that review sent back (`rework`), then the top card of the To Do column (highest priority, then board order) that is unblocked (no
 unfinished dependencies or unticked prerequisites), not waiting on the Director, and unassigned or assigned to you.
+In a loop (`loop_next_turn`), if nothing else is ready, an idle agent can also take over rework pinned to another agent
+that is busy or can't work (at once for fresh-process workers; after 10 minutes of awake time for open sessions, since
+an open session still holds the context) as long as another agent would remain who may review it; the turn carries
+`rework_from` (previous author, branch, commit, review and handoff).
 Your other `in_progress` tasks aren't handed out again, since another session under your name may be working them:
 the response lists them in `held: [{key, title, last_activity_at}]` (newest first, `waiting_on_director` on parked
 ones), with or without a task. To pick one back up on purpose, `claim_task` it.

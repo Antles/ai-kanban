@@ -80,7 +80,7 @@ test('fresh-process loop: idle agent gets rework at once when author is busy wit
   assert.equal(turn.rework_from.handoff.submitted_by, 'builder2');
   assert.match(turn.rework_from.handoff.summary, /Added parser changes/);
 
-  assert.match(turn.instructions, /builder2 built this before/);
+  assert.match(turn.instructions, /builder2 built this before \(busy with other work, so you are taking over the rework\)\./);
   assert.match(turn.instructions, /Branch: kanban\/rw1-1/);
   assert.match(turn.instructions, /Review round 1 by checker/);
   assert.match(turn.instructions, /Previous handoff by builder2/);
@@ -95,8 +95,12 @@ test('fresh-process loop: idle agent gets rework at once when author is busy wit
   assert.ok(ev);
   assert.deepEqual(JSON.parse(ev.detail).previous_assignee, 'builder2');
   assert.deepEqual(JSON.parse(ev.detail).taken_over_by, 'builder');
+  assert.equal(JSON.parse(ev.detail).reason, 'busy with other work');
 
-  // After builder submits round 2, builder2 (who built round 1) leaves the review to checker.
+  // Active independent reviewer polls the loop (marked seen).
+  assert.equal((await fresh('RW1', 'checker')).action, 'wait');
+
+  // After builder submits round 2, builder2 (who built round 1) leaves the review to active checker.
   await s.call('POST', `/api/tasks/${reworkKey}/submit`, { summary: 'Handled empty input.' }, 'builder');
   await s.call('POST', `/api/tasks/${otherKey}/submit`, { summary: 'Done logging.' }, 'builder2');
   const b2Turn = await fresh('RW1', 'builder2');
@@ -231,4 +235,110 @@ test('open-session loop keeps rework for its busy author for 10 minutes, explain
   assert.equal(taken.is_rework, true);
   assert.equal(taken.task.key, reworkKey);
   assert.equal(taken.rework_from.author, 'builder2');
+});
+
+test('leaveReworkReview gives way when the independent reviewer is resting, absent, or after 10 minutes', async () => {
+  const reportRest = async (key, agent, why = 'usage') => {
+    const until = new Date(Date.now() + 2 * 3600_000).toISOString();
+    const res = await s.call('POST', `/api/projects/${key}/loop/resting`, { agent, until, why }, agent);
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+  };
+
+  // Case 1: carl is resting (out of usage) -> ann does not stall forever and gets the review turn.
+  const trio = ['ann', 'bob', { agent: 'carl', roles: ['review'] }];
+  await mkProject('RWREST', trio);
+  markWorkers('RWREST', ['ann', 'bob', 'carl']);
+  const k1 = await mkTask('RWREST', 'Independent reviewer resting');
+  const k2 = await mkTask('RWREST', 'Ann busy');
+  await submitRework(k1, 'ann', 'carl');
+  assert.equal((await fresh('RWREST', 'carl')).action, 'wait');
+  await s.call('POST', `/api/tasks/${k2}/claim`, {}, 'ann');
+  const taken = await fresh('RWREST', 'bob');
+  assert.equal(taken.task.key, k1);
+  await s.call('POST', `/api/tasks/${k1}/submit`, { summary: 'Fixed.' }, 'bob');
+  await s.call('POST', `/api/tasks/${k2}/submit`, { summary: 'Done.' }, 'ann');
+  await reportRest('RWREST', 'carl', 'usage');
+
+  const annReview = await fresh('RWREST', 'ann');
+  assert.equal(annReview.action, 'review');
+  assert.equal(annReview.task.key, k1);
+
+  // Case 2: carl has not been seen in the loop within 10 minutes -> ann gets the review immediately.
+  await mkProject('RWSTALE', trio);
+  markWorkers('RWSTALE', ['ann', 'bob', 'carl']);
+  const s1 = await mkTask('RWSTALE', 'Independent reviewer gone');
+  const s2 = await mkTask('RWSTALE', 'Ann busy');
+  await submitRework(s1, 'ann', 'carl');
+  await s.call('POST', `/api/tasks/${s2}/claim`, {}, 'ann');
+  const taken2 = await fresh('RWSTALE', 'bob');
+  assert.equal(taken2.task.key, s1);
+  await s.call('POST', `/api/tasks/${s1}/submit`, { summary: 'Fixed.' }, 'bob');
+  await s.call('POST', `/api/tasks/${s2}/submit`, { summary: 'Done.' }, 'ann');
+  // carl never called loop/next, so seen.carl is absent.
+  const annReview2 = await fresh('RWSTALE', 'ann');
+  assert.equal(annReview2.action, 'review');
+  assert.equal(annReview2.task.key, s1);
+
+  // Case 3: carl was seen recently, but submission is older than 10 minutes -> gives way.
+  await mkProject('RWEXP', trio);
+  markWorkers('RWEXP', ['ann', 'bob', 'carl']);
+  const e1 = await mkTask('RWEXP', 'Submission aged out');
+  const e2 = await mkTask('RWEXP', 'Ann busy');
+  await submitRework(e1, 'ann', 'carl');
+  assert.equal((await fresh('RWEXP', 'carl')).action, 'wait');
+  await s.call('POST', `/api/tasks/${e2}/claim`, {}, 'ann');
+  const taken3 = await fresh('RWEXP', 'bob');
+  assert.equal(taken3.task.key, e1);
+  await s.call('POST', `/api/tasks/${e1}/submit`, { summary: 'Fixed.' }, 'bob');
+  await s.call('POST', `/api/tasks/${e2}/submit`, { summary: 'Done.' }, 'ann');
+  const row = s.app.kanban.taskRow(e1);
+  const old = new Date(Date.now() - 11 * 60_000).toISOString();
+  const handoff = { ...JSON.parse(row.handoff), submitted_at: old };
+  s.app.kanban.q('UPDATE tasks SET handoff = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(handoff), old, row.id);
+
+  const annReview3 = await fresh('RWEXP', 'ann');
+  assert.equal(annReview3.action, 'review');
+  assert.equal(annReview3.task.key, e1);
+});
+
+test('loop without participants refuses takeover when only earlier builder would remain, allows it with a third agent', async () => {
+  await mkProject('RWNOP', []);
+  markWorkers('RWNOP', ['ann', 'bob']);
+
+  const k1 = await mkTask('RWNOP', 'No participants rework');
+  const k2 = await mkTask('RWNOP', 'Ann busy');
+  await submitRework(k1, 'ann', 'bob');
+  await s.call('POST', `/api/tasks/${k2}/claim`, {}, 'ann');
+
+  // Only ann and bob exist ('human' who created the tasks is excluded): bob cannot take ann's rework.
+  const bobWait = await fresh('RWNOP', 'bob');
+  assert.equal(bobWait.action, 'wait');
+  assert.match(bobWait.reason, new RegExp(`${k1} is kept for ann because nobody else would be left to review it`));
+  assert.equal((await s.call('GET', `/api/tasks/${k1}`)).body.assignee, 'ann', 'pin stays');
+
+  // Once a third agent carl has been seen in the loop (e.g. polled while ann was free), bob may take over ann's rework.
+  const loop = s.app.kanban.loopRow(s.app.kanban.projectRow('RWNOP').id);
+  s.app.kanban.q('UPDATE project_loops SET seen = ? WHERE project_id = ?').run(JSON.stringify({ ...JSON.parse(loop.seen), carl: new Date().toISOString() }), loop.project_id);
+  const bobTake = await fresh('RWNOP', 'bob');
+  assert.equal(bobTake.action, 'implement');
+  assert.equal(bobTake.is_rework, true);
+  assert.equal(bobTake.task.key, k1);
+  assert.equal(bobTake.rework_from.author, 'ann');
+});
+
+test('takeover reason names non-usage interruption accurately without repeating the author', async () => {
+  await mkProject('RWSIGN', ['builder', 'builder2', 'checker']);
+  markWorkers('RWSIGN', ['builder', 'builder2', 'checker']);
+
+  const k1 = await mkTask('RWSIGN', 'Author signed out');
+  await submitRework(k1, 'builder2', 'checker');
+  const until = new Date(Date.now() + 2 * 3600_000).toISOString();
+  const res = await s.call('POST', '/api/projects/RWSIGN/loop/resting', { agent: 'builder2', until, why: 'signed_out' }, 'builder2');
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+
+  const turn = await fresh('RWSIGN', 'builder');
+  assert.equal(turn.action, 'implement');
+  assert.equal(turn.task.key, k1);
+  assert.match(turn.instructions, /builder2 built this before \(signed out, so you are taking over the rework\)\./);
+  assert.doesNotMatch(turn.instructions, /resting \(out of usage\)/);
 });
