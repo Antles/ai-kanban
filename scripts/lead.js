@@ -15,6 +15,7 @@ import readline from 'node:readline/promises';
 import { Writable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
+import { withoutKeys } from '../src/keys.js';
 import { mailOf as mailText } from '../src/update-page.js';
 import { askSignIn, loadAgents, parseAgentList, twoModels } from './agents.js';
 import { Login, labelOf, nodePath } from './at-login.js';
@@ -265,7 +266,7 @@ export async function ensureBoard({ url, apiKey, directorKey, runnerKey, fixed, 
       cwd: path.dirname(files.data),
       detached: true,
       stdio: ['ignore', out, out],
-      env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', DB_PATH: db, API_KEY: apiKey, DIRECTOR_KEY: directorKey ?? '', RUNNER_KEY: runnerKey ?? '' },
+      env: { ...withoutKeys(), PORT: String(port), HOST: '127.0.0.1', DB_PATH: db, API_KEY: apiKey, DIRECTOR_KEY: directorKey ?? '', RUNNER_KEY: runnerKey ?? '' },
     });
     fs.closeSync(out);
     if (child.pid) writeJson(path.join(files.data, 'board.json'), { ...newProcess(child.pid), url });
@@ -680,7 +681,7 @@ const PASSED_ON = ['LANG', 'LC_ALL', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'h
 const guardedFolder = (dir) => ['Desktop', 'Documents', 'Downloads', 'Library/Mobile Documents'].find((f) => dir.startsWith(path.join(os.homedir(), f) + path.sep)) ?? null;
 
 // Keeps the Mac from going to sleep by itself for as long as this process is there.
-const keepAwake = () => spawn('caffeinate', ['-i', '-w', String(process.pid)], { stdio: 'ignore' }).on('error', () => {}).unref();
+const keepAwake = () => spawn('caffeinate', ['-i', '-w', String(process.pid)], { env: withoutKeys(), stdio: 'ignore' }).on('error', () => {}).unref();
 
 const FIRST_MS = 2000;
 const LONGEST_MS = 60_000;

@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { withoutKeys } from '../src/keys.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const ROLES = ['plan', 'implement', 'review'];
@@ -348,9 +349,10 @@ export const tokenVar = (agent) => `KANBAN_TOKEN_${String(agent).toUpperCase().r
 export const keyFor = (agent, apiKey = '', env = process.env) => env[tokenVar(agent)] || apiKey || '';
 
 // What is only for the runner: what proves that a result is its own, its login on a git host, and where the login for the daily email is.
-const FOR_RUNNER = ['KANBAN_RUNNER_KEY', 'KANBAN_RUNNER_TOKEN', 'KANBAN_GITHUB_TOKEN', 'KANBAN_GITLAB_TOKEN', 'KANBAN_MAIL_FILE'];
-// What a program we start may see of our environment: none of that, and never another agent's token, or it could act as that agent.
-export const agentEnv = (env = {}, from = process.env) => ({ ...Object.fromEntries(Object.entries(from).filter(([name]) => !name.startsWith('KANBAN_TOKEN_') && !FOR_RUNNER.includes(name))), ...env });
+const FOR_RUNNER = ['KANBAN_RUNNER_KEY', 'RUNNER_KEY', 'KANBAN_RUNNER_TOKEN', 'KANBAN_GITHUB_TOKEN', 'KANBAN_GITLAB_TOKEN', 'KANBAN_MAIL_FILE'];
+// What a program we start may see of our environment: none of that, not the Director key, and never another agent's token, or it could act as
+// that agent. API_KEY is the board's key under its other name: an agent gets the key it is to use in KANBAN_API_KEY.
+export const agentEnv = (env = {}, from = process.env) => ({ ...Object.fromEntries(Object.entries(withoutKeys(from)).filter(([name]) => !name.startsWith('KANBAN_TOKEN_') && !FOR_RUNNER.includes(name) && name !== 'API_KEY')), ...env });
 // And what a runner may see that we start.
 export const runnerEnv = (env = {}, from = process.env) => ({ ...agentEnv({}, from), ...Object.fromEntries(FOR_RUNNER.filter((name) => from[name]).map((name) => [name, from[name]])), ...env });
 
