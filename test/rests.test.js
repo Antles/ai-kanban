@@ -879,6 +879,8 @@ test('when somebody takes the limit away while the lead runs, an agent that pays
     assert.equal(await out(), '');
     await ok(patchLoop(key, { budget_minutes: 0 }));
     await until(async () => (await out()) === 'zed: uncapped');
+    // The bridge tells the board first, and writes its line once the board has answered.
+    await until(() => log.some((l) => l.startsWith('zed: it may cost money')));
     assert.match(log.join('\n'), /zed: it may cost money with each use, and the lead has no limit .*To put that right: start the lead again with a limit.* or as soon as that is over/);
     const last = asked().zed;
     await until(() => at > Date.now() + 9 * HOUR);
@@ -946,7 +948,9 @@ test('an agent that is signed in with a key while the lead runs takes no turns w
     }
   };
   const says = (what) => until(async () => ((await leadOf(key)).out_of_usage ?? []).some((o) => `${o.agent}: ${o.why}` === what));
-  const told = () => (log.findLast(([m]) => /^codex: it may cost money/.test(m))[1] - changed) / MIN;
+  // The bridge tells the board first, and writes its line once the board has answered, so both are waited for.
+  const toldSince = () => log.find(([m, when]) => /^codex: it may cost money/.test(m) && when >= changed);
+  const told = () => (toldSince()[1] - changed) / MIN;
   const withKey = () => turns.filter(([how]) => how === KEY).map(([, when]) => (when - changed) / MIN);
   const longest = async () => {
     step = 4 * MIN;
@@ -955,6 +959,7 @@ test('an agent that is signed in with a key while the lead runs takes no turns w
   };
   try {
     await says('codex: uncapped');
+    await until(toldSince);
     assert.ok(told() <= 6, `it no longer says that it is signed out, ${told()} min after that was over`);
     await longest();
     assert.deepEqual(withKey(), [], 'also after its longest rest');
@@ -964,6 +969,7 @@ test('an agent that is signed in with a key while the lead runs takes no turns w
     login = PLAN;
     await until(() => turns.length > 1 && login === KEY);
     await says('codex: uncapped');
+    await until(toldSince);
     assert.ok(told() <= 15, `${told()} min`);
     await longest();
     assert.ok(withKey().every((when) => when <= 10), withKey().join());
