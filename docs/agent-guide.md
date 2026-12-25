@@ -167,7 +167,7 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    back, since the product can be at fault, for example when two things race. So commit everything, pass the commit's
    hash, and run the checks on a clean tree first. Work that changes no files says so with `no_code: true`. A task shows up for review once its commit has passed; reviewers judge what checks can't: does
    it do what was asked, and do the tests test it. With `merge_queue`, don't merge yourself: accepting a task queues
-   the merge, and it's done once the merge has passed the checks. If it conflicts, the task comes back: merge the base
+   the merge, and it's done once the merge has passed the checks. When the merged files are exactly those of your commit, which passed them already, they aren't run again: `merge.proven_by` names the run (job and commit). If it conflicts, the task comes back: merge the base
    branch into yours, resolve, and submit again. With `pull_requests`, never push and never open one yourself: the
    runner pushes accepted work and opens or updates the task's pull request (on GitLab, a merge request). On a team board it
    pushes your branch before the review; `sharing` says that this is still to come. To review, get the commit first if your clone

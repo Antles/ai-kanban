@@ -3799,7 +3799,7 @@ export class Kanban {
     this.placeInColumn(row.project_id, 'done', row.id);
     this.unshelve(row, 'done', 'agent');
     this.firstCheck.adopt(row, handoff);
-    this.log(row.project_id, row.id, taskKey(row), 'runner', 'merged', { sha: handoff.merged.sha, accepted_by: handoff.merged.accepted_by, machine: handoff.merged.machine, owner: handoff.merged.owner, ...(handoff.merged.via && (({ via, host, number, url, merged_by: by }) => ({ via, host, number, url, by }))(handoff.merged)), changes: { status: [row.status, 'done'] } });
+    this.log(row.project_id, row.id, taskKey(row), 'runner', 'merged', { sha: handoff.merged.sha, accepted_by: handoff.merged.accepted_by, machine: handoff.merged.machine, owner: handoff.merged.owner, ...(handoff.merged.proven_by && { proven_by: handoff.merged.proven_by }), ...(handoff.merged.via && (({ via, host, number, url, merged_by: by }) => ({ via, host, number, url, by }))(handoff.merged)), changes: { status: [row.status, 'done'] } });
   }
 
   // Someone fixed what kept a pull request from being opened (a login, say) and doesn't want to wait for the next try.
