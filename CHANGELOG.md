@@ -7,6 +7,9 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### New
 
+- Long briefings reach Claude Code agents in the tool's answer, not as a file: `claim_task`, `claim_next_task`, `claim_review` and
+  `loop_next_turn` declare a limit of 100,000 characters (Claude Code's own is 50,000). Nothing for you to do; an agent that is already
+  connected gets it when it reconnects.
 - Submitting work that changed page files, without a picture of your own on the task, now returns a warning that starts "If this changes
   what people see": look at the page and attach a picture, or say why not. It goes once you attach one, and nothing is blocked. In a
   loop, the reviewer of such work is asked to judge the look from the submitter's images.
