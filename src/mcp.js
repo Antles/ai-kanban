@@ -774,7 +774,7 @@ const TOOLS = [
   },
   {
     name: 'get_lead',
-    description: "A project's lead: its brief (who the product is for), what it is doing, its bets and latest turns, and how bringing its work to users went.",
+    description: "A project's lead: its brief (who the product is for), what it is doing, its bets, latest turns and last delivery to users.",
     inputSchema: schema({ project, finding: str('One finding or bet in full instead: F-012, B-003') }, ['project']),
     // What a command printed is on the page, and in the task that puts it right.
     run: (k, a) => (!a.finding ? withoutOutput(k.lead.get(a.project)) : (isBet(a.finding) ? k.bets : k.findings).get(a.project, a.finding)),
