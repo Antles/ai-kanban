@@ -690,6 +690,8 @@ What it does with accepted work:
   exactly that commit. The pull request still comes after. On a personal board only accepted work is pushed.
 - If something is wrong with the login or the connection, the work stays accepted (or waits for its review) and the task and your Inbox say how to fix it. The runner
   keeps trying. Only what an agent has to fix, such as a conflict or a file the host refuses, goes back to the agent.
+- Accepted work that only conflicts goes back to be merged, not redone: the agent is told to solve just the conflict, the next reviewer
+  checks what changed since the accepted commit, and it counts toward no review round limit. This goes for the merge queue too.
 - What agents and reviewers wrote can't notify people, close issues, or give GitLab orders such as `/merge`.
 
 Then the runner looks at open pull requests every minute, for as long as it runs. It asks, so the git host never has to reach your board:

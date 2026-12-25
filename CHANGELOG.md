@@ -17,6 +17,10 @@ Each version says what changed and whether you need to do anything when you upgr
   run side by side: more when work waits and the computer has room, fewer when the load gets high, checks get slow, or one fails and passes
   when run again. The log, the Loop view and the activity say how many and why. Merges into one branch still go one at a time. Nothing for
   you to do. To fix the number, use `--checks <n>`, or `--concurrency <n>` with `npm run runner`, which did one at a time until now.
+- **A merge conflict costs less.** Accepted work that only conflicts with the base branch goes back with the accepted commit and the
+  files: the agent solves the conflict and nothing that wasn't asked for since, and the next reviewer checks what changed since that commit. It counts toward no
+  review round limit and is no finding about work sent back. The check before a pull request reads `.gitattributes` from the base branch
+  (git 2.41 or newer), so that `merge=union` and the like hold there too. Update the runner with the board.
 - A merge no longer runs the checks again when the merged files are exactly the ones that passed when the work was submitted: same checks, same
   setup command, same time limit, same runner on the same machine, and no earlier failed run of those checks on that commit (whether on submission
   or at a merge). The task says which run it rests on (`merge.proven_by`: job and commit). If any of that differs or isn't known, everything runs

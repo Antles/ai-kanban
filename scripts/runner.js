@@ -746,16 +746,20 @@ async function merge(job, opts, log) {
 const isAncestor = async (repo, a, b) => (await git(repo, ['merge-base', '--is-ancestor', a, b], { allowFail: true })).ok;
 const treeOf = async (repo, commit) => (await git(repo, ['rev-parse', `${commit}^{tree}`])).stdout;
 
+// Makes merge-tree go by the .gitattributes of the base commit, as a merge into it would, not by those in whatever is checked out. It is
+// what `git --attr-source` sets; a git too old for it (before 2.41) ignores it.
+const attributesOf = (commit) => ({ GIT_ATTR_SOURCE: commit });
+
 // Whether the work of `commit` is in `base`: as itself, or squashed or rebased, when merging it would change nothing more.
 export async function isIn(repo, commit, base) {
   if (await isAncestor(repo, commit, base)) return true;
-  const merged = await git(repo, ['merge-tree', '--write-tree', base, commit], { allowFail: true });
+  const merged = await git(repo, ['merge-tree', '--write-tree', base, commit], { allowFail: true, env: attributesOf(base) });
   return merged.ok && merged.stdout.split('\n')[0] === (await treeOf(repo, base));
 }
 
 // Files that conflict when the work is merged into the base branch. None too when git is too old to say (before 2.38): then the git host does.
-async function conflictsWith(repo, base, commit) {
-  const out = await git(repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', base, commit], { allowFail: true });
+export async function conflictsWith(repo, base, commit) {
+  const out = await git(repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', base, commit], { allowFail: true, env: attributesOf(base) });
   return out.code === 1 ? out.stdout.split('\n').slice(1).filter(Boolean) : [];
 }
 
