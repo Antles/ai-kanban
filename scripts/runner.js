@@ -765,6 +765,8 @@ async function merge(job, opts, log) {
       // Files that are exactly the ones these checks passed on, when the work was submitted, don't have to pass them again.
       const proven = job.proven && (await treeOf(dir, mergedSha)) === (await treeOf(dir, job.proven.commit)) ? job.proven : null;
       if (proven) log(`the same files passed the checks already (job ${proven.job_id}, ${proven.commit.slice(0, 10)}): not run again`);
+      // What lands has passed with nothing of this runner beside it: a check can also pass on what another job has started, such as its server.
+      if (!proven && job.checks.length && opts.company && !(await opts.company.leave())) throw new Error('The runner was stopped.');
       // The merge is in this folder. A second run gets a new one, without what the first has left in it.
       let used = false;
       const inFolder = (fn) => (used ? withCheckout(repo, mergedSha, opts.workDir, 'merge', fn) : ((used = true), fn(dir)));
@@ -1326,7 +1328,9 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
     };
     // Every job takes a place before it does anything, also a merge that may rest on an earlier run: whether it can is known only once it has
     // merged, and the place it needs then would be taken. With once, nobody comes back for a job that was handed back, so all of them wait.
-    let { token = null, why } = await places.take(job, { signal: stop.signal, wait: Boolean(opts.once) });
+    // A merge runs its checks alone. Where it can't rest on an earlier run that is known now, so nothing gets in before it.
+    const alone = job.kind === 'merge' && !job.proven && job.checks.length > 0;
+    let { token = null, why } = await places.take(job, { signal: stop.signal, wait: Boolean(opts.once), alone });
     const stopped = { status: 'retry', busy: true, checks: [], message: 'The runner was stopped.' };
     let result = stopped;
     if (why) result = { status: 'retry', busy: true, checks: [], message: `No room for another check beside those that run (${why}).` };
@@ -1365,7 +1369,7 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
     if (opts.signal?.aborted && !result.merged_sha && !result.pull_request) result = stopped;
     // What this run of the checks was, so that a merge later knows whether it can rest on it.
     const timeoutMs = timeoutMsOf(opts);
-    const ran = ['verify', 'merge'].includes(job.kind) ? { identity: client.identity, setup_command: job.setup_command, ...(timeoutMs !== null && { timeout_ms: timeoutMs }) } : {};
+    const ran = ['verify', 'merge'].includes(job.kind) ? { identity: client.identity, setup_command: job.setup_command, ...(timeoutMs !== null && { timeout_ms: timeoutMs }), ...(token && { most_at_once: token.peakActive }) } : {};
     await finishJob(job, { ...result, ...ran }, label, say);
   };
 

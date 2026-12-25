@@ -52,6 +52,7 @@ test('a merge of the very files that passed runs nothing, also after a restart o
   assert.equal(done.status, 'done');
   assert.deepEqual(runs(), ['verify']);
   const [verify, merge] = jobsOf(task);
+  assert.equal(JSON.parse(verify.result).most_at_once, 1, 'nothing ran beside it');
   const rests = { job_id: verify.id, commit };
   assert.deepEqual(done.merge.proven_by, rests);
   assert.deepEqual(done.merge.checks, [{ name: 'test', passed: true, duration_ms: 0 }]);
@@ -194,7 +195,8 @@ test('a merge that failed on another machine makes the original machine run the 
 test('an identity that is not known, then or now, or a run without a record: everything runs', async () => {
   await ranAgain(await accepted('THEN', { opts: { machineId: null } }), 'THEN');
   await ranAgain(await accepted('NOW'), 'NOW', { machineId: null });
-  for (const [key, field] of [['NOID', 'identity'], ['NOSETUP', 'setup_command'], ['NOTIMEOUT', 'timeout_ms']]) {
+  // The last one is what a runner from before several checks at once sends.
+  for (const [key, field] of [['NOID', 'identity'], ['NOSETUP', 'setup_command'], ['NOTIMEOUT', 'timeout_ms'], ['NOCOUNT', 'most_at_once']]) {
     const it = await accepted(key);
     s.app.kanban.q(`UPDATE runner_jobs SET result = json_remove(result, '$.${field}') WHERE task_id = ?`).run(s.app.kanban.taskRow(it.task).id);
     await ranAgain(it, key);

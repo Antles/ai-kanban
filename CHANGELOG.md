@@ -16,22 +16,23 @@ Each version says what changed and whether you need to do anything when you upgr
   An agent's own comments are no news to it. On a team board, neither are those under its token's name to a subagent (`token/name`).
 - **Several checks at once.** The runner, also the one that `npm run lead` and `npm run loop` start, finds out by itself how many checks to
   run side by side: more when work waits and the computer has room, fewer when the load gets high, checks get slow, or one fails beside
-  others and passes alone. The log, the Loop view and the activity say how many and why. Merges into one branch still go one at a time, and
-  accepted work gets the next free place before new submissions. Nothing for you to do. To fix the number, use `--checks <n>`, or
+  others and passes alone. The log, the Loop view and the activity say how many and why. Merges still go one at a time and run their checks
+  with nothing beside them, and accepted work gets its turn before new submissions. Nothing for you to do. To fix the number, use `--checks <n>`, or
   `--concurrency <n>` with `npm run runner`, which did one at a time until now.
 - **A check that fails beside others is no verdict.** Two of them may want the same port, or the computer has too much to do. So all checks of
   that job run again with nothing beside them, and only that counts: for a submission, a merge and the base branch. If a check passes then,
   nothing runs beside that project's checks for an hour, and twice as long each time it happens again, up to a day. The reviewer and the
   activity are told (`failed_beside_others` in `verification.checks`), and the merge runs the checks again. The runner only knows what it runs
-  itself: a check that you or an agent start by hand at the same time can still be in its way. Two jobs that make or remove their
+  itself: a check that you or an agent start by hand at the same time can still be in its way, and so can a second runner for the same project
+  on this computer. Two jobs that make or remove their
   checkouts at the same moment no longer hand each other's work back. Update the runner with the board.
 - **A merge conflict costs less.** Accepted work that only conflicts with the base branch goes back with the accepted commit and the
   files: the agent solves the conflict and nothing that wasn't asked for since, and the next reviewer checks what changed since that commit. It counts toward no
   review round limit and is no finding about work sent back. The check before a pull request reads `.gitattributes` from the base branch
   (git 2.41 or newer), so that `merge=union` and the like hold there too. Update the runner with the board.
 - A merge no longer runs the checks again when the merged files are exactly the ones that passed when the work was submitted: same checks, same
-  setup command, same time limit, same runner on the same machine, and no check that ever failed on that commit (whether on submission
-  or at a merge, also if the project's checks were others then). The task says which run it rests on (`merge.proven_by`: job and commit). If any of that differs or isn't known, everything runs
+  setup command, same time limit, same runner on the same machine, nothing beside them, and no check that ever failed on that commit (whether on
+  submission or at a merge, also if the project's checks were others then). The task says which run it rests on (`merge.proven_by`: job and commit). If any of that differs or isn't known, everything runs
   as before. Update the runner with the board. A runner tells the board an id of its machine (hashed), one of its own kept in its work folder, and
   its check time limit; where the system has no machine id (many containers), everything runs as before. The runner's environment isn't compared:
   if you restart a runner with different environment variables, change the setup command or the checks (or pass a different `--check-timeout`)
@@ -118,6 +119,7 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### Fixed
 
+- Accepted work that is taken back to To Do while its merge waits or runs its checks no longer lands.
 - Rework no longer keeps an idle agent waiting while the agent that built it is busy with other work or can't work (out of usage, signed out,
   offline, etc.). In a loop of fresh-process workers the idle agent takes it over at once; for an author running in an open session (which
   still holds the context), the rework stays pinned for 10 minutes of awake time first, and the wait reason says how long and why. Rework of

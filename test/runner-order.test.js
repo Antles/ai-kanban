@@ -152,6 +152,73 @@ test('a runner that is stopped while accepted work waits for a place puts it bac
   assert.equal(r.said().includes('start merge m'), false);
 });
 
+test('a merge that has to run its checks waits until nothing runs beside it, also where there is room, and nothing starts beside it', async () => {
+  const r = await keepsGoing('ALONE', createScaler({ cpus: 10, max: 3, loadavg: () => 5 }), { settings: { merge_queue: true }, ...HERE });
+  const m = await r.submit('m');
+  r.letGo('m');
+  await run('ALONE', s, HERE);
+  r.repo.commit({ 'other.txt': 'landed in between\n' }, 'other');
+  r.forget();
+  r.start();
+  try {
+    await r.submit('a');
+    await r.started('a');
+    assert.equal((await review(m.key, 'accept')).status, 200);
+    const merge = () => jobsOf(m.key).find((j) => j.kind === 'merge');
+    await r.until('the claim of the merge', () => merge().status === 'running');
+    await sleep(500);
+    assert.deepEqual(r.said(), ['start a'], r.log.join('\n'));
+    r.letGo('a');
+    await r.started('merge m');
+    const b = await r.submit('b');
+    await sleep(500);
+    assert.deepEqual(r.said(), ['start a', 'end a', 'start merge m'], r.log.join('\n'));
+    r.letGo('merge m', 'b');
+    await r.until('the pass of b', () => allPassed([b.key]));
+    assert.equal((await get(m.key)).status, 'done');
+    assert.equal(JSON.parse(merge().result).most_at_once, 1);
+  } finally {
+    await r.end();
+  }
+});
+
+for (const [key, when] of [
+  ['BACKW', 'waits until it can run alone'],
+  ['BACKR', 'runs its checks'],
+]) {
+  test(`accepted work that is taken back while its merge ${when} does not land`, async () => {
+    const waits = key === 'BACKW';
+    const r = await keepsGoing(key, createScaler({ cpus: 10, max: 3, loadavg: () => 5 }), { settings: { merge_queue: true }, ...HERE });
+    const m = await r.submit('m');
+    r.letGo('m');
+    await run(key, s, HERE);
+    r.repo.commit({ 'other.txt': 'landed in between\n' }, 'other');
+    const base = r.repo.git('rev-parse', 'main');
+    r.forget();
+    r.start();
+    const merge = () => jobsOf(m.key).find((j) => j.kind === 'merge');
+    try {
+      if (waits) {
+        await r.submit('a');
+        await r.started('a');
+      }
+      assert.equal((await review(m.key, 'accept')).status, 200);
+      await r.until('the claim of the merge', () => merge().status === 'running');
+      if (waits) await sleep(500);
+      else await r.started('merge m');
+      assert.equal(r.said().includes('start merge m'), !waits, r.log.join('\n'));
+      assert.equal((await s.director('PATCH', `/api/tasks/${m.key}`, { status: 'todo' })).status, 200);
+      r.letGo('all');
+      await r.until('the end of the merge', () => r.log.some((l) => l.startsWith(`${m.key}: dropped`)));
+      assert.equal((await get(m.key)).status, 'todo');
+      assert.equal(merge().status, 'cancelled');
+      assert.equal(r.repo.git('rev-parse', 'main'), base, 'nothing landed');
+    } finally {
+      await r.end();
+    }
+  });
+}
+
 test('a fixed number of 1 is never exceeded, by a merge that may rest on an earlier run either', async () => {
   // As typed: npm run runner -- --concurrency 1.
   const { concurrency } = parseRunnerArgs(['--concurrency', '1'], {}, {});
