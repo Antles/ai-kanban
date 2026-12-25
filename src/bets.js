@@ -17,6 +17,7 @@ const HOLDS = ['holds', 'partly'];
 const NO_LONGER = { new: 'nobody has checked it', wrong: 'it was wrong', dismissed: 'it was put away' };
 const MAX_OPEN = 3;
 const MAX_FIXES = 3;
+const MAX_BUGS_SEEN = 3;
 // What a big bet may build before its smallest version has helped, and what one follow-up may take.
 const MAX_FIRST_TASKS = 3;
 const MAX_EXPERIMENT_TURNS = 20;
@@ -85,7 +86,9 @@ export const BET_TURNS = {
           'A bet rests on findings. One that holds only partly counts in its narrower wording. For each finding with compare: true, look in the code and write under "here" what the product does about it today: if it is there already, don\'t bet on it. ' +
           'That a competitor has something is no evidence by itself. ' +
           'Learn from "earlier_bets" and "results_by_evidence": what helped, what didn\'t, and what an experiment said would follow. Where it says that there are too few results, conclude nothing from them. ' +
-          `Known bugs are not bets: name up to ${MAX_FIXES} as fixes, by their task or by a finding that has none yet, and they go to To Do. ` +
+          `Known bugs are not bets: name up to ${MAX_FIXES} as fixes, each once, by their task (a bug that waits in the backlog) or by a finding that holds and has no task yet, and they go to To Do. ` +
+          'A finding from research can\'t be a fix: what it points to needs a bet. When there is no such bug, leave "fixes" out. ' +
+          'A bug that you see in the code yourself, and that no finding or task names, can\'t be a fix yet: put it under "bugs_seen". It becomes a finding, which another agent checks. ' +
           `There is room for ${plural(room, 'bet')}, and one good bet is better than three. No bet is a good answer when the evidence is thin: say why in "nothing". ` +
           `If other loops use the same agents, keep it small. ${SHORT} Another agent challenges each bet before anything is built. You change no files and run no commands.`,
     format: ({ revise }) =>
@@ -101,6 +104,7 @@ export const BET_TURNS = {
               { task: 'APP-12', caused_by: 'The finished task that brought the bug in, or unknown. Leave it out if caused_by is given already' },
               { finding: 'F-003', caused_by: 'unknown', title: '…', description: '…', criteria: ['A checkable statement of done'] },
             ],
+            bugs_seen: [{ title: 'One sentence that somebody could prove wrong', claim: 'What is wrong', affects: 'Which users, in what situation', file: 'The file where you saw it', quote: 'The lines that show it' }],
           },
   },
   challenge: {
@@ -592,6 +596,24 @@ export class Bets {
     return name.toUpperCase();
   }
 
+  // Bugs that the choosing turn saw in the code itself. Each becomes a finding, which another agent checks. One that can't be written
+  // down doesn't send the choice back, which would cost another call: it is kept with what wasn't picked. In a tx. {findings, lost}
+  bugsSeen(project, agent, given, ts) {
+    const findings = [];
+    const lost = [];
+    for (const raw of array(given).slice(0, MAX_BUGS_SEEN)) {
+      const { title, claim, affects, file, quote, same_as: sameAs } = object(raw);
+      try {
+        const made = this.kanban.findings.insert(project, { kind: 'code', title, claim, affects, file, quote, same_as: sameAs }, agent, { ts });
+        findings.push(findingRef(made.number));
+      } catch (err) {
+        if (!(err instanceof ApiError)) throw err;
+        lost.push(line(`A bug seen, not written down as a finding: ${line(title ?? claim ?? raw, 200)} (${err.message})`, 400));
+      }
+    }
+    return { findings, lost };
+  }
+
   choose(row, about, answer, problems, ts) {
     const project = this.kanban.projectRow(row.project_key);
     if (about.bet) return this.revise(project, row, about, answer, problems, ts);
@@ -616,11 +638,13 @@ export class Bets {
     } else clean.nothing = this.say(problems, answer.nothing, 'nothing', 2000, 'there is no bet, so say why nothing here is worth one');
     if (problems.length) return {};
 
-    const refs = bets.map((b) => this.insert(project, row, b, { ts, notPicked }));
+    const seen = this.bugsSeen(project, row.agent, answer.bugs_seen, ts);
+    clean.not_picked = [...notPicked, ...seen.lost];
+    const refs = bets.map((b) => this.insert(project, row, b, { ts, notPicked: clean.not_picked }));
     const events = [];
     const fixed = fixes.map((f) => this.fix(project, row.agent, f, events, ts));
-    this.kanban.log(project.id, null, null, row.agent, 'lead_chose', { bets: refs, fixes: fixed, ...(clean.nothing && { nothing: clean.nothing.slice(0, 300) }) });
-    return { bets: refs, fixes: fixed, events, keep: { ...clean, result: { bets: refs, fixes: fixed } } };
+    this.kanban.log(project.id, null, null, row.agent, 'lead_chose', { bets: refs, fixes: fixed, ...(seen.findings.length && { bugs_seen: seen.findings }), ...(clean.nothing && { nothing: clean.nothing.slice(0, 300) }) });
+    return { bets: refs, fixes: fixed, ...(seen.findings.length && { bugs_seen: seen.findings }), events, keep: { ...clean, result: { bets: refs, fixes: fixed } } };
   }
 
   insert(project, turn, bet, { ts, notPicked }) {

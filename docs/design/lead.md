@@ -191,6 +191,8 @@ In the trial, everything that was built came from the board's history. That is o
 **Further rules**
 
 - **Known bugs aren't bets.** The choosing turn may move up to three to To Do as fixes. In the trial, a small known bug pushed out a better idea because it was easier to check.
+- **A bug that the choosing turn sees itself,** and that no finding or task names, becomes a finding about the code (`bugs_seen`, three at most). It isn't a fix or a task yet: another agent checks it like any other, and a later choice can name it as a fix. The reason: the turn reads the code with the findings beside it, and in a real run it saw that the list showed oldest first where the README promised newest first. With nowhere to put that but `not_picked`, the bug was lost until some later look happened to see it. A side effect that a check names goes the same way. Turned down: making it a task at once, since then nobody but the agent that saw it has looked. One that can't be written down as a finding doesn't send the choice back, which would cost another call of the model. It is kept in `not_picked`.
+- **A fix is a bug task or a finding from inside.** A finding from research never is: what it points to needs a bet. The guidance of the turn says so beforehand, because an answer that the board refuses costs another call.
 - **A competitor having something isn't evidence.** A bet that rests only on that is sent back.
 - **What the product does today** has to be said for each research finding that nobody compared with the code (`here`). Without it the bet is refused.
 - **At most three open bets,** counted from proposed to built. Bets that wait for their result don't count, or a project that rarely releases would block its lead.
