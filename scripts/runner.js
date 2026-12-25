@@ -409,6 +409,16 @@ async function homeOf(repo, branch) {
   return null;
 }
 
+// What lies in a place on the disk, a link as itself, or null. Also null where a folder above it is a file now.
+function entryAt(place) {
+  try {
+    return fs.lstatSync(place);
+  } catch (err) {
+    if (['ENOENT', 'ENOTDIR'].includes(err.code)) return null;
+    throw err;
+  }
+}
+
 // Everything in a folder. A repo of its own in there counts as one thing.
 function filesIn(home, folder) {
   const there = fs.readdirSync(path.join(home, folder), { withFileTypes: true });
@@ -419,7 +429,7 @@ function filesIn(home, folder) {
 // What lies where a merge puts a new file, or where one of its folders goes, and doesn't go away with it. known: the files in git that the
 // merge changes. as: how this disk tells names apart.
 function inPlaceOf(home, file, known, as) {
-  const look = (f) => fs.lstatSync(path.join(home, f), { throwIfNoEntry: false });
+  const look = (f) => entryAt(path.join(home, f));
   const parts = file.split('/');
   for (let i = 1; i <= parts.length; i++) {
     const place = parts.slice(0, i).join('/');
@@ -449,24 +459,27 @@ async function hiddenWork(dir, among = () => true) {
   return theirs;
 }
 
-// What is lost when a submodule's folder is deleted, as [kind, place]. A file that isn't in a commit, ignored or not. And when its .git folder
-// is in there too, commits that no remote has. After `git submodule add` those are in the .git folder of the repo around it, and stay. git says
-// nothing of all that when it is asked about the repo around it. top: the submodule whose folder goes, with those inside it.
+// What is lost when a submodule's folder is deleted, as [kind, place]. A file that isn't in a commit, ignored or not, but not one that is
+// missing: that is how it looks once somebody has moved their work away. And when its .git folder is in there too, what is staged, and commits
+// that no remote has. After `git submodule add` those are in the .git folder of the repo around it, and stay. git says nothing of all that when
+// it is asked about the repo around it. top: the submodule whose folder goes, with those inside it.
 async function lostWith(home, sub, top = sub) {
   const dir = path.join(home, sub);
-  if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return [];
+  if (!entryAt(dir)?.isDirectory()) return [];
   if (!fs.readdirSync(dir).includes('.git')) return filesIn(home, sub).map((f) => ['file', f]); // not fetched here
   const onDisk = fs.realpathSync.native; // big and small letters too
   try {
     const [store, root] = (await git(dir, ['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'])).stdout.split('\n');
     if (onDisk(root) !== onDisk(dir)) throw new Error('That was the answer of the repo around it.');
     const [status, hidden, index] = await Promise.all([
-      listOf(dir, 'status', '--porcelain', '-z', '--no-renames', '--untracked-files=all', '--ignored', '--ignore-submodules=all'),
+      listOf(dir, 'status', '--porcelain', '-z', '--no-renames', '--untracked-files=all', '--ignored', '--ignore-submodules=dirty'),
       hiddenWork(dir),
       listOf(dir, 'ls-files', '-z', '-s'),
     ]);
-    const lost = [...new Set([...status.map((l) => l.slice(3)), ...hidden])].map((f) => ['file', `${sub}/${f}`]);
+    const here = status.map((l) => l.slice(3)).filter((f) => entryAt(path.join(dir, f)));
+    const lost = [...new Set([...here, ...hidden])].map((f) => ['file', `${sub}/${f}`]);
     const goes = onDisk(store).startsWith(onDisk(path.join(home, top)) + path.sep);
+    if (goes && status.some((l) => /^[MTA]/.test(l))) lost.push(['staged', sub]);
     if (goes && (await git(dir, ['rev-list', '--max-count=1', '--all', '--not', '--remotes'])).stdout) lost.push(['commits', sub]);
     for (const l of index.filter((l) => l.startsWith('160000 '))) lost.push(...(await lostWith(home, `${sub}/${l.slice(l.indexOf('\t') + 1)}`, top)));
     return lost;
@@ -499,22 +512,25 @@ async function inTheWay(job, baseSha, mergedSha) {
   };
   const touched = new Set(changed.map(as));
   const folders = new Set(changed.flatMap(above).map(as));
-  const theirs = [...edited, ...staged].filter((f) => touched.has(as(f)) || folders.has(as(f)) || above(f).some((d) => touched.has(as(d))));
-  theirs.push(...(await hiddenWork(home.path, (f) => touched.has(as(f)))));
-  const known = changes.filter((c) => c.was !== '000000').map((c) => c.file);
-  for (const c of changes.filter((c) => c.was === '000000')) theirs.push(...inPlaceOf(home.path, c.file, known, as));
   // A file or a link in place of a submodule, or of a folder above it. git deletes the submodule's folder then, whatever is in it. When a
   // submodule is only removed, or another one comes there, git leaves the folder.
   const put = new Set(changes.filter((c) => !['000000', '160000'].includes(c.is)).map((c) => as(c.file)));
+  const replaced = changes.filter((c) => c.was === '160000' && [c.file, ...above(c.file)].some((f) => put.has(as(f)))).map((c) => c.file);
+  // lostWith looks at the files in those. Of the submodule itself, only that another commit is checked out in it counts here.
+  const apart = replaced.length ? await list('diff', '-z', '--name-only', '--no-renames', '--ignore-submodules=dirty', 'HEAD') : [];
+  const theirs = [...edited.filter((f) => !replaced.includes(f) || apart.includes(f)), ...staged].filter((f) => touched.has(as(f)) || folders.has(as(f)) || above(f).some((d) => touched.has(as(d))));
+  theirs.push(...(await hiddenWork(home.path, (f) => touched.has(as(f)))));
+  const known = changes.filter((c) => c.was !== '000000').map((c) => c.file);
+  for (const c of changes.filter((c) => c.was === '000000')) theirs.push(...inPlaceOf(home.path, c.file, known, as));
   const subs = [];
   const lost = [];
-  for (const { file } of changes.filter((c) => c.was === '160000' && [c.file, ...above(c.file)].some((f) => put.has(as(f))))) {
+  for (const file of replaced) {
     const found = await lostWith(home.path, file);
     if (found.length) subs.push(file);
     lost.push(...found);
   }
   const within = new Set(subs.map(as));
-  const files = [...new Map(theirs.reverse().map((f) => [as(f), f])).values()].filter((f) => ![f, ...above(f)].some((place) => within.has(as(place)))).sort();
+  const files = [...new Map(theirs.reverse().map((f) => [as(f), f])).values()].filter((f) => !above(f).some((d) => within.has(as(d)))).sort();
   const why = [];
   const fix = [];
   if (files.length) {
@@ -523,12 +539,11 @@ async function inTheWay(job, baseSha, mergedSha) {
   }
   if (subs.length) {
     const of = (kind) => lost.filter(([k]) => k === kind).map(([, place]) => place);
-    const what = [...of('commits').map((f) => `commits in ${f} that no remote has`), ...of('unread').map((f) => `${f}, which git can't read`), ...of('file')];
+    const what = [...of('commits').map((f) => `commits in ${f} that no remote has`), ...of('staged').map((f) => `what is staged in ${f}`), ...of('unread').map((f) => `${f}, which git can't read`), ...of('file')];
     why.push(`the merge would delete the folder of the submodule${subs.length > 1 ? 's' : ''} ${few(subs)} there, with work in it that is nowhere else: ${few(what)}`);
-    const ways = [
-      [of('file').length && 'move the files away', of('commits').length && 'push the commits'].filter(Boolean).join(' and '),
-      'move everything, with its .git, somewhere else and leave the folder empty',
-    ];
+    // Whoever does all of this isn't held up again by the same work.
+    const steps = [of('file').length && 'move the files away', of('staged').length && 'unstage what is staged', of('commits').length && 'push every commit to a branch, also those of a stash or a tag'].filter(Boolean);
+    const ways = [steps.join(' and '), 'move everything, with its .git, somewhere else and leave the folder empty'];
     fix.push(`In ${few(subs)}: ${ways.filter(Boolean).join(', or ')}.`);
   }
   if (why.length) return { message: [`${job.base_branch} is checked out in ${home.path}`, ...why].join(', and '), fix: [...fix, 'The merge is tried again by itself.'].join(' ') };

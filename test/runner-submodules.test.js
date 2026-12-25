@@ -2,6 +2,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { startServer, tempRepo } from './helpers.js';
 import { runnerKit, workDir } from './runner-helpers.js';
@@ -10,16 +11,17 @@ let s;
 const { project, run, get, work, review } = runnerKit(() => s);
 const lib = tempRepo();
 const outer = tempRepo(); // has lib in it, as inner
+const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'kanban-elsewhere-'));
 before(async () => {
   s = await startServer();
-  lib.commit({ '.gitignore': '*.log\n', 'lib.js': '1\n' }, 'lib');
+  lib.commit({ '.gitignore': '*.log\n', 'lib.js': '1\n', 'dir/a.js': '1\n' }, 'lib');
   lib.git('tag', 'v1');
   add(outer, lib, 'inner');
   outer.commit({ 'outer.js': '1\n' }, 'outer');
 });
 after(async () => {
   await s.close();
-  for (const dir of [workDir, lib.dir, outer.dir]) fs.rmSync(dir, { recursive: true, force: true });
+  for (const dir of [workDir, lib.dir, outer.dir, elsewhere]) fs.rmSync(dir, { recursive: true, force: true });
 });
 const LOCAL = ['-c', 'protocol.file.allow=always'];
 const add = (into, from, name) => into.git(...LOCAL, 'submodule', '--quiet', 'add', from.dir, name);
@@ -28,7 +30,10 @@ const file = 'now a file\n';
 
 // What people do in the repo. Each gets the submodule first.
 const write = (f) => (sub, { at }) => fs.writeFileSync(at(sub, f), 'mine\n');
-const drop = (f) => (sub, { at }) => fs.rmSync(at(sub, f));
+const drop = (f) => (sub, { at }) => fs.rmSync(at(sub, f), { recursive: true });
+const away = (f) => (sub, { at }) => fs.renameSync(at(sub, f), path.join(elsewhere, `${sub}/${f}`.replaceAll('/', '-')));
+const inIt = (...args) => (sub, { git }) => git('-C', sub, ...args);
+const all = (...steps) => (sub, here) => steps.forEach((step) => step(sub, here));
 const branch = (inner = '') => (sub, { git }) => {
   const dir = path.join(sub, inner);
   git('-C', dir, 'checkout', '-q', '-b', 'mine');
@@ -110,17 +115,14 @@ landing('a submodule is not deleted while an ignored file is in it', 'IGNORED', 
 ]);
 
 landing('a submodule with its own .git folder is not deleted while no remote has its commits', 'COMMITS', [
-  { sub: 'ahead', git: 'inside', files: { ahead: file }, begin: branch(), says: alone('ahead', 'commits in ahead that no remote has'), fix: 'In ahead: push the commits, or move everything', end: push() },
+  { sub: 'ahead', git: 'inside', files: { ahead: file }, begin: branch(), says: alone('ahead', 'commits in ahead that no remote has'), fix: 'In ahead: push every commit to a branch, also those of a stash or a tag, or move everything', end: push() },
   {
     sub: 'shelved',
     git: 'inside',
     files: { shelved: { link: 'a.txt' } },
-    begin: (sub, here) => {
-      write('lib.js')(sub, here);
-      here.git('-C', sub, ...T, 'stash', '-q');
-    },
+    begin: all(write('lib.js'), inIt(...T, 'stash', '-q')),
     says: alone('shelved', 'commits in shelved that no remote has'),
-    end: empty,
+    end: inIt('push', '-q', 'origin', 'refs/stash:refs/heads/shelved'),
   },
   { sub: 'deep/sub', git: 'inside', files: { 'deep/sub': null, deep: { link: 'a.txt' } }, begin: branch(), says: alone('deep/sub', 'commits in deep/sub that no remote has'), end: empty },
   { sub: 'Case', git: 'inside', oneCase: true, files: { Case: null, case: file }, begin: branch(), says: alone('Case', 'commits in Case that no remote has'), end: push() },
@@ -181,10 +183,73 @@ landing('nor is what git was told to look away from, or what it cannot read', 'U
   },
 ]);
 
+// What a person moved away is missing for git, which calls that a change too.
+landing('whoever does what the board says about a submodule is not held up by the same work again', 'TOLD', [
+  { sub: 'changed', git: 'around', files: { changed: file }, begin: write('lib.js'), says: alone('changed', 'changed/lib.js'), fix: 'In changed: move the files away, or move everything', end: away('lib.js') },
+  { sub: 'nested', git: 'around', nested: true, files: { nested: file }, begin: write('inner/lib.js'), says: alone('nested', 'nested/inner/lib.js'), end: away('inner/lib.js') },
+  // A file where git has a folder.
+  { sub: 'swapped', git: 'around', files: { swapped: file }, begin: all(drop('dir'), write('dir')), says: alone('swapped', 'swapped/dir'), end: away('dir') },
+  // What is staged goes with the .git folder.
+  {
+    sub: 'staged',
+    git: 'inside',
+    files: { staged: { link: 'a.txt' } },
+    begin: all(write('lib.js'), inIt('add', 'lib.js')),
+    says: alone('staged', 'what is staged in staged, staged/lib.js'),
+    fix: 'In staged: move the files away and unstage what is staged, or move everything',
+    end: all(away('lib.js'), inIt('reset', '-q')),
+  },
+  {
+    sub: 'only-staged',
+    git: 'inside',
+    files: { 'only-staged': file },
+    begin: all(write('new.js'), inIt('add', 'new.js'), drop('new.js')),
+    says: alone('only-staged', 'what is staged in only-staged'),
+    fix: 'In only-staged: unstage what is staged, or move everything',
+    end: inIt('reset', '-q'),
+  },
+  {
+    sub: 'kept',
+    git: 'around',
+    files: { kept: file },
+    begin: all(write('lib.js'), inIt('add', 'lib.js')),
+    says: alone('kept', 'kept/lib.js'),
+    fix: 'In kept: move the files away, or move everything',
+    end: away('lib.js'),
+    after: (sub, { git, at }) => assert.equal(git('--git-dir', at('.git/modules', sub), '--work-tree', at('.'), 'show', ':lib.js').trim(), 'mine'),
+  },
+  // Another commit than the one that the repo around it has.
+  {
+    sub: 'moved',
+    git: 'inside',
+    files: { moved: file },
+    begin: inIt(...T, 'commit', '-q', '--allow-empty', '-m', 'mine'),
+    says: `there is work in moved that isn't committed, and ${alone('moved', 'commits in moved that no remote has')}`,
+    fix: 'Commit it, or move it away. In moved: push every commit',
+    end: all(inIt('push', '-q', 'origin', 'main:moved'), inIt('checkout', '-q', 'HEAD~')),
+  },
+  { sub: 'inward', git: 'around', nested: true, files: { inward: file }, begin: inIt('-C', 'inner', ...T, 'commit', '-q', '--allow-empty', '-m', 'mine'), says: alone('inward', 'inward/inner'), end: away('inner') },
+  // What is staged in the repo around it is work there, also when only files are missing in the submodule.
+  {
+    sub: 'unlisted',
+    git: 'around',
+    files: { unlisted: file },
+    begin: (sub, here) => {
+      drop('lib.js')(sub, here);
+      here.git('rm', '-q', '--cached', sub);
+    },
+    says: `there is work in unlisted that isn't committed`,
+    fix: 'Commit it',
+    end: (sub, { git }) => git('reset', '-q', '--', sub),
+  },
+]);
+
 const has = (...dir) => (sub, { git, at }) => assert.match(git('--git-dir', at(...dir), '--work-tree', at('.'), 'branch'), /mine/);
 landing('a submodule goes when nothing is lost with it', 'NOTHING', [
   { sub: 'stays', git: 'around', files: { stays: file }, begin: branch(), after: has('.git/modules/stays') },
   { sub: 'pushed', git: 'inside', files: { pushed: file } },
+  { sub: 'missing', git: 'around', files: { missing: file }, begin: all(drop('lib.js'), drop('dir')) },
+  { sub: 'deleted', git: 'inside', files: { deleted: { link: 'a.txt' } }, begin: inIt('rm', '-q', 'lib.js') },
   { sub: 'deep/sub', git: 'inside', files: { 'deep/sub': null, deep: file } },
   { sub: 'nested', git: 'around', nested: true, files: { nested: { link: 'a.txt' } }, begin: branch('inner'), after: has('.git/modules/nested/modules/inner') },
   { sub: 'unfetched', git: 'around', files: { unfetched: file }, begin: (sub, { git }) => git('submodule', '--quiet', 'deinit', '-f', sub) },
