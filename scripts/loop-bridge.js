@@ -441,7 +441,18 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
   const repos = opts.repos ?? (await loadRepos({ file: env.reposFile, log: (line) => log('bridge', line) }));
   const mine = Object.hasOwn(repos, opts.project) ? { [opts.project]: repos[opts.project] } : {};
   const runnerOpts = { ...env, repos: mine, url: opts.url, apiKey: opts.apiKey || env.apiKey, projects: [opts.project], name: `runner-${opts.project.toLowerCase()}`, ...opts.runner };
-  if (opts.enable) log('bridge', enabledMessage(await runnerClient(runnerOpts).enable(opts.project, { hands_off: true })));
+  if (opts.enable) {
+    // Agents that run unattended need something that fails bad work. A lead makes its first check itself, before anything else.
+    const [before, loop] = await Promise.all([board('GET', at), board('GET', `${at}/loop`)]);
+    const lead = opts.lead || (!opts.start && loop.config?.mode === 'lead' && ['running', 'paused'].includes(loop.status));
+    if (!lead && !before.checks.some((c) => c.required || c.required_when_paths?.length)) {
+      throw new Error(
+        `${opts.project} has no required check, so work that another agent accepts would be merged with nothing run on it. ` +
+          `Add one that runs your tests (${opts.url}, Project settings, Checks, marked required), then run this again. Nothing was changed.`,
+      );
+    }
+    log('bridge', enabledMessage(await runnerClient(runnerOpts).enable(opts.project, { hands_off: true })));
+  }
   const project = await board('GET', at);
   if (project.repo_source === 'runner' && !mine[opts.project]) {
     throw new Error(`${opts.project}'s code isn't on the board: say where it is on this machine, in repos.json (see repos.example.json).`);

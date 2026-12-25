@@ -3477,14 +3477,20 @@ export class Kanban {
     const learned = {};
     let unlisted = [];
     let head = null;
+    // git can fail for reasons of its own, and the work is not to blame for that.
+    const unasked = (ref, what) => {
+      const why = git.troubleWith?.(ref);
+      return why && { missing: `The board couldn't ask git about ${what} in the project repo (${why}). That says nothing about your work: submit again, and if this goes on, the repo needs looking at.`, details: {} };
+    };
     if (handoff.commit) {
       head = await git.resolve(handoff.commit);
+      if (!head && unasked(handoff.commit, `commit ${handoff.commit}`)) return unasked(handoff.commit, `commit ${handoff.commit}`);
       if (!head) return { missing: `Commit ${handoff.commit} doesn't exist in the project repo. Commit your work, or fix the SHA.`, details: { commit: handoff.commit } };
     }
     if (handoff.branch) {
       if (await git.hasBranch(handoff.branch)) head ??= await git.resolve(handoff.branch);
       else if (!head) {
-        return {
+        return unasked(handoff.branch, `branch "${handoff.branch}"`) || {
           missing: `Branch "${handoff.branch}" doesn't exist in the project repo. Push or create it where ${settings.repo_source === 'runner' ? "the runner's clone is" : 'repo_path points'}, or pass the commit.`,
           details: { branch: handoff.branch },
         };
@@ -5511,6 +5517,33 @@ export class Kanban {
     }
     this.emit('loop.updated', out.loop.project, null, { loop_status: out.loop.status, actor: agentName(actor) ?? 'anonymous' });
     return out;
+  }
+
+  // nextLoopTurn decides whether a loop is stuck, so one that no agent ever asks would stay "running" for good. The board looks
+  // for those itself, once a minute. A loop that was joined waits for its agents, however long, and so does a lead.
+  pauseUnjoined() {
+    const paused = this.tx(() =>
+      this.q("SELECT * FROM project_loops WHERE status = 'running'")
+        .all()
+        .flatMap((row) => {
+          const config = normLoopConfig({}, JSON.parse(row.config || '{}'));
+          if (config.mode === 'lead' || !(config.stuck_minutes > 0) || row.active_plan_agent) return [];
+          const since = Math.max(Date.parse(row.started_at ?? 0), Date.parse(row.resumed_at ?? 0));
+          if (Object.values(JSON.parse(row.seen)).some((at) => Date.parse(at) >= since)) return [];
+          // Somebody who works on the board without asking the loop for turns is still somebody at work.
+          const last = Math.max(since, Date.parse(this.lastProgress(row.project_id)?.created_at ?? 0));
+          if (this.awake.since(last) < config.stuck_minutes * 60_000) return [];
+          if (this.q("SELECT 1 FROM tasks WHERE project_id = ? AND status = 'in_progress'").get(row.project_id)) return [];
+          const project = this.q('SELECT * FROM projects WHERE id = ?').get(row.project_id);
+          this.pauseLoop(
+            project,
+            `Stuck for ${config.stuck_minutes} minutes. No agent has joined: none has asked for a turn since the loop was ${row.resumed_at > row.started_at ? 'resumed' : 'started'}. ` +
+              `Start its agents (npm run loop -- ${project.key} --agents claude,codex), or have an open session call loop_next_turn, then resume.`,
+          );
+          return [project.key];
+        }),
+    );
+    for (const key of paused) this.emit('loop.updated', key, null, { loop_status: 'paused', actor: 'system' });
   }
 
   // Pauses the loop with the reason on record. In a tx.

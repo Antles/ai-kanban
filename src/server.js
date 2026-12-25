@@ -262,6 +262,13 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
   };
   closeDays();
   const updates = setInterval(closeDays, 60_000).unref();
+  const unjoined = setInterval(() => {
+    try {
+      kanban.pauseUnjoined();
+    } catch (err) {
+      log(`Loops that no agent joined can't be paused now, and are looked at again in a minute: ${err.message}`);
+    }
+  }, 60_000).unref();
   const onFile = dbPath !== ':memory:';
   const backups =
     onFile && backupOptions ? new Backups({ ...backupOptions, dbPath, log, onChange: () => hub.publish({ type: 'board.backup', project: null }) }) : null;
@@ -506,6 +513,7 @@ export function createApp({ dbPath = ':memory:', apiKey = '', directorKey = '', 
         log(`Could not note when the board stopped: ${err.message}`);
       }
       clearInterval(updates);
+      clearInterval(unjoined);
       hub.closeAll();
       await Promise.all([
         backups?.stop(),

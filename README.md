@@ -421,7 +421,8 @@ npm run loop -- APP --agents claude,codex --goal "Search works across all docume
 ```
 
 `--enable` turns on hands-off mode, proof and merging for the project, which needs a `repo_path` and at least one required
-**check** (Project settings), such as `npm test`. Each agent gets one turn at a time: plan, build, review, or audit the
+**check** (Project settings), such as `npm test`. Without one it stops and changes nothing, since accepted work would be merged
+with nothing run on it. Each agent gets one turn at a time: plan, build, review, or audit the
 finished goal. The run stops when a *different* agent than the one proposing it agrees that the goal is met.
 
 > Agents started this way run commands and edit files without asking you. Use a machine, a user account or a container
@@ -439,7 +440,7 @@ finished goal. The run stops when a *different* agent than the one proposing it 
 - **Failures change something.** Work that keeps being sent back goes to a planner, who rewrites or splits it, and then to
   an agent that hasn't failed it. After two new plans it's shelved and the loop carries on.
 - **Limits.** `--max-cost`, `--max-tokens` and `--max-minutes` pause the run; `--task-max-cost` and `--task-max-tokens`
-  send one expensive task back to planning. A run where nothing moves for 30 minutes pauses and says why. Costs and tokens
+  send one expensive task back to planning. A run where nothing moves for 30 minutes pauses and says why, and so does one that no agent has joined by then. Costs and tokens
   are what the agent CLIs report, so a CLI that reports none isn't counted.
 - **Work goes to whoever does it best.** The Loop view scores each agent from the board's own history: how much was
   accepted, how much the first time, checks it claimed that failed, bugs that got past its reviews. After five
