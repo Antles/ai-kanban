@@ -215,9 +215,10 @@ test('agents that start right after a runner stopped still get one, so accepted 
   const file = path.join(workDir, 'agents.json');
   fs.writeFileSync(file, JSON.stringify({ agents: { zed: { bin: process.execPath, headless: ['-v', '{prompt}'], provider: 'zed' } } }));
   const agents = loadAgents({ file });
+  const stop = new AbortController();
   const loop = runAgents(
     { ...parseBridgeArgs(['AGAIN', '--agents', 'zed'], {}), url: s.base, waitSeconds: 0, repo: repo.dir, runnerLookMs: 30, runner: { workDir, checkTimeoutMinutes: 1, waitSeconds: 0 } },
-    { agents, log: (tag, m) => log.push(`${tag}: ${m}`), sleep: () => new Promise((r) => setTimeout(r, 20)) },
+    { agents, signal: stop.signal, log: (tag, m) => log.push(`${tag}: ${m}`), deps: { sleep: () => new Promise((r) => setTimeout(r, 20)) } },
   );
   await new Promise((r) => setTimeout(r, 300));
   assert.doesNotMatch(log.join('\n'), /bridge runs one/, 'the one that just stopped still seems to be there');
@@ -225,6 +226,7 @@ test('agents that start right after a runner stopped still get one, so accepted 
   for (let i = 0; i < 400 && (await get(key)).status !== 'done'; i++) await new Promise((r) => setTimeout(r, 25));
   const { status } = await get(key);
   await s.call('POST', '/api/projects/AGAIN/loop/stop', {});
+  if (status !== 'done') stop.abort(); // Without a runner the agents would wait for one, and this for them.
   await loop;
   assert.equal(status, 'done', log.join('\n'));
   assert.equal(log.filter((l) => /bridge runs one/.test(l)).length, 1);

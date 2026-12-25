@@ -2,7 +2,7 @@
 // then upgraded. One from a newer version is refused, untouched: this version can't know what changed in it.
 import fs from 'node:fs';
 import path from 'node:path';
-import { listBackups, writeBackup } from './backups.js';
+import { copyClosed, listBackups, writeBackup } from './backups.js';
 import { MIGRATIONS, NewerDatabaseError, openDb, versionOf } from './db.js';
 import { VERSION } from './version.js';
 
@@ -19,7 +19,16 @@ function fingerprint(dbPath) {
   return `${size} ${mtimeMs} ${wal}`;
 }
 
-// The backup a failed upgrade made, if the board hasn't changed since.
+// Copies a board that isn't running, byte for byte, before another version opens it for the first time (scripts/update-board.js), and returns the
+// copy's file. If that version upgrades the board, it takes this copy for its own and makes no second one, so the board is away for less long.
+export function copyBeforeUpdate(dbPath, { dir, keep = null }) {
+  const version = versionOf(dbPath);
+  const { file } = copyClosed({ dbPath, dir, reason: 'before-upgrade', keep });
+  fs.writeFileSync(noteFile(dir), JSON.stringify({ version, backup: path.basename(file), board: fingerprint(dbPath) }), { mode: 0o600 });
+  return file;
+}
+
+// The backup a failed upgrade made, or whoever got the board ready for this one, if the board hasn't changed since.
 function earlierCopy(board, dir, version) {
   try {
     const note = JSON.parse(fs.readFileSync(noteFile(dir), 'utf8'));

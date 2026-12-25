@@ -20,6 +20,7 @@ import { History } from './history.js';
 import { BUDGET_FIELDS, PERIODS, Rests } from './rests.js';
 import { isZone } from './calendar.js';
 import { Mails } from './mails.js';
+import { Deliveries } from './deliveries.js';
 import { Updates } from './updates.js';
 import { Results } from './results.js';
 import { FirstCheck } from './first-check.js';
@@ -546,6 +547,17 @@ SETTINGS.setup_command = {
   // Run by the runner in each clean checkout before the checks ("npm ci").
   default: null,
   norm: (value) => text(value, 'setup_command', { max: 2000 }) || null,
+};
+
+SETTINGS.deliver_command = {
+  // What brings the main branch to the people who use it ("npm run update-board"). The runner starts it on its machine, in the project's folder,
+  // after a merge of reviewed work into the main branch, while the project has a lead that runs (deliveries.js).
+  default: null,
+  norm(value, { kanban }) {
+    const command = text(value, 'deliver_command', { max: 2000 }) || null;
+    if (command && kanban.teams.mode() === 'team') throw new ApiError(400, 'deliver_command is for personal boards: it runs on the machine of whoever runs the runner, and changes what others use');
+    return command;
+  },
 };
 
 // Hands-off: the project runs without the Director. Finished work is signed off by an agent that didn't
@@ -1076,6 +1088,10 @@ const MAX_HANDED_BACK = 3;
 const MAX_IDLE_PLANS = 3;
 // How long work is held for a better-placed agent (a fresh pair of eyes, another provider) before anyone gets it.
 const PREFERENCE_MS = 10 * 60_000;
+// The comment that sendBack writes: its heading, the round and the feedback.
+const SENT_BACK = /^\*\*((?:Changes requested|Sent back by the runner|Closed on )[^*\n]*)\*\* \(review round (\d+)\)\n\n([\s\S]*)$/;
+// How much of it a turn that takes over rework repeats. The task has all of it.
+const MAX_REWORK_FEEDBACK = 8_000;
 // The longest a loop_next_turn call is held, and how often the next step is worked out again meanwhile: a claim that expires and a
 // rest that ends wake nobody, and the agent in the call counts as here (seen) only when its step is worked out.
 const LOOP_WAIT_MAX_S = 240;
@@ -1134,6 +1150,54 @@ function mergedWork({ pull_requests: host, base_branch: base }) {
   if (!host) return '';
   const branch = base ? `\`origin/${base.replace(/^origin\//, '')}\`` : "origin's base branch";
   return `Merged work is on ${branch}, as it is on ${gitHost(host).label}: run \`git fetch origin\` if your clone is behind, and judge that, not what happens to be checked out. `;
+}
+
+// What sent a task back last, as sendBack wrote it in the comments: {heading, round, by, at, feedback}. by is "runner" for its checks, its
+// merges and what it saw on the git host. outside: {host, url} when it quotes people there. null if it never was.
+function lastSendBack(comments) {
+  for (const c of comments.toReversed()) {
+    const [, heading, round, feedback] = SENT_BACK.exec(c.body) ?? [];
+    if (!heading) continue;
+    const cut = feedback.length > MAX_REWORK_FEEDBACK;
+    return {
+      heading,
+      round: Number(round),
+      by: c.author,
+      at: c.created_at,
+      feedback: cut ? `${feedback.slice(0, MAX_REWORK_FEEDBACK).trimEnd()} […]\n\n(Cut here. The comment on the task has all of it.)` : feedback,
+      ...(c.outside && { outside: c.outside }),
+    };
+  }
+  return null;
+}
+
+// For an agent that takes over rework: who built it, why it isn't theirs now, and what there is to go on.
+function reworkFrom(task, { previousAuthor: author, builders, why }) {
+  const h = task.handoff ?? {};
+  const branch = h.branch ?? task.workspace?.branch;
+  const commit = h.commit_sha ?? h.commit;
+  return {
+    author,
+    builders,
+    why,
+    ...(branch && { branch }),
+    ...(commit && { commit }),
+    review: lastSendBack(task.comments),
+    handoff: task.handoff
+      ? { submitted_by: h.submitted_by, summary: h.summary, ...(h.commit_sha && { commit_sha: h.commit_sha }), ...(h.branch && { branch: h.branch }) }
+      : null,
+  };
+}
+
+function takeoverNote({ author, why, branch, commit, review, handoff }) {
+  const at = commit?.slice(0, 10);
+  const parts = [`${author} built this before (${why}, so you are taking over the rework).`];
+  if (branch) parts.push(`Branch: ${branch}${at ? ` (${at})` : ''}.`);
+  else if (at) parts.push(`Commit: ${at}.`);
+  if (review) parts.push(`What sent it back last: ${review.heading}${review.by === 'runner' ? '' : ` by ${review.by}`} (review round ${review.round}). Fix that, and read what was written since.`);
+  else parts.push('The comments say why it was sent back.');
+  if (handoff?.summary) parts.push(`Previous handoff by ${handoff.submitted_by ?? author}: read task.handoff.`);
+  return parts.join(' ');
 }
 
 // Checks the runner runs on a submission: always-required ones, and path-conditional ones.
@@ -1227,6 +1291,7 @@ export class Kanban {
     this.results = new Results(this);
     this.updates = new Updates(this);
     this.mails = new Mails(this);
+    this.deliveries = new Deliveries(this);
     this.firstCheck = new FirstCheck(this);
     this.runs = new LoopRuns(this);
     this.teams = new Teams(this);
@@ -1376,7 +1441,8 @@ export class Kanban {
 
   // On a team board input.team says which team will own it, if the caller is an admin of several. `team` is for callers inside
   // the board; a personal board's input doesn't get to pick.
-  async createProject(input, actor, { team } = {}) {
+  async createProject(input, actor, { team, role = 'agent' } = {}) {
+    if (input.deliver_command && role !== 'director') throw directorOnly('let a project bring its work to users by itself (deliver_command)');
     const teamId = this.access.limited ? this.access.teamForNewProject(input.team) : this.teams.forNewProject(team);
     if (input.repo_path) await this.assertRepoPath(input.repo_path);
     const key = String(input.key ?? '').trim().toUpperCase();
@@ -1429,6 +1495,7 @@ export class Kanban {
       if (before.pull_requests && !settings.pull_requests) this.jobs.stopPushing(row.id);
       if (!before.pull_requests && settings.pull_requests) this.jobs.startPushing(row.id);
       if (before.research_sees_code && !settings.research_sees_code) this.lead.hideCode(row.id);
+      if (Boolean(before.deliver_command) !== Boolean(settings.deliver_command)) this.deliveries.switched(row.id, Boolean(settings.deliver_command));
       this.log(row.id, null, null, actor, 'project_updated', {
         name,
         ...(brief !== row.agent_brief && { brief: 'edited' }),
@@ -3890,7 +3957,7 @@ export class Kanban {
     const limitNote = limitReached
       ? `\n\n> **Review limit reached (${used}/${maxRounds} rounds):** unassigned so another agent can take a fresh look, re-scope, or split this task.`
       : '';
-    // Next to quoted outside text, the board's own words aren't quoted.
+    // Next to quoted outside text, the board's own words aren't quoted. SENT_BACK reads this again, so it has to know each heading.
     this.insertComment(row, `**${heading}** (review round ${round})\n\n${feedback}${outside ? limitNote.replace('> ', '') : limitNote}`, actor, ts, outside);
     if (limitReached && running) this.escalate(this.taskRow(row.id), `sent back ${used} time${used === 1 ? '' : 's'}`, submitter);
     return { changes, limitReached, maxRounds, round };
@@ -5851,8 +5918,9 @@ export class Kanban {
   }
 
   // Whether to leave a review to a reviewer from another provider, who won't share the author's blind spots.
-  // Only for a while, and only when one has been around lately.
-  leaveReview(row, name, projectId, participants, seen) {
+  // Only for a while, and only when one has been around lately and wouldn't leave it to somebody else itself (leaveReworkReview).
+  leaveReview(row, name, project, participants, loop, seen) {
+    const projectId = project.id;
     const submitter = this.latestSubmitter(row);
     if (!submitter || participants.length < 3) return false;
     const provider = this.scores.providerOf(projectId, submitter);
@@ -5864,7 +5932,8 @@ export class Kanban {
         p.roles.includes('review') &&
         this.reviewers.may(projectId, submitter, p.agent) &&
         ![null, provider].includes(this.scores.providerOf(projectId, p.agent)) &&
-        Date.now() - Date.parse(seen[p.agent.toLowerCase()] ?? 0) < PREFERENCE_MS,
+        Date.now() - Date.parse(seen[p.agent.toLowerCase()] ?? 0) < PREFERENCE_MS &&
+        !this.leaveReworkReview(row, p.agent, project, participants, loop, seen),
     );
   }
 
@@ -5876,6 +5945,112 @@ export class Kanban {
     return participants.some(
       (p) => p.roles.includes('implement') && !escalation.failed_by.some((a) => same(a, p.agent)) && Date.now() - Date.parse(seen[p.agent.toLowerCase()] ?? 0) < PREFERENCE_MS,
     );
+  }
+
+  // Distinct agents that submitted a round of this task.
+  submitters(row) {
+    return this.q("SELECT DISTINCT actor FROM activity WHERE task_id = ? AND action = 'submitted' ORDER BY id").all(row.id).map((r) => r.actor);
+  }
+
+  // Those, and whoever has it as rework now.
+  reworkBuilders(row) {
+    return [...new Set([...this.submitters(row), row.assignee].filter(Boolean))];
+  }
+
+  // When a rework task was last sent back to To Do.
+  reworkSince(row) {
+    return lastSendBack(this.commentsFor(row))?.at ?? row.updated_at;
+  }
+
+  // Whether `agent` is currently working on something else in this project (task, review, plan, lead turn or audit).
+  agentBusy(project, loop, agent) {
+    const lower = agent.toLowerCase();
+    if (this.q(`SELECT 1 FROM tasks t WHERE t.project_id = ? AND t.status = 'in_progress' AND LOWER(t.assignee) = ? AND ${NOT_EPIC_SQL} AND NOT ${WAITING_SQL}`).get(project.id, lower)) return true;
+    if (this.q(`SELECT 1 FROM tasks t WHERE t.project_id = ? AND t.status = 'review' AND LOWER(t.review_assignee) = ? AND ${NOT_EPIC_SQL}`).get(project.id, lower)) return true;
+    if (loop?.active_plan_agent && same(loop.active_plan_agent, agent)) return true;
+    if (this.q("SELECT 1 FROM lead_turns WHERE project_id = ? AND status = 'running' AND LOWER(agent) = ?").get(project.id, lower)) return true;
+    const audit = JSON.parse(loop?.completion_proposal ?? 'null')?.audit;
+    if (audit?.agent && same(audit.agent, agent) && this.awake.since(audit.at) < AUDIT_MINUTES * 60_000) return true;
+    return false;
+  }
+
+  // Leave the review of a task with more than one builder to an agent that didn't build any round,
+  // only while one can work and has been seen recently, and only for PREFERENCE_MS of awake time.
+  leaveReworkReview(row, name, project, participants, loop, seen) {
+    if (!participants.length) return false;
+    const builders = this.reworkBuilders(row);
+    if (builders.length < 2 || !builders.some((b) => this.oneAgent(b, name))) return false;
+    const since = (row.handoff && JSON.parse(row.handoff).submitted_at) ?? row.updated_at;
+    if (this.awake.since(since) >= PREFERENCE_MS) return false;
+    const out = this.rests.outOfUsage(loop);
+    return participants.some(
+      (p) =>
+        p.roles.includes('review') &&
+        this.bets.mayJudge(project, builders, p.agent) &&
+        !out.some((o) => same(o.agent, p.agent)) &&
+        this.awake.since(seen[p.agent.toLowerCase()] ?? 0) < PREFERENCE_MS,
+    );
+  }
+
+  // Whether some agent other than `authors` (including earlier builders and the prospective taker) may review.
+  canReviewRework(project, loop, authors, participants, settings) {
+    if (participants.length) return this.bets.canBeJudged(project, authors, participants);
+    const pool = this.reviewers.candidates(project.id, settings.reviewer_rule);
+    let names = pool?.names;
+    if (!this.reviewers.team()) {
+      const skip = new Set(['system', 'runner', 'anonymous', ...this.reviewers.directors]);
+      const seen = Object.keys(JSON.parse(loop?.seen || '{}')).filter((n) => !skip.has(n.toLowerCase()));
+      const base = names ?? this.q('SELECT DISTINCT actor FROM activity WHERE project_id = ?').all(project.id).map((r) => r.actor).filter((n) => !skip.has(n.toLowerCase()));
+      names = [...new Set([...base, ...seen])];
+    }
+    return names.some((n) => this.bets.mayJudge(project, authors, n));
+  }
+
+  // Whether `name` may take over a rework task pinned to `row.assignee`.
+  // Fresh-process workers remember nothing between turns, so takeover happens immediately when the author is busy or can't work.
+  // Open sessions keep the rework for the author for PREFERENCE_MS of awake time first. An author that can't implement in this loop (any
+  // more) would never get it, so nothing is kept for it. What somebody assigned to an outsider that didn't build it stays with that one.
+  checkReworkTakeover(project, loop, row, name, participants, settings) {
+    const author = row.assignee;
+    const seat = participants.find((p) => same(p.agent, author));
+    const builds = !participants.length || Boolean(seat?.roles.includes('implement'));
+    if (!builds && !this.submitters(row).some((a) => same(a, author))) return { ok: false, reason: `${taskKey(row)} is assigned to ${author}, who can't implement in this loop.` };
+    const builders = this.reworkBuilders(row);
+    if (!this.canReviewRework(project, loop, [...builders, name], participants, settings)) {
+      const why = 'nobody else would be left to review it';
+      return { ok: false, reason: builds ? `${taskKey(row)} is kept for ${author} because ${why}.` : `${taskKey(row)} waits: ${author}, who built it, can't implement in this loop, and if ${name} did, ${why}.` };
+    }
+    if (!builds) return { ok: true, previousAuthor: author, builders, why: seat ? 'not an implementer in this loop' : 'no longer in this loop' };
+    const busy = this.agentBusy(project, loop, author);
+    const out = !busy && this.rests.outOfUsage(loop).find((o) => same(o.agent, author));
+    if (!busy && !out) {
+      return { ok: false, reason: `${taskKey(row)} is kept for ${author} while it is free.` };
+    }
+    const freshAuthor = Array.isArray(this.looks.known(project.id, author));
+    if (!freshAuthor) {
+      const elapsed = this.awake.since(this.reworkSince(row));
+      if (elapsed < PREFERENCE_MS) {
+        const left = Math.max(1, Math.ceil((PREFERENCE_MS - elapsed) / 60_000));
+        return {
+          ok: false,
+          reason: `${taskKey(row)} is kept for ${author} for ${left} more minute${left === 1 ? '' : 's'} (up to ${PREFERENCE_MS / 60_000} minutes) because it runs in an open session and still has the context.`,
+        };
+      }
+    }
+    const outWhy = {
+      usage: 'out of usage',
+      asking: 'stopped at a question',
+      signed_out: 'signed out',
+      offline: 'offline',
+      missing: "can't be started",
+      uncapped: 'missing a spending limit',
+    };
+    return {
+      ok: true,
+      previousAuthor: author,
+      builders,
+      why: busy ? 'busy with other work' : (outWhy[out.why] ?? "can't work right now"),
+    };
   }
 
   // Deterministic turn dispatcher for autonomous loops. Supports SSE-backed long-polling via wait_seconds.
@@ -5988,6 +6163,8 @@ export class Kanban {
         if (leading) {
           const step = leadStep(this.lead.next(project, asked));
           if (step) return step;
+        } else {
+          this.looks.heard(project.id, name, asked.limits);
         }
 
         // 1. Verify pending completion proposal from another agent (once the runner has passed the base branch)
@@ -6014,7 +6191,7 @@ export class Kanban {
             if (r.needs_review || !matchesFilter(r) || !mayDo(r)) return false;
             if (!this.reviewers.may(project.id, this.latestSubmitter(r), name)) return false;
             if (r.review_assignee && !same(r.review_assignee, name)) return false;
-            return this.jobs.reviewable(r, settings) && !this.leaveReview(r, name, project.id, participants, seen);
+            return this.jobs.reviewable(r, settings) && !this.leaveReview(r, name, project, participants, fresh, seen) && !this.leaveReworkReview(r, name, project, participants, fresh, seen);
           });
           if (pick) {
             this.claimReviewRow(pick, name, false, 'agent');
@@ -6061,7 +6238,8 @@ export class Kanban {
           }
         }
 
-        // 4. Implement: resumed answered task -> own rework -> next unblocked todo
+        // 4. Implement: resumed answered task -> own rework -> next unblocked todo -> rework whose author is busy
+        const heldRework = [];
         if (roles.includes('implement')) {
           const freshAnswered = (r) => r.answered_seq !== null && (r.own_seq === null || r.answered_seq > r.own_seq);
           const [answered] = this.heldRows(project.id, name)
@@ -6095,6 +6273,38 @@ export class Kanban {
             this.claimRow(pick, name, false, 'agent');
             const iteration = bump();
             return { _kind: 'implement', projectKey: project.key, taskKey: taskKey(pick), resumed: false, isRework: pick.rework === 1, iteration };
+          }
+          const otherRework = this.q(
+            `${TASK_SELECT}
+             WHERE t.project_id = ? AND t.status = 'todo' AND t.rework = 1 AND t.assignee IS NOT NULL AND LOWER(t.assignee) <> LOWER(?)
+               AND ${NOT_EPIC_SQL} AND NOT ${BLOCKED_SQL} AND NOT ${WAITING_SQL}
+             ORDER BY ${BOARD_ORDER_SQL}`,
+          )
+            .all(project.id, name)
+            .filter((r) => {
+              if (['open', 'planning'].includes(readEscalation(r)?.state) || !mayDo(r) || !matchesFilter(r)) return false;
+              if (this.taskOverBudget(r, config) || this.leaveTask(r, name, participants, seen)) return false;
+              return true;
+            });
+          const takeable = [];
+          for (const r of otherRework) {
+            const check = this.checkReworkTakeover(project, fresh, r, name, participants, settings);
+            if (check.ok) takeable.push({ row: r, ...check });
+            else if (check.reason) heldRework.push(check.reason);
+          }
+          const firstTake = leading ? takeable.filter((x) => !this.results.keepFree(x.row, name)) : takeable;
+          const takeover = (firstTake[0] ?? takeable[0]) ?? null;
+          if (takeover) {
+            const { row: target, previousAuthor, builders, why } = takeover;
+            this.q('UPDATE tasks SET assignee = NULL, updated_at = ? WHERE id = ?').run(ts, target.id);
+            this.log(project.id, target.id, taskKey(target), 'system', 'rework_unpinned', {
+              previous_assignee: previousAuthor,
+              taken_over_by: name,
+              reason: why,
+            });
+            this.claimRow({ ...target, assignee: null }, name, false, 'agent');
+            const iteration = bump();
+            return { _kind: 'implement', projectKey: project.key, taskKey: taskKey(target), resumed: false, isRework: true, previousAuthor, builders, why, iteration };
           }
         }
 
@@ -6142,8 +6352,11 @@ export class Kanban {
             const why = this.jobs.mergeOf(r) ? null : this.reviewers.lacking(project.id, this.latestSubmitter(r), settings.reviewer_rule);
             if (why) reason += ` ${taskKey(r)} ${why}.`;
           }
+          if (heldRework.length) reason += ` ${heldRework.join(' ')}`;
         } else if (summary.in_progress > 0) {
-          reason = `Waiting for ${summary.in_progress} in-progress task(s) to be submitted.`;
+          reason = `Waiting for ${summary.in_progress} in-progress task(s) to be submitted.${heldRework.length ? ` ${heldRework.join(' ')}` : ''}`;
+        } else if (heldRework.length) {
+          reason = heldRework.join(' ');
         } else if (summary.blocked_todo > 0) {
           reason = `${summary.blocked_todo} task(s) in To Do are blocked by dependencies or prerequisites.`;
         } else if (leading && allActiveDrained) {
@@ -6177,6 +6390,7 @@ export class Kanban {
         this.emit(step.resumed ? 'task.updated' : 'task.claimed', step.projectKey, step.taskKey, { actor: name });
         this.emit('loop.turn', step.projectKey, step.taskKey, { action: 'implement', actor: name });
         const task = await this.briefing(step.taskKey, name);
+        const from = step.previousAuthor ? reworkFrom(task, step) : null;
         const settings = readSettings(this.projectRow(step.projectKey));
         const runnerChecks = task.runner_checks ? runnerChecksFor(settings) : null;
         const optionalChecks = runnerChecks ? agentChecksFor(settings) : [];
@@ -6185,11 +6399,13 @@ export class Kanban {
           iteration: step.iteration,
           resumed: step.resumed,
           is_rework: step.isRework,
+          ...(from && { rework_from: from }),
           task,
           instructions:
             (task.accepted_work
               ? `Resolve the merge conflict on ${task.key}. ${task.accepted_work.note} `
               : `${step.isRework ? `Address review feedback (latest comment) on ${task.key}` : `Implement ${task.key}`}. `) +
+            (from ? `${takeoverNote(from)} ` : '') +
             'Read the briefing, context files, upstream handoffs, and decisions. ' +
             (task.context_drift ? 'Its context has drifted: do what context_drift says first. ' : '') +
             (task.workspace ? `${task.workspace.rule} ` : '') +

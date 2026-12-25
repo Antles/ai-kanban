@@ -1,9 +1,10 @@
 // Who may review whose work: the project setting reviewer_rule. docs/design/teams.md, section 3.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { startServer, tempRepo } from './helpers.js';
+import { cheapPasswords, startServer, tempRepo } from './helpers.js';
 
 const PASSWORD = 'correct horse battery';
+cheapPasswords();
 
 // A team board with the admin ann, the member bob, a hands-off project APP and their agents' tokens.
 async function team(t, { rule, people = ['bob'] } = {}) {

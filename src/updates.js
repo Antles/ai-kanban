@@ -404,6 +404,8 @@ export class Updates {
     if (failed.length) items.push({ text: `${plural(failed.length, 'turn')} of the lead's own came to nothing. The last: ${stop(cut(failed[0].note ?? 'no reason given', 120))}`, refs: [board] });
     const warned = this.q("SELECT agent, note FROM lead_turns WHERE project_id = ? AND ended_at >= ? AND ended_at < ? AND status = 'done' AND note IS NOT NULL ORDER BY id DESC").all(...within);
     if (warned.length) items.push({ text: `${warned[0].agent} reported a problem with its limits: ${stop(cut(warned[0].note, 160))}`, refs: [board] });
+    const kept = this.q("SELECT d.said, t.number, t.status, t.title FROM deliveries d LEFT JOIN tasks t ON t.id = d.task_id WHERE d.project_id = ? AND d.state = 'failed' AND d.ended_at >= ? AND d.ended_at < ? ORDER BY d.id DESC").all(...within);
+    if (kept.length) items.push({ text: `Finished work didn't reach your users${kept.length > 1 ? ` (${kept.length} tries)` : ''}: ${stop(cut(flat(this.kanban.deliveries.reason(kept[0].said) || 'the command failed'), 200))}${kept[0].number ? ` ${kept[0].status === 'done' ? 'That is fixed.' : 'That gets fixed first.'}` : ''}`, refs: [kept[0].number ? this.key(project, kept[0].number) : board] });
     const web = this.q("SELECT COUNT(*) AS looks, SUM(COALESCE(json_extract(answer, '$.offline'), 0)) AS offline FROM lead_turns WHERE project_id = ? AND ended_at >= ? AND ended_at < ? AND status = 'done' AND kind = 'look' AND json_extract(about, '$.look') = 'research'").get(...within);
     if (web.offline) items.push({ text: `No page opened at ${web.offline < web.looks ? `${web.offline} of its ${web.looks} looks` : web.looks > 1 ? `any of its ${web.looks} looks` : 'its look'} on the web.`, refs: [board] });
     for (const [why, says] of [['budget', 'its budget was used up'], ['usage', 'no agent could work']]) {
@@ -463,7 +465,10 @@ export class Updates {
     if (loop.status === 'paused' && loop.stop_reason) items.unshift({ text: `The lead is paused: ${stop(clip(loop.stop_reason, LONGEST_REASON))}`, refs: [lead] });
     const held = this.kanban.jobs.sayHeld(project.id, (problem) => cut(problem, 160)).trim();
     if (held) items.push({ text: stop(flat(held)), refs: this.kanban.jobs.heldMerges(project.id).slice(0, 3).map((m) => this.key(project, m.number)) });
-    if (this.kanban.results.inHandsWhen(project.id) === 'delivered') {
+    const way = this.kanban.deliveries.view(project.id);
+    if (way?.state === 'later') items.push({ text: `Finished work can't reach your users now: ${stop(cut(flat(way.reason || 'nobody said why'), 260))} It is tried again by itself.`, refs: [lead] });
+    // Where that happens by itself, nobody has to say so.
+    if (this.kanban.results.inHandsWhen(project.id) === 'delivered' && !this.kanban.deliveries.allowed(project)) {
       const mine = bets.filter((b) => b.state === 'built' && !b.in_hands);
       if (mine.length) items.push({ text: `Built, and waiting for you to say that users have it: ${stop(cut(mine.map((b) => this.partOf(b).of(b.title)).join('; '), 160))}`, refs: mine.slice(0, 3).map((b) => ({ label: betRef(b.number), bet: betRef(b.number) })) });
     }

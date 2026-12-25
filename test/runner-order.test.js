@@ -180,7 +180,7 @@ test('a fixed number of 1 is never exceeded, by a merge that may rest on an earl
   const log = [];
   const bridge = runAgents(
     { ...parseBridgeArgs(['FIXLOOP', '--agents', 'zed', '--checks', '1'], {}), url: s.base, waitSeconds: 0, repo: l.repo.dir, runnerLookMs: 30, runner: { workDir, checkTimeoutMinutes: 1, waitSeconds: 1, name: 'runner', ...HERE } },
-    { agents: loadAgents({ file }), signal: stop.signal, retryMs: 20, log: (tag, line) => log.push(`${tag}: ${line}`), sleep: () => sleep(20) },
+    { agents: loadAgents({ file }), signal: stop.signal, retryMs: 20, log: (tag, line) => log.push(`${tag}: ${line}`), deps: { sleep: () => sleep(20) } },
   );
   try {
     await onlyOne(l);

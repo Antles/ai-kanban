@@ -149,10 +149,21 @@ export function buildTurnPrompt(project, agentName, turn, boardUrl) {
   const header = `AI Kanban autonomous loop turn #${turn.iteration ?? '?'} for project ${project} as agent "${agentName}" (board: ${boardUrl}).`;
   if (turn.action === 'implement') {
     const t = turn.task;
+    const from = turn.rework_from;
+    const takeover = from
+      ? [
+          `Previous author: ${from.author}${from.branch ? ` (branch: ${from.branch})` : ''}`,
+          from.review ? `What sent it back last: ${from.review.heading} (review round ${from.review.round}${from.review.by === 'runner' ? '' : `, by ${from.review.by}`}):\n${from.review.feedback}` : '',
+          from.handoff?.summary ? `Previous handoff (${from.handoff.submitted_by ?? from.author}):\n${from.handoff.summary}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+      : '';
     return [
       header,
       `ACTION: ${turn.is_rework ? 'REWORK' : 'IMPLEMENT'} ${t.key} — ${t.title}`,
       t.repo ? `Repo: ${t.repo.path} (base: ${t.repo.base_branch})` : '',
+      takeover,
       t.checkpoint ? `Checkpoint:\n${t.checkpoint.body}` : '',
       `Instructions: ${turn.instructions}`,
       `Always pass agent: "${agentName}" on kanban MCP calls (or header X-Agent: ${agentName} on HTTP).`,

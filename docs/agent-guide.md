@@ -61,7 +61,12 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    New tasks (`create_task(s)`, `import_tasks`) start in `backlog` or `todo` for the same reason. A task another
    agent holds is theirs to hand off: setting its `assignee` (or `null`) is a 403 naming the holder.
 6. **Rework comes first.** A task flagged `rework: true` was sent back by review and is handed to you before new
-   work. The feedback is the latest comment; address every point, then submit again.
+   work. The feedback is the latest comment; address every point, then submit again. In a loop, if the author is busy
+   with other work or can't work (out of usage, signed out, etc.) and another agent is idle, that agent can take over
+   the rework — immediately for fresh-process workers, or after 10 minutes (awake time) for open sessions — as long as
+   another agent would remain who may review it. If the author has no `implement` role in the loop or has left it,
+   nothing is kept for it. The turn includes `rework_from`: the previous `author`, `why` it isn't theirs now, `branch`,
+   `commit`, `handoff`, and in `review` what sent the work back last (a reviewer, the runner, or people on the git host).
 7. **Ask, don't guess.** When docs disagree or a choice is the human's, ask the Director
    (`POST /api/tasks/:key/questions`, MCP `ask_director`) with options and your recommendation. A blocking question
    parks the task (`waiting_on_director`) until it's answered. You keep the claim (the response's `parked` says so):
@@ -165,7 +170,9 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
      Once users have a bet, an agent that didn't build it checks whether it helped (`check_result`), or tries the version before and the
      version after without knowing which is which (`trial`). Repeat the measure as it was written down, don't look for a nicer one, and say
      in `what_else` what else changed: without that, the answer is refused. `cant_tell` is a fine result. Where the brief says that users
-     have what is `delivered`, whoever deploys says so with `POST /api/projects/:key/bets/all/delivered`.
+     have what is `delivered`, whoever deploys says so with `POST /api/projects/:key/bets/all/delivered`. With `deliver_command` that happens by
+     itself: the runner brings what is on the main branch to users, and `delivery` in `GET /api/projects/:key/lead` says how the last time went.
+     When it fails, a task "Fix what keeps finished work from users" has what the command printed. Find the cause there, and don't run the command yourself.
    - `caused_by` on a finding or a fix is the finished task that brought the fault in. Look it up with `git blame`, and say `unknown` rather
      than guess.
 13. **Proof.** In a project with `verification`, a runner checks out the exact commit you submit into a clean folder and
@@ -225,7 +232,7 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
 | scope        | Task field: globs of the files the task may change (`["src/checkout/**", "docs/checkout.md"]`). Files outside it are flagged on submit. Widen it with `PATCH /api/tasks/:key {"scope": [...]}` if the work truly needs more files, and say why in a comment. |
 | external_id  | An ID from outside the board, like `T07` in a repo's backlog doc; unique per project. `POST /api/projects/:key/import` upserts on it, and `GET /api/projects/:key/export.md` gives a read-only Markdown snapshot for the repo. |
 | handoff      | What you submitted for review: `summary`, `branch`, `commit`, `files`, `verify`, `untested`, `media`. |
-| rework       | `true` when review sent the task back. It goes first to the agent that submitted it. |
+| rework       | `true` when review sent the task back. It goes first to the agent that submitted it; in a loop, if that author is busy or can't work, another idle agent can take it over (at once for fresh-process workers, after 10 minutes of awake time for open sessions, and at once if the author can't implement in this loop) when another reviewer would remain, with `rework_from` naming the previous author, branch, handoff and what sent it back last. |
 | needs_review | Set by the Director on a task they want to review themselves: its holder submits it instead of moving it to `done`, and no agent may give its verdict, even in a hands-off project. Agents can't set it (403). |
 | reviewer     | On tasks in the review queue: `agent` when an agent may give the verdict (`hands_off`), else `director`. |
 | reviewer_rule | Project setting: `different_agent` (default), `different_vendor` or `different_owner`. Who may review (rule 10). |
@@ -259,6 +266,7 @@ Each project may set these (`GET /api/projects/:key` shows them). A project with
 | merge_queue  | Project setting: `true` has the runner merge accepted work into the base branch, one task at a time, testing each merge first. Needs `repo_path`. |
 | pull_requests | Project setting, off by default: `"github"` or `"gitlab"` has the runner push accepted work to `kanban/<key>` on the repo's `origin` and open a pull request (on GitLab, a merge request), or update the one the task has. Never with `merge_queue`. The Director turns it on. The task shows it as `pull_request: {host, number, url, state, branch, head_sha, looked_at, checks?, trouble?}`. The runner looks at it every minute: `state` is `open`, `closed` or `merged`; `checks` is `{state, total, failed: [{name, url}]}` as the host has them; `trouble` says why the runner can't see it now. |
 | setup_command | Project setting: what the runner runs in a clean checkout before the checks, e.g. `npm ci`. |
+| deliver_command | Project setting, empty by default: what brings the main branch to the people who use it, e.g. `npm run update-board`. While the project's lead runs, the runner starts it after a merge of reviewed work into the main branch. Exit 0: users have it. 75: something else was in the way, tried again later. Anything else: a bug is filed. Only the Director sets it, also when a project is created (403), and only on a personal board (400). |
 | brief_sections | Project setting `[{title?, match: {labels?, epic?, type?}, body}]`: extra standing rules appended to `agent_brief` in the briefings of matching tasks (the briefing's `brief_sections` names the ones that applied). |
 | protected_paths | Project setting `[{glob, unlock_label?}]`: files no task may change unless it has the unlocking label (`tests/golden/**` unlocked by `golden-change`). Touching one is flagged on submit. In a hands-off project they are open: a change is listed in the handoff's `protected_changes`, not flagged. |
 | glossary     | Project setting `[{term, avoid, allow?}]` (import one from a CONTEXT.md with `POST /api/projects/:key/glossary/import`). Creating or editing a task, and submitting, return `warnings` when text uses an avoided word ("user" where the term is "Customer"). Reword; it never blocks. |
@@ -300,6 +308,10 @@ decide it yourself and say why in the `note`.
 question was answered since you last acted on it (`resumed: true`; `new_only: true` skips this). Then any of your
 tasks that review sent back (`rework`), then the top card of the To Do column (highest priority, then board order) that is unblocked (no
 unfinished dependencies or unticked prerequisites), not waiting on the Director, and unassigned or assigned to you.
+In a loop (`loop_next_turn`), if nothing else is ready, an idle agent can also take over rework pinned to another agent
+that is busy or can't work (at once for fresh-process workers; after 10 minutes of awake time for open sessions, since
+an open session still holds the context; at once if that agent has no `implement` role in the loop or has left it) as
+long as another agent would remain who may review it; the turn carries `rework_from` (rule 6).
 Your other `in_progress` tasks aren't handed out again, since another session under your name may be working them:
 the response lists them in `held: [{key, title, last_activity_at}]` (newest first, `waiting_on_director` on parked
 ones), with or without a task. To pick one back up on purpose, `claim_task` it.

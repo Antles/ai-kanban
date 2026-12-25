@@ -22,7 +22,8 @@ Each version says what changed and whether you need to do anything when you upgr
   that job run again with nothing beside them, and only that counts: for a submission, a merge and the base branch. If a check passes then,
   nothing runs beside that project's checks for an hour, and twice as long each time it happens again, up to a day. The reviewer and the
   activity are told (`failed_beside_others` in `verification.checks`), and the merge runs the checks again. The runner only knows what it runs
-  itself: a check that you or an agent start by hand at the same time can still be in its way. Update the runner with the board.
+  itself: a check that you or an agent start by hand at the same time can still be in its way. Two jobs that make or remove their
+  checkouts at the same moment no longer hand each other's work back. Update the runner with the board.
 - **A merge conflict costs less.** Accepted work that only conflicts with the base branch goes back with the accepted commit and the
   files: the agent solves the conflict and nothing that wasn't asked for since, and the next reviewer checks what changed since that commit. It counts toward no
   review round limit and is no finding about work sent back. The check before a pull request reads `.gitattributes` from the base branch
@@ -60,6 +61,13 @@ Each version says what changed and whether you need to do anything when you upgr
   run kept every agent waiting. Now it looks and chooses again as soon as less is ready than its agents could build. It sees what is still
   being built, checked or merged, with the files, and can't choose that again. Nothing for you to do, but it uses more of your AI plans in the
   same time: set a budget if you don't want that.
+- **One command brings a new version to your board, with proof:** `npm run update-board`, for a board that runs with Docker from a clone. It looks for keys
+  and names of your other projects in what is new, runs every test on Linux and here, and tries the upgrade on a copy of your data without a
+  network. Then it lets the lead finish its turns, exchanges the version and compares loops and claims with before. The board is away for a few seconds. If
+  something is wrong afterwards, it goes back by itself and says what agents had done meanwhile. README, "Upgrading, and going back".
+- **The lead can bring finished work to your users by itself,** after each reviewed merge into the main branch: write the command for that into Project settings,
+  under Repository (`deliver_command`). What fails becomes the next bug to fix. It is off until you do, agents can't switch it on, and it is there on
+  personal boards only.
 - **The lead decides how much it takes on.** There is no fixed number of bets or known bugs any more. It sees how many agents can build and how
   long work has waited for a check, a review or a merge, and says how much it takes on and why. The Lead view shows that. When too much is
   waiting, it can leave a choice for later, and chooses again once fewer tasks are unfinished.
@@ -107,6 +115,14 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### Fixed
 
+- Rework no longer keeps an idle agent waiting while the agent that built it is busy with other work or can't work (out of usage, signed out,
+  offline, etc.). In a loop of fresh-process workers the idle agent takes it over at once; for an author running in an open session (which
+  still holds the context), the rework stays pinned for 10 minutes of awake time first, and the wait reason says how long and why. Rework of
+  an agent that has no `implement` role in the loop, or has left it, is handed over at once. Takeover only happens when another agent would
+  remain who may review it (excluding earlier builders), and the turn carries `rework_from` naming the previous author, branch, commit and
+  handoff, and what sent the work back last: a reviewer, the runner, or people on the git host. When a task has more than one builder,
+  earlier builders leave its review to an independent reviewer only while one can work, has been seen recently, and for up to 10 minutes of
+  awake time. Meanwhile nobody leaves that review to an earlier builder for being from another vendor.
 - A loop with a goal was paused as "No agent has joined" after it was resumed, while a reviewer held a review or an agent was auditing
   the completion, and when every agent reported that it was out of usage before one asked for a turn. It waits now: for a review as long
   as its claim holds, for an audit up to 90 minutes, and for an agent that is out until `stuck_minutes` after it said it would be back.

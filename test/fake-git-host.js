@@ -54,6 +54,10 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
   fs.writeFileSync(log, '');
   fs.writeFileSync(path.join(dir, 'hooks', 'update'), `#!/bin/sh\nif [ -f '${refuse}' ]; then cat '${refuse}' >&2; exit 1; fi\necho "$1 $2 $3" >> '${log}'\n`, { mode: 0o755 });
 
+  // Where a branch is there, without a git process for each time that somebody asks.
+  const fileOf = (branch) => path.join(dir, 'refs', 'heads', branch);
+  const headOf = (branch) => fs.readFileSync(fileOf(branch), 'utf8').trim();
+
   const host = {
     dir,
     token: lab ? GITLAB_TOKEN : TOKEN,
@@ -72,7 +76,7 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
     git: (...args) => git(dir, ...args),
     refuse: (why) => (why ? fs.writeFileSync(refuse, `${why}\n`) : fs.rmSync(refuse, { force: true })),
     pull: (n) => host.pulls.find((p) => (p.number ?? p.iid) === n),
-    head: (p) => host.git('rev-parse', lab ? p.source_branch : p.head.ref),
+    head: (p) => headOf(lab ? p.source_branch : p.head.ref),
     say: (n, by, text, at = {}) => host.pull(n).wrote.push({ id: next(), by, text, when: when(), ...at }),
     ask: (n, by, text = '') => host.pull(n).wrote.push({ id: next(), by, text, when: when(), verdict: 'CHANGES_REQUESTED' }),
     approve: (n, by) => host.pull(n).wrote.push({ id: next(), by, text: '', when: when(), verdict: 'APPROVED' }),
@@ -81,7 +85,7 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
     // As a person's button there does, in a repository without a checkout.
     merge(n, by, { squash = false } = {}) {
       const p = host.pull(n);
-      const [main, head] = [host.git('rev-parse', 'main'), host.head(p)];
+      const [main, head] = [headOf('main'), host.head(p)];
       const tree = host.git('merge-tree', '--write-tree', main, head);
       const sha = host.git('-c', 'user.name=p', '-c', 'user.email=p@p', 'commit-tree', tree, '-p', main, ...(squash ? [] : ['-p', head]), '-m', `Merge ${n}`);
       host.git('update-ref', 'refs/heads/main', sha);
@@ -132,7 +136,7 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
     if (route === '/pulls' && method === 'POST') {
       const refused = (message) => [422, { message: 'Validation Failed', errors: [{ resource: 'PullRequest', code: 'custom', message }] }];
       if (host.pulls.some((p) => p.state === 'open' && p.head.ref === input.head)) return refused(`A pull request already exists for acme:${input.head}.`);
-      if (!host.git('for-each-ref', `refs/heads/${input.head}`)) return refused('Head sha can\'t be blank');
+      if (!fs.existsSync(fileOf(input.head))) return refused('Head sha can\'t be blank');
       const pull = { number: 11 + host.pulls.length, state: 'open', merged_at: null, title: input.title, body: input.body, head: { ref: input.head }, base: { ref: input.base }, wrote: [], checks: {} };
       host.pulls.push(pull);
       return [201, brief(pull)];
@@ -161,7 +165,7 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
     if (!route.startsWith('/projects/7/merge_requests')) return [404, { message: '404 Project Not Found' }];
     // The id of somebody is their name here, which keeps it short.
     const user = (by) => (by ? { id: by, username: by } : null);
-    const brief = (m) => ({ ...m, web_url: `${host.url}/${name}/-/merge_requests/${m.iid}`, sha: host.git('rev-parse', '-q', '--verify', m.source_branch), merge_user: user(m.merger), merge_commit_sha: m.merged_as ?? null, closed_by: user(m.closer), head_pipeline: run(m) });
+    const brief = (m) => ({ ...m, web_url: `${host.url}/${name}/-/merge_requests/${m.iid}`, sha: host.head(m), merge_user: user(m.merger), merge_commit_sha: m.merged_as ?? null, closed_by: user(m.closer), head_pipeline: run(m) });
     // As GitLab does: a line that starts with an order is carried out and taken out, except in a block of code.
     const obey = (text) =>
       text
@@ -172,7 +176,7 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
     if (rest === '' && method === 'GET') meanwhile();
     if (rest === '' && method === 'GET') return [200, host.pulls.filter((m) => m.source_branch === query.get('source_branch') && (query.get('state') === 'all' || m.state === query.get('state'))).map(brief).reverse()];
     if (rest === '' && method === 'POST') {
-      if (host.slow > 0 || !host.git('for-each-ref', `refs/heads/${input.source_branch}`)) return (host.slow -= 1), [400, { message: { source_branch: ['does not exist'] } }];
+      if (host.slow > 0 || !fs.existsSync(fileOf(input.source_branch))) return (host.slow -= 1), [400, { message: { source_branch: ['does not exist'] } }];
       if (host.pulls.some((m) => m.state === 'opened' && m.source_branch === input.source_branch)) return [409, { message: ['Another open merge request already exists for this source branch: !11'] }];
       const made = { iid: 11 + host.pulls.length, state: 'opened', source_project_id: 7, title: input.title, description: obey(input.description), source_branch: input.source_branch, target_branch: input.target_branch, wrote: [], checks: {} };
       host.pulls.push(made);

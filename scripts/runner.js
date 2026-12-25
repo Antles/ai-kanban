@@ -31,6 +31,7 @@ import { boardFetch, boardIsAway, rest } from './board-fetch.js';
 import { readJson, readText } from './files.js';
 import { CERT_FIX, HOSTS, HostTrouble } from './git-hosts.js';
 import { sendUpdates } from './mailer.js';
+import { followMain } from './deliver.js';
 import { endGroup, isStill, newProcess, onStop, outliveReader, thisProcess } from './processes.js';
 import { loadRepos, parseRepo } from './repos.js';
 import { createPlaces, createScaler } from './runner-scale.js';
@@ -88,6 +89,7 @@ export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env,
     hosts: Object.fromEntries(['github', 'gitlab'].map((h) => [h, { token: get(`KANBAN_${h.toUpperCase()}_TOKEN`), url: get(`KANBAN_${h.toUpperCase()}_URL`), ca: get('KANBAN_CA_FILE') }])),
     // The account that the lead's daily update is sent with, if there is one (mailer.js).
     mailFile: get('KANBAN_MAIL_FILE') || path.join(REPO_ROOT, 'data', 'mail.json'),
+    dataDir: path.join(REPO_ROOT, 'data'),
     enable: false,
     once: false,
     untilLoopEnds: false,
@@ -181,8 +183,21 @@ const revParse = async (cwd, ref) => {
   return out.ok ? out.stdout : null;
 };
 
+// `git worktree` reads all worktrees of the repo, and gives up on one that another job or an agent is just making. It has changed nothing then,
+// so it is asked again.
+async function gitWorktree(repo, args) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await git(repo, ['worktree', ...args]);
+    } catch (err) {
+      if (attempt >= 6 || !/worktrees[/\\][^/\\]+[/\\]commondir/.test(err.message)) throw err;
+      await rest(50 * attempt);
+    }
+  }
+}
+
 const worktrees = async (repo) =>
-  (await git(repo, ['worktree', 'list', '--porcelain'])).stdout.split('\n\n').map((block) => {
+  (await gitWorktree(repo, ['list', '--porcelain'])).stdout.split('\n\n').map((block) => {
     const get = (key) => block.match(new RegExp(`^${key} (.*)$`, 'm'))?.[1] ?? null;
     return { path: get('worktree'), branch: get('branch') };
   });
@@ -193,7 +208,14 @@ export async function forgetWorktree(repo, dir) {
   const common = (await git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'], { allowFail: true })).stdout;
   const all = path.join(common, 'worktrees');
   const same = [dir, real(dir)].map((d) => path.join(d, '.git'));
-  for (const name of common && fs.existsSync(all) ? fs.readdirSync(all) : []) {
+  let names = [];
+  try {
+    if (common) names = fs.readdirSync(all);
+  } catch (err) {
+    // Git removes the folder with the last worktree in it, which may be that of another job that ends at the same moment.
+    if (err.code !== 'ENOENT') throw err;
+  }
+  for (const name of names) {
     if (same.includes(readText(path.join(all, name, 'gitdir')).trim())) fs.rmSync(path.join(all, name), { recursive: true, force: true });
   }
 }
@@ -217,7 +239,7 @@ export async function withCheckout(repo, commit, workDir, label, fn) {
   const dir = fs.mkdtempSync(path.join(workDir, `${label}-${process.pid}-`));
   inUse.add(dir);
   try {
-    await git(repo, ['worktree', 'add', '--detach', '--force', dir, commit]);
+    await gitWorktree(repo, ['add', '--detach', '--force', dir, commit]);
     return await fn(dir);
   } finally {
     await removeCheckout(repo, dir);
@@ -1128,6 +1150,9 @@ export function runnerClient(opts, fetchFn = fetch) {
     claimMails: (body) => call('POST', '/api/runner/mails/claim', body, {}, opts.signal),
     endMails: (receiver) => call('POST', '/api/runner/mails/off', { receiver }),
     reportMail: (id, result) => call('POST', `/api/runner/mails/${encodeURIComponent(id)}/report`, result),
+    claimDeliveries: (projects) => call('POST', '/api/runner/deliveries/claim', { projects }, {}, opts.signal),
+    startDelivery: (body) => call('POST', '/api/runner/deliveries/start', body),
+    reportDelivery: (id, body) => call('POST', `/api/runner/deliveries/${id}/report`, body),
     heartbeat: (id, lease, scale) => call('POST', `/api/runner/jobs/${id}/heartbeat`, { lease, ...(scale && { scale }) }),
     finish: (id, result) => call('POST', `/api/runner/jobs/${id}/finish`, result),
     me: () => call('GET', '/api/auth'),
@@ -1433,12 +1458,14 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
   const reading = reads ? serveReads({ ...opts, once: false, signal }, beside, log) : null;
   const following = opts.once ? null : followPulls({ ...opts, signal }, beside, log);
   const mailing = opts.once || !opts.mailFile ? null : sendUpdates({ ...opts, signal }, beside, log);
+  // Finished work goes on to users, where the project says how. Only from this machine's own board.
+  const delivering = opts.once || opts.token ? null : followMain({ ...opts, signal }, beside, log);
   try {
     await pump();
     if (opts.once) await followPulls(opts, client, log);
   } finally {
     done.abort();
-    await Promise.all([reading, following, mailing]);
+    await Promise.all([reading, following, mailing, delivering]);
     // Stopped, it says so. One that only ran out of work (once) is expected back, and keeps its place among the machines.
     await Promise.all([reads && beside.leaveReads(), opts.signal?.aborted && client.leave()]);
   }

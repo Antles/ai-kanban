@@ -563,6 +563,11 @@ that built no part of it repeats the check that was fixed before building, on th
 changed. What nobody can count gets a trial: an agent does a user's task in both versions, without being told which one is newer. That shows
 whether something is easier to do, not whether people want it.
 
+**It can bring finished work to your users by itself,** if you say how. Write a command into Project settings → Repository, under "After a merge into the main
+branch, run". While the lead runs, the runner starts it on your machine each time work that passed its review is on the main branch, and marks the
+bets that users have then. If it fails, that becomes the next thing to fix, and the Lead view shows what it said. If it ends with 75, something
+else was in the way, and it is tried again later. Empty, which is the default, nothing goes out. Agents can't change it. It is there on personal boards only.
+
 **One update a day** says what came of it, and takes about a minute to read. It is at the top of the Lead view, opens with what changed, or says
 that nothing did, and shows what didn't help as plainly as what did. Each line leads to the task, bet, finding or web page behind it. It also says
 what needs you, what comes next and what nobody tested. Earlier days stay as they were, and a week or a month fits on one page too. **Save**
@@ -836,6 +841,31 @@ Get the new version and start it: `git pull && docker compose up -d --build`, or
 `...-before-upgrade.db`, even with scheduled backups off, and the log says where it is. The upgrade then happens
 in full or not at all. If it fails, the board stops, your data is as it was, and the version you had before can still use it.
 
+**Or let one command do it, with proof,** if you run the board with Docker from a clone of its repo and work on it, or let agents work on it:
+
+```sh
+npm run update-board
+```
+
+It brings what is on the main branch (of `origin`, if there is one) to the board that runs from this folder:
+
+1. It looks through the new lines, commit messages and pull requests for keys, and for names of your other projects.
+2. It runs every test, on Linux with the oldest Node that is supported and on your machine.
+3. It builds the new version, from the commit and not from the files in your folder.
+4. It tries the upgrade on a copy of your data, without a network. Every project has to have the same tasks in the same columns.
+5. It watches the running loops there for 80 seconds, next to the version that you have now, and does what your agents do first: keep a claim, ask for a turn.
+6. It keeps the version you have now under a name of its own.
+7. It asks a lead that runs from here to finish its turns, and exchanges the version. The new one opens your data where nobody can reach it, and is compared
+   with before. Only then it is there for everybody. The board is away for a few seconds, or longer if it has gigabytes.
+8. It watches the loops and claims for another 80 seconds. Then the lead goes on, in the same window.
+
+The first thing that is wrong ends it, and up to step 6 nothing on your board has changed. If something is wrong after that, the board goes back to
+the version and the data from before by itself. If agents had already done something on the new one, it says what, and keeps all of it. Ctrl-C stops
+it too, until the exchange begins in step 7. From there it goes on to the new version or back to the old one, since the board would be down otherwise.
+It asks a person in a terminal nothing. An agent or a script can only start it if you put it into the project's settings (`deliver_command`), and then
+the lead does it by itself after each reviewed merge. It needs room on the disk for three copies of the database for a while.
+`npm run update-board -- --help` has the options.
+
 To go back after an upgrade that worked, start the version you had before. It refuses the newer board without touching it, and prints
 the command that restores the copy from before the upgrade. What was done on the board since then is lost.
 
@@ -861,6 +891,8 @@ src/upgrade.js   opens boards from other versions
 src/teams.js     teams, people, roles src/access.js    who may use each route and tool
 src/tokens.js    agents' and machines' tokens
 src/limits.js    wrong passwords, requests per token   src/tls.js   HTTPS
+src/deliveries.js   finished work on its way to users   scripts/deliver.js   starts the command for that
+scripts/update-board.js   a new version for the board that you use, with proof   scripts/board-docker.js   its Docker part
 scripts/runner.js    runs checks and merges on your machine, opens pull requests
 scripts/git-hosts.js what differs between git hosts (GitHub, GitLab)
 scripts/loop-bridge.js   runs agent CLIs (scripts/agents.js lists them)

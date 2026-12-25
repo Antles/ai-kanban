@@ -1,0 +1,3 @@
+# What every repo that a test makes starts with (GIT_TEMPLATE_DIR in quick-git.js). None lives long enough to need tidying up.
+[maintenance]
+	auto = false

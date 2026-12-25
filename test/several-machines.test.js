@@ -10,10 +10,11 @@ import { parseBridgeArgs, runAgents } from '../scripts/loop-bridge.js';
 import { boardApi, createWorker } from '../scripts/loop-worker.js';
 import { hasRunnerHere, runJob, runRunner, runnerClient } from '../scripts/runner.js';
 import { assertGentle, fakeGitHub } from './fake-git-host.js';
-import { startServer, tempRepo } from './helpers.js';
+import { cheapPasswords, commitOnBranch, startServer, tempRepo } from './helpers.js';
 import { CHECK, workDir } from './runner-helpers.js';
 
 const PASSWORD = 'correct horse battery';
+cheapPasswords();
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(what, check, ms = 15_000) {
   for (const end = Date.now() + ms; Date.now() < end; await wait(25)) {
@@ -28,18 +29,8 @@ function machine(t, from) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kanban-machine-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-  execFileSync('git', ['clone', '-q', from, dir]);
-  git('config', 'user.name', 't');
-  git('config', 'user.email', 't@t');
-  const commitOn = (branch, files) => {
-    git('checkout', '-q', '-B', branch, 'main');
-    for (const [f, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, f), text);
-    git('add', '-A');
-    git('commit', '-q', '-m', 'work');
-    const sha = git('rev-parse', 'HEAD');
-    git('checkout', '-q', 'main');
-    return sha;
-  };
+  execFileSync('git', ['clone', '-q', '-c', 'user.name=t', '-c', 'user.email=t@t', from, dir]);
+  const commitOn = (branch, files) => commitOnBranch(dir, branch, files, 'main');
   return { dir, git, commitOn };
 }
 

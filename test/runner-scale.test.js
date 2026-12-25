@@ -445,7 +445,7 @@ test('the bridge of npm run loop runs checks in parallel without any option when
       runnerLookMs: 30,
       runner: { workDir, checkTimeoutMinutes: 1, waitSeconds: 0, scaler: createScaler({ cpus: 10, max: 2, loadavg: () => 2 }) },
     },
-    { agents, signal: stop.signal, retryMs: 20, log: (tag, m) => log.push(`${tag}: ${m}`), sleep: () => sleep(20) },
+    { agents, signal: stop.signal, retryMs: 20, log: (tag, m) => log.push(`${tag}: ${m}`), deps: { sleep: () => sleep(20) } },
   );
   for (let i = 0; i < 400; i++) {
     const [s1, s2] = await Promise.all([get(one.key), get(two.key)]);

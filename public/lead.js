@@ -62,6 +62,25 @@ function restHtml({ rest, spent, out_of_usage: out, now }, { fullDate }) {
   ].filter(Boolean).join('');
 }
 
+// Finished work on its way to users, where the project does that by itself (deliver_command): the last time, and what it said.
+const DELIVERY = { running: ['chip-waiting', 'under way'], done: ['chip-proven', 'done'], failed: ['chip-blocked', 'failed'], later: ['chip-pending', 'waits'] };
+function deliveryHtml({ delivers, delivery: d, project }, { ago, fullDate, taskLink }) {
+  if (!d) return delivers ? '<div class="review-card"><h3>To your users</h3><p class="muted small">The next work that is reviewed and merged into the main branch goes to them by itself. You can change that in the project’s settings, under Repository.</p></div>' : '';
+  const [cls, label] = DELIVERY[d.state];
+  const n = `${d.tasks} finished ${d.tasks === 1 ? 'task' : 'tasks'}`;
+  const at = d.ended_at ?? d.started_at;
+  const words = {
+    running: `${n} on the way to your users.`,
+    done: `${n} reached your users.`,
+    failed: `${n} didn’t reach your users: ${esc(d.reason || 'the command failed')}`,
+    later: `${n} can’t reach your users now: ${esc(d.reason || 'nobody said why.')} It is tried again ${d.again_at ? `at about <time datetime="${esc(d.again_at)}">${esc(fullDate(d.again_at))}</time>` : 'later'}.`,
+  }[d.state];
+  return `<div class="review-card" data-delivery><h3>To your users</h3>
+    <p><span class="${cls}">${label}</span> ${words}</p>
+    <p class="muted small">Version <code>${esc(d.commit.slice(0, 8))}</code> of the main branch · <time title="${fullDate(at)}">${ago(at)}</time>${d.task ? ` · ${taskLink(d.task)} puts it right` : ''}${delivers ? '' : ` · switched off since in the settings of ${esc(project)}`}</p>
+    ${d.said ? `<details><summary class="small">What it said</summary><div class="copy-box"><pre>${esc(d.said)}</pre></div></details>` : ''}</div>`;
+}
+
 function headHtml(lead, { participants, fullDate }) {
   const on = lead.mode === 'lead' && ['running', 'paused'].includes(lead.status);
   const button = (action, label, kind = '') => `<button type="button" class="btn${kind}" data-lead-action="${action}">${label}</button>`;
@@ -151,6 +170,7 @@ function turnsHtml(turns, { ago, fullDate }) {
 export function leadHtml(lead, view) {
   return `<div class="review-main">${headHtml(lead, view)}
     ${view.updates ? updateHtml(view.updates, view) : ''}
+    ${lead.mode === 'lead' ? deliveryHtml(lead, view) : ''}
     ${lead.bets && view.bets ? betsHtml(lead.bets, { ...view, ...view.bets }) : ''}
     <div class="review-card"><h2>The brief</h2>
       <p class="muted small">Who the product is for and what counts as better for them. The lead judges every idea by this. What you write here stays: agents can suggest
