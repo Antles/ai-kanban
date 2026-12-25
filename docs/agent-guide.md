@@ -35,7 +35,10 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    **Submitting** (`submit`) hands work to the Director: a summary, the branch/commit, the files
    you changed and exact steps to verify. If the briefing lists `checks`, run each command yourself and report
    `{name, passed, output_tail}`; a required check that is missing or failed comes back in `warnings` (the submit
-   still goes through, and the reviewer sees them). When the project has a `repo_path`, the board also checks your
+   still goes through, and the reviewer sees them). If the handoff lists page files (HTML, CSS, `.jsx`, `.tsx`, `.vue`,
+   `.svelte`, or JavaScript under `public/`) and you attached no image, a warning starting "If this changes what people
+   see" asks you to look at the page and attach a picture of the changed part, or say in a comment why not. It goes once
+   you attach one. When the project has a `repo_path`, the board also checks your
    `commit` exists (or, without one, your `branch`): if the repo doesn't have it, the submit is a 409 and the task
    stays in progress, since a handoff pointing at nothing can't be reviewed. It takes `files` from the git diff if
    you leave them out (or compares them if you don't), and flags protected paths and files outside the task's `scope`
