@@ -63,6 +63,8 @@ Each version says what changed and whether you need to do anything when you upgr
 - Text that a git host doesn't show, on the line that opens a block of code, no longer reaches agents with a pull request's comments.
 - A merge that would touch a file somebody has uncommitted work in now waits for that person, and the board says so. Before, the work was sent back
   after five tries as if something were wrong with it. A file that git ignores isn't written over any more either.
+- A merge that puts a file or a link in place of a submodule deleted the submodule's folder, with ignored files in it such as an `.env`, and
+  with commits that were never pushed if its `.git` folder was in there. Now it waits, and the board says what is in there and what to do.
 - A merge waits while somebody is in the middle of a merge or rebase of the base branch. One that was cut off, or that finds another runner merging,
   doesn't count as a failed try, and the lock of a runner that was killed holds nobody up any more.
 - With pull requests: when one was merged shortly before the next round of its task was accepted, the board never heard that it was. Now the

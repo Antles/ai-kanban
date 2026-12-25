@@ -242,6 +242,18 @@ test('nothing that git does not know is lost where a folder and a file change pl
   }
 });
 
+test('a file that becomes a link lands, and so does a link that becomes a file', async () => {
+  const repo = await project('LINKS', { merge_queue: true });
+  for (const [files, link] of [[{ 'a.txt': { link: 'ok.txt' } }, true], [{ 'a.txt': 'a file again\n' }, false]]) {
+    const { key } = await work(repo, 'LINKS', files);
+    await run('LINKS');
+    await review(key, 'accept');
+    await run('LINKS');
+    assert.equal((await get(key)).status, 'done', JSON.stringify((await get(key)).merge));
+    assert.equal(fs.lstatSync(path.join(repo.dir, 'a.txt')).isSymbolicLink(), link);
+  }
+});
+
 test('a file of which only the case of the name changes is not in its own way', async () => {
   const repo = await project('CASE', { merge_queue: true });
   repo.commit({ 'Readme.md': 'x\n' }, 'readme');
