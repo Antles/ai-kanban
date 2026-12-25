@@ -89,7 +89,7 @@ export function parseLaunchArgs(argv = process.argv.slice(2), env = process.env)
     codexAgent: 'codex',
     codexBin: env.CODEX_BIN || 'codex',
     replace: '', // board agent this launch takes over from (swaps the loop participant first)
-    stallMinutes: 15, // silent this long while the loop runs = swapped out; 0 turns it off
+    stallMinutes: 15, // silent this long, on screen and to the board, while the loop runs = swapped out; 0 turns it off
     quietSeconds: 90, // how long a usage-limit message must sit on a still screen before the swap
     retryMinutes: 30, // how long an agent that ran out of usage rests before its turn comes back
     mode: 'auto', // auto | accept-edits | plan | default
@@ -790,7 +790,8 @@ Options:
   --codex-bin <path>         Path to codex binary (default: $CODEX_BIN or codex)
   --replace <agent>          Take over this agent's seat in the loop before launching, e.g.
                              --cli codex --replace antigravity
-  --stall-minutes <n>        Also swap an agent whose window shows no activity for n minutes while the loop runs
+  --stall-minutes <n>        Also swap an agent whose window shows no activity for n minutes while the loop runs,
+                             and that hasn't called loop_next_turn in that time
                              (default: 15; 0 turns it off)
   --quiet-seconds <n>        How long a usage-limit message must sit on a still screen before the swap (default: 90)
   --retry-minutes <n>        How long an agent that ran out of usage rests before its turn comes back; if it is still
