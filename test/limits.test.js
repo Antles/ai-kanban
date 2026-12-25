@@ -314,7 +314,10 @@ test('an agent that asks without end gets 429 and when to try again, and the oth
   const [token, other] = [await b.make(b.bob, 'bob-claude'), await b.make(b.ann, 'ann-claude')];
   assert.deepEqual([token.request_limit, token.requests_a_minute, token.over_limit_at], [null, 600, null]);
   const stuck = b.as(token);
-  const all = await Promise.all(Array.from({ length: 640 }, () => stuck.call('GET', '/api/projects')));
+  // A few at a time: a machine holds only so many connections that the board has not taken yet (128 on macOS), and with 640
+  // opened at once on a busy one, some time out before they are ever a request.
+  const all = [];
+  while (all.length < 640) all.push(...(await Promise.all(Array.from({ length: 64 }, () => stuck.call('GET', '/api/projects')))));
   assert.deepEqual([200, 429].map((status) => all.filter((r) => r.status === status).length), [600, 40]);
   const no = all.find((r) => r.status === 429);
   assert.deepEqual([no.after, no.body.retry_after_seconds], [6, 6]);
