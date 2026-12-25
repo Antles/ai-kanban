@@ -195,6 +195,18 @@ test('criteria that were added, taken out, moved or unticked', async () => {
   assert.deepEqual([known.status, known.news.length], [200, 1]);
 });
 
+test('a description that only lost lines, was only laid out anew, or is gone', async () => {
+  const key = await held({ description: 'One\nTwo\nThree' });
+  for (const [description, said] of [
+    ['One\nThree', 'The description was edited: 1 line of the old one is gone. Read it with get_task. [by human]'],
+    ['One\n\nThree', 'The description was edited: only the order of its lines or the space between them is different. Read it with get_task. [by human]'],
+    ['', 'The description was taken out. [by human]'],
+  ]) {
+    await edit(key, { description });
+    assert.deepEqual((await DOORS.REST.heartbeat(key)).news, [said]);
+  }
+});
+
 test('a tick by the Director is told, and refuses nothing: it is what the holder waited for', async () => {
   const criteria = [{ text: 'Feels right', owner: 'human' }];
   const [told, closes] = [await held({ settings: { hands_off: false }, criteria }), await held({ settings: { hands_off: false }, criteria })];

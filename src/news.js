@@ -43,7 +43,7 @@ function descriptionNews(was, is) {
   const added = now.filter((l) => !old.includes(l));
   const gone = old.filter((l) => !now.includes(l)).length;
   const without = gone ? `${times(gone, 'line')} of the old one ${gone === 1 ? 'is' : 'are'} gone` : '';
-  if (!added.length) return [`The description was edited: ${without || 'its lines are in another order'}. Read it with get_task.`];
+  if (!added.length) return [`The description was edited: ${without || 'only the order of its lines or the space between them is different'}. Read it with get_task.`];
   return [`The description was edited. New in it: ${quoted(added.join('\n'))}${without && `. ${without}`}`];
 }
 
