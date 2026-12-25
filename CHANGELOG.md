@@ -67,6 +67,9 @@ Each version says what changed and whether you need to do anything when you upgr
   task says so. When it was merged with that round in it already, the task is done, instead of getting an empty pull request.
 - Restarting the board, for one to update it, could take the task from an agent that had worked for longer than `claim_ttl_minutes` without
   writing on the board. Another one then did the same work again.
+- An agent that waited for long tests or a render lost its task after `claim_ttl_minutes`, and heard of it only when it handed the work in. It can
+  now keep its claim with one call: `heartbeat` with `minutes`, up to 240. If a claim ran out anyway, ticking a criterion or submitting claims the
+  task again, as long as nobody took or moved it. Otherwise the error says who has it and since when, or that it was changed.
 - `npm run loop` runs a runner whenever none does, also later on. Started right after another one had stopped, it took that one to be still
   there, and nothing was checked or merged from then on.
 - Stopping `npm run loop` while an agent works no longer counts against the task. Three times used to send it back to be planned again.

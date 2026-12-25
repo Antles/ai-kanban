@@ -487,6 +487,7 @@ const CALLS = {
   move_task: ({ c }) => ({ task: c.held, status: 'todo' }),
   claim_task: ({ c }) => ({ task: c.free }),
   release_task: ({ c }) => ({ task: c.held }),
+  heartbeat: ({ c }) => ({ task: c.held }),
   recheck_context: ({ c }) => ({ task: c.held, note: 'still right' }),
   check_criteria: ({ c }) => ({ task: c.held, items: [0], evidence: 'saw it' }),
   submit_for_review: ({ c }) => ({ task: c.plain, summary: 'Done', commit: ids.commit, branch: 'work' }),

@@ -168,6 +168,7 @@ export const TOOLS = {
   claim_task: tool('yes'),
   claim_next_task: tool('yes'),
   release_task: tool('own'),
+  heartbeat: tool('own'),
   recheck_context: tool('own'),
   check_criteria: tool('own'),
   submit_for_review: tool('own'),

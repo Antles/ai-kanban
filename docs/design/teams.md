@@ -453,6 +453,7 @@ compares it with this section.
 | `claim_task` | yes | Never `force` |
 | `claim_next_task` | yes | |
 | `release_task` | own | On team boards never `force` |
+| `heartbeat` | own | Keep a claim alive for a long check (optional `minutes`) |
 | `recheck_context` | own | |
 | `check_criteria` | own | Never `[director]` items |
 | `submit_for_review` | own | |

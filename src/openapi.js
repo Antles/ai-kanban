@@ -1166,7 +1166,19 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/tasks/{ref}/heartbeat': {
         parameters: [taskRef],
-        post: { summary: 'Keep a claim alive during a long turn, without touching the task', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: {
+          summary: 'Keep a claim alive during a long turn or check, without touching the task',
+          description:
+            'Pass minutes (1-240) to hold the claim past the default claim_ttl_minutes while waiting for long checks, tests or renders; sleep still does not count. Returns {key, claimed_by, minutes?, held_until?}. 409 if not claimed by you (names who took it and when, or when your claim expired).',
+          requestBody: body({
+            type: 'object',
+            properties: {
+              agent: { type: 'string' },
+              minutes: { type: 'number', minimum: 1, maximum: 240, description: 'Awake minutes from now to hold the claim (1-240)' },
+            },
+          }),
+          responses: { 200: json({ type: 'object' }), ...errors },
+        },
       },
       '/api/projects/{key}/claim-review': {
         parameters: [projectKey],
