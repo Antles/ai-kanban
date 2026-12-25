@@ -156,14 +156,27 @@ export function buildTextPrompt(turn, { project, agent, ...at }) {
   const t = turn.task;
   const lines = [`You are "${agent}", working on project ${project} with other AI agents. You're started for this one job and can't ask questions. You don't need to update any board: your last lines are read by a program.`];
   if (turn.action === 'implement') {
+    const checks = has(t.checks) ? t.checks : [];
+    // With runner_checks in the briefing, a runner is there to run every check that can be required. The optional ones stay with the agent.
+    const byRunner = checks.filter((c) => c.required || c.required_when_paths?.length);
+    const byAgent = checks.filter((c) => !byRunner.includes(c));
+    const line = (c) => `${c.name}: \`${c.command}\``;
+    const runnerLine = (c) => (c.required ? line(c) : `${line(c)} (when changing ${c.required_when_paths.join(', ')})`);
+    const checkSections = t.runner_checks
+      ? [
+          section('Checks the runner runs', `The runner runs these in a clean checkout after you finish, and sends the task back if one fails:\n${bullets(byRunner.map(runnerLine))}`),
+          section('Checks to run yourself', byAgent.length ? `The runner doesn't run ${byAgent.length === 1 ? 'this' : 'these'}:\n${bullets(byAgent.map(line))}` : ''),
+        ]
+      : [section('Checks that must pass', checks.length ? bullets(checks.map(line)) : '')];
+    const whatToRun = t.runner_checks ? `run only the tests that cover your change${byAgent.length ? ' and the checks to run yourself' : ''}` : 'run the checks';
     lines.push(
       `# Do this task${turn.is_rework ? ' again: it was sent back, and the latest comments say why' : ''}`,
       ...taskSections(t),
       section('Where it was left', t.checkpoint?.body),
       comments(t),
-      section('Checks that must pass', has(t.checks) ? bullets(t.checks.map((c) => `${c.name}: \`${c.command}\``)) : ''),
+      ...checkSections,
       `# How to work
-Work in the current folder only: it's a git checkout made for this task. ${t.workspace?.setup ? `Set it up first if that hasn't been done: \`${t.workspace.setup}\`. ` : ''}Make the change, run the checks, and fix what fails. Never weaken or delete a test to make it pass. You may commit; anything you leave uncommitted is committed for you. Don't merge, switch branches or push.
+Work in the current folder only: it's a git checkout made for this task. ${t.workspace?.setup ? `Set it up first if that hasn't been done: \`${t.workspace.setup}\`. ` : ''}Make the change, ${whatToRun}, and fix what fails. Never weaken or delete a test to make it pass. You may commit; anything you leave uncommitted is committed for you. Don't merge, switch branches or push.
 
 # How to end
 End your answer with these lines:

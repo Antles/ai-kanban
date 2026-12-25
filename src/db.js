@@ -731,6 +731,18 @@ export const MIGRATIONS = [
     DELETE FROM heard WHERE task_id = NEW.id;
   END;`,
 
+  // KB-154: how many checks a runner runs at once, whether it picks that itself, and why it last changed.
+  `CREATE TABLE runner_scale (
+    name       TEXT NOT NULL,
+    token_id   INTEGER NOT NULL DEFAULT 0,
+    at_once    INTEGER NOT NULL,
+    auto       INTEGER NOT NULL DEFAULT 1,
+    max        INTEGER NOT NULL,
+    reason     TEXT,
+    changed_at TEXT NOT NULL,
+    PRIMARY KEY (name, token_id)
+  );`,
+
   // Finished work on its way to users (KB-152, src/deliveries.js). sha: the commit of the main branch. covers: the commits of the accepted work
   // that it brings. said: the end of what the command printed. task_id: the task that puts right what went wrong.
   `CREATE TABLE deliveries (

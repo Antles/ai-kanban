@@ -183,7 +183,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
     return ctx.runner;
   };
   router.get('/api/projects/:key/runner', (ctx) => kanban.jobs.status(ctx.params.key));
-  router.post('/api/runner/claim', async (ctx) => ({ job: await kanban.jobs.claim(ctx.actor, ctx.body, { ...runner(ctx), signal: ctx.signal }) }));
+  router.post('/api/runner/claim', async (ctx) => kanban.jobs.claimWithQueue(ctx.actor, ctx.body, { ...runner(ctx), signal: ctx.signal }));
   // The board's questions about code that is on the runner's machine, and the answers (src/runner-reads.js).
   // Two teams can have a runner of the same name, so here one is known by its token if it has one.
   const reader = (ctx) => (runner(ctx), ctx.caller?.key ?? ctx.actor);

@@ -46,7 +46,7 @@ export class Stop extends Error {}
 // ------------------------------------------------------------------ what was asked
 
 // Options that go to the bridge as they are.
-const WITH_VALUE = ['--budget-minutes', '--budget-tokens', '--budget-cost', '--per', '--looks', '--agents-file', '--turn-timeout', '--retry-minutes', '--wait', '--poll'];
+const WITH_VALUE = ['--budget-minutes', '--budget-tokens', '--budget-cost', '--per', '--looks', '--agents-file', '--turn-timeout', '--retry-minutes', '--wait', '--poll', '--checks'];
 
 export function parseLeadArgs(argv = process.argv.slice(2), env = process.env) {
   const opts = { folder: '', key: '', agents: '', base: '', test: '', setup: '', url: '', stopBoard: false, help: false, keepRunning: false, stayAwake: false, background: false, status: false, stop: false, bridge: [] };
@@ -673,7 +673,7 @@ AI Kanban lead for ${short(repo.dir)}
 // ------------------------------------------------------------------ day after day (KB-112)
 
 // Options of the bridge that the board doesn't keep, for a lead that starts by itself.
-const KEPT = ['--agents-file', '--turn-timeout', '--retry-minutes', '--wait', '--poll'];
+const KEPT = ['--agents-file', '--turn-timeout', '--retry-minutes', '--wait', '--poll', '--checks'];
 const forever = (bridge) => bridge.flatMap((arg, i) => (KEPT.includes(arg) ? [arg, bridge[i + 1]] : []));
 
 // What a lead in the background knows of the terminal that it was started from. No keys: launchd's file is no place for them.
