@@ -1,5 +1,6 @@
 // All board logic lives here. The REST API and the MCP endpoint are thin
 // adapters over this class, so both behave identically.
+import { acceptedBeforeConflict, isConflictBounce, mergeStep, reviewNote, reworkNote } from './accepted.js';
 import { Awake, Heard, savedNaps, saveNap } from './awake.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1179,11 +1180,14 @@ function reviewInstructions(task) {
   return (
     `Review ${task.key} (submitted by ${h.submitted_by ?? task.assignee}). ` +
     (h.pushed ? `If your clone lacks its commit, run \`git fetch origin ${h.pushed.branch}\` first. Read and test ${h.pushed.commit.slice(0, 10)}. ` : '') +
+    (task.accepted_work ? `${task.accepted_work.note} ` : '') +
     (ran.length
-      ? `The runner already passed ${ran.join(', ')} on ${h.proof.commit.slice(0, 10)} in a clean checkout, so don't rerun the checks. Judge what they can't: does the diff meet every criterion, is it the right change, and would the tests fail if it broke? `
+      ? `The runner already passed ${ran.join(', ')} on ${h.proof.commit.slice(0, 10)} in a clean checkout, so don't rerun the checks. ${task.accepted_work ? '' : "Judge what they can't: does the diff meet every criterion, is it the right change, and would the tests fail if it broke? "}`
       : h.proof
-        ? 'No required check covers the files it changed, so the runner ran nothing. Inspect the diff, criteria evidence and verify steps, and run whatever applies yourself. '
-        : 'Inspect the handoff, diff, criteria evidence, verify steps, and run the project checks. ') +
+        ? `No required check covers the files it changed, so the runner ran nothing. ${task.accepted_work ? 'Run whatever applies to what changed yourself. ' : 'Inspect the diff, criteria evidence and verify steps, and run whatever applies yourself. '}`
+        : task.accepted_work
+          ? 'Run the project checks. '
+          : 'Inspect the handoff, diff, criteria evidence, verify steps, and run the project checks. ') +
     (h.no_code ? 'It says no files changed, so nothing was checked: make sure that is right for this task. ' : '') +
     (thinner.length ? `It removes more test code than it adds (${thinner.slice(0, 5).join(', ')}): make sure no check was weakened to pass. ` : '') +
     ((h.files ?? []).some(isPageFile)
@@ -2867,6 +2871,7 @@ export class Kanban {
     // Only for whoever is building: reviewers get reviewBriefing(), which says what the runner already passed.
     const runnerChecks = task.status === 'in_progress' ? this.runnerChecksFor(project, settings) : null;
     const lessons = this.lessons.forTask(this.taskRow(task.key));
+    const accepted = this.acceptedWork(task, settings);
     const epicTitle = task.epic ? this.taskRow(task.epic).title : null;
     const matched = sections.filter((sec) => sectionMatches(sec, task, epicTitle));
     const product = this.lead.forTask(project.id);
@@ -2882,6 +2887,7 @@ export class Kanban {
       title,
       checkpoint,
       ...(drift && { context_drift: drift }),
+      ...(accepted && { accepted_work: accepted }),
       ...rest,
       agent_brief: brief,
       ...(matched.length && { brief_sections: matched.map(sectionTitle) }),
@@ -3442,6 +3448,35 @@ export class Kanban {
     return this.q("SELECT COUNT(*) AS n FROM activity WHERE task_id = ? AND action = 'submitted'").get(taskId).n;
   }
 
+  // How many rounds after `since` ended only in a merge conflict.
+  conflictRounds(taskId, since) {
+    let [round, conflicts] = [0, 0];
+    for (const { action, detail } of this.taskEvents(taskId)) {
+      if (action === 'submitted') round += 1;
+      else if (round > since && isConflictBounce(action, detail)) conflicts += 1;
+    }
+    return conflicts;
+  }
+
+  taskEvents(taskId) {
+    return this.q('SELECT action, detail FROM activity WHERE task_id = ? ORDER BY id')
+      .all(taskId)
+      .map(({ action, detail }) => ({ action, detail: JSON.parse(detail) }));
+  }
+
+  // For the briefing of accepted work that a merge conflict sent back: {commit, conflicts, note}, or null. The builder gets it while the
+  // conflict is what it works on, the reviewer until the work is accepted again.
+  acceptedWork(task, settings) {
+    const building = ['todo', 'in_progress'].includes(task.status) && task.rework;
+    if (!building && task.status !== 'review') return null;
+    const found = acceptedBeforeConflict(this.taskEvents(task.id));
+    if (!found || (building && !found.latest)) return null;
+    const note = building
+      ? reworkNote(found, mergeStep(Boolean(settings.pull_requests), settings.base_branch ?? task.repo?.base_branch))
+      : reviewNote(found, task.handoff?.commit_sha ?? task.handoff?.commit);
+    return { commit: found.commit, conflicts: found.files, note };
+  }
+
   // An agent hands finished work to the human: what changed, where, and how to check it.
   async submitForReview(ref, input, actor, { role = 'agent' } = {}) {
     const submittable = (row, { allowExpired = false } = {}) => {
@@ -3825,15 +3860,17 @@ export class Kanban {
   // comment. It stays with the agent that submitted it, unless that agent left the running loop or the
   // round limit is reached: then it's unassigned and, in a loop, a planner rethinks it first (escalate).
   // Used by reviewTask, by the runner's failures, and for what people say on a pull request (outside: {host, url} of it). In a tx.
-  sendBack(row, { actor, heading, feedback, outside = null, ts = now() }) {
+  // conflictOnly: accepted work that only has to be merged again. That says nothing against it, so it counts toward no round limit.
+  sendBack(row, { actor, heading, feedback, outside = null, ts = now(), conflictOnly = false }) {
     const settings = this.settingsFor(row.project_id);
     const loop = this.loopRow(row.project_id);
     const running = loop?.status === 'running';
     const maxRounds = settings.max_review_rounds || (running ? Number(JSON.parse(loop.config || '{}').max_review_rounds) || 0 : 0);
     const round = Math.max(1, this.reviewRound(row.id));
     // Rounds spent before a planner last rethought the task don't count against the new plan.
-    const used = round - (readEscalation(row)?.rounds_at ?? 0);
-    const limitReached = maxRounds > 0 && used >= maxRounds;
+    const since = readEscalation(row)?.rounds_at ?? 0;
+    const used = round - since - this.conflictRounds(row.id, since);
+    const limitReached = !conflictOnly && maxRounds > 0 && used >= maxRounds;
     const submitter = this.latestSubmitter(row);
     const agents = running ? JSON.parse(loop.participants || '[]').map((p) => p.agent.toLowerCase()) : [];
     const leftLoop = Boolean(submitter) && agents.length > 0 && !agents.includes(submitter.toLowerCase());
@@ -6146,7 +6183,9 @@ export class Kanban {
           is_rework: step.isRework,
           task,
           instructions:
-            `${step.isRework ? `Address review feedback (latest comment) on ${task.key}` : `Implement ${task.key}`}. ` +
+            (task.accepted_work
+              ? `Resolve the merge conflict on ${task.key}. ${task.accepted_work.note} `
+              : `${step.isRework ? `Address review feedback (latest comment) on ${task.key}` : `Implement ${task.key}`}. `) +
             'Read the briefing, context files, upstream handoffs, and decisions. ' +
             (task.context_drift ? 'Its context has drifted: do what context_drift says first. ' : '') +
             (task.workspace ? `${task.workspace.rule} ` : '') +

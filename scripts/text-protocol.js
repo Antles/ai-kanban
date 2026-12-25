@@ -170,13 +170,13 @@ export function buildTextPrompt(turn, { project, agent, ...at }) {
       : [section('Checks that must pass', checks.length ? bullets(checks.map(line)) : '')];
     const whatToRun = t.runner_checks ? `run only the tests that cover your change${byAgent.length ? ' and the checks to run yourself' : ''}` : 'run the checks';
     lines.push(
-      `# Do this task${turn.is_rework ? ' again: it was sent back, and the latest comments say why' : ''}`,
+      t.accepted_work ? `# Resolve a merge conflict in accepted work\n${t.accepted_work.note}` : `# Do this task${turn.is_rework ? ' again: it was sent back, and the latest comments say why' : ''}`,
       ...taskSections(t),
       section('Where it was left', t.checkpoint?.body),
       comments(t),
       ...checkSections,
       `# How to work
-Work in the current folder only: it's a git checkout made for this task. ${t.workspace?.setup ? `Set it up first if that hasn't been done: \`${t.workspace.setup}\`. ` : ''}Make the change, ${whatToRun}, and fix what fails. Never weaken or delete a test to make it pass. You may commit; anything you leave uncommitted is committed for you. Don't merge, switch branches or push.
+Work in the current folder only: it's a git checkout made for this task. ${t.workspace?.setup ? `Set it up first if that hasn't been done: \`${t.workspace.setup}\`. ` : ''}${t.accepted_work ? 'Resolve the conflict' : 'Make the change'}, ${whatToRun}, and fix what fails. Never weaken or delete a test to make it pass. You may commit; anything you leave uncommitted is committed for you. ${t.accepted_work ? "Merge only the base branch, and don't switch branches or push." : "Don't merge, switch branches or push."}
 
 # How to end
 End your answer with these lines:
@@ -202,7 +202,7 @@ BLOCKED: <why, and what the next agent should know>`,
       comments(t),
       `# How to work
 ${turn.instructions.replace(/Then call review_task[\s\S]*$/, '').trim()}
-The work is commit ${h.commit ?? h.commit_sha ?? h.branch ?? '(none given)'}; compare it with ${t.repo?.base_branch ?? 'the base branch'} (git diff ${t.repo?.base_branch ?? 'main'}...${h.commit ?? h.branch ?? 'HEAD'}). Don't change any file.
+The work is commit ${h.commit ?? h.commit_sha ?? h.branch ?? '(none given)'}; ${t.accepted_work ? `compare it with the accepted commit ${t.accepted_work.commit}, as said above` : `compare it with ${t.repo?.base_branch ?? 'the base branch'} (git diff ${t.repo?.base_branch ?? 'main'}...${h.commit ?? h.branch ?? 'HEAD'})`}. Don't change any file.
 
 # How to end
 End your answer with these lines:

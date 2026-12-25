@@ -516,6 +516,15 @@ export function buildOpenApi(baseUrl) {
                 decisions: { type: 'array', items: ref('Decision'), description: 'Briefings only: up to 10 decisions tagged with the task\'s labels or epic' },
                 checks: { type: 'array', items: { type: 'object' }, description: 'Briefings only: the project checks to run and report' },
                 runner_checks: { type: 'string', description: 'Building briefings only, when verification is on and a runner is online: names the checks the runner will run and asks to run only the tests covering the change' },
+                accepted_work: {
+                  type: 'object',
+                  description: 'Only for accepted work that a merge conflict sent back: for whoever solves it, and then for its reviewer',
+                  properties: {
+                    commit: { type: 'string', description: 'The commit that was accepted' },
+                    conflicts: { type: 'array', items: { type: 'string' }, description: 'The files that conflicted' },
+                    note: { type: 'string', description: 'What to do: solve only the conflict, or check what changed since that commit' },
+                  },
+                },
                 reviews: { type: 'array', items: { type: 'object' }, description: 'Submissions and verdicts, oldest first: {event, round, by, agent, vendor, owner, at} as they were then, or person: true for a person. rule: the reviewer_rule, if it was not the default' },
                 activity: { type: 'array', items: ref('Activity') },
               },

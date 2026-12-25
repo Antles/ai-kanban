@@ -1,0 +1,176 @@
+// Accepted work that conflicts with the base branch: the agent only solves the conflict, the next reviewer only looks at what changed,
+// and it counts against nobody.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { startServer, tempRepo } from './helpers.js';
+import { runnerKit, workDir } from './runner-helpers.js';
+import { acceptedBeforeConflict } from '../src/accepted.js';
+import { conflictsWith, isIn } from '../scripts/runner.js';
+import { buildTextPrompt } from '../scripts/text-protocol.js';
+
+let s;
+const { project, run, get, work, review } = runnerKit(() => s);
+before(async () => {
+  s = await startServer();
+});
+after(async () => {
+  await s.close();
+  fs.rmSync(workDir, { recursive: true, force: true });
+});
+
+// Two tasks that change the same line: the first lands, the second comes back.
+async function clash(key, { rounds = 2, beforeItComesBack } = {}) {
+  const repo = await project(key, { merge_queue: true, max_review_rounds: rounds });
+  const one = await work(repo, key, { 'a.txt': 'one\n' });
+  const two = await work(repo, key, { 'a.txt': 'two\n' });
+  await run(key);
+  await review(one.key, 'accept');
+  await review(two.key, 'accept');
+  await beforeItComesBack?.();
+  await run(key);
+  assert.equal((await get(two.key)).status, 'todo');
+  return { repo, two };
+}
+
+// The agent merges the base in and hands it in again.
+async function resolve(repo, { key }, content) {
+  const dir = path.join(workDir, `resolve-${key}-${content.length}`);
+  repo.git('worktree', 'add', '-q', dir, `kanban/${key.toLowerCase()}`);
+  try {
+    repo.git('-C', dir, 'merge', 'main');
+  } catch {}
+  fs.writeFileSync(path.join(dir, 'a.txt'), content);
+  repo.git('-C', dir, 'commit', '-qam', 'merge main');
+  const commit = repo.git('-C', dir, 'rev-parse', 'HEAD');
+  repo.git('worktree', 'remove', '--force', dir);
+  const res = await s.call('POST', `/api/tasks/${key}/submit`, { summary: 'merged', commit, checks: [] }, 'ann');
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  return commit;
+}
+
+test('a conflict-only return tells the builder to solve just that, and the reviewer to look at what changed', async () => {
+  const { repo, two } = await clash('DELTA');
+  const accepted = two.commit.slice(0, 10);
+
+  const briefing = (await s.call('POST', `/api/tasks/${two.key}/claim`, {}, 'ann')).body;
+  assert.equal(briefing.accepted_work.commit, two.commit);
+  assert.deepEqual(briefing.accepted_work.conflicts, ['a.txt']);
+  assert.match(briefing.accepted_work.note, new RegExp(`\`${accepted}\` was reviewed and accepted.*conflicts in \`a\\.txt\`.*Only resolve the conflict: merge the base branch`));
+  assert.match((await get(two.key)).comments.at(-1).body, new RegExp(`\`${accepted}\` was reviewed and accepted`));
+  const prompt = buildTextPrompt({ action: 'implement', is_rework: true, task: briefing }, { project: 'DELTA', agent: 'ann' });
+  assert.match(prompt, /# Resolve a merge conflict in accepted work/);
+  assert.match(prompt, /Merge only the base branch/);
+  assert.doesNotMatch(prompt, /Don't merge/);
+
+  const head = await resolve(repo, two, 'one and two\n');
+  await run('DELTA');
+  const claim = await s.call('POST', '/api/projects/DELTA/claim-review', {}, 'bob');
+  assert.equal(claim.status, 200, JSON.stringify(claim.body));
+  const { note, commit } = claim.body.accepted_work;
+  assert.equal(commit, two.commit);
+  assert.match(note, new RegExp(`git log --first-parent ${accepted}\\.\\.${head.slice(0, 10)}`));
+  assert.match(note, /Don't review everything again.*which should be the conflict resolution/);
+  assert.match(note, /comments made since it came back ask for is done/);
+  assert.match(note, new RegExp(`Ask for changes if nothing changed since ${accepted} or the base branch isn't merged in`));
+
+  // Accepted again and landed: nothing of it is left to say.
+  await review(two.key, 'accept');
+  await run('DELTA');
+  const done = await get(two.key);
+  assert.equal(done.status, 'done');
+});
+
+test('the loop hands out the conflict as its own kind of rework and review', async () => {
+  const { repo, two } = await clash('LOOP');
+  const participants = [{ agent: 'ann', roles: ['implement'] }, { agent: 'bob', roles: ['review'] }];
+  const started = await s.director('POST', '/api/projects/LOOP/loop/start', { goal: 'g', participants });
+  assert.ok(started.status < 300, JSON.stringify(started.body));
+  const turn = async (agent) => (await s.call('POST', '/api/projects/LOOP/loop/next', { agent }, agent)).body;
+
+  const build = await turn('ann');
+  assert.equal(build.action, 'implement');
+  assert.match(build.instructions, new RegExp(`^Resolve the merge conflict on ${two.key}\\. .*Only resolve the conflict`));
+  assert.doesNotMatch(build.instructions, /Address review feedback/);
+
+  await resolve(repo, two, 'one and two\n');
+  await run('LOOP');
+  const check = await turn('bob');
+  assert.equal(check.action, 'review', JSON.stringify(check));
+  assert.match(check.instructions, /was accepted before.*git show --remerge-diff/);
+  assert.doesNotMatch(check.instructions, /does the diff meet every criterion/);
+  const prompt = buildTextPrompt(check, { project: 'LOOP', agent: 'bob' });
+  assert.match(prompt, new RegExp(`compare it with the accepted commit ${two.commit}`));
+  assert.doesNotMatch(prompt, /git diff main\.\.\./);
+});
+
+test('a conflict counts against no round limit', async () => {
+  // The limit is 2 rounds. The conflict ends the first, so the rejection of the second is only the first that counts.
+  const { repo, two } = await clash('ROUNDS');
+  await s.call('POST', `/api/tasks/${two.key}/claim`, {}, 'ann');
+  await resolve(repo, two, 'one and two\n');
+  await run('ROUNDS');
+  const rejected = (await review(two.key, 'changes')).body;
+  assert.equal(rejected.review_limit_reached, undefined);
+  assert.equal(rejected.assignee, 'ann');
+  // What the reviewer rejected is ordinary rework.
+  const again = (await s.call('POST', `/api/tasks/${two.key}/claim`, {}, 'ann')).body;
+  assert.equal(again.accepted_work, undefined);
+});
+
+test('a conflict in the last allowed round takes the task from nobody', async () => {
+  // Only a running loop takes a task away at the limit.
+  const participants = [{ agent: 'ann', roles: ['implement'] }, { agent: 'bob', roles: ['review'] }];
+  const beforeItComesBack = async () => {
+    const started = await s.director('POST', '/api/projects/LAST/loop/start', { goal: 'g', participants });
+    assert.ok(started.status < 300, JSON.stringify(started.body));
+  };
+  const { two } = await clash('LAST', { rounds: 1, beforeItComesBack });
+  const task = await get(two.key);
+  assert.equal(task.assignee, 'ann');
+  assert.ok(!task.comments.some((c) => /Review limit reached/.test(c.body)));
+  const actions = (await s.call('GET', `/api/activity?task=${two.key}`)).body.map((a) => a.action);
+  assert.ok(actions.includes('merge_failed'));
+  assert.ok(!actions.includes('escalated'), actions.join());
+});
+
+test('only a return for conflicts alone keeps the acceptance, until something ends it', () => {
+  const bounce = { action: 'merge_failed', detail: { commit: 'c1', failed: [], conflicts: ['a'] } };
+  assert.deepEqual(acceptedBeforeConflict([bounce]), { commit: 'c1', files: ['a'], latest: true });
+  assert.equal(acceptedBeforeConflict([{ action: 'merge_failed', detail: { commit: 'c1', failed: ['test'] } }]), null);
+  assert.equal(acceptedBeforeConflict([bounce, { action: 'verify_failed', detail: {} }]).latest, false);
+  for (const end of [
+    { action: 'merged', detail: {} },
+    { action: 'reviewed', detail: { verdict: 'accepted' } },
+    { action: 'escalated', detail: {} },
+    { action: 'pull_request_changes', detail: { changes: {} } },
+    { action: 'updated', detail: { changes: { criteria: [] } } },
+  ]) {
+    assert.equal(acceptedBeforeConflict([bounce, end]), null, end.action);
+  }
+});
+
+test('the pull request check goes by the .gitattributes of the base commit, also when it is not checked out', async (t) => {
+  const repo = tempRepo();
+  repo.git('config', 'user.name', 't');
+  repo.git('config', 'user.email', 't@t');
+  repo.commit({ 'log.txt': 'start\n' }, 'start');
+  repo.git('branch', 'old');
+  repo.commit({ '.gitattributes': 'log.txt merge=union\n', 'log.txt': 'start\nbase\n' }, 'base');
+  const base = repo.git('rev-parse', 'HEAD');
+  repo.git('checkout', '-q', '-b', 'work', 'old');
+  repo.commit({ 'log.txt': 'start\nwork\n' }, 'work');
+  const commit = repo.git('rev-parse', 'HEAD');
+  assert.equal(fs.existsSync(path.join(repo.dir, '.gitattributes')), false);
+  const [major, minor] = repo.git('--version').match(/\d+/g).map(Number);
+  if (major === 2 && minor < 41) return t.skip('git before 2.41 reads attributes from the checkout only');
+  assert.deepEqual(await conflictsWith(repo.dir, base, commit), []);
+  assert.equal(await isIn(repo.dir, commit, base), false);
+  // Squashed onto the base branch, beside its own line: only a union merge sees that the work is in it.
+  repo.git('checkout', '-q', 'main');
+  repo.commit({ 'log.txt': 'start\nbase\nwork\n' }, 'squashed');
+  const squashed = repo.git('rev-parse', 'HEAD');
+  repo.git('checkout', '-q', 'old');
+  assert.equal(await isIn(repo.dir, commit, squashed), true);
+});
