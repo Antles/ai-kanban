@@ -508,6 +508,7 @@ export function buildOpenApi(baseUrl) {
                 },
                 decisions: { type: 'array', items: ref('Decision'), description: 'Briefings only: up to 10 decisions tagged with the task\'s labels or epic' },
                 checks: { type: 'array', items: { type: 'object' }, description: 'Briefings only: the project checks to run and report' },
+                runner_checks: { type: 'string', description: 'Building briefings only, when verification is on and a runner is online: names the checks the runner will run and asks to run only the tests covering the change' },
                 reviews: { type: 'array', items: { type: 'object' }, description: 'Submissions and verdicts, oldest first: {event, round, by, agent, vendor, owner, at} as they were then, or person: true for a person. rule: the reviewer_rule, if it was not the default' },
                 activity: { type: 'array', items: ref('Activity') },
               },

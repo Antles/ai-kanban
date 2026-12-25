@@ -1132,6 +1132,43 @@ function mergedWork({ pull_requests: host, base_branch: base }) {
   return `Merged work is on ${branch}, as it is on ${gitHost(host).label}: run \`git fetch origin\` if your clone is behind, and judge that, not what happens to be checked out. `;
 }
 
+// Checks the runner runs on a submission: always-required ones, and path-conditional ones.
+function runnerChecksFor(settings) {
+  return settings.checks.filter((c) => c.required || c.required_when_paths?.length);
+}
+
+// Optional checks stay the agent's to run and report (see RunnerJobs.checksFor).
+function agentChecksFor(settings) {
+  return settings.checks.filter((c) => !c.required && !c.required_when_paths?.length);
+}
+
+function formatRunnerChecks(checks) {
+  return checks
+    .map((c) =>
+      c.required
+        ? `${c.name} (\`${c.command}\`)`
+        : `${c.name} (\`${c.command}\`, when changing ${c.required_when_paths.join(', ')})`,
+    )
+    .join(', ');
+}
+
+function formatAgentChecks(checks) {
+  return checks.map((c) => `${c.name} (\`${c.command}\`)`).join(', ');
+}
+
+function runnerChecksText(checks) {
+  return `The runner runs ${formatRunnerChecks(checks)} on what you submit, in a clean checkout, and sends it straight back if a check fails.`;
+}
+
+function optionalChecksClause(optional) {
+  if (!optional.length) return '';
+  return ` and ${formatAgentChecks(optional)} (the runner doesn't run ${optional.length === 1 ? 'it' : 'them'})`;
+}
+
+function runnerChecksNote(checks, optional = []) {
+  return `${runnerChecksText(checks)} Run only the tests that cover your change${optionalChecksClause(optional)}, commit, and submit with that commit.`;
+}
+
 function reviewInstructions(task) {
   const h = task.handoff ?? {};
   const ran = h.proof?.checks?.map((c) => c.name) ?? [];
@@ -2787,15 +2824,25 @@ export class Kanban {
     };
   }
 
+  // Checks the runner will run on what gets submitted, when verification is on and a runner is online.
+  runnerChecksFor(project, settings = this.settingsFor(project.id)) {
+    if (!settings.verification || !this.jobs.online(project.key)) return null;
+    const checks = runnerChecksFor(settings);
+    return checks.length ? checks : null;
+  }
+
   // What an agent needs to start work, in one response: the full task (criteria, context,
   // comments, review feedback, attachments) plus the project's standing instructions.
   async briefing(ref) {
     const { activity, ...task } = await this.getTask(ref);
     const decisions = this.decisionsFor(this.taskRow(task.key));
     const project = this.projectRow(task.project);
-    const { checks, brief_sections: sections, hands_off: handsOff } = readSettings(project);
+    const settings = readSettings(project);
+    const { checks, brief_sections: sections, hands_off: handsOff } = settings;
     // Only for whoever is working on it: a reviewer can't correct the task, and its own commits show up as drift.
     const drift = task.status === 'in_progress' ? driftStep(task, handsOff) : null;
+    // Only for whoever is building: reviewers get reviewBriefing(), which says what the runner already passed.
+    const runnerChecks = task.status === 'in_progress' ? this.runnerChecksFor(project, settings) : null;
     const lessons = this.lessons.forTask(this.taskRow(task.key));
     const epicTitle = task.epic ? this.taskRow(task.epic).title : null;
     const matched = sections.filter((sec) => sectionMatches(sec, task, epicTitle));
@@ -2818,6 +2865,7 @@ export class Kanban {
       ...(lessons.length && { lessons }),
       ...(product && { product }),
       ...(checks.length && { checks }),
+      ...(runnerChecks && { runner_checks: runnerChecksNote(runnerChecks, agentChecksFor(settings)) }),
       ...(decisions.length && { decisions }),
     };
   }
@@ -6045,6 +6093,9 @@ export class Kanban {
         this.emit(step.resumed ? 'task.updated' : 'task.claimed', step.projectKey, step.taskKey, { actor: name });
         this.emit('loop.turn', step.projectKey, step.taskKey, { action: 'implement', actor: name });
         const task = await this.briefing(step.taskKey);
+        const settings = readSettings(this.projectRow(step.projectKey));
+        const runnerChecks = task.runner_checks ? runnerChecksFor(settings) : null;
+        const optionalChecks = runnerChecks ? agentChecksFor(settings) : [];
         return {
           action: 'implement',
           iteration: step.iteration,
@@ -6057,8 +6108,10 @@ export class Kanban {
             (task.context_drift ? 'Its context has drifted: do what context_drift says first. ' : '') +
             (task.workspace ? `${task.workspace.rule} ` : '') +
             (task.lessons ? 'Follow the lessons: they come from earlier reviews in this project. ' : '') +
-            'Tick each criterion with check_criteria (with evidence), run the briefing checks, commit your changes, and call submit_for_review. ' +
-            (this.getProject(step.projectKey).verification ? 'Pass the commit: a runner checks exactly that commit in a clean checkout, and sends it straight back if a check fails. ' : '') +
+            (runnerChecks
+              ? `Tick each criterion with check_criteria (with evidence), run only the tests that cover your change${optionalChecksClause(optionalChecks)}, commit your changes, and call submit_for_review. Pass the commit: ${runnerChecksText(runnerChecks)} `
+              : 'Tick each criterion with check_criteria (with evidence), run the briefing checks, commit your changes, and call submit_for_review. ' +
+                (settings.verification ? 'Pass the commit: a runner checks exactly that commit in a clean checkout, and sends it straight back if a check fails. ' : '')) +
             'Then call loop_next_turn again.',
         };
       }
