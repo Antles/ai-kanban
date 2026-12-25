@@ -90,6 +90,7 @@ function normPull(value) {
 export class RunnerJobs {
   constructor(kanban) {
     this.kanban = kanban;
+    this.stops = new Map(); // runner → how often it has said that it is stopping
   }
 
   q(sql) {
@@ -385,10 +386,27 @@ export class RunnerJobs {
     return !this.runnersOf(this.projectOf(job)).some((r) => r.owner && same(r.owner, owner) && isOnline(r) && !lately(passed[keyOfRunner(r)]));
   }
 
+  // A runner that is stopped says so, and isn't online from then on: what starts right after it brings its own. Its row stays, as last heard
+  // from too long ago. One that is killed says nothing, and counts until ONLINE_MS is over.
+  gone(runner, token = null) {
+    const key = keyOfRunner({ name: runner, token_id: token });
+    this.stops.set(key, (this.stops.get(key) ?? 0) + 1);
+    const { changes } = this.q('UPDATE runners SET last_seen_at = ? WHERE name = ? AND COALESCE(token_id, 0) = ?').run(
+      new Date(Date.now() - ONLINE_MS - 1000).toISOString(),
+      runner,
+      token ?? 0,
+    );
+    if (changes && token) this.kanban.teams.changed(this.kanban.tokens.row(token).team_id);
+  }
+
   // Hands the next job to a runner, waiting up to wait_seconds for one. Merges go first (they free
   // dependent tasks) and one at a time per project, so each is tested on top of the one before.
   async claim(runnerName, input = {}, { signed = false, signal, token = null } = {}) {
     const runner = requireAgent(runnerName);
+    if (input.leaving === true) {
+      this.gone(runner, token);
+      return null;
+    }
     const me = this.identity(runner, token);
     // The projects whose code it has: it is offered nothing else. One from before version 1 doesn't say, and gets what is on the board's disk.
     const lists = input.repos !== undefined;
@@ -398,8 +416,10 @@ export class RunnerJobs {
     const none = lists && !projects.length;
     const kinds = input.kinds === undefined ? OLD_KINDS : csv(input.kinds).filter((k) => JOB_KINDS.includes(k));
     const deadline = Date.now() + num(input.wait_seconds, 'wait_seconds', { max: 60, fallback: 0 }) * 1000;
+    // A request that was open when the runner stopped may not be seen to have closed yet. It must not mark the runner online again.
+    const stops = this.stops.get(me.key);
     while (true) {
-      if (signal?.aborted) return null;
+      if (signal?.aborted || this.stops.get(me.key) !== stops) return null;
       const moved = [];
       const id = this.kanban.tx(() => {
         this.touch(runner, projects, signed, token, lists);

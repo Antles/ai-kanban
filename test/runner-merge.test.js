@@ -1,6 +1,7 @@
 // The merge queue: accepted work landing on the base branch of a real git repo.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startServer } from './helpers.js';
@@ -175,6 +176,56 @@ test('agents that start right after a runner stopped still get one, so accepted 
   await loop;
   assert.equal(status, 'done', log.join('\n'));
   assert.equal(log.filter((l) => /bridge runs one/.test(l)).length, 1);
+});
+
+test('a loop stopped with Ctrl-C and started again at once brings a new runner, and a killed one counts for 90 seconds', async () => {
+  await project('BACK', { merge_queue: true });
+  await s.call('POST', '/api/projects/BACK/loop/start', { goal: 'g', participants: ['zed', 'yan'] });
+  // An agent that is in the middle of its turn when the loop is stopped.
+  const file = path.join(workDir, 'busy.json');
+  fs.writeFileSync(file, JSON.stringify({ agents: { zed: { bin: process.execPath, headless: ['-e', 'setTimeout(() => {}, 15_000)', '{prompt}'], provider: 'zed' } } }));
+  const online = async () => (await s.call('GET', '/api/projects/BACK/runner')).body.online;
+  const children = [];
+  // As "npm run loop", with a home of its own so that its checkouts stay in the test's folder.
+  const loop = () => {
+    const bridge = new URL('../scripts/loop-bridge.js', import.meta.url).pathname;
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', bridge, 'BACK', '--url', s.base, '--agents', 'zed', '--agents-file', file, '--wait', '1', '--poll', '1'], { env: { ...process.env, HOME: workDir }, cwd: workDir });
+    const run = { child, said: '', gone: new Promise((r) => child.on('exit', r)) };
+    for (const out of [child.stdout, child.stderr]) out.on('data', (d) => (run.said += d));
+    children.push(child);
+    return run;
+  };
+  const until = async (run, check) => {
+    for (let i = 0; !(await check()); i++) {
+      assert.ok(i < 400, run.said);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+  const brought = (run) => until(run, async () => /bridge runs one/.test(run.said) && /\[zed\] plan/.test(run.said) && (await online()));
+  try {
+    const first = loop();
+    await brought(first);
+    first.child.kill('SIGINT');
+    // The second one, for "now". One that comes right after the first is taken for the same.
+    await new Promise((r) => setTimeout(r, 600));
+    first.child.kill('SIGINT');
+    await first.gone;
+    assert.equal(await online(), false, first.said);
+
+    const second = loop();
+    // Far sooner than the 30 s after which it would look again.
+    await brought(second);
+    second.child.kill('SIGKILL');
+    await second.gone;
+    const heard = (ago) => s.app.kanban.q("UPDATE runners SET last_seen_at = ? WHERE name = 'runner-back'").run(new Date(Date.now() - ago).toISOString());
+    assert.equal(await online(), true, 'it said nothing');
+    heard(85_000);
+    assert.equal(await online(), true);
+    heard(91_000);
+    assert.equal(await online(), false);
+  } finally {
+    for (const child of children) child.kill('SIGKILL');
+  }
 });
 
 test('a file that git does not know about, ignored or not, is not written over either', async () => {

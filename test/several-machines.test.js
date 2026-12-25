@@ -77,11 +77,12 @@ async function team(t, settings = {}) {
     await runRunner(opts, { client: { ...runnerClient(opts), claimReads: async () => ({ reads: [] }) }, log: (line) => log.push(line) });
     return log.join('\n');
   };
-  // Leaves only the part of a runner on that answers questions about code. Returns how to stop it.
+  // Leaves only the part of a runner on that answers questions about code. Returns how to stop it: to the board the machine stays on, with
+  // its jobs waiting.
   const readsFrom = async (m, name) => {
     const stop = new AbortController();
     const running = runRunner({ url: s.base, projects: [], token: m.token.secret, repos: { APP: m.dir }, workDir, signal: stop.signal, waitSeconds: 20 }, {
-      client: { ...runnerClient({ url: s.base, token: m.token.secret, repos: { APP: m.dir }, signal: stop.signal }), claim: () => new Promise((r) => stop.signal.addEventListener('abort', () => r(null))) },
+      client: { ...runnerClient({ url: s.base, token: m.token.secret, repos: { APP: m.dir }, signal: stop.signal }), claim: () => new Promise((r) => stop.signal.addEventListener('abort', () => r(null))), leave: async () => {} },
       log: () => {},
     });
     await until(name, () => s.app.kanban.reads.machines('APP').some((x) => x.name === name));
@@ -222,6 +223,18 @@ test('revoking one machine leaves the others working, and they take over at once
   assert.equal(await run(bobLaptop), '');
   const { machines } = (await ann('GET', '/api/projects/APP/runner')).body;
   assert.deepEqual(machines.map((m) => [m.name, m.owner, m.online]), [['bob-laptop', 'bob', true]]);
+});
+
+test('a machine whose runner is stopped is offline at once, and keeps its place in the list', async (t) => {
+  const { s, ann, annMac } = await team(t);
+  const machines = async () => (await ann('GET', '/api/projects/APP/runner')).body.machines.map((m) => [m.name, m.online]);
+  const stop = new AbortController();
+  const running = runRunner({ url: s.base, projects: [], token: annMac.token.secret, repos: { APP: annMac.dir }, workDir, signal: stop.signal, waitSeconds: 20 }, { log: () => {} });
+  t.after(async () => (stop.abort(), await running));
+  await until('ann-mac', async () => (await machines()).some(([name, online]) => name === 'ann-mac' && online));
+  stop.abort();
+  await running;
+  assert.deepEqual(await machines(), [['ann-mac', false]]);
 });
 
 test('results say which machine they came from and whose it is', async (t) => {
