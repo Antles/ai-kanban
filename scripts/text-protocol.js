@@ -143,8 +143,9 @@ export function buildTextPrompt(turn, { project, agent, ...at }) {
       section('Where it was left', t.checkpoint?.body),
       comments(t),
       section('Checks that must pass', has(t.checks) ? bullets(t.checks.map((c) => `${c.name}: \`${c.command}\``)) : ''),
+      section('Checks the runner runs', t.runner_checks),
       `# How to work
-Work in the current folder only: it's a git checkout made for this task. ${t.workspace?.setup ? `Set it up first if that hasn't been done: \`${t.workspace.setup}\`. ` : ''}Make the change, run the checks, and fix what fails. Never weaken or delete a test to make it pass. You may commit; anything you leave uncommitted is committed for you. Don't merge, switch branches or push.
+Work in the current folder only: it's a git checkout made for this task. ${t.workspace?.setup ? `Set it up first if that hasn't been done: \`${t.workspace.setup}\`. ` : ''}${t.runner_checks ? 'Make the change, run only the tests that cover your change, and fix what fails.' : 'Make the change, run the checks, and fix what fails.'} Never weaken or delete a test to make it pass. You may commit; anything you leave uncommitted is committed for you. Don't merge, switch branches or push.
 
 # How to end
 End your answer with these lines:
