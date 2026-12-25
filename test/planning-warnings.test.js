@@ -61,6 +61,21 @@ test('update_task warns too, and the unlock label silences the scope warning', a
   assert.deepEqual(unlocked.body.warnings, [DANGLING, MISSING]);
 });
 
+test('a protected file name warns only for a scope that can name that file', async () => {
+  await s.director('POST', '/api/projects', {
+    key: 'PB',
+    repo_path: repo.dir,
+    protected_paths: [{ glob: 'AGENTS.md', unlock_label: 'rules-change' }, { glob: 'KICKOFF*.md', unlock_label: 'rules-change' }],
+  });
+  const warnings = async (scope) => (await s.call('POST', '/api/tasks', { project: 'PB', title: scope, scope: [scope] })).body.warnings;
+  const warning = (scope, glob) => `Scope ${scope} is protected (${glob}); only the Director can add "rules-change". Ask when you start.`;
+  for (const scope of ['LOG.md', 'PLAN.md', 'docs/LOG.md', 'src/**/LOG.md']) assert.equal(await warnings(scope), undefined, scope);
+  for (const scope of ['AGENTS.md', 'docs/AGENTS.md', 'src/**/AGENTS.md']) assert.deepEqual(await warnings(scope), [warning(scope, 'AGENTS.md')]);
+  assert.deepEqual(await warnings('KICKOFF-2.md'), [warning('KICKOFF-2.md', 'KICKOFF*.md')]);
+  // A folder can hold a file of that name.
+  assert.deepEqual(await warnings('lib/**'), [warning('lib/**', 'AGENTS.md'), warning('lib/**', 'KICKOFF*.md')]);
+});
+
 test('briefings list missing_context; a file created later clears it', async () => {
   const key = (await s.director('POST', '/api/tasks', { project: 'PW', title: 'store', status: 'todo', context: ['src/store.py', 'docs/spec.md'] })).body.key;
   const briefing = (await s.call('POST', `/api/tasks/${key}/claim`, {}, 'agent')).body;

@@ -66,6 +66,8 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### Fixed
 
+- A task whose scope names one file, such as `LOG.md`, was warned that it is protected because another file name is, such as `AGENTS.md`
+  or `KICKOFF*.md`. A scope of a whole folder is still warned, since the folder could hold a file of that name.
 - The loop window no longer swaps out an agent that is waiting on the board. Some CLIs fold repeated `loop_next_turn` calls into one
   line, so the screen barely changes. It now takes a still screen and no such call for `--stall-minutes`.
 - A loop started again right after it was stopped had no runner for up to two minutes, because the board still counted the old one. A

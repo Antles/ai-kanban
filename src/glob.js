@@ -37,7 +37,8 @@ export function matchesGlob(file, glob) {
 export const matchesAny = (file, globs) => globs.some((g) => matchesGlob(file, g));
 
 // Whether two globs can match a common file. Conservative: when both have wildcards, they overlap
-// if their fixed leading parts agree ("src/**" and "src/**/golden/**" do; "src/**" and "docs/**" don't).
+// if their fixed leading parts agree ("src/**" and "src/**/golden/**" do; "src/**" and "docs/**" don't),
+// unless one names a file that the other's last part can't match ("LOG.md" and "AGENTS.md").
 export function globsOverlap(a, b) {
   const norm = (g) => {
     let x = String(g).trim().replace(/^\.\//, '');
@@ -48,6 +49,13 @@ export function globsOverlap(a, b) {
   const literal = (g) => !/[*?]/.test(g);
   if (literal(x)) return matchesGlob(x, y);
   if (literal(y)) return matchesGlob(y, x);
+  // A last part without "**" is what the file name of every match has to fit.
+  const last = (g) => g.slice(g.lastIndexOf('/') + 1);
+  const [lx, ly] = [last(x), last(y)];
+  if (!lx.includes('**') && !ly.includes('**')) {
+    if (literal(lx) && !matchesGlob(lx, ly)) return false;
+    if (literal(ly) && !matchesGlob(ly, lx)) return false;
+  }
   const fixed = (g) => g.slice(0, g.search(/[*?]/));
   const [fx, fy] = [fixed(x), fixed(y)];
   return fx.startsWith(fy) || fy.startsWith(fx);
