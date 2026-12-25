@@ -68,6 +68,9 @@ export const ATTACHMENT_TYPES = [
 export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 // Maximum awake minutes a single heartbeat call can hold a claim past claim_ttl_minutes (4 hours).
 export const MAX_HEARTBEAT_MINUTES = 240;
+// How long an audit of a proposed completion counts as somebody at work. It can't be claimed or sent heartbeats; this is as long as
+// a bridge lets a turn take by default (--turn-timeout).
+const AUDIT_MINUTES = 90;
 // Who may tick a criterion. "human" items are the Director's to verify (e.g. "readable on your phone").
 export const CRITERION_OWNERS = ['agent', 'human'];
 // Requests from the board UI are the Director (see resolveRole in server.js). Everything else (agents, MCP) is an agent.
@@ -2552,20 +2555,23 @@ export class Kanban {
     return projectTtl || loopTtl;
   }
 
+  // Whether a claim taken at baseAt has had no sign of life for ttlMinutes.
+  claimExpired(taskId, baseAt, ttlMinutes) {
+    const heard = this.beats.hold(taskId);
+    const baseMs = typeof baseAt === 'number' ? baseAt : Date.parse(baseAt);
+    const lastAt = Math.max(baseMs, heard?.at ?? 0);
+    // An explicit heartbeat hold (e.g. for a 60-minute check) keeps the claim until its awake duration elapses.
+    if (heard?.hold_ms && this.awake.since(heard.at) < heard.hold_ms) return false;
+    return this.awake.since(lastAt) >= ttlMinutes * 60_000;
+  }
+
   // Auto-releases claims that have gone inactive past claim_ttl_minutes (in_progress tasks, review locks,
   // pinned rework in todo, and active planning locks). Safe to call outside or inside a tx.
   reclaimExpiredClaims(projectId, overrideTtl = null) {
     const ttlMinutes = this.effectiveClaimTtl(projectId, overrideTtl);
     if (!ttlMinutes || ttlMinutes <= 0) return [];
     const quiet = (at) => this.awake.since(at) >= ttlMinutes * 60_000;
-    const isExpired = (taskId, baseAt) => {
-      const heard = this.beats.hold(taskId);
-      const baseMs = typeof baseAt === 'number' ? baseAt : Date.parse(baseAt);
-      const lastAt = Math.max(baseMs, heard?.at ?? 0);
-      // An explicit heartbeat hold (e.g. for a 60-minute check) keeps the claim until its awake duration elapses.
-      if (heard?.hold_ms && this.awake.since(heard.at) < heard.hold_ms) return false;
-      return this.awake.since(lastAt) >= ttlMinutes * 60_000;
-    };
+    const isExpired = (taskId, baseAt) => this.claimExpired(taskId, baseAt, ttlMinutes);
     const project = this.q('SELECT key FROM projects WHERE id = ?').get(projectId);
     if (!project) return [];
     const released = [];
@@ -5432,6 +5438,12 @@ export class Kanban {
       const loop = this.loopRow(project.id);
       const ts = now();
       this.rests.stopClock(project.id, name, ts);
+      // A worker whose audit was cut short gives it back the same way.
+      const proposal = JSON.parse(loop?.completion_proposal ?? 'null');
+      if (loop?.status !== 'completed' && proposal?.audit && same(proposal.audit.agent, name)) {
+        const { audit, ...open } = proposal;
+        this.q('UPDATE project_loops SET completion_proposal = ? WHERE project_id = ?').run(JSON.stringify(open), project.id);
+      }
       if (!loop?.active_plan_agent || !same(loop.active_plan_agent, name)) return { released: false };
       const state = JSON.parse(loop.plan_state ?? 'null');
       if (why && state) {
@@ -5557,10 +5569,14 @@ export class Kanban {
           if (config.mode === 'lead' || !(config.stuck_minutes > 0) || row.active_plan_agent) return [];
           const since = Math.max(Date.parse(row.started_at ?? 0), Date.parse(row.resumed_at ?? 0));
           if (Object.values(JSON.parse(row.seen)).some((at) => Date.parse(at) >= since)) return [];
+          // An agent that said it can't work has a worker that will ask again, so its wait counts from when it said it would be back.
+          const out = JSON.parse(row.out_of_usage);
+          const due = JSON.parse(row.participants || '[]').map((p) => Date.parse(out[p.agent.toLowerCase()]?.until ?? 0));
           // Somebody who works on the board without asking the loop for turns is still somebody at work.
-          const last = Math.max(since, Date.parse(this.lastProgress(row.project_id)?.created_at ?? 0));
+          const last = Math.max(since, Date.parse(this.lastProgress(row.project_id)?.created_at ?? 0), ...due);
           if (this.awake.since(last) < config.stuck_minutes * 60_000) return [];
           if (this.q("SELECT 1 FROM tasks WHERE project_id = ? AND status = 'in_progress'").get(row.project_id)) return [];
+          if (this.beingReviewed(row, config)) return [];
           const project = this.q('SELECT * FROM projects WHERE id = ?').get(row.project_id);
           this.pauseLoop(
             project,
@@ -5571,6 +5587,16 @@ export class Kanban {
         }),
     );
     for (const key of paused) this.emit('loop.updated', key, null, { loop_status: 'paused', actor: 'system' });
+  }
+
+  // Whether a reviewer is on a task, or an auditor on the proposed completion. Neither shows as work in progress.
+  beingReviewed(loop, config) {
+    const audit = JSON.parse(loop.completion_proposal ?? 'null')?.audit;
+    if (audit && this.awake.since(audit.at) < AUDIT_MINUTES * 60_000) return true;
+    const ttl = this.effectiveClaimTtl(loop.project_id, config.claim_ttl_minutes);
+    return this.q("SELECT id, review_claimed_at, updated_at FROM tasks WHERE project_id = ? AND status = 'review' AND review_assignee IS NOT NULL")
+      .all(loop.project_id)
+      .some((t) => !ttl || !this.claimExpired(t.id, t.review_claimed_at ?? t.updated_at, ttl));
   }
 
   // Pauses the loop with the reason on record. In a tx.
@@ -5823,6 +5849,7 @@ export class Kanban {
         const auditable = proposal && (!proposal.proof || proposal.proof.state === 'passed');
         if (auditable && roles.includes('review') && this.reviewers.may(project.id, proposal.proposed_by, name)) {
           const iteration = bump();
+          this.q('UPDATE project_loops SET completion_proposal = ? WHERE project_id = ?').run(JSON.stringify({ ...proposal, audit: { agent: name, at: ts } }), project.id);
           return {
             _kind: 'verify_completion',
             projectKey: project.key,

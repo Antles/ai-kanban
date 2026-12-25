@@ -69,6 +69,9 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### Fixed
 
+- A loop with a goal was paused as "No agent has joined" after it was resumed, while a reviewer held a review or an agent was auditing
+  the completion, and when every agent reported that it was out of usage before one asked for a turn. It waits now: for a review as long
+  as its claim holds, for an audit up to 90 minutes, and for an agent that is out until `stuck_minutes` after it said it would be back.
 - A task whose scope names one file, such as `LOG.md`, was warned that it is protected because another file name is, such as `AGENTS.md`
   or `KICKOFF*.md`. A scope of a whole folder is still warned, since the folder could hold a file of that name.
 - The loop window no longer swaps out an agent that is waiting on the board. Some CLIs fold repeated `loop_next_turn` calls into one
