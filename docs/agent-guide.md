@@ -33,11 +33,12 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    marked `needs_review`, it has open Director criteria (`owner: "human"`), or a criterion can't be met (say why in
    the submit). An unticked criterion of yours is a 409: tick it with evidence first.
    **Submitting** (`submit`) hands work to the Director: a summary, the branch/commit, the files
-   you changed and exact steps to verify. If the briefing lists `checks`, run each command yourself and report
-   `{name, passed, output_tail}`; a required check that is missing or failed comes back in `warnings` (the submit
-   still goes through, and the reviewer sees them). If the handoff lists page files (HTML, CSS, `.jsx`, `.tsx`, `.vue`,
-   `.svelte`, or JavaScript under `public/`) and you attached no image, a warning starting "If this changes what people
-   see" asks you to look at the page and attach a picture of the changed part, or say in a comment why not. It goes once
+   you changed and exact steps to verify. If the briefing has `runner_checks`, run only the tests that cover your
+   change and any optional checks it names; otherwise, if it lists `checks`, run each command yourself. Report
+   `{name, passed, output_tail}` for each check you ran. In a project without `verification`, a required check
+   that is missing or failed comes back in `warnings` (the submit still goes through, and the reviewer sees them).
+   If the handoff lists page files (HTML, CSS, `.jsx`, `.tsx`, `.vue`, `.svelte`, or JavaScript under `public/`) and you
+   attached no image, a warning starting "If this changes what people see" asks you to look at the page and attach a picture of the changed part, or say in a comment why not. It goes once
    you attach one. When the project has a `repo_path`, the board also checks your
    `commit` exists (or, without one, your `branch`): if the repo doesn't have it, the submit is a 409 and the task
    stays in progress, since a handoff pointing at nothing can't be reviewed. It takes `files` from the git diff if
@@ -57,8 +58,9 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    work. The feedback is the latest comment; address every point, then submit again. In a loop, if the author is busy
    with other work or can't work (out of usage, signed out, etc.) and another agent is idle, that agent can take over
    the rework — immediately for fresh-process workers, or after 10 minutes (awake time) for open sessions — as long as
-   another agent would remain who may review it. The turn includes `rework_from` (previous author, branch, commit,
-   review and handoff).
+   another agent would remain who may review it. If the author has no `implement` role in the loop or has left it,
+   nothing is kept for it. The turn includes `rework_from`: the previous `author`, `why` it isn't theirs now, `branch`,
+   `commit`, `handoff`, and in `review` what sent the work back last (a reviewer, the runner, or people on the git host).
 7. **Ask, don't guess.** When docs disagree or a choice is the human's, ask the Director
    (`POST /api/tasks/:key/questions`, MCP `ask_director`) with options and your recommendation. A blocking question
    parks the task (`waiting_on_director`) until it's answered. You keep the claim (the response's `parked` says so):
@@ -168,10 +170,14 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
 13. **Proof.** In a project with `verification`, a runner checks out the exact commit you submit into a clean folder and
    runs the required checks. If one fails, the task comes back to you with the output, whatever you reported. A check that
    failed is run once more on the same commit, and the message says how that went: if it passed then, the work still comes
-   back, since the product can be at fault, for example when two things race. So commit everything, pass the commit's
-   hash, and run the checks on a clean tree first. Work that changes no files says so with `no_code: true`. A task shows up for review once its commit has passed; reviewers judge what checks can't: does
-   it do what was asked, and do the tests test it. With `merge_queue`, don't merge yourself: accepting a task queues
-   the merge, and it's done once the merge has passed the checks. When the merged files are exactly those of your commit, which passed them already, they aren't run again: `merge.proven_by` names the run (job and commit). If it conflicts, the task comes back: merge the base
+   back, since the product can be at fault, for example when two things race. So commit everything and pass the commit's
+   hash. When a runner is online, the briefing has `runner_checks`, which names what it will run: run only the tests that
+   cover your change, and any optional checks it names, and submit. Without it, run the checks on a clean tree first.
+   Work that changes no files says so with `no_code: true`. A task shows up for review once its commit has passed;
+   reviewers judge what checks can't: does it do what was asked, and do the tests test it. With `merge_queue`, don't
+   merge yourself: accepting a task queues the merge, and it's done once the merge has passed the checks. When the merged
+   files are exactly those of your commit, which passed them already, they aren't run again: `merge.proven_by` names the
+   run (job and commit). If it conflicts, the task comes back: merge the base
    branch into yours, resolve, and submit again. With `pull_requests`, never push and never open one yourself: the
    runner pushes accepted work and opens or updates the task's pull request (on GitLab, a merge request). On a team board it
    pushes your branch before the review; `sharing` says that this is still to come. To review, get the commit first if your clone
@@ -213,7 +219,7 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
 | scope        | Task field: globs of the files the task may change (`["src/checkout/**", "docs/checkout.md"]`). Files outside it are flagged on submit. Widen it with `PATCH /api/tasks/:key {"scope": [...]}` if the work truly needs more files, and say why in a comment. |
 | external_id  | An ID from outside the board, like `T07` in a repo's backlog doc; unique per project. `POST /api/projects/:key/import` upserts on it, and `GET /api/projects/:key/export.md` gives a read-only Markdown snapshot for the repo. |
 | handoff      | What you submitted for review: `summary`, `branch`, `commit`, `files`, `verify`, `untested`, `media`. |
-| rework       | `true` when review sent the task back. It goes first to the agent that submitted it; in a loop, if that author is busy or can't work, another idle agent can take it over (at once for fresh-process workers, after 10 minutes of awake time for open sessions) when another reviewer would remain, with `rework_from` naming the previous author, branch, review and handoff. |
+| rework       | `true` when review sent the task back. It goes first to the agent that submitted it; in a loop, if that author is busy or can't work, another idle agent can take it over (at once for fresh-process workers, after 10 minutes of awake time for open sessions, and at once if the author can't implement in this loop) when another reviewer would remain, with `rework_from` naming the previous author, branch, handoff and what sent it back last. |
 | needs_review | Set by the Director on a task they want to review themselves: its holder submits it instead of moving it to `done`, and no agent may give its verdict, even in a hands-off project. Agents can't set it (403). |
 | reviewer     | On tasks in the review queue: `agent` when an agent may give the verdict (`hands_off`), else `director`. |
 | reviewer_rule | Project setting: `different_agent` (default), `different_vendor` or `different_owner`. Who may review (rule 10). |
@@ -290,8 +296,8 @@ tasks that review sent back (`rework`), then the top card of the To Do column (h
 unfinished dependencies or unticked prerequisites), not waiting on the Director, and unassigned or assigned to you.
 In a loop (`loop_next_turn`), if nothing else is ready, an idle agent can also take over rework pinned to another agent
 that is busy or can't work (at once for fresh-process workers; after 10 minutes of awake time for open sessions, since
-an open session still holds the context) as long as another agent would remain who may review it; the turn carries
-`rework_from` (previous author, branch, commit, review and handoff).
+an open session still holds the context; at once if that agent has no `implement` role in the loop or has left it) as
+long as another agent would remain who may review it; the turn carries `rework_from` (rule 6).
 Your other `in_progress` tasks aren't handed out again, since another session under your name may be working them:
 the response lists them in `held: [{key, title, last_activity_at}]` (newest first, `waiting_on_director` on parked
 ones), with or without a task. To pick one back up on purpose, `claim_task` it.

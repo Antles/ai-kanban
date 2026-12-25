@@ -1072,6 +1072,10 @@ const MAX_HANDED_BACK = 3;
 const MAX_IDLE_PLANS = 3;
 // How long work is held for a better-placed agent (a fresh pair of eyes, another provider) before anyone gets it.
 const PREFERENCE_MS = 10 * 60_000;
+// The comment that sendBack writes: its heading, the round and the feedback.
+const SENT_BACK = /^\*\*((?:Changes requested|Sent back by the runner|Closed on )[^*\n]*)\*\* \(review round (\d+)\)\n\n([\s\S]*)$/;
+// How much of it a turn that takes over rework repeats. The task has all of it.
+const MAX_REWORK_FEEDBACK = 8_000;
 // The longest a loop_next_turn call is held, and how often the next step is worked out again meanwhile: a claim that expires and a
 // rest that ends wake nobody, and the agent in the call counts as here (seen) only when its step is worked out.
 const LOOP_WAIT_MAX_S = 240;
@@ -1132,18 +1136,89 @@ function mergedWork({ pull_requests: host, base_branch: base }) {
   return `Merged work is on ${branch}, as it is on ${gitHost(host).label}: run \`git fetch origin\` if your clone is behind, and judge that, not what happens to be checked out. `;
 }
 
-function reworkNote(task, previousAuthor, why = 'busy with other work') {
+// What sent a task back last, as sendBack wrote it in the comments: {heading, round, by, at, feedback}. by is "runner" for its checks, its
+// merges and what it saw on the git host. outside: {host, url} when it quotes people there. null if it never was.
+function lastSendBack(comments) {
+  for (const c of comments.toReversed()) {
+    const [, heading, round, feedback] = SENT_BACK.exec(c.body) ?? [];
+    if (!heading) continue;
+    const cut = feedback.length > MAX_REWORK_FEEDBACK;
+    return {
+      heading,
+      round: Number(round),
+      by: c.author,
+      at: c.created_at,
+      feedback: cut ? `${feedback.slice(0, MAX_REWORK_FEEDBACK).trimEnd()} […]\n\n(Cut here. The comment on the task has all of it.)` : feedback,
+      ...(c.outside && { outside: c.outside }),
+    };
+  }
+  return null;
+}
+
+// For an agent that takes over rework: who built it, why it isn't theirs now, and what there is to go on.
+function reworkFrom(task, { previousAuthor: author, builders, why }) {
   const h = task.handoff ?? {};
-  const branch = h.branch ?? task.workspace?.branch ?? null;
-  const commit = (h.commit_sha ?? h.commit)?.slice(0, 10) ?? null;
-  const review = [...(task.reviews ?? [])].reverse().find((r) => r.event === 'changes_requested');
-  const parts = [`${previousAuthor} built this before (${why}, so you are taking over the rework).`];
-  if (branch) parts.push(`Branch: ${branch}${commit ? ` (${commit})` : ''}.`);
-  else if (commit) parts.push(`Commit: ${commit}.`);
-  if (review) parts.push(`Review round ${review.round} by ${review.by}: see the latest comment (review_round ${review.round}).`);
-  else parts.push('See the latest review comment for why it was sent back.');
-  if (h.summary) parts.push(`Previous handoff by ${h.submitted_by ?? previousAuthor}: read task.handoff.`);
+  const branch = h.branch ?? task.workspace?.branch;
+  const commit = h.commit_sha ?? h.commit;
+  return {
+    author,
+    builders,
+    why,
+    ...(branch && { branch }),
+    ...(commit && { commit }),
+    review: lastSendBack(task.comments),
+    handoff: task.handoff
+      ? { submitted_by: h.submitted_by, summary: h.summary, ...(h.commit_sha && { commit_sha: h.commit_sha }), ...(h.branch && { branch: h.branch }) }
+      : null,
+  };
+}
+
+function reworkNote({ author, why, branch, commit, review, handoff }) {
+  const at = commit?.slice(0, 10);
+  const parts = [`${author} built this before (${why}, so you are taking over the rework).`];
+  if (branch) parts.push(`Branch: ${branch}${at ? ` (${at})` : ''}.`);
+  else if (at) parts.push(`Commit: ${at}.`);
+  if (review) parts.push(`What sent it back last: ${review.heading}${review.by === 'runner' ? '' : ` by ${review.by}`} (review round ${review.round}). Fix that, and read what was written since.`);
+  else parts.push('The comments say why it was sent back.');
+  if (handoff?.summary) parts.push(`Previous handoff by ${handoff.submitted_by ?? author}: read task.handoff.`);
   return parts.join(' ');
+}
+
+// Checks the runner runs on a submission: always-required ones, and path-conditional ones.
+function runnerChecksFor(settings) {
+  return settings.checks.filter((c) => c.required || c.required_when_paths?.length);
+}
+
+// Optional checks stay the agent's to run and report (see RunnerJobs.checksFor).
+function agentChecksFor(settings) {
+  return settings.checks.filter((c) => !c.required && !c.required_when_paths?.length);
+}
+
+function formatRunnerChecks(checks) {
+  return checks
+    .map((c) =>
+      c.required
+        ? `${c.name} (\`${c.command}\`)`
+        : `${c.name} (\`${c.command}\`, when changing ${c.required_when_paths.join(', ')})`,
+    )
+    .join(', ');
+}
+
+function formatAgentChecks(checks) {
+  return checks.map((c) => `${c.name} (\`${c.command}\`)`).join(', ');
+}
+
+function runnerChecksText(checks) {
+  return `The runner runs ${formatRunnerChecks(checks)} on what you submit, in a clean checkout, and sends it straight back if a check fails.`;
+}
+
+function optionalChecksClause(optional) {
+  if (!optional.length) return '';
+  return ` and ${formatAgentChecks(optional)} (the runner doesn't run ${optional.length === 1 ? 'it' : 'them'})`;
+}
+
+function runnerChecksNote(checks, optional = []) {
+  return `${runnerChecksText(checks)} Run only the tests that cover your change${optionalChecksClause(optional)}, commit, and submit with that commit.`;
 }
 
 function reviewInstructions(task) {
@@ -2801,15 +2876,25 @@ export class Kanban {
     };
   }
 
+  // Checks the runner will run on what gets submitted, when verification is on and a runner is online.
+  runnerChecksFor(project, settings = this.settingsFor(project.id)) {
+    if (!settings.verification || !this.jobs.online(project.key)) return null;
+    const checks = runnerChecksFor(settings);
+    return checks.length ? checks : null;
+  }
+
   // What an agent needs to start work, in one response: the full task (criteria, context,
   // comments, review feedback, attachments) plus the project's standing instructions.
   async briefing(ref) {
     const { activity, ...task } = await this.getTask(ref);
     const decisions = this.decisionsFor(this.taskRow(task.key));
     const project = this.projectRow(task.project);
-    const { checks, brief_sections: sections, hands_off: handsOff } = readSettings(project);
+    const settings = readSettings(project);
+    const { checks, brief_sections: sections, hands_off: handsOff } = settings;
     // Only for whoever is working on it: a reviewer can't correct the task, and its own commits show up as drift.
     const drift = task.status === 'in_progress' ? driftStep(task, handsOff) : null;
+    // Only for whoever is building: reviewers get reviewBriefing(), which says what the runner already passed.
+    const runnerChecks = task.status === 'in_progress' ? this.runnerChecksFor(project, settings) : null;
     const lessons = this.lessons.forTask(this.taskRow(task.key));
     const epicTitle = task.epic ? this.taskRow(task.epic).title : null;
     const matched = sections.filter((sec) => sectionMatches(sec, task, epicTitle));
@@ -2832,6 +2917,7 @@ export class Kanban {
       ...(lessons.length && { lessons }),
       ...(product && { product }),
       ...(checks.length && { checks }),
+      ...(runnerChecks && { runner_checks: runnerChecksNote(runnerChecks, agentChecksFor(settings)) }),
       ...(decisions.length && { decisions }),
     };
   }
@@ -3775,7 +3861,7 @@ export class Kanban {
     const limitNote = limitReached
       ? `\n\n> **Review limit reached (${used}/${maxRounds} rounds):** unassigned so another agent can take a fresh look, re-scope, or split this task.`
       : '';
-    // Next to quoted outside text, the board's own words aren't quoted.
+    // Next to quoted outside text, the board's own words aren't quoted. SENT_BACK reads this again, so it has to know each heading.
     this.insertComment(row, `**${heading}** (review round ${round})\n\n${feedback}${outside ? limitNote.replace('> ', '') : limitNote}`, actor, ts, outside);
     if (limitReached && running) this.escalate(this.taskRow(row.id), `sent back ${used} time${used === 1 ? '' : 's'}`, submitter);
     return { changes, limitReached, maxRounds, round };
@@ -5733,8 +5819,9 @@ export class Kanban {
   }
 
   // Whether to leave a review to a reviewer from another provider, who won't share the author's blind spots.
-  // Only for a while, and only when one has been around lately.
-  leaveReview(row, name, projectId, participants, seen) {
+  // Only for a while, and only when one has been around lately and wouldn't leave it to somebody else itself (leaveReworkReview).
+  leaveReview(row, name, project, participants, loop, seen) {
+    const projectId = project.id;
     const submitter = this.latestSubmitter(row);
     if (!submitter || participants.length < 3) return false;
     const provider = this.scores.providerOf(projectId, submitter);
@@ -5746,7 +5833,8 @@ export class Kanban {
         p.roles.includes('review') &&
         this.reviewers.may(projectId, submitter, p.agent) &&
         ![null, provider].includes(this.scores.providerOf(projectId, p.agent)) &&
-        Date.now() - Date.parse(seen[p.agent.toLowerCase()] ?? 0) < PREFERENCE_MS,
+        Date.now() - Date.parse(seen[p.agent.toLowerCase()] ?? 0) < PREFERENCE_MS &&
+        !this.leaveReworkReview(row, p.agent, project, participants, loop, seen),
     );
   }
 
@@ -5760,19 +5848,19 @@ export class Kanban {
     );
   }
 
-  // Distinct agents that have built on this task (submitted earlier rounds, or hold it as rework author).
+  // Distinct agents that submitted a round of this task.
+  submitters(row) {
+    return this.q("SELECT DISTINCT actor FROM activity WHERE task_id = ? AND action = 'submitted' ORDER BY id").all(row.id).map((r) => r.actor);
+  }
+
+  // Those, and whoever has it as rework now.
   reworkBuilders(row) {
-    const submitted = this.q("SELECT DISTINCT actor FROM activity WHERE task_id = ? AND action = 'submitted' ORDER BY id").all(row.id).map((r) => r.actor);
-    return [...new Set([...submitted, row.assignee].filter(Boolean))];
+    return [...new Set([...this.submitters(row), row.assignee].filter(Boolean))];
   }
 
   // When a rework task was last sent back to To Do.
   reworkSince(row) {
-    const ev = this.q(
-      `SELECT created_at FROM activity WHERE task_id = ? AND action IN ('reviewed', 'verify_failed', 'merge_failed', 'pull_request_changes')
-       ORDER BY id DESC LIMIT 1`,
-    ).get(row.id);
-    return ev?.created_at ?? row.updated_at;
+    return lastSendBack(this.commentsFor(row))?.at ?? row.updated_at;
   }
 
   // Whether `agent` is currently working on something else in this project (task, review, plan, lead turn or audit).
@@ -5821,15 +5909,19 @@ export class Kanban {
 
   // Whether `name` may take over a rework task pinned to `row.assignee`.
   // Fresh-process workers remember nothing between turns, so takeover happens immediately when the author is busy or can't work.
-  // Open sessions keep the rework for the author for PREFERENCE_MS of awake time first.
+  // Open sessions keep the rework for the author for PREFERENCE_MS of awake time first. An author that can't implement in this loop (any
+  // more) would never get it, so nothing is kept for it. What somebody assigned to an outsider that didn't build it stays with that one.
   checkReworkTakeover(project, loop, row, name, participants, settings) {
     const author = row.assignee;
-    const inLoop = !participants.length || participants.some((p) => same(p.agent, author) && p.roles.includes('implement'));
-    if (!inLoop) return { ok: false, reason: null };
+    const seat = participants.find((p) => same(p.agent, author));
+    const builds = !participants.length || Boolean(seat?.roles.includes('implement'));
+    if (!builds && !this.submitters(row).some((a) => same(a, author))) return { ok: false, reason: `${taskKey(row)} is assigned to ${author}, who can't implement in this loop.` };
     const builders = this.reworkBuilders(row);
     if (!this.canReviewRework(project, loop, [...builders, name], participants, settings)) {
-      return { ok: false, reason: `${taskKey(row)} is kept for ${author} because nobody else would be left to review it.` };
+      const why = 'nobody else would be left to review it';
+      return { ok: false, reason: builds ? `${taskKey(row)} is kept for ${author} because ${why}.` : `${taskKey(row)} waits: ${author}, who built it, can't implement in this loop, and if ${name} did, ${why}.` };
     }
+    if (!builds) return { ok: true, previousAuthor: author, builders, why: seat ? 'not an implementer in this loop' : 'no longer in this loop' };
     const busy = this.agentBusy(project, loop, author);
     const out = !busy && this.rests.outOfUsage(loop).find((o) => same(o.agent, author));
     if (!busy && !out) {
@@ -6000,7 +6092,7 @@ export class Kanban {
             if (r.needs_review || !matchesFilter(r) || !mayDo(r)) return false;
             if (!this.reviewers.may(project.id, this.latestSubmitter(r), name)) return false;
             if (r.review_assignee && !same(r.review_assignee, name)) return false;
-            return this.jobs.reviewable(r, settings) && !this.leaveReview(r, name, project.id, participants, seen) && !this.leaveReworkReview(r, name, project, participants, fresh, seen);
+            return this.jobs.reviewable(r, settings) && !this.leaveReview(r, name, project, participants, fresh, seen) && !this.leaveReworkReview(r, name, project, participants, fresh, seen);
           });
           if (pick) {
             this.claimReviewRow(pick, name, false, 'agent');
@@ -6199,38 +6291,28 @@ export class Kanban {
         this.emit(step.resumed ? 'task.updated' : 'task.claimed', step.projectKey, step.taskKey, { actor: name });
         this.emit('loop.turn', step.projectKey, step.taskKey, { action: 'implement', actor: name });
         const task = await this.briefing(step.taskKey);
-        const h = task.handoff ?? {};
-        const branch = h.branch ?? task.workspace?.branch ?? null;
-        const review = [...(task.reviews ?? [])].reverse().find((r) => r.event === 'changes_requested');
-        const reworkFrom = step.previousAuthor
-          ? {
-              author: step.previousAuthor,
-              builders: step.builders,
-              ...(branch && { branch }),
-              ...(h.commit_sha || h.commit ? { commit: h.commit_sha ?? h.commit } : {}),
-              review: review ? { round: review.round, by: review.by, feedback: review.feedback } : null,
-              handoff: task.handoff
-                ? { submitted_by: h.submitted_by, summary: h.summary, ...(h.commit_sha && { commit_sha: h.commit_sha }), ...(h.branch && { branch: h.branch }) }
-                : null,
-            }
-          : null;
-        const takeoverLine = reworkFrom ? `${reworkNote(task, reworkFrom.author, step.why)} ` : '';
+        const from = step.previousAuthor ? reworkFrom(task, step) : null;
+        const settings = readSettings(this.projectRow(step.projectKey));
+        const runnerChecks = task.runner_checks ? runnerChecksFor(settings) : null;
+        const optionalChecks = runnerChecks ? agentChecksFor(settings) : [];
         return {
           action: 'implement',
           iteration: step.iteration,
           resumed: step.resumed,
           is_rework: step.isRework,
-          ...(reworkFrom && { rework_from: reworkFrom }),
+          ...(from && { rework_from: from }),
           task,
           instructions:
             `${step.isRework ? `Address review feedback (latest comment) on ${task.key}` : `Implement ${task.key}`}. ` +
-            takeoverLine +
+            (from ? `${reworkNote(from)} ` : '') +
             'Read the briefing, context files, upstream handoffs, and decisions. ' +
             (task.context_drift ? 'Its context has drifted: do what context_drift says first. ' : '') +
             (task.workspace ? `${task.workspace.rule} ` : '') +
             (task.lessons ? 'Follow the lessons: they come from earlier reviews in this project. ' : '') +
-            'Tick each criterion with check_criteria (with evidence), run the briefing checks, commit your changes, and call submit_for_review. ' +
-            (this.getProject(step.projectKey).verification ? 'Pass the commit: a runner checks exactly that commit in a clean checkout, and sends it straight back if a check fails. ' : '') +
+            (runnerChecks
+              ? `Tick each criterion with check_criteria (with evidence), run only the tests that cover your change${optionalChecksClause(optionalChecks)}, commit your changes, and call submit_for_review. Pass the commit: ${runnerChecksText(runnerChecks)} `
+              : 'Tick each criterion with check_criteria (with evidence), run the briefing checks, commit your changes, and call submit_for_review. ' +
+                (settings.verification ? 'Pass the commit: a runner checks exactly that commit in a clean checkout, and sends it straight back if a check fails. ' : '')) +
             'Then call loop_next_turn again.',
         };
       }

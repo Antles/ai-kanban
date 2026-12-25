@@ -7,6 +7,10 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### New
 
+- **Several checks at once.** The runner, also the one that `npm run lead` and `npm run loop` start, finds out by itself how many checks to
+  run side by side: more when work waits and the computer has room, fewer when the load gets high, checks get slow, or one fails and passes
+  when run again. The log, the Loop view and the activity say how many and why. Merges into one branch still go one at a time. Nothing for
+  you to do. To fix the number, use `--checks <n>`, or `--concurrency <n>` with `npm run runner`, which did one at a time until now.
 - A merge no longer runs the checks again when the merged files are exactly the ones that passed when the work was submitted: same checks, same
   setup command, same runner on the same machine. The task says which run it rests on (`merge.proven_by`: job and commit). If any of that differs
   or isn't known, everything runs as before. Update the runner with the board. A runner tells the board an id of its machine (hashed) and one of
@@ -78,15 +82,20 @@ Each version says what changed and whether you need to do anything when you upgr
 - **A check that fails on submitted work runs once more,** on the same commit in a new checkout. The work goes back either way, and its agent reads whether
   the second run passed: that can be chance, or a fault that only shows sometimes. The activity feed says it too. Not after a check that timed
   out or a setup command that failed, and not for merges. An older runner works as before, without the second run.
+- When verification is on and a runner is online, the agent that builds is told which checks the runner will run on its commit (`runner_checks`
+  in the briefing and in the turn's instructions) and asked to run only the tests that cover its change, plus any optional checks the runner
+  doesn't run. Without a runner online, or with verification off, nothing changes.
 
 ### Fixed
 
 - Rework no longer keeps an idle agent waiting while the agent that built it is busy with other work or can't work (out of usage, signed out,
   offline, etc.). In a loop of fresh-process workers the idle agent takes it over at once; for an author running in an open session (which
-  still holds the context), the rework stays pinned for 10 minutes of awake time first, and the wait reason says how long and why. Takeover
-  only happens when another agent would remain who may review it (excluding earlier builders), and the turn carries `rework_from` naming the
-  previous author, branch, commit, review and handoff. When a task has more than one builder, earlier builders leave its review to an
-  independent reviewer only while one can work, has been seen recently, and for up to 10 minutes of awake time.
+  still holds the context), the rework stays pinned for 10 minutes of awake time first, and the wait reason says how long and why. Rework of
+  an agent that has no `implement` role in the loop, or has left it, is handed over at once. Takeover only happens when another agent would
+  remain who may review it (excluding earlier builders), and the turn carries `rework_from` naming the previous author, branch, commit and
+  handoff, and what sent the work back last: a reviewer, the runner, or people on the git host. When a task has more than one builder,
+  earlier builders leave its review to an independent reviewer only while one can work, has been seen recently, and for up to 10 minutes of
+  awake time. Meanwhile nobody leaves that review to an earlier builder for being from another vendor.
 - A loop with a goal was paused as "No agent has joined" after it was resumed, while a reviewer held a review or an agent was auditing
   the completion, and when every agent reported that it was out of usage before one asked for a turn. It waits now: for a review as long
   as its claim holds, for an audit up to 90 minutes, and for an agent that is out until `stuck_minutes` after it said it would be back.

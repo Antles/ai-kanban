@@ -45,7 +45,7 @@ const submitRework = async (taskKey, author, reviewer, { branch = 'kanban/fix-1'
 const backdateRework = (taskKey, minutesAgo) => {
   const ts = new Date(Date.now() - minutesAgo * 60_000).toISOString();
   const row = s.app.kanban.taskRow(taskKey);
-  s.app.kanban.q("UPDATE activity SET created_at = ? WHERE task_id = ? AND action = 'reviewed'").run(ts, row.id);
+  s.app.kanban.q('UPDATE comments SET created_at = ? WHERE task_id = ?').run(ts, row.id);
   s.app.kanban.q('UPDATE tasks SET updated_at = ? WHERE id = ?').run(ts, row.id);
 };
 
@@ -82,12 +82,12 @@ test('fresh-process loop: idle agent gets rework at once when author is busy wit
 
   assert.match(turn.instructions, /builder2 built this before \(busy with other work, so you are taking over the rework\)\./);
   assert.match(turn.instructions, /Branch: kanban\/rw1-1/);
-  assert.match(turn.instructions, /Review round 1 by checker/);
+  assert.match(turn.instructions, /What sent it back last: Changes requested by checker \(review round 1\)\./);
   assert.match(turn.instructions, /Previous handoff by builder2/);
 
   const prompt = buildTurnPrompt('RW1', 'builder', turn, 'http://localhost:8080');
   assert.match(prompt, /Previous author: builder2 \(branch: kanban\/rw1-1\)/);
-  assert.match(prompt, /Review \(round 1 by checker\):\nHandle empty input before tokenizing\./);
+  assert.match(prompt, /What sent it back last: Changes requested \(review round 1, by checker\):\nHandle empty input before tokenizing\./);
   assert.match(prompt, /Previous handoff \(builder2\):\nAdded parser changes/);
 
   // Activity recorded who it was taken over from.
@@ -341,4 +341,140 @@ test('takeover reason names non-usage interruption accurately without repeating 
   assert.equal(turn.task.key, k1);
   assert.match(turn.instructions, /builder2 built this before \(signed out, so you are taking over the rework\)\./);
   assert.doesNotMatch(turn.instructions, /resting \(out of usage\)/);
+});
+
+test('when the only agent from another vendor built an earlier round, the independent reviewer gets the review at once', async () => {
+  await mkProject('RWDUO', [
+    { agent: 'antigravity', roles: ['implement', 'review'], provider: 'google' },
+    { agent: 'builder', roles: ['implement', 'review'], provider: 'anthropic' },
+    { agent: 'checker', roles: ['implement', 'review'], provider: 'anthropic' },
+  ]);
+  markWorkers('RWDUO', ['antigravity', 'builder', 'checker']);
+  const k1 = await mkTask('RWDUO', 'Mixed vendors');
+  const k2 = await mkTask('RWDUO', 'Antigravity busy');
+  await submitRework(k1, 'antigravity', 'checker');
+  await s.call('POST', `/api/tasks/${k2}/claim`, {}, 'antigravity');
+  const taken = await fresh('RWDUO', 'builder');
+  assert.equal(taken.task.key, k1);
+  assert.equal((await fresh('RWDUO', 'checker')).action, 'wait');
+  await s.call('POST', `/api/tasks/${k1}/submit`, { summary: 'Fixed.' }, 'builder');
+
+  // All three are around. antigravity leaves it to checker, so checker doesn't leave it to antigravity.
+  assert.notEqual((await fresh('RWDUO', 'antigravity')).action, 'review');
+  assert.notEqual((await fresh('RWDUO', 'builder')).action, 'review');
+  const review = await fresh('RWDUO', 'checker');
+  assert.equal(review.action, 'review');
+  assert.equal(review.task.key, k1);
+});
+
+test('an agent from another vendor that built no round still goes first', async () => {
+  await mkProject('RWFOUR', [
+    { agent: 'ann', roles: ['implement', 'review'], provider: 'anthropic' },
+    { agent: 'bob', roles: ['implement', 'review'], provider: 'anthropic' },
+    { agent: 'carl', roles: ['review'], provider: 'anthropic' },
+    { agent: 'gem', roles: ['review'], provider: 'google' },
+  ]);
+  markWorkers('RWFOUR', ['ann', 'bob', 'carl', 'gem']);
+  const k1 = await mkTask('RWFOUR', 'Another vendor is free');
+  const k2 = await mkTask('RWFOUR', 'Ann busy');
+  await submitRework(k1, 'ann', 'carl');
+  await s.call('POST', `/api/tasks/${k2}/claim`, {}, 'ann');
+  assert.equal((await fresh('RWFOUR', 'gem')).action, 'wait');
+  assert.equal((await fresh('RWFOUR', 'bob')).task.key, k1);
+  await s.call('POST', `/api/tasks/${k1}/submit`, { summary: 'Fixed.' }, 'bob');
+
+  assert.equal((await fresh('RWFOUR', 'carl')).action, 'wait', 'carl has the vendor of the author');
+  const review = await fresh('RWFOUR', 'gem');
+  assert.equal(review.action, 'review');
+  assert.equal(review.task.key, k1);
+});
+
+test('rework of an agent that can\'t implement in this loop goes to another one at once, also when that agent is free or an open session', async () => {
+  const everybody = [
+    { agent: 'anti', roles: ['implement', 'review'] },
+    { agent: 'builder', roles: ['implement', 'review'] },
+    { agent: 'checker', roles: ['review'] },
+  ];
+  const left = {
+    RWNOROLE: { now: [{ agent: 'anti', roles: ['plan', 'review'] }, ...everybody.slice(1)], why: 'not an implementer in this loop' },
+    RWLEFT: { now: [...everybody.slice(1), { agent: 'dora', roles: ['review'] }], why: 'no longer in this loop' },
+  };
+  for (const [key, { now: participants, why }] of Object.entries(left)) {
+    await mkProject(key, everybody);
+    markWorkers(key, ['anti', 'builder', 'checker'], null); // Open sessions
+    const task = await mkTask(key, 'Its author moved on');
+    await submitRework(task, 'anti', 'checker');
+    const free = await next(key, 'builder');
+    assert.equal(free.action, 'wait');
+    assert.match(free.reason, new RegExp(`${task} is kept for anti while it is free`));
+
+    assert.equal((await s.director('PATCH', `/api/projects/${key}/loop`, { participants })).status, 200);
+    const turn = await next(key, 'builder');
+    assert.equal(turn.action, 'implement', turn.reason);
+    assert.equal(turn.task.key, task);
+    assert.equal(turn.rework_from.author, 'anti');
+    assert.equal(turn.rework_from.why, why);
+    assert.match(turn.instructions, new RegExp(`anti built this before \\(${why}, so you are taking over the rework\\)\\.`));
+  }
+});
+
+test('rework of an agent that can\'t implement stays and says why, when nobody would be left to review it or somebody else was assigned', async () => {
+  // Another task is being built, so that the loop isn't stuck as a whole.
+  const roles = [
+    { agent: 'anti', roles: ['implement', 'review'] },
+    { agent: 'builder', roles: ['implement', 'review'] },
+    { agent: 'maker', roles: ['implement'] },
+  ];
+  await mkProject('RWALONE', roles);
+  markWorkers('RWALONE', ['anti', 'builder', 'maker']);
+  const task = await mkTask('RWALONE', 'Only its author could review');
+  const other = await mkTask('RWALONE', 'Under way');
+  await submitRework(task, 'anti', 'builder');
+  await s.call('POST', `/api/tasks/${other}/claim`, {}, 'maker');
+  await s.director('PATCH', '/api/projects/RWALONE/loop', { participants: [{ agent: 'anti', roles: ['review'] }, ...roles.slice(1)] });
+  const held = await fresh('RWALONE', 'builder');
+  assert.equal(held.action, 'wait');
+  assert.match(held.reason, new RegExp(`${task} waits: anti, who built it, can't implement in this loop, and if builder did, nobody else would be left to review it\\.`));
+  assert.equal((await s.call('GET', `/api/tasks/${task}`)).body.assignee, 'anti', 'pin stays');
+
+  // A person gave it to somebody outside the loop, who never built it: that is a choice, and no pin left over.
+  assert.equal((await s.director('PATCH', `/api/tasks/${task}`, { assignee: 'erin' })).status, 200);
+  const chosen = await fresh('RWALONE', 'builder');
+  assert.equal(chosen.action, 'wait');
+  assert.match(chosen.reason, new RegExp(`${task} is assigned to erin, who can't implement in this loop\\.`));
+  assert.equal((await s.call('GET', `/api/tasks/${task}`)).body.assignee, 'erin');
+});
+
+test('the turn shows what sent the work back last: the runner after an earlier review, and people on the git host as outside text', async () => {
+  const kanban = s.app.kanban;
+  const takeOver = async (key, sendBack) => {
+    await mkProject(key, ['ann', 'bob', 'carl']);
+    markWorkers(key, ['ann', 'bob', 'carl']);
+    const task = await mkTask(key, 'Sent back twice');
+    const other = await mkTask(key, 'Ann busy');
+    await submitRework(task, 'ann', 'carl', { feedback: 'OLD FEEDBACK from round 1' });
+    await s.call('POST', `/api/tasks/${task}/claim`, {}, 'ann');
+    await s.call('POST', `/api/tasks/${task}/submit`, { summary: 'Round 2.' }, 'ann');
+    kanban.tx(() => kanban.sendBack(kanban.taskRow(task), { actor: 'runner', ...sendBack }));
+    await s.call('POST', `/api/tasks/${other}/claim`, {}, 'ann');
+    // A note that somebody wrote after it isn't what sent it back.
+    await s.call('POST', `/api/tasks/${task}/comments`, { body: 'A note, written later.' }, 'carl');
+    const turn = await fresh(key, 'bob');
+    assert.equal(turn.task.key, task);
+    return { turn, prompt: buildTurnPrompt(key, 'bob', turn, 'http://localhost:8080') };
+  };
+
+  const ran = await takeOver('RWRUN', { heading: 'Sent back by the runner', feedback: 'NEW: tests failed' });
+  const { at, ...review } = ran.turn.rework_from.review;
+  assert.ok(Date.parse(at));
+  assert.deepEqual(review, { heading: 'Sent back by the runner', round: 2, by: 'runner', feedback: 'NEW: tests failed' });
+  assert.match(ran.turn.instructions, /What sent it back last: Sent back by the runner \(review round 2\)\./);
+  assert.match(ran.prompt, /What sent it back last: Sent back by the runner \(review round 2\):\nNEW: tests failed/);
+  assert.doesNotMatch(ran.prompt, /OLD FEEDBACK/);
+
+  const outside = { host: 'GitHub', url: 'https://github.com/o/r/pull/7' };
+  const host = await takeOver('RWHOST', { heading: 'Changes requested on GitHub', feedback: `Someone asked for changes.\n\n> ${'x'.repeat(9000)}`, outside });
+  assert.deepEqual(host.turn.rework_from.review.outside, outside);
+  assert.match(host.prompt, /What sent it back last: Changes requested on GitHub \(review round 2\):\nSomeone asked for changes\./);
+  assert.match(host.turn.rework_from.review.feedback, /x \[…\]\n\n\(Cut here\. The comment on the task has all of it\.\)$/);
 });
