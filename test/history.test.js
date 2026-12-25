@@ -917,3 +917,13 @@ test('a lead reads the history by itself, now and then', async () => {
   await next();
   assert.equal((await found(key))[0].seen, 6);
 });
+
+test('accepted work that only had to be merged again was not sent back', async () => {
+  const key = await project();
+  for (const day of [3, 2, 1]) {
+    const t = await task(key);
+    log(key, 'submitted', ago(day, 3), { task: t });
+    for (const hours of [2, 1]) log(key, 'merge_failed', ago(day, hours), { task: t, actor: 'runner', commit: 'abc', failed: [], conflicts: ['a.txt'] });
+  }
+  assert.deepEqual((await read(key)).added, []);
+});

@@ -179,7 +179,10 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    merge yourself: accepting a task queues the merge, and it's done once the merge has passed the checks. When the merged
    files are exactly those of your commit, which passed them already, they aren't run again: `merge.proven_by` names the
    run (job and commit). If it conflicts, the task comes back: merge the base
-   branch into yours, resolve, and submit again. With `pull_requests`, never push and never open one yourself: the
+   branch into yours (don't rebase), resolve, and submit again. The briefing has `accepted_work`: the commit that was
+   accepted, the files that conflict, and a `note` saying what to do. Only solve the conflict, and what a comment made since
+   then asks for. The reviewer gets the same field and only looks at what changed since that commit. Such a return counts
+   toward no review round limit. With `pull_requests`, never push and never open one yourself: the
    runner pushes accepted work and opens or updates the task's pull request (on GitLab, a merge request). On a team board it
    pushes your branch before the review; `sharing` says that this is still to come. To review, get the commit first if your clone
    lacks it: `git fetch origin <handoff.pushed.branch>`. An accepted task then stays in review with

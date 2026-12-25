@@ -11,6 +11,7 @@
 // where its agent works, so that person's machines are asked first, and a machine that lacks something says so ("not_here") and the next
 // one is asked: that says nothing about the work.
 import crypto from 'node:crypto';
+import { isConflictBounce, mergeStep, reworkNote } from './accepted.js';
 import { detached } from './caller.js';
 import { matchesAny } from './glob.js';
 import { normSeen } from './pull-follow.js';
@@ -929,12 +930,14 @@ export class RunnerJobs {
     // A claim the runner disproved is worth recording: it's the reason proof exists.
     const claimed = failed.map((c) => c.name).filter((n) => (handoff.checks ?? []).some((r) => !r.verified && r.passed && same(r.name, n)));
     const lines = [];
+    // Only accepted work gets as far as a merge or a pull request.
+    const conflictOnly = isConflictBounce('merge_failed', { conflicts: result.conflicts, failed, message: result.message });
     if (result.conflicts?.length) {
-      const base = this.kanban.settingsFor(row.project_id).base_branch?.replace(/^origin\//, '');
-      const how = job.kind === 'pull_request' ? `Run \`git fetch origin\`, merge ${base ? `\`origin/${base}\`` : "origin's base branch"} into your branch` : 'Merge the base branch into your branch';
+      const settings = this.kanban.settingsFor(row.project_id);
+      const pulls = job.kind === 'pull_request';
       lines.push(
-        `Accepted, but it doesn't merge${job.kind === 'pull_request' ? ` with the base branch on ${gitHost(this.kanban.settingsFor(row.project_id).pull_requests).label}` : ''}: conflicts in ${result.conflicts.map((f) => `\`${f}\``).join(', ')}. ` +
-          `${how}, resolve them, rerun the checks, commit, and submit again.`,
+        `Accepted, but it doesn't merge${pulls ? ` with the base branch on ${gitHost(settings.pull_requests).label}` : ''}: conflicts in ${result.conflicts.map((f) => `\`${f}\``).join(', ')}.`,
+        reworkNote({ commit: job.commit_sha, files: result.conflicts }, mergeStep(pulls, settings.base_branch)),
       );
     }
     for (const c of failed) {
@@ -950,6 +953,7 @@ export class RunnerJobs {
       actor: 'runner',
       heading: 'Sent back by the runner',
       feedback: lines.join('\n\n') || 'The runner could not verify this commit.',
+      conflictOnly,
     });
     // It never got to a merge: the git host refused the commits, or somebody else's are on the branch.
     const notPushed = ON_HOST.includes(job.kind) && !result.conflicts?.length;
