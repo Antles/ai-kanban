@@ -122,6 +122,30 @@ export function writeBackup({ dbPath, dir, reason = 'manual', keep = null }) {
   }
 }
 
+// The same for a board that nobody has open, in a fraction of the time: the file as it is. What was still in its log is put into it first. The
+// copy isn't looked through page by page.
+export function copyClosed({ dbPath, dir, reason, keep = null }) {
+  prepareDir(dir);
+  if (inUse(dbPath)) throw new Error('The board is running. Stop it first');
+  assertRoom(dir, onDisk(dbPath));
+  const file = path.join(dir, `kanban-${stamp(new Date())}-${reason}.db`);
+  const partial = file + PARTIAL;
+  try {
+    fs.copyFileSync(dbPath, partial, fs.constants.COPYFILE_FICLONE);
+    fs.chmodSync(partial, 0o600);
+    const fd = fs.openSync(partial, 'r+');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    if (size(partial) !== size(dbPath)) throw new Error(`Only ${mb(size(partial))} of ${mb(size(dbPath))} were copied`);
+    fs.renameSync(partial, file);
+    if (keep) pruneBackups(dir, keep);
+    return { name: path.basename(file), file, bytes: size(file) };
+  } catch (err) {
+    removeDb(partial);
+    throw err;
+  }
+}
+
 // ----------------------------------------------------------------- restore
 
 const tablesOf = (db, schema) =>

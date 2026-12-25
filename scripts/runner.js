@@ -31,6 +31,7 @@ import { boardFetch, boardIsAway, rest } from './board-fetch.js';
 import { readJson, readText } from './files.js';
 import { CERT_FIX, HOSTS, HostTrouble } from './git-hosts.js';
 import { sendUpdates } from './mailer.js';
+import { followMain } from './deliver.js';
 import { endGroup, isStill, newProcess, onStop, outliveReader, thisProcess } from './processes.js';
 import { loadRepos, parseRepo } from './repos.js';
 
@@ -87,6 +88,7 @@ export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env,
     hosts: Object.fromEntries(['github', 'gitlab'].map((h) => [h, { token: get(`KANBAN_${h.toUpperCase()}_TOKEN`), url: get(`KANBAN_${h.toUpperCase()}_URL`), ca: get('KANBAN_CA_FILE') }])),
     // The account that the lead's daily update is sent with, if there is one (mailer.js).
     mailFile: get('KANBAN_MAIL_FILE') || path.join(REPO_ROOT, 'data', 'mail.json'),
+    dataDir: path.join(REPO_ROOT, 'data'),
     enable: false,
     once: false,
     untilLoopEnds: false,
@@ -1086,6 +1088,9 @@ export function runnerClient(opts, fetchFn = fetch) {
     claimMails: (body) => call('POST', '/api/runner/mails/claim', body, {}, opts.signal),
     endMails: (receiver) => call('POST', '/api/runner/mails/off', { receiver }),
     reportMail: (id, result) => call('POST', `/api/runner/mails/${encodeURIComponent(id)}/report`, result),
+    claimDeliveries: (projects) => call('POST', '/api/runner/deliveries/claim', { projects }, {}, opts.signal),
+    startDelivery: (body) => call('POST', '/api/runner/deliveries/start', body),
+    reportDelivery: (id, body) => call('POST', `/api/runner/deliveries/${id}/report`, body),
     heartbeat: (id, lease) => call('POST', `/api/runner/jobs/${id}/heartbeat`, { lease }),
     finish: (id, result) => call('POST', `/api/runner/jobs/${id}/finish`, result),
     me: () => call('GET', '/api/auth'),
@@ -1259,12 +1264,14 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
   const reading = reads ? serveReads({ ...opts, once: false, signal }, beside, log) : null;
   const following = opts.once ? null : followPulls({ ...opts, signal }, beside, log);
   const mailing = opts.once || !opts.mailFile ? null : sendUpdates({ ...opts, signal }, beside, log);
+  // Finished work goes on to users, where the project says how. Only from this machine's own board.
+  const delivering = opts.once || opts.token ? null : followMain({ ...opts, signal }, beside, log);
   try {
     await Promise.all(Array.from({ length: opts.concurrency ?? 1 }, worker));
     if (opts.once) await followPulls(opts, client, log);
   } finally {
     done.abort();
-    await Promise.all([reading, following, mailing]);
+    await Promise.all([reading, following, mailing, delivering]);
     // Stopped, it says so. One that only ran out of work (once) is expected back, and keeps its place among the machines.
     await Promise.all([reads && beside.leaveReads(), opts.signal?.aborted && client.leave()]);
   }

@@ -340,6 +340,20 @@ export class Results {
     return { project: project.key, delivered: refs };
   }
 
+  // The project brought its work to users by itself (deliveries.js): they have the bets that wait for them and whose work is all in it. commits:
+  // the accepted work that users have now. In a tx. Returns the bets.
+  broughtBy(project, commits, by, ts) {
+    if (this.inHandsWhen(project.id) !== 'delivered') return [];
+    const bets = this.waitingForUsers(project.id).filter((bet) => {
+      // What was on the base branch already when it was accepted has the commit that the runner found there, and not one of its own.
+      const merged = (key) => JSON.parse(this.kanban.taskRow(key).handoff ?? '{}').merged?.sha;
+      const parts = this.landed(bet);
+      return parts.length && parts.every((p) => [merged(p.key), ...p.commits].some((c) => commits.has(c)));
+    });
+    for (const bet of bets) this.reached(project, bet, { how: 'delivered', by, at: ts }, by, ts);
+    return bets.map((b) => betRef(b.number));
+  }
+
   // What a built bet waits for, in words.
   nowOf(bet) {
     if (!bet.in_hands) {

@@ -189,6 +189,9 @@ const REQUESTS = {
   'POST /api/runner/mails/claim': () => ({ body: { projects: ['OPEN'], at: '08:00', due_at: '2026-12-24T08:00:00Z', receiver: '0123456789abcdef' } }),
   'POST /api/runner/mails/off': () => ({ body: { receiver: '0123456789abcdef' } }),
   'POST /api/runner/mails/:id/report': () => ({ id: 1, body: { sent: true } }),
+  'POST /api/runner/deliveries/claim': () => ({ body: { projects: ['OPEN'] } }),
+  'POST /api/runner/deliveries/start': ({ c }) => ({ body: { project: c.key, commit: 'a'.repeat(40) }, reached: /Nobody has allowed/ }),
+  'POST /api/runner/deliveries/:id/report': () => ({ id: 1 }),
   'POST /api/runner/jobs/:id/heartbeat': () => ({ id: 1 }),
   'POST /api/runner/jobs/:id/finish': () => ({ id: 1, body: { status: 'retry' } }),
   'POST /api/projects/:key/milestones': () => ({ body: { name: 'M' } }),
@@ -308,7 +311,7 @@ test('every route does what the table says for a runner', async () => {
     for (const req of allowed) {
       const mine = await s.ask('max-mac', req);
       // Nobody has job 1, and nobody asked question 1.
-      assert.ok(/:id/.test(req.route) ? mine.status === 404 : mine.status < 300, label('max-mac', req, mine));
+      assert.ok(/:id/.test(req.route) ? mine.status === 404 : passes(mine, req), label('max-mac', req, mine));
       const theirs = await s.ask('oz-mac', req);
       assert.equal(theirs.text.includes(SECRET), false, label('oz-mac', req, theirs));
       if (req.url.includes('OPEN')) assert.equal(theirs.status, 404, label('oz-mac', req, theirs));
