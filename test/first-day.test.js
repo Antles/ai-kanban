@@ -98,6 +98,7 @@ async function resumedBoard(t) {
     idOf,
     ago,
     post,
+    director: (key, patch) => ok(board.director('PATCH', `/api/projects/${key}/loop`, patch)),
     start: async (key) => {
       await ok(board.director('POST', '/api/projects', { key, name: key, hands_off: true }));
       await ok(board.director('POST', `/api/projects/${key}/loop/start`, { goal: 'g', participants: ['ann', 'bob'] }));
@@ -181,6 +182,23 @@ test('a loop whose agents are all out of usage waits for them, and goes on when 
   assert.equal((await b.loop('LOST')).status, 'paused');
   const turn = await b.post('/api/projects/OUT/loop/next', { agent: 'bob' }, 'bob');
   assert.equal(turn.action, 'review', JSON.stringify(turn));
+});
+
+test('a loop that is started afresh forgets who was out; one that is restarted while it runs still waits for them', async (t) => {
+  const b = await resumedBoard(t);
+  const restarted = async (key, { stop }) => {
+    await b.start(key);
+    await b.post(`/api/projects/${key}/loop/resting`, { agent: 'ann', until: new Date(Date.now() + 5 * 86_400_000).toISOString() }, 'ann');
+    if (stop) await b.director(key, { status: 'stopped' });
+    await b.post(`/api/projects/${key}/loop/start`, { reset_iterations: true }, 'ann');
+    b.db().prepare('UPDATE activity SET created_at = ? WHERE project_id = ?').run(b.ago(31), b.idOf(key));
+    b.db().prepare("UPDATE project_loops SET started_at = ?, resumed_at = ?, seen = '{}' WHERE project_id = ?").run(b.ago(31), b.ago(31), b.idOf(key));
+  };
+  await restarted('FRESH', { stop: true });
+  await restarted('RUNS', { stop: false });
+  b.tick();
+  assert.equal((await b.loop('FRESH')).status, 'paused');
+  assert.equal((await b.loop('RUNS')).status, 'running');
 });
 
 test('in a container without a mounted folder of repos, a repo_path says how to mount one', async (t) => {

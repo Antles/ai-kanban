@@ -10,6 +10,7 @@ import { agentCommand, agentEnv, apartEnv, cutOffBy, findUsageLimit, keyFor, lim
 import { afterAwake } from './awake.js';
 import { boardFetch, boardIsAway, rest as waitFor } from './board-fetch.js';
 import { sweep, withFolder } from './lead-folder.js';
+import { endGroup, killGroup } from './processes.js';
 import { TurnNote } from './turn-note.js';
 import { restAfter } from './loop-agent-runner.js';
 import { forgetWorktree, fromHost, git, sweepCheckouts, withCheckout } from './runner.js';
@@ -73,14 +74,12 @@ const running = new Map();
 export function killRunning() {
   for (const [pid, how] of running) {
     how.stopped = true;
-    try {
-      process.kill(-pid, 'SIGKILL');
-    } catch {}
+    killGroup(pid);
   }
 }
 
 // Runs a CLI to its end, or kills it (and everything it started) at the timeout or when `signal` says so. apart: its environment opens
-// nothing.
+// nothing. left: what of it could not be ended, in a line.
 export function runCli({ bin, args, env, apart }, { cwd, timeoutMs, signal, started = () => {} }) {
   return new Promise((resolve) => {
     const how = { stopped: false };
@@ -98,28 +97,27 @@ export function runCli({ bin, args, env, apart }, { cwd, timeoutMs, signal, star
       running.set(child.pid, how);
       started(child.pid);
     }
-    const kill = () => {
-      try {
-        process.kill(-child.pid, 'SIGKILL');
-      } catch {}
-    };
+    let ending = null;
+    const end = () => (ending ??= child.pid ? endGroup(child.pid) : Promise.resolve(null));
+    // What can't be ended may never exit, and nobody waits for that.
+    const cutOff = () => end().then((left) => left && finish({ code: null }));
     const limit = afterAwake(timeoutMs, () => {
       timedOut = true;
-      kill();
+      cutOff();
     });
-    signal?.addEventListener('abort', kill, { once: true });
+    signal?.addEventListener('abort', cutOff, { once: true });
     child.stdout.on('data', (d) => (stdout = (stdout + d).slice(-OUTPUT_KEEP)));
     child.stderr.on('data', (d) => (stderr = (stderr + d).slice(-256 * 1024)));
     let done = false;
-    const finish = (out) => {
+    const finish = async (out) => {
       if (done) return;
       done = true;
       const slept = limit.slept();
       limit.clear();
-      signal?.removeEventListener('abort', kill);
+      signal?.removeEventListener('abort', cutOff);
+      const left = await end();
       running.delete(child.pid);
-      if (child.pid) kill();
-      resolve({ stdout, stderr, timedOut, slept, stopped: how.stopped, ...out });
+      resolve({ stdout, stderr, timedOut, slept, stopped: how.stopped, ...(left && { left }), ...out });
     };
     child.on('error', (error) => finish({ code: null, error, stderr: stderr || error.message }));
     child.on('exit', (code, signal) => setTimeout(() => finish({ code, signal }), 100));
@@ -408,6 +406,7 @@ export function createWorker(opts, spec, deps = {}) {
       if (shared.folders.get(dir) === here) shared.folders.delete(dir);
       done();
     }
+    if (out.left) log(out.left);
     const parsed = parseOutput(spec, out.stdout);
     if (parsed.usage) {
       await quietly(api('POST', `${projectUrl}/usage`, { ...parsed.usage, action: turn.action, duration_ms: now() - startedAt, ...(turn.task && { task: turn.task.key }), ...(spec.provider && { provider: spec.provider }) }));

@@ -5194,6 +5194,8 @@ export class Kanban {
         ).run(project.id, goal, JSON.stringify(participants), JSON.stringify(config), iteration, startedAt, ts);
       }
       this.assertLeadMode(project, existing, 'running', config, participants);
+      // A worker that sat out left when its loop did, so what it said then says nothing about a fresh run. In one that is running, it still waits.
+      if (resetIterations && existing && existing.status !== 'running') this.q("UPDATE project_loops SET out_of_usage = '{}' WHERE project_id = ?").run(project.id);
       if (config.mode === 'lead') this.firstCheck.settle(project);
       this.runs.sync(project.id, { restart: resetIterations });
       this.q("UPDATE project_loops SET plan_state = NULL, seen = '{}' WHERE project_id = ?").run(project.id);
