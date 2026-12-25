@@ -141,6 +141,26 @@ test('a check that wants one port for itself: the check of the base branch besid
   assert.equal((await tasksOf('PORTB')).some((t) => /base branch/.test(t)), false);
 });
 
+test('a check that wants one port for itself: work that goes back for another check teaches no lesson about this one', async () => {
+  const { check, ran, clash } = await onePort();
+  const own = { name: 'own', command: 'test ! -e bad.txt', required: true };
+  // Only where the runner merges and nothing more does the board write such a lesson.
+  const repo = await project('PORTL', { verification: false, merge_queue: true, checks: [check, own] });
+  const { key } = await work(repo, 'PORTL', { 'bad.txt': 'bad\n' });
+  await review(key, 'accept');
+  clash('base');
+  s.app.kanban.tx(() => s.app.kanban.jobs.requestBase(s.app.kanban.projectRow('PORTL').id, 'ann'));
+  const log = (await run('PORTL', s, { scaler: roomy() })).join('\n');
+  assert.deepEqual(ran(), ['merge collided', 'base passed', 'merge passed'], log);
+  assert.equal((await get(key)).status, 'todo', log);
+  const [sent] = await eventsOf('PORTL', 'merge_failed');
+  assert.deepEqual(sent.detail.failed, ['own'], log);
+  const { checks } = JSON.parse(jobsOf(key)[0].result);
+  assert.deepEqual(checks.map((c) => [c.name, c.passed, c.beside_others?.passed]), [['test', true, false], ['own', false, false]], log);
+  const lessons = (await s.call('GET', '/api/projects/PORTL/lessons')).body;
+  assert.deepEqual(lessons.map((l) => [/`test ! -e bad\.txt` \(own\)/.test(l.text), l.sightings]), [[true, 1]], JSON.stringify(lessons));
+});
+
 test('a check that fails alone too is reported as failed, and a merge with one does not land', async () => {
   // Fails wherever bad.txt is, or x.txt and y.txt together, and takes a while.
   const command = 'sleep 0.6; test ! -f bad.txt && { test ! -f x.txt || test ! -f y.txt; }';

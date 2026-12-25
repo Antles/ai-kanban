@@ -242,8 +242,9 @@ export class Rests {
     this.q('UPDATE lead_clock SET ended_at = ? WHERE project_id = ? AND ended_at IS NULL AND LOWER(agent) = LOWER(?)').run(ts, projectId, name);
   }
 
-  // Since when the lead could have gone on by itself, for one that is stuck: not while it rested because of a budget or usage. planners are
-  // the agents that could clear what is in the way, if one could: not while one of them couldn't work, or was at work. May be in the future.
+  // Since when the lead could have gone on by itself, for one that is stuck: not while it rested because of a budget or usage, nor while an
+  // agent was busy with one of its turns, which can bring new work. planners are the agents that could clear what is in the way, if one could:
+  // not while one of them couldn't work, or was at work. May be in the future.
   couldGoOnSince(project, loop, planners) {
     const { rested } = this.q("SELECT MAX(COALESCE(ended_at, until)) AS rested FROM lead_rests WHERE project_id = ? AND why IN ('budget', 'usage')").get(project.id);
     const out = JSON.parse(loop.out_of_usage);
@@ -251,7 +252,8 @@ export class Rests {
       const turn = this.q('SELECT started_at, ended_at, naps FROM lead_clock WHERE project_id = ? AND LOWER(agent) = LOWER(?) ORDER BY id DESC LIMIT 1').get(project.id, p.agent);
       return Math.max(Date.parse(out[p.agent.toLowerCase()]?.until ?? 0), turn ? (turn.ended_at ? Date.parse(turn.ended_at) : partsOf(turn, Infinity).at(-1)[1]) : 0);
     });
-    return Math.max(Date.parse(rested ?? 0), ...busy);
+    const { turned } = this.q('SELECT MAX(COALESCE(ended_at, ?)) AS turned FROM lead_turns WHERE project_id = ?').get(now(), project.id);
+    return Math.max(Date.parse(rested ?? 0), Date.parse(turned ?? 0), ...busy);
   }
 
   // ------------------------------------------------------------- usage

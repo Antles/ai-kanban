@@ -114,6 +114,7 @@ function normRun(r, field) {
 
 // rerun: how a check that failed did when it ran once more on the same commit. Older runners don't, and it isn't always possible.
 // beside_others: the check failed first beside other checks, which is no verdict. What it says itself is how it did alone after that.
+// fails_on_base: it fails on the base branch too, without this work. Older runners only say so when every failed check does (base_broken).
 function normResults(value) {
   return list(value, 'checks', 60).map((raw, i) => {
     const field = `checks[${i}]`;
@@ -123,6 +124,7 @@ function normResults(value) {
       ...normRun(r, field),
       ...(r.rerun && { rerun: normRun(obj(r.rerun, `${field}.rerun`), `${field}.rerun`) }),
       ...(r.beside_others && { beside_others: normRun(obj(r.beside_others, `${field}.beside_others`), `${field}.beside_others`) }),
+      ...(r.fails_on_base === true && { fails_on_base: true }),
       output_tail: String(r.output_tail ?? '').slice(-OUTPUT_TAIL),
     };
   });
@@ -635,8 +637,9 @@ export class RunnerJobs {
       git_host: settings.pull_requests ?? null,
       landed: settings.pull_requests || !job.token_id ? null : this.landedElsewhere(job),
       requested_by: job.requested_by,
-      // Failures are only blamed on the base branch if its checks have passed before.
-      compare_base: job.kind !== 'base' && this.baseWasGood(job.project_id),
+      // Failures are only blamed on the base branch if its checks have passed before. A merge that fails may also count towards a lesson
+      // (bounce), and then the board has to know about the base branch in any case.
+      compare_base: job.kind !== 'base' && (this.baseWasGood(job.project_id) || (job.kind === 'merge' && !this.kanban.lessons.leavesChecksToRunner(task))),
       ...(ON_HOST.includes(job.kind) && { pull_request: this.pullPayload(job, settings, task) }),
     };
   }
@@ -976,7 +979,10 @@ export class RunnerJobs {
       ...from(result),
       changes,
     });
-    for (const c of failed) this.kanban.lessons.sawCheckFail(row, c.name);
+    // What can pass on this commit, or fails without this work too, says nothing about how agents work.
+    // What failed only beside other checks isn't here at all: it passed alone, and that is its result.
+    const theirs = failed.filter((c) => !c.rerun?.passed && !c.fails_on_base && !result.base_broken?.includes(c.name));
+    for (const c of theirs) this.kanban.lessons.sawCheckFail(row, c.name);
   }
 
   // The open task that repairs a base branch whose checks fail, created the first time it's seen. In a tx.

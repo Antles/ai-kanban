@@ -101,7 +101,7 @@ export const BET_TURNS = {
           'Take on what can be built now without getting in each other\'s way. More than that only waits, and when work waits long for its check already, it makes that queue longer. If other loops use the same agents, weigh that too. ' +
           'One good bet is better than three thin ones. Say in "how_much" how much you take on and why. ' +
           'No bet is a good answer when the evidence is thin: say why in "nothing". ' +
-          (canWait ? 'If something here is worth a bet, but too much is under way for it now, say so in "later" and leave "nothing" out. Then you choose again, also without new evidence, once no more tasks are unfinished than "at_most_unfinished" says. ' : '') +
+          (canWait ? 'If something here is worth a bet, but too much is under way for it now, say so in "later" and leave "nothing" out. Then you choose again, also without new evidence, once no more tasks are unfinished than "at_most_unfinished" says, or than half of them if you leave it out. ' : '') +
           `${SHORT} Another agent challenges each bet before anything is built. You change no files and run no commands.`,
     format: ({ revise, can_wait: canWait }) =>
       revise
@@ -113,7 +113,7 @@ export const BET_TURNS = {
             no_research: 'Only if no bet rests on a research finding: why',
             how_much: 'With any bet or fix: how much you take on now, and why not more or less',
             nothing: 'Only if there is no bet, as nothing here is worth one: why',
-            ...(canWait && { later: { why: 'Only if there is no bet, as too much is under way for it now: what is worth one, and what it waits for', at_most_unfinished: `Choose again once no more tasks than this are unfinished. Now it is ${canWait}` } }),
+            ...(canWait && { later: { why: 'Only if there is no bet, as too much is under way for it now: what is worth one, and what it waits for', at_most_unfinished: `Choose again once no more tasks than this are unfinished. Now it is ${canWait}. Leave it out for half of them` } }),
             fixes: [
               { task: 'APP-12', caused_by: 'The finished task that brought the bug in, or unknown. Leave it out if caused_by is given already', context: ['src/report.js', 'test/report.test.js'] },
               { finding: 'F-003', caused_by: 'unknown', title: '…', description: '…', criteria: ['A checkable statement of done'], context: ['src/list.js'] },
@@ -731,9 +731,14 @@ export class Bets {
     return { found, patch, cause: this.causeOf(project, fix.caused_by, JSON.parse(found?.checked ?? 'null')?.caused_by, at, problems) };
   }
 
+  // The findings that a task is about.
+  foundIn(taskId) {
+    return this.q('SELECT * FROM findings WHERE task_id = ? ORDER BY number').all(taskId).map((f) => this.kanban.findings.standing(f));
+  }
+
   // Why a task that waits in the backlog can't be a fix now, as the finding that it is about is being dealt with, or null.
   takenTask(task, taken) {
-    const found = this.q('SELECT * FROM findings WHERE task_id = ? ORDER BY number').all(task.id).map((f) => this.kanban.findings.standing(f)).find((f) => taken.has(f.id));
+    const found = this.foundIn(task.id).find((f) => taken.has(f.id));
     return found ? `${task.project_key}-${task.number} is about ${findingRef(found.number)}, which is under way already: ${taken.get(found.id)}` : null;
   }
 
@@ -783,6 +788,7 @@ export class Bets {
     const fixes = wanted.map((f, i) => this.readFix(project, f, `fixes[${i}]`, problems));
     const targets = fixes.map((f) => (f.row ? `t${f.row.id}` : f.found && `f${f.found.id}`)).filter(Boolean);
     if (new Set(targets).size < targets.length) problems.push('fixes: one of them is there twice');
+    this.assertApart(bets, fixes, problems);
     const notPicked = array(answer.not_picked).slice(0, 10).map((s) => line(s, 400)).filter(Boolean);
     const clean = { not_picked: notPicked };
     if (bets.length || fixes.length) clean.how_much = this.say(problems, answer.how_much, 'how_much', 1500, 'how much you take on now, and why not more or less');
@@ -806,19 +812,32 @@ export class Bets {
     return { bets: refs, fixes: fixed, ...(seen.findings.length && { bugs_seen: seen.findings }), events, keep: { ...clean, result: { bets: refs, fixes: fixed } } };
   }
 
+  // A finding is dealt with once: by a fix or by a bet, as it is when one of them came earlier (taken). Else two agents would work on it, and
+  // the bet's result wouldn't show which of the two helped.
+  assertApart(bets, fixes, problems) {
+    const fixing = new Map(fixes.flatMap((f, i) => (f.row ? this.foundIn(f.row.id) : [f.found].filter(Boolean)).map((found) => [found.id, i])));
+    bets.forEach((b, i) => {
+      for (const { row } of b.evidence) {
+        if (fixing.has(row.id)) problems.push(`bets[${i}].evidence: ${findingRef(row.number)} is also what fixes[${fixing.get(row.id)}] is about. Take it out of one of them: a known bug is a fix, and anything else needs a bet`);
+      }
+    });
+  }
+
   // "Not now": something is worth a bet, but too much is under way for it. {why, at_most_unfinished}, or null when the answer doesn't say so. The
-  // number has to be lower than what is unfinished after this answer, or the same question would come back at once, at full price.
+  // number has to be lower than what is unfinished after this answer, or the same question would come back at once, at full price. Without one it
+  // is half of that: one fewer would bring the question back after every finished task.
   readLater(project, about, given, fixes, problems) {
     const { why, at_most_unfinished: until } = typeof given === 'string' ? { why: given } : object(given);
     if (typeof why !== 'string' || !why.trim()) return null;
-    const most = (about.can_wait ? Math.max(about.can_wait, this.unfinished(project.id)) : 0) + fixes - 1;
+    const unfinished = this.unfinished(project.id);
+    const most = (about.can_wait ? Math.max(about.can_wait, unfinished) : 0) + fixes - 1;
     if (most < 0) {
       problems.push('later: nothing is under way that gets done by itself, so waiting changes nothing. Choose now, or say in nothing why not');
       return null;
     }
     return {
       why: this.say(problems, why, 'later.why', 2000),
-      at_most_unfinished: until === undefined || until === null || until === '' ? most : this.whole(problems, until, 'later.at_most_unfinished', 0, most, 'how many tasks may still be unfinished when you choose again'),
+      at_most_unfinished: until === undefined || until === null || until === '' ? Math.floor((unfinished + fixes) / 2) : this.whole(problems, until, 'later.at_most_unfinished', 0, most, 'how many tasks may still be unfinished when you choose again'),
     };
   }
 

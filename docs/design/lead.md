@@ -211,7 +211,7 @@ In the trial, everything that was built came from the board's history. That is o
 
 - **The facts are in the turn** (`team`): how many agents build and how many of them can work now, how many tasks are ready, blocked and being built, and how many wait for a check, a review, a merge or a person, with the longest and the average wait in minutes. Time in which the machine slept doesn't count.
 - **"Not now" is an answer of its own** (`later`). "Nothing" says that no evidence here is worth a bet, and leads to a rest of hours. "Later" says that something is worth one and too much is under way for it. It names how many tasks may still be unfinished when the lead chooses again, and that doesn't need new evidence. Until then nobody looks for more, because there is something to choose from. New evidence that comes in by itself still leads to a choice at once.
-- **"Later" can't go around in circles.** The number has to be lower than what is unfinished after the answer, or the same question would come back at once, at full price. When nothing on the board can move by itself, the lead chooses again without waiting, and that turn doesn't offer "later".
+- **"Later" can't go around in circles.** The number has to be lower than what is unfinished after the answer, or the same question would come back at once, at full price. Without a number it is half of what is unfinished: one fewer led to a full choosing turn after every finished task. When nothing on the board can move by itself, the lead chooses again without waiting, and that turn doesn't offer "later".
 - **One limit is left:** more than 50 bets or fixes in one answer are refused, because that is a broken answer.
 - **Turned down:** a formula from the number of agents, and holding back at a certain length of the queue. Both were in the first version of KB-153. A number that the board works out knows neither which tasks touch the same files nor how long the checks take today.
 
@@ -363,7 +363,7 @@ From a used-up budget, only a higher budget wakes it.
 
 **It stops** only when somebody stops or pauses it, or when it is stuck in a way only a person can clear, as today. Accepted work that can't land yet isn't that: the runner notices when the way is clear, so the lead waits, says for what, and goes on by itself. The first real run showed why. One uncommitted line in the only source file held up every task, and after half an hour the lead would have paused and stayed paused after the commit.
 
-Only time in which the lead could have gone on counts as being stuck (`stuck_minutes`). A rest for a budget or for usage doesn't. When an agent that plans could clear the way, neither does the time in which that agent is out of usage or at work. Otherwise the reviewer, asking first in the morning, would pause the lead before the planner could say anything.
+Only time in which the lead could have gone on counts as being stuck (`stuck_minutes`). A rest for a budget or for usage doesn't. Nor does the time in which an agent looks for evidence, chooses or challenges, because that can bring new work also while every task waits for the Director. When an agent that plans could clear the way, neither does the time in which that agent is out of usage or at work. Otherwise the reviewer, asking first in the morning, would pause the lead before the planner could say anything.
 
 **Budgets** (D-011). None by default. `budget_minutes`, `budget_tokens` and `budget_cost_usd` count per `budget_period` (`day` or `week`). They are checked before each turn is handed out, so the running turn is finished.
 
