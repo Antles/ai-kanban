@@ -742,6 +742,18 @@ export const MIGRATIONS = [
     changed_at TEXT NOT NULL,
     PRIMARY KEY (name, token_id)
   );`,
+
+  // KB-159: what the agent that holds a task has read of it, as JSON {criteria, description, scope, comment: the last one's id}, to tell it what
+  // others changed since. It outlasts a claim that ran out, since the agent's next tick takes that up again.
+  `CREATE TABLE holder_reads (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    agent   TEXT NOT NULL,
+    seen    TEXT NOT NULL
+  );
+  CREATE TRIGGER holder_reads_done AFTER UPDATE OF status ON tasks WHEN NEW.status = 'done'
+  BEGIN
+    DELETE FROM holder_reads WHERE task_id = NEW.id;
+  END;`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

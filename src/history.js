@@ -1,6 +1,7 @@
 // Findings from the board's own records, by fixed rules and without a model (KB-100, docs/design/lead.md section 5). Each rule counts one
 // kind of trouble. What it counts becomes one finding, with a sighting for every event. One bad day isn't a pattern, so each rule has a
 // minimum and wants it on two days. Reading the same history again adds nothing.
+import { isConflictBounce } from './accepted.js';
 import { OUTSIDE, line } from './findings.js';
 import { isPageFile } from './page-files.js';
 import { visible } from './pull-request.js';
@@ -66,7 +67,8 @@ const RULES = {
     perTask: true,
     of: 'tasks that were sent back twice or more',
     find(h) {
-      const back = h.events('reviewed', 'verify_failed', 'merge_failed', 'pull_request_changes').filter((e) => e.action !== 'reviewed' || e.detail.verdict === 'changes_requested');
+      // Accepted work that only had to be merged again wasn't sent back for anything it did.
+      const back = h.events('reviewed', 'verify_failed', 'merge_failed', 'pull_request_changes').filter((e) => (e.action !== 'reviewed' || e.detail.verdict === 'changes_requested') && !isConflictBounce(e.action, e.detail));
       const again = [...per(back, (e) => e.task_key).values()].filter((list) => list.length > 1).flat();
       const events = again.map((e) => {
         // On a git host, people wrote the reason. It stays out: this finding is in the board's own words.
