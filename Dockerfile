@@ -5,6 +5,7 @@ LABEL org.opencontainers.image.source=https://github.com/Antles/ai-kanban \
 
 WORKDIR /app
 ENV NODE_ENV=production \
+    KANBAN_DOCKER=1 \
     HOST=0.0.0.0 \
     PORT=8080 \
     DB_PATH=/data/kanban.db \

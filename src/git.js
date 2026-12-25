@@ -25,6 +25,7 @@ export class GitReader {
     this.path = repoPath;
     this.timeout = timeout;
     this.memo = new Map();
+    this.troubles = new Map(); // ref → why git couldn't say whether it has it
   }
 
   async run(subcommand, ...args) {
@@ -67,7 +68,7 @@ export class GitReader {
         (err, stdout, stderr) => {
           if (!err) return resolve(stdout.trimEnd());
           const why = err.killed || err.signal === 'SIGTERM' ? `timed out after ${this.timeout} ms` : String(stderr || err.message).trim();
-          reject(new GitError(`git ${subcommand} failed: ${why}`));
+          reject(Object.assign(new GitError(`git ${subcommand} failed: ${why}`), { status: err.code }));
         },
       );
       child.stdin?.end();
@@ -90,6 +91,13 @@ export class GitReader {
     if (!fs.existsSync(this.path) || !fs.statSync(this.path).isDirectory()) {
       // In Docker the server only sees the KANBAN_REPOS mount; a path outside it "doesn't exist" from here.
       const root = process.env.KANBAN_REPOS?.trim().replace(/\/+$/, '');
+      // The image says that it is one (Dockerfile). Without KANBAN_REPOS it sees nobody's folders at all.
+      if (!root && process.env.KANBAN_DOCKER) {
+        throw new GitError(
+          `repo_path ${this.path} isn't visible to the board server: it runs in a container that sees none of your folders. ` +
+            "Put KANBAN_REPOS=/the/folder/that/holds/your/repos in .env in the board's folder, and run docker compose up -d again.",
+        );
+      }
       if (root && this.path !== root && !this.path.startsWith(`${root}/`)) {
         throw new GitError(
           `repo_path ${this.path} isn't visible to the board server (it runs in a container that sees ${root}). ` +
@@ -103,15 +111,31 @@ export class GitReader {
     return top;
   }
 
+  // rev-parse --verify --quiet ends with 1 for a name that the repo doesn't have. Any other failure says nothing about the name,
+  // and is kept for troubleWith.
+  async verify(name, ref = name) {
+    try {
+      return await this.run('rev-parse', '--verify', '--quiet', name);
+    } catch (err) {
+      if (err.status !== 1) this.troubles.set(ref, err.message);
+      return null;
+    }
+  }
+
+  // Why the last resolve or hasBranch of ref found nothing, if that was git failing.
+  troubleWith(ref) {
+    return this.troubles.get(ref);
+  }
+
   async resolve(ref) {
     if (!ref || String(ref).startsWith('-')) return null;
-    return (await this.tryRun('rev-parse', '--verify', '--quiet', `${ref}^{commit}`)) || null;
+    return (await this.verify(`${ref}^{commit}`, ref)) || null;
   }
 
   async hasBranch(name) {
     if (!name || String(name).startsWith('-')) return false;
     for (const ref of [`refs/heads/${name}`, `refs/remotes/origin/${name}`, `refs/remotes/${name}`]) {
-      if ((await this.tryRun('rev-parse', '--verify', '--quiet', ref)) !== null) return true;
+      if ((await this.verify(ref, name)) !== null) return true;
     }
     return false;
   }

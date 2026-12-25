@@ -144,6 +144,8 @@ export async function answerRead(dir, { op, args }) {
     return true;
   }
   const out = await git[op](...args.map((a) => a ?? undefined));
+  // "No" would read as "there is no such commit". When git couldn't say, neither can this machine.
+  if ((op === 'resolve' || op === 'hasBranch') && !out && git.troubleWith(args[0])) throw new Error(git.troubleWith(args[0]));
   if (READS[op].answer === 'commits') return out.slice(0, MAX_COMMITS).map((c) => ({ ...c, subject: c.subject.slice(0, 500) }));
   if (READS[op].answer === 'tags') return out.slice(0, MAX_COMMITS);
   if (op === 'head') return out && { ...out, subject: out.subject.slice(0, 500) };

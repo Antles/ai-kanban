@@ -108,6 +108,12 @@ Each version says what changed and whether you need to do anything when you upgr
 - A job that had moved to another machine was shown on the old one, and the activity feed didn't say which machine checked the base branch.
 - Joining a team with an account you had left an empty page when it failed.
 - A turn of Antigravity that ended with an empty answer, as after a refused command, could pass as done.
+- `npm run loop -- APP --enable` started agents on a project without a required check, so accepted work was merged with nothing run on it. It
+  stops now and changes nothing. Add a check in the project's settings first.
+- A loop that no agent joined stayed "running" for good. It pauses after `stuck_minutes` now and says why.
+- With Docker and no `KANBAN_REPOS`, a correct repo path was refused as one that "does not exist". The message now says to set it.
+- `npm start` with its port taken ended in a stack trace. It says how to choose another port.
+- When git itself failed, a submit was told that its commit or branch doesn't exist. It now says that git couldn't be asked, and why.
 
 ### Upgrading
 
