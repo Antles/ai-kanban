@@ -65,6 +65,22 @@ const boardText = (list) => (has(list) ? bullets(list.map((t) => `${t.ref ?? t.k
 const resultsText = (k) =>
   `${k.from}: ${k.helped} helped, ${k.not_enough} not enough, ${k.no_help} didn't help, ${k.cant_tell} can't tell${k.trials ? ` (${k.trials} of them trials by an agent)` : ''}. ${k.says}.${k.checked_by_builder.results ? ` Apart from that ${k.checked_by_builder.results} checked by an agent that built part of it, of which ${k.checked_by_builder.helped} helped.` : ''}`;
 
+// What is still being built, checked or merged, so that nobody chooses or plans it again.
+const underWayText = ({ tasks = [], more_tasks: more, bets = [], more_bets: moreBets }) =>
+  bullets([
+    ...tasks.map((t) => `${t.key} (${[t.status, t.bet, ...(t.findings ?? [])].filter(Boolean).join(', ')}): ${t.title}. ${has(t.files) ? `Files: ${t.files.join(', ')}${t.more_files ? ` and ${t.more_files} more` : ''}` : 'Its files are not known yet'}`),
+    ...(more ? [`and ${more} more task${more === 1 ? '' : 's'}`] : []),
+    ...bets.map((b) => `${b.ref} (${b.state}, rests on ${b.rests_on.join(', ') || 'nothing any more'}): ${b.title}. Should change: ${b.expected}. Measured by: ${b.measure}`),
+    ...(moreBets ? [`and ${moreBets} more bet${moreBets === 1 ? '' : 's'}`] : []),
+  ]);
+// Who can build, and what the unfinished work waits for: the facts for how much to take on.
+const teamText = ({ agents_that_build: all, can_build_now: able, tasks, waiting_for: waiting }) =>
+  bullets([
+    `Agents that build: ${all}, of which ${able} can work now`,
+    `Unfinished tasks: ${tasks.unfinished}. Ready to build: ${tasks.ready}. Blocked: ${tasks.blocked}. Being built: ${tasks.being_built}`,
+    ...Object.entries(waiting).map(([what, w]) => `Waiting for a ${what}: ${w.tasks}${w.tasks ? ` (the longest for ${w.longest_minutes} minutes, on average ${w.average_minutes})` : ''}`),
+  ]);
+
 // The material of the turns about bets (src/bets.js).
 function betSections(turn) {
   return [
@@ -74,6 +90,8 @@ function betSections(turn) {
     section('Finished in between, and not part of it', has(turn.also_changed) ? bullets(turn.also_changed) : ''),
     section('The two periods', turn.periods ? bullets(Object.entries(turn.periods).map(([name, p]) => `${name}: from ${p.from} to ${p.to}`)) : ''),
     section('What the board counted', !turn.counted ? '' : turn.counted.before ? bullets(['before', 'after'].map((name) => `${name}: ${turn.counted[name].count} in ${turn.counted[name].days} days, in which ${turn.counted[name].submitted} pieces of work were submitted`)) : `${turn.counted.count} in the last ${turn.counted.days} days. ${turn.counted.claim ?? ''}`),
+    section('The team, and what waits', turn.team ? teamText(turn.team) : ''),
+    section('Under way', turn.under_way ? underWayText(turn.under_way) : ''),
     section('Open work', boardText(turn.open_work)),
     section('On the board already, perhaps', boardText(turn.on_the_board)),
     section('Earlier bets', has(turn.earlier_bets) ? bullets(turn.earlier_bets.map((b) => `${b.ref} (${b.kind}, ${b.state}, from ${b.from.join(' and ')}): ${b.title}${b.why ? ` — ${b.why}` : ''}${b.outcome ? ` It showed: ${b.outcome}. What follows: ${b.then}` : ''}${b.checked_by_builder ? ' (checked by an agent that built part of it)' : ''}`)) : ''),
@@ -185,7 +203,7 @@ LESSON: <only if the feedback holds for other tasks too: one short rule>`,
       section('Project conventions', turn.agent_brief),
       ...betSections(turn),
       `# How to work
-Look at the code in the current folder. Plan the tasks that build this bet: small, each checkable by itself.${turn.most_tasks !== undefined ? ` At most ${turn.most_tasks}${turn.bet.stage === 'smallest' ? ': it is a big bet, and only its smallest version is built now' : ', about what follow_up in its last result says'}.` : ''}${turn.bet.stage === 'rest' ? ' Its smallest version is built and helped, so plan the rest, from what its last result showed.' : ''} If something on the board already is part of it, take that under "update" with status "todo". The measure is repeated later by another agent, so don't change it, and make no task for it. Don't change any file yourself.
+Look at the code in the current folder. Plan the tasks that build this bet: small, each checkable by itself.${turn.most_tasks !== undefined ? ` At most ${turn.most_tasks}${turn.bet.stage === 'smallest' ? ': it is a big bet, and only its smallest version is built now' : ', about what follow_up in its last result says'}.` : ''}${turn.bet.stage === 'rest' ? ' Its smallest version is built and helped, so plan the rest, from what its last result showed.' : ''} If something on the board already is part of it, take that under "update" with status "todo". The measure is repeated later by another agent, so don't change it, and make no task for it. Name in "context" the files that each task will change. Tasks in different files are built at the same time. Where two of them change the same files, or one of them the files of a task that is under way, let the later one depend on the other ("depends_on"), or they cost a conflict. Don't change any file yourself.
 
 # How to end
 End your answer with one JSON block like this. Leave out what you don't need. "ref" is a name for a new task, for depends_on.

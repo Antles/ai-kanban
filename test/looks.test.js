@@ -650,7 +650,7 @@ test('a bet can be measured in the history without a rule: the challenge gets th
   const { finding } = (await s.director('POST', `/api/projects/${key}/findings`, { kind: 'use', ...seen() })).body;
   await s.director('PATCH', `/api/projects/${key}/findings/${finding.ref}`, { state: 'holds', reason: 'Seen' });
   const bet = { title: 'Fewer second reviews', kind: 'change', helps: 'Builders wait less', evidence: [{ finding: finding.ref }], expected: 'One in ten', measure: 'Of the tasks accepted in the last 30 days, count those with round 2 or more in events.jsonl', measured_in: 'history', check_after_days: 14, gives_up_when: 'No change after 20 tasks', turns: 4 };
-  await answer(await next(key, 'ann', true), 'ann', { ranking: 'Speed', bets: [bet], not_picked: ['Faster builds: nobody asked'], no_research: 'None yet' });
+  await answer(await next(key, 'ann', true), 'ann', { ranking: 'Speed', how_much: 'One', bets: [bet], not_picked: ['Faster builds: nobody asked'], no_research: 'None yet' });
   const turn = await next(key, 'bob', true);
   assert.equal(turn.action, 'challenge');
   assert.deepEqual([turn.lead_turn.limits, turn.lead_turn.folder, turn.lead_turn.web], ['read', ['code', 'history'], false]);

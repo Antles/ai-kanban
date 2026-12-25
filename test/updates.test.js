@@ -64,13 +64,13 @@ async function remember(key, where) {
 // The next choice of bets, not yet challenged. Returns their refs.
 async function proposed(key, ...bets) {
   const ref = await finding(key, `Why ${bets[0].title}`);
-  const { bets: refs } = await answer(await next(key, 'ann'), 'ann', { ranking: 'Trust', not_picked: ['Speed: nobody asked'], no_research: 'None', bets: bets.map((b) => ({ ...TERMS, evidence: [{ finding: ref, here: 'Nothing' }], ...b })) });
+  const { bets: refs } = await answer(await next(key, 'ann'), 'ann', { ranking: 'Trust', how_much: 'What fits', not_picked: ['Speed: nobody asked'], no_research: 'None', bets: bets.map((b) => ({ ...TERMS, evidence: [{ finding: ref, here: 'Nothing' }], ...b })) });
   return refs;
 }
 const judge = async (key, verdict = 'accept') => answer(await next(key, 'bob'), 'bob', { verdict, reason: 'I looked', questions: GOOD, starting_point: { is: '26 commands', how: 'counted' } });
 async function bet(key, title, extra = {}) {
   const ref = await finding(key, `Why ${title}`);
-  const { bets } = await answer(await next(key, 'ann'), 'ann', { ranking: 'Trust', not_picked: ['Speed: nobody asked'], no_research: 'None', bets: [{ title, kind: 'change', helps: 'People who mistype. More words.', evidence: [{ finding: ref, here: 'Nothing' }], expected: 'It takes one command', measure: 'Count the commands', measured_in: 'product', check_after_days: 0, gives_up_when: 'Nobody uses it', turns: 5, ...extra }] });
+  const { bets } = await answer(await next(key, 'ann'), 'ann', { ranking: 'Trust', how_much: 'What fits', not_picked: ['Speed: nobody asked'], no_research: 'None', bets: [{ title, kind: 'change', helps: 'People who mistype. More words.', evidence: [{ finding: ref, here: 'Nothing' }], expected: 'It takes one command', measure: 'Count the commands', measured_in: 'product', check_after_days: 0, gives_up_when: 'Nobody uses it', turns: 5, ...extra }] });
   await answer(await next(key, 'bob'), 'bob', { verdict: 'accept', reason: 'It carries', questions: GOOD, starting_point: { is: '26 commands', how: 'counted' } });
   return { ref: bets[0], epic: (await ok(s.call('GET', `/api/projects/${key}/bets/${bets[0]}`))).epic, finding: ref };
 }
@@ -182,11 +182,11 @@ test('an ordinary day is told in whole sentences, and a big bet says who it is f
   await next(key, 'ann');
   await check(key, 'helped');
   assert.match(section(await update(key), 'next')[0].text, /Its smallest version helped\. The rest is built next, unless you stop it\.$/);
-  // Until that is out, other work goes on, and the bet keeps its place among the three.
+  // Until that is out, other work goes on.
   await finding(key, 'Something else that people miss');
   const choose = await next(key, 'ann');
   assert.equal(choose.action, 'choose');
-  assert.match(choose.guidance, /There is room for 2 bets/);
+  assert.deepEqual(choose.under_way.bets.map((x) => x.ref), [b.ref], 'and whoever chooses sees the bet');
   await answer(choose, 'ann', { ranking: 'Nothing now', bets: [], nothing: 'Too little shows it', not_picked: ['Something else: too little shows it'], no_research: 'None' });
   midnight();
   assert.equal((await next(key, 'ann')).why, 'bet', 'one update has said so');
