@@ -801,9 +801,10 @@ test('a route or tool without a role stops the server from starting', () => {
 test('a personal board looks at none of this', async (t) => {
   const s = await startServer();
   t.after(() => s.close());
-  await s.call('POST', '/api/projects', { key: 'APP', team: 99 });
+  // The table keeps agents out of making projects, and takes nobody's word for being the Director.
+  assert.equal((await s.call('POST', '/api/projects', { key: 'APP', team: 99 })).status, 201);
   await s.call('POST', '/api/projects/APP/milestones', { name: 'M' });
-  assert.equal((await s.call('DELETE', '/api/milestones/M')).status, 200);
+  assert.equal((await s.director('DELETE', '/api/milestones/M')).status, 200);
   assert.equal((await s.rpc('create_project', { key: 'TWO' })).key, 'TWO');
   assert.equal((await s.mcp('tools/list')).tools.length, Object.keys(TOOLS).length);
   await s.call('POST', '/api/tasks', { project: 'APP', title: 'T', status: 'todo' });

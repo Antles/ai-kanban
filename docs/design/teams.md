@@ -90,8 +90,8 @@ add a team, or make a reset link for anyone. That needs no email, no internet an
 | Tick `[director]` criteria and prerequisites | Member |
 | Answer questions, record decisions | Member |
 | Set *I review it*, add a protected path's unlock label | Member |
-| Force a claim, move any task to any column, delete a task in review or done | Member |
-| *(Open to agents today: force a release, delete a sprint or milestone)* | Member |
+| Force a claim, move any task to any column, delete a task in review or done, delete a sprint or milestone | Member |
+| *(Open to agents today: force a release)* | Member |
 | Start, change or stop a loop in a project that isn't hands-off | Member; hands-off itself is a project setting, so if it's off an admin turns it on first |
 | Change project settings, the agent brief and the glossary | Admin |
 | Delete a project | Admin |
@@ -366,7 +366,7 @@ compares it with this section.
 | `POST /api/projects/:key/milestones` | member | yes | no | |
 | `GET /api/milestones/:id` | viewer | yes | no | |
 | `PATCH /api/milestones/:id` | member | yes | no | |
-| `DELETE /api/milestones/:id` | member | no | no | Open to agents on personal boards today |
+| `DELETE /api/milestones/:id` | member | no | no | |
 | `GET /api/projects/:key/epics` | viewer | yes | no | |
 | `POST /api/projects/:key/epics` | member | yes | no | |
 | `GET /api/projects/:key/plan` | viewer | yes | no | |
@@ -374,7 +374,7 @@ compares it with this section.
 | `POST /api/projects/:key/sprints` | member | yes | no | |
 | `GET /api/sprints/:id` | viewer | yes | no | |
 | `PATCH /api/sprints/:id` | member | yes | no | |
-| `DELETE /api/sprints/:id` | member | no | no | Open to agents on personal boards today |
+| `DELETE /api/sprints/:id` | member | no | no | |
 | `GET /api/tasks` | viewer | yes | no | |
 | `POST /api/tasks` | member | yes | no | |
 | `POST /api/tasks/bulk` | member | yes | no | |

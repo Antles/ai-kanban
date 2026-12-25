@@ -15,7 +15,7 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    counts as you for reviews, so it can't review your work. A 401 means the token is wrong or was revoked, and a 403 "paused" that its
    owner can't own agents now: stop and tell your person. You see your token's team and nothing else: another team's project or
    task is a 404, as if it didn't exist, and tasks can only be linked within a team. Besides what is the Director's below, only
-   people there create projects, delete sprints and milestones, and free another agent's claim. Accounts, tokens and passwords are theirs, so never ask for a password,
+   people there create projects and free another agent's claim. Accounts, tokens and passwords are theirs, so never ask for a password,
    use a link meant for them, or put a token in a task, a comment or the repo.
 2. **Only work on tasks you have claimed.** Claiming is atomic, so two agents never get the same task. Ticking
    criteria, submitting and re-checking context are the holder's: on a task another agent holds you get a 403
@@ -345,12 +345,12 @@ curl -s -X POST "$BASE/api/tasks/APP-12/release" "${H[@]}" \
 | GET    | `/api/projects/:key/plan` | The sprint plan: every sprint with its tasks, unscheduled open tasks, epics |
 | GET/POST | `/api/projects/:key/epics` | List epics with progress / create `{title, description?, priority?, tasks?: [keys]}` |
 | GET/POST | `/api/projects/:key/sprints` | List sprints / create `{name?, goal?, start_date?, end_date?, tasks?: [keys]}` |
-| GET/PATCH/DELETE | `/api/sprints/:id` | Sprint with tasks / update `{name?, goal?, dates?, add_tasks?, remove_tasks?, status?, carry_over_to?}` / delete (its tasks become unscheduled) |
+| GET/PATCH/DELETE | `/api/sprints/:id` | Sprint with tasks / update `{name?, goal?, dates?, add_tasks?, remove_tasks?, status?, carry_over_to?}` / delete (Director only: agents get 403; its tasks become unscheduled) |
 | GET    | `/api/projects/:key/milestones` | Milestones with progress (`?status=open`) |
 | POST   | `/api/projects/:key/milestones` | Create `{name, description?, due_date?: "YYYY-MM-DD", tasks?: [keys]}` |
 | GET    | `/api/milestones/:id` | Milestone with all its tasks |
 | PATCH  | `/api/milestones/:id` | Update `{name?, description?, due_date?, status?: "open"\|"closed", add_tasks?: [keys]}` |
-| DELETE | `/api/milestones/:id` | Delete (its tasks are kept, just detached) |
+| DELETE | `/api/milestones/:id` | Director only: delete it (agents get 403; its tasks are kept, just detached) |
 | GET    | `/api/tasks?project=&status=&assignee=&label=&type=&priority=&epic=&sprint=&milestone=&q=&unassigned=&blocked=&missing_fields=` | Search tasks (comma-separate values; `epic=none`, `sprint=none\|active`, `milestone=none`; `missing_fields=true` for tasks lacking required fields, or whose estimate isn't in `allowed_estimates`) |
 | POST   | `/api/tasks` | Create `{project, title, description?, criteria?, context?, prerequisites?, scope?, external_id?, status?, priority?, type?, labels?, assignee?, epic?, sprint?, estimate?, milestone?, parent?, depends_on?, extract_criteria?}`. May return `warnings` |
 | POST   | `/api/tasks/bulk` | Create many `{tasks: [...]}`; reference earlier items in the batch as `"#0"`, `"#1"` |
@@ -391,7 +391,8 @@ a project):
 - add a label that unlocks a protected path (e.g. `golden-change`), unless the project is hands-off (nothing is locked there);
 - accept work or send it back (review verdicts), unless the project is hands-off; there, only on a task marked `needs_review`;
 - move a task to `done` that has open Director criteria or sits in review with a flagged handoff, set `needs_review`, or turn `hands_off` on or off;
-- force a claim past its checks, or assign a task that is waiting on the Director to anyone but its holder.
+- force a claim past its checks, or assign a task that is waiting on the Director to anyone but its holder;
+- delete a sprint or a milestone, also in a hands-off project.
 
 Agents get a 403 for these. When the server has a Director key, that role needs it and `X-Role: director` alone is
 treated as an agent; agents are never given the key. Don't send `X-Role` yourself. If you think a rule or setting
@@ -418,7 +419,8 @@ When asked to plan or break down work:
    (put foundations before the things built on them), and keep a steady size in points. The sprint `goal` explains
    what it delivers and *why these tasks belong together*. The human reviews this on the Plan view.
 4. You run the sprints. When none is active, start the next planned one (`status: "active"`); when its tasks are
-   done, complete it (`status: "completed"`). Delete or re-cut sprints and milestones as the plan changes.
+   done, complete it (`status: "completed"`). Re-cut sprints and milestones as the plan changes (rename them, move tasks
+   in and out, close them). Deleting one is the Director's: propose it with `ask_director`.
 
 ## Writing good tasks
 

@@ -89,6 +89,8 @@ Each version says what changed and whether you need to do anything when you upgr
 - With `KANBAN_DIRECTOR_KEY`, `DIRECTOR_KEY` or `RUNNER_KEY` exported in the shell that a loop or the runner was started from, agents could
   see it, and with the Director key act as you. These keys and `API_KEY` are no longer passed on to agents. An agent gets the board's key in
   `KANBAN_API_KEY`, as before. If one of them used `API_KEY` for something else, put it in that agent's `env` in `agents.json`.
+- On a personal board, any agent could delete a sprint or a milestone over HTTP. Only you can now, from the board, as it was on team boards already.
+  Agents get a 403 that tells them to ask you. They still create, fill, start and complete sprints, and create and close milestones.
 
 ### Upgrading
 

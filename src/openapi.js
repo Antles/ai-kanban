@@ -1323,7 +1323,7 @@ export function buildOpenApi(baseUrl) {
           }),
           responses: { 200: json(ref('Sprint')), ...errors },
         },
-        delete: { summary: 'Delete sprint (its tasks become unscheduled)', responses: { 200: json({ type: 'object' }), ...errors } },
+        delete: { summary: 'Delete sprint (Director only: agents get 403). Its tasks become unscheduled', responses: { 200: json({ type: 'object' }), ...errors, 403: json(ref('Error'), 'Not the Director') } },
       },
       '/api/projects/{key}/milestones': {
         parameters: [projectKey],
@@ -1351,7 +1351,7 @@ export function buildOpenApi(baseUrl) {
           requestBody: body({ allOf: [ref('MilestoneInput'), { type: 'object', properties: { add_tasks: { type: 'array', items: { type: 'string' } } } }] }),
           responses: { 200: json(ref('Milestone')), ...errors },
         },
-        delete: { summary: 'Delete milestone (tasks are detached, not deleted)', responses: { 200: json({ type: 'object' }), ...errors } },
+        delete: { summary: 'Delete milestone (Director only: agents get 403). Its tasks are detached, not deleted', responses: { 200: json({ type: 'object' }), ...errors, 403: json(ref('Error'), 'Not the Director') } },
       },
       '/api/tasks': {
         get: {

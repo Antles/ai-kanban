@@ -44,6 +44,8 @@ test('/api/auth says how the request is seen, never the key', async () => {
 
 test('X-Role: director without the key is an agent on every Director-only action', async () => {
   const { key, question } = await fixture();
+  const sprint = (await s.call('POST', '/api/projects/DA/sprints', { name: 'S' })).body.id;
+  const milestone = (await s.call('POST', '/api/projects/DA/milestones', { name: 'M' })).body.id;
   const actions = [
     ['tick a Director criterion', 'POST', `/api/tasks/${key}/criteria`, { items: [0] }],
     ['tick a Director criterion by edit', 'PATCH', `/api/tasks/${key}`, { criteria: ['[x] [director] Feels good on the phone', 'tests pass'] }],
@@ -54,6 +56,8 @@ test('X-Role: director without the key is an agent on every Director-only action
     ['check a candidate repo path', 'GET', `/api/projects/DA/repo?path=${encodeURIComponent(repo.dir)}`],
     ['create with a ticked prerequisite', 'POST', '/api/tasks', { project: 'DA', title: 't', estimate: 1, prerequisites: ['[x] done already'] }],
     ['create with a ticked Director criterion', 'POST', '/api/tasks', { project: 'DA', title: 't', estimate: 1, criteria: ['[x] [director] ok'] }],
+    ['delete a sprint', 'DELETE', `/api/sprints/${sprint}`],
+    ['delete a milestone', 'DELETE', `/api/milestones/${milestone}`],
   ];
   for (const [what, method, path, body] of actions) {
     for (const send of [spoof, guess]) {
