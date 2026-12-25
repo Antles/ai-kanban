@@ -32,6 +32,7 @@ import { Access } from './access.js';
 import { REVIEWER_RULES, Reviewers } from './reviewers.js';
 import { RunnerReads, RunnerRepo } from './runner-reads.js';
 import { MIME_BY_EXT, RepoUnavailable, findMedia, inTurns } from './repo-reads.js';
+import { isPageFile } from './page-files.js';
 
 export { ApiError };
 
@@ -666,6 +667,11 @@ function normCheckResults(value) {
   });
 }
 
+// Asked of work that changed page files and has no picture from whoever submitted it. Kept word for word, so that it can be taken out
+// of the stored handoff once the picture is there.
+const lookWarning = (key) =>
+  `If this changes what people see, open the page, look at it, and attach a picture of the changed part (POST /api/tasks/${key}/attachments?filename=NAME), or say in a comment why not.`;
+
 // Which configured checks the handoff should have reported, and what it's missing.
 function checkWarnings(checks, results, files) {
   const warnings = [];
@@ -1134,6 +1140,9 @@ function reviewInstructions(task) {
         : 'Inspect the handoff, diff, criteria evidence, verify steps, and run the project checks. ') +
     (h.no_code ? 'It says no files changed, so nothing was checked: make sure that is right for this task. ' : '') +
     (thinner.length ? `It removes more test code than it adds (${thinner.slice(0, 5).join(', ')}): make sure no check was weakened to pass. ` : '') +
+    ((h.files ?? []).some(isPageFile)
+      ? "If this changes what people see, open the submitter's images (get_attachment) and judge the look from them, or say in the feedback that there is none. "
+      : '') +
     (h.protected_changes ? `It changed protected files (${h.protected_changes.flatMap((c) => c.files).join(', ')}). This project allows that: check each change was needed and is right. ` : '') +
     `Then call review_task (task: "${task.key}", verdict: "accept" or "changes", feedback: "..."). ` +
     'If the feedback holds for other tasks too, add it as a one-sentence rule in lesson.'
@@ -3381,6 +3390,8 @@ export class Kanban {
       const wording = this.glossaryFindings(row.project_id, { handoff }).map(glossaryWarning);
       // With a runner on the job, what the agent reported about the checks doesn't matter.
       const warnings = [...repoWarnings, ...(verification ? [] : checkWarnings(checks, results, handoff.files)), ...wording];
+      // After the repo: media are attached, so that they count.
+      if (handoff.files.some(isPageFile) && !this.hasImageFrom(row.id, handoff.submitted_by)) warnings.push(lookWarning(key));
       if (warnings.length) handoff.warnings = warnings;
       const stamps = statusTimestamps(row, 'review', handoff.submitted_at);
       this.q(
@@ -3969,7 +3980,23 @@ export class Kanban {
     ).run(row.id, name, type, data.length, data, actor, ts);
     this.q('UPDATE tasks SET updated_at = ? WHERE id = ?').run(ts, row.id);
     this.log(row.project_id, row.id, taskKey(row), actor, 'attached', { filename: name, mime: type, size: data.length });
+    if (type.startsWith('image/')) this.dropLookWarning(row.id);
     return this.attachmentsFor(row.id).find((a) => a.id === Number(lastInsertRowid));
+  }
+
+  hasImageFrom(taskId, name) {
+    return Boolean(this.q("SELECT 1 FROM attachments WHERE task_id = ? AND mime LIKE 'image/%' AND created_by = ? COLLATE NOCASE").get(taskId, name));
+  }
+
+  // The stored handoff stops asking for a picture once its submitter has attached one. In a tx.
+  dropLookWarning(taskId) {
+    const row = this.taskRow(taskId);
+    const handoff = row.handoff ? JSON.parse(row.handoff) : null;
+    const asked = lookWarning(taskKey(row));
+    if (!handoff?.warnings?.includes(asked) || !this.hasImageFrom(row.id, handoff.submitted_by)) return;
+    handoff.warnings = handoff.warnings.filter((w) => w !== asked);
+    if (!handoff.warnings.length) delete handoff.warnings;
+    this.q('UPDATE tasks SET handoff = ? WHERE id = ?').run(JSON.stringify(handoff), row.id);
   }
 
   // Reads the handoff's "repo:<path>" media from the project's checkout (read-only), confined to it:

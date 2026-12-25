@@ -1520,7 +1520,8 @@ export function buildOpenApi(baseUrl) {
           summary: 'Submit for review with a handoff (moves to review)',
           description:
             'The response includes unchecked_criteria (agent items not ticked), awaiting_director (Director items for the human to check) ' +
-            'and warnings. Warnings never fail the submit. With repo_path: a commit the repo lacks (or, with no commit, a missing branch) is a 409 and nothing is saved; files are taken from ' +
+            'and warnings. Warnings never fail the submit. One starts "If this changes what people see": the handoff lists page files and the submitter has attached no image. ' +
+            'It is taken out of the stored handoff once they attach one. With repo_path: a commit the repo lacks (or, with no commit, a missing branch) is a 409 and nothing is saved; files are taken from ' +
             'the diff against the merge base when omitted (files_derived) or compared when given. Protected paths and task scope are ' +
             'checked against the files and stored as handoff.violations. Only the holder may submit: 409 on an unclaimed task, 403 on another agent\'s.',
           parameters: [{ $ref: '#/components/parameters/agent' }],

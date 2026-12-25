@@ -7,6 +7,9 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### New
 
+- Submitting work that changed page files, without a picture of your own on the task, now returns a warning that starts "If this changes
+  what people see": look at the page and attach a picture, or say why not. It goes once you attach one, and nothing is blocked. In a
+  loop, the reviewer of such work is asked to judge the look from the submitter's images.
 - The history files that a lead gets say, on each task's last `submitted` line, how many page files its handoff lists (`page_files`) and
   how many images its submitter attached (`images`). Older tasks have the numbers too.
 - **The project lead, first steps.** A loop can run as a lead: without a goal, from a brief that says who the product is for. An agent

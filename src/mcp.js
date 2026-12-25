@@ -511,7 +511,7 @@ const TOOLS = [
     name: 'submit_for_review',
     description:
       'Moves it to review, with a handoff. Only when move_task to done is refused or a criterion can\'t be met. Tick criteria with check_criteria (with evidence) first. ' +
-      'The result lists unchecked_criteria (yours), awaiting_director (the human\'s) and warnings: a required check missing or failed, files that don\'t match the diff, a protected path touched, a file outside the scope; each says what to do. ' +
+      'The result lists unchecked_criteria (yours), awaiting_director (the human\'s) and warnings: a required check missing or failed, files that don\'t match the diff, page files and no picture from you, a protected path touched, a file outside the scope; each says what to do. ' +
       'With verification, verification.state says where the runner\'s checks are. ' +
       'Only the holder may submit (409 unclaimed, 403 names holder and when; reclaims if your own claim expired). ' +
       'With repo_path, a commit (or, without one, a branch) the repo lacks is a 409 and nothing is saved.',
