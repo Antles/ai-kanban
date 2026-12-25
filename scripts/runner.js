@@ -32,6 +32,7 @@ import { CERT_FIX, HOSTS, HostTrouble } from './git-hosts.js';
 import { sendUpdates } from './mailer.js';
 import { endGroup, isStill, newProcess, onStop, outliveReader, thisProcess } from './processes.js';
 import { loadRepos, parseRepo } from './repos.js';
+import { createScaler } from './runner-scale.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUTPUT_KEEP = 64 * 1024;
@@ -79,7 +80,7 @@ export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env,
     name: 'runner',
     workDir: path.join(os.homedir(), '.cache', 'ai-kanban', 'runner'),
     checkTimeoutMinutes: 20,
-    concurrency: 1,
+    concurrency: null, // null = automatic (scripts/runner-scale.js)
     repos: {}, // project → folder: from --repo here, with those in reposFile once they are loaded
     reposFile: get('KANBAN_REPOS_FILE'),
     // Logins for pull requests, when not the git host's own program's. They stay here. ca: a company's own certificate authority.
@@ -103,7 +104,10 @@ export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env,
     else if (arg === '--name') opts.name = next() || 'runner';
     else if (arg === '--work-dir') opts.workDir = path.resolve(next());
     else if (arg === '--check-timeout') opts.checkTimeoutMinutes = Math.max(0.01, Number(next()) || 20);
-    else if (arg === '--concurrency') opts.concurrency = Math.min(8, Math.max(1, Math.round(Number(next()) || 1)));
+    else if (arg === '--concurrency') {
+      const value = next();
+      opts.concurrency = value === 'auto' ? null : Math.min(8, Math.max(1, Math.round(Number(value) || 1)));
+    }
     else if (arg === '--repos-file') opts.reposFile = path.resolve(next());
     else if (arg === '--repo') {
       const [key, dir] = parseRepo(next());
@@ -1001,6 +1005,8 @@ export async function runJob(job, opts, log = () => {}) {
 
 // The kinds of job it can do, which it tells the board.
 const DOING = { verify: 'verifying', merge: 'merging', base: 'checking', pull_request: 'opening a pull request for', share: 'pushing for review' };
+// Carries the queue count from runnerClient's claim without adding a second method that mocks miss.
+const WAITING = Symbol('waiting');
 
 export function runnerClient(opts, fetchFn = fetch) {
   const call = async (method, apiPath, body, extra = {}, signal) => {
@@ -1031,11 +1037,15 @@ export function runnerClient(opts, fetchFn = fetch) {
     here = { at: Date.now(), keys: [...repos, ...found.map((p) => p.key)], elsewhere: Object.fromEntries(not.map((p) => [p.key, p.repo_path])) };
     return here;
   };
+  const claim = async (waitSeconds, scale) => {
+    const data = await call('POST', '/api/runner/claim', { kinds: Object.keys(DOING), projects: opts.projects, repos: (await look()).keys, wait_seconds: waitSeconds, ...(scale && { scale }) }, {}, opts.signal);
+    claim[WAITING] = typeof data.waiting === 'number' ? data.waiting : null;
+    return data.job ?? null;
+  };
   return {
     call,
     look,
-    claim: async (waitSeconds) =>
-      (await call('POST', '/api/runner/claim', { kinds: Object.keys(DOING), projects: opts.projects, repos: (await look()).keys, wait_seconds: waitSeconds }, {}, opts.signal)).job,
+    claim,
     claimReads: (waitSeconds) => call('POST', '/api/runner/reads/claim', { projects: repos, wait_seconds: waitSeconds }, {}, opts.signal),
     // Not opts.signal, which is why it is leaving. A board that can't be reached finds out by itself.
     leaveReads: () => call('POST', '/api/runner/reads/claim', { projects: repos, leaving: true }, {}, AbortSignal.timeout(3000)).catch(() => {}),
@@ -1047,7 +1057,7 @@ export function runnerClient(opts, fetchFn = fetch) {
     claimMails: (body) => call('POST', '/api/runner/mails/claim', body, {}, opts.signal),
     endMails: (receiver) => call('POST', '/api/runner/mails/off', { receiver }),
     reportMail: (id, result) => call('POST', `/api/runner/mails/${encodeURIComponent(id)}/report`, result),
-    heartbeat: (id, lease) => call('POST', `/api/runner/jobs/${id}/heartbeat`, { lease }),
+    heartbeat: (id, lease, scale) => call('POST', `/api/runner/jobs/${id}/heartbeat`, { lease, ...(scale && { scale }) }),
     finish: (id, result) => call('POST', `/api/runner/jobs/${id}/finish`, result),
     me: () => call('GET', '/api/auth'),
     project: (key) => call('GET', `/api/projects/${encodeURIComponent(key)}`),
@@ -1130,82 +1140,191 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
   const held = new Map(); // merges that wait for a person: said once, not every minute
   const startedAt = Date.now();
   await sweepCheckouts(opts.workDir).catch((err) => log(`(${err.message})`));
-  const worker = async () => {
-    while (!opts.signal?.aborted) {
-      let job;
+  const fixed = Number.isInteger(opts.concurrency) && opts.concurrency >= 1 ? opts.concurrency : null;
+  const scaler = opts.scaler ?? createScaler({ fixed });
+  const logScale = (change) => {
+    if (change) log(`checks at once: ${change.from} -> ${change.to} (${change.reason})`);
+  };
+  if (!opts.once) {
+    if (fixed) log(`checks at once: fixed at ${fixed}`);
+    else log(`checks at once: automatic (starts at ${scaler.limit}, up to ${scaler.max})`);
+  }
+
+  const take = async (waitSeconds) => {
+    const job = await client.claim(waitSeconds, scaler.state());
+    const waiting = typeof client.claim[WAITING] === 'number' ? client.claim[WAITING] : null;
+    client.claim[WAITING] = null;
+    return { job: job ?? null, waiting };
+  };
+
+  const finishJob = async (job, result, label, say) => {
+    for (let attempt = 1; ; attempt++) {
       try {
-        job = await client.claim(opts.once ? 0 : (opts.waitSeconds ?? 25));
+        const out = await client.finish(job.id, { ...result, lease: job.lease });
+        if (!result.held) say(`${result.status}${out.next ? ` (${out.next})` : ''}${['retry', 'not_here'].includes(result.status) ? `: ${result.message}` : ''}`);
+        else if (held.get(label) !== result.message) say(`waits: ${result.message}${result.fix ? `. ${result.fix}` : ''}`);
+        if (result.held) held.set(label, result.message);
+        else held.delete(label);
+        break;
+      } catch (err) {
+        if (!boardIsAway(err) || attempt >= 5) {
+          say(`couldn't report the result: ${err.message}`);
+          break;
+        }
+        await rest(1000 * 2 ** attempt);
+      }
+    }
+  };
+
+  const running = new Set();
+  const claiming = new Set();
+  let fatal = null;
+  let exhausted = false;
+  let loopEnded = false;
+  let wakeFn = null;
+  const wake = () => {
+    const fn = wakeFn;
+    wakeFn = null;
+    fn?.();
+  };
+  const sleepUntilWake = () =>
+    new Promise((resolve) => {
+      wakeFn = resolve;
+    });
+  const onStopMain = () => wake();
+  opts.signal?.addEventListener('abort', onStopMain, { once: true });
+
+  const runOne = async (job, { scout = false } = {}) => {
+    const label = job.kind === 'base' ? job.project : job.task.key;
+    const say = (line) => log(`${label}: ${line}`);
+    if (scout) {
+      const overloaded = scaler.checkLoad();
+      if (overloaded) {
+        logScale(overloaded);
+        await finishJob(job, { status: 'retry', busy: true, checks: [], message: `The computer is busy (${overloaded.reason}).` }, label, say);
+        return;
+      }
+      logScale(scaler.onScoutClaimed());
+    }
+    const token = scaler.onStart(job);
+    if (!held.has(label)) say(`${DOING[job.kind]} ${job.commit?.slice(0, 10) ?? `the base branch${job.base_branch ? `, ${job.base_branch}` : ''}`}`);
+    const stop = new AbortController();
+    const onAbort = () => stop.abort();
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+    // The board takes a job back when it's cancelled (the agent resubmitted) or handed to another machine, and refuses a token that was
+    // revoked: stop working on it. Resolves with whether the board said that the job is still this runner's.
+    let dropped = false;
+    const confirm = () => {
+      logScale(scaler.checkLoad());
+      return client.heartbeat(job.id, job.lease, scaler.state()).then(
+        (res) => {
+          logScale(scaler.onQueue(res?.waiting));
+          if (scaler.canStartMore(claiming.size) || scaler.canScout(claiming.size)) wake();
+          return true;
+        },
+        (err) => {
+          if ([401, 403, 404, 409].includes(err.status)) {
+            dropped = true;
+            stop.abort();
+          }
+          return false;
+        },
+      );
+    };
+    const beat = setInterval(confirm, HEARTBEAT_MS);
+    let result = await runJob(job, { ...opts, signal: stop.signal, confirm }, say);
+    clearInterval(beat);
+    opts.signal?.removeEventListener('abort', onAbort);
+    logScale(scaler.onFinish(token, result));
+    if (dropped) {
+      say('dropped: the board no longer needs it');
+      return;
+    }
+    // A run cut short by a shutdown says nothing about the work, unless it had already landed.
+    if (opts.signal?.aborted && !result.merged_sha && !result.pull_request) result = { status: 'retry', busy: true, checks: [], message: 'The runner was stopped.' };
+    await finishJob(job, result, label, say);
+  };
+
+  const startClaim = ({ scout = false } = {}) => {
+    const waitSeconds = opts.once ? 0 : scout ? Math.min(opts.waitSeconds ?? 25, 5) : (opts.waitSeconds ?? 25);
+    const promise = (async () => {
+      let claimed;
+      try {
+        claimed = await take(waitSeconds);
         trouble = 0;
         for (const [key, dir] of Object.entries((await client.look?.())?.elsewhere ?? {})) {
           if (opts.projects.includes(key) && !told.has(key)) log(`${key} is in ${dir}, which isn't on this machine. Say where it is here with --repo ${key}=<folder>`);
           told.add(key);
         }
       } catch (err) {
-        if (opts.signal?.aborted) return;
+        if (opts.signal?.aborted || fatal) return;
         // A refusal (bad key, unknown project) won't fix itself; a board that's restarting will.
-        if (err.status >= 400 && err.status < 500) throw err;
-        if (opts.once) throw err;
+        if ((err.status >= 400 && err.status < 500) || opts.once) {
+          fatal = err;
+          return;
+        }
         if (trouble++ === 0) log(`Can't reach the board at ${opts.url} (${err.message}); trying again.`);
         await rest(Math.min(30_000, 1000 * 2 ** Math.min(trouble, 5)), opts.signal);
-        continue;
+        return;
       }
+      const { job, waiting } = claimed ?? { job: null, waiting: null };
       if (!job) {
-        if (opts.once) return;
-        if (opts.untilLoopEnds && opts.projects.length) {
+        if (opts.once) {
+          if (!scout) exhausted = true;
+          return;
+        }
+        if (scout && waitSeconds === 0) {
+          await rest(50, opts.signal);
+          return;
+        }
+        if (opts.untilLoopEnds && opts.projects.length && running.size === 0 && !scout) {
           const states = await Promise.all(opts.projects.map((p) => client.loop(p).then((l) => l.status, () => null)));
           sawLoop ||= states.includes('running');
           // One that hasn't started yet isn't over, for an hour.
-          if ((sawLoop || Date.now() - startedAt > 3_600_000) && states.every((s) => LOOP_OVER.has(s))) return;
+          if ((sawLoop || Date.now() - startedAt > 3_600_000) && states.every((s) => LOOP_OVER.has(s))) loopEnded = true;
         }
-        continue;
+        return;
       }
+      exhausted = false;
       sawLoop = true;
-      const label = job.kind === 'base' ? job.project : job.task.key;
-      const say = (line) => log(`${label}: ${line}`);
-      if (!held.has(label)) say(`${DOING[job.kind]} ${job.commit?.slice(0, 10) ?? `the base branch${job.base_branch ? `, ${job.base_branch}` : ''}`}`);
-      const stop = new AbortController();
-      const onAbort = () => stop.abort();
-      opts.signal?.addEventListener('abort', onAbort, { once: true });
-      // The board takes a job back when it's cancelled (the agent resubmitted) or handed to another machine, and refuses a token that was
-      // revoked: stop working on it. Resolves with whether the board said that the job is still this runner's.
-      let dropped = false;
-      const confirm = () =>
-        client.heartbeat(job.id, job.lease).then(
-          () => true,
-          (err) => {
-            if ([401, 403, 404, 409].includes(err.status)) {
-              dropped = true;
-              stop.abort();
-            }
-            return false;
-          },
-        );
-      const beat = setInterval(confirm, HEARTBEAT_MS);
-      let result = await runJob(job, { ...opts, signal: stop.signal, confirm }, say);
-      clearInterval(beat);
-      opts.signal?.removeEventListener('abort', onAbort);
-      if (dropped) {
-        say('dropped: the board no longer needs it');
-        continue;
-      }
-      // A run cut short by a shutdown says nothing about the work, unless it had already landed.
-      if (opts.signal?.aborted && !result.merged_sha && !result.pull_request) result = { status: 'retry', busy: true, checks: [], message: 'The runner was stopped.' };
-      for (let attempt = 1; ; attempt++) {
-        try {
-          const out = await client.finish(job.id, { ...result, lease: job.lease });
-          if (!result.held) say(`${result.status}${out.next ? ` (${out.next})` : ''}${['retry', 'not_here'].includes(result.status) ? `: ${result.message}` : ''}`);
-          else if (held.get(label) !== result.message) say(`waits: ${result.message}${result.fix ? `. ${result.fix}` : ''}`);
-          if (result.held) held.set(label, result.message);
-          else held.delete(label);
-          break;
-        } catch (err) {
-          if (!boardIsAway(err) || attempt >= 5) {
-            say(`couldn't report the result: ${err.message}`);
-            break;
-          }
-          await rest(1000 * 2 ** attempt);
+      if (typeof waiting === 'number') logScale(scaler.onQueue(waiting, running.size + 1));
+      let work;
+      work = runOne(job, { scout }).finally(() => {
+        running.delete(work);
+        // A job that finished may unblock a queued merge (once mode) or open capacity.
+        if (opts.once) exhausted = false;
+        wake();
+      });
+      running.add(work);
+    })().finally(() => {
+      claiming.delete(promise);
+      wake();
+    });
+    claiming.add(promise);
+  };
+
+  const pump = async () => {
+    try {
+      while (!opts.signal?.aborted && !fatal && !loopEnded) {
+        logScale(scaler.checkLoad());
+        // When idle, one claim is enough; once work is running, fill up to the current limit.
+        while (!exhausted && !opts.signal?.aborted && !fatal && !loopEnded && (running.size === 0 ? claiming.size === 0 : scaler.canStartMore(claiming.size))) {
+          startClaim({ scout: false });
         }
+        // In auto continuous mode, when a job is already running and the computer has room, keep one scout
+        // listening so a newly arriving job starts right away instead of waiting for the running job to finish.
+        if (!opts.once && !opts.signal?.aborted && !fatal && !loopEnded && scaler.canScout(claiming.size)) {
+          startClaim({ scout: true });
+        }
+        if (opts.once && exhausted && running.size === 0 && claiming.size === 0) break;
+        if (claiming.size === 0 && running.size === 0) continue;
+        await sleepUntilWake();
       }
+      await Promise.all([...claiming]);
+      await Promise.all([...running]);
+      if (fatal) throw fatal;
+    } finally {
+      opts.signal?.removeEventListener('abort', onStopMain);
     }
   };
   const reads = Object.keys(opts.repos ?? {}).length > 0;
@@ -1219,7 +1338,7 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
   const following = opts.once ? null : followPulls({ ...opts, signal }, beside, log);
   const mailing = opts.once || !opts.mailFile ? null : sendUpdates({ ...opts, signal }, beside, log);
   try {
-    await Promise.all(Array.from({ length: opts.concurrency ?? 1 }, worker));
+    await pump();
     if (opts.once) await followPulls(opts, client, log);
   } finally {
     done.abort();
@@ -1250,7 +1369,7 @@ Options:
                            $KANBAN_RUNNER_TOKEN, which keeps it out of the list of running programs)
   --director-key <key>     For --enable, on boards that have one (default: $KANBAN_DIRECTOR_KEY)
   --check-timeout <min>    Minutes one check may take (default: 20)
-  --concurrency <n>        Jobs at a time (default: 1; merges are always one at a time per project)
+  --concurrency <n|auto>   Jobs at a time (default: auto; merges are always one at a time per project)
   --work-dir <dir>         Where checkouts go (default: ~/.cache/ai-kanban/runner)
   --name <name>            Name on the board (default: runner). On a team board it's the token's
   --until-loop-ends        Exit when the named projects' loops are over

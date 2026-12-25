@@ -1107,10 +1107,10 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/runner': {
         parameters: [projectKey],
-        get: { summary: 'Whether a runner is connected, the machines that have this project (machines: [{name, owner, online, last_seen_at}]), the queue, and recent results with the machine and owner they came from', responses: { 200: json({ type: 'object' }), ...errors } },
+        get: { summary: 'Whether a runner is connected, how many checks it runs at once and why (at_once, auto, max, reason, changed_at), the machines that have this project (machines: [{name, owner, online, last_seen_at, at_once?, auto?, max?, reason?, changed_at?}]), the queue, and recent results with the machine and owner they came from', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/runner/claim': {
-        post: { summary: 'Runner only: take the next job: a check, a merge or a pull request; supports wait_seconds. kinds lists the ones it can do (without it, no pull requests). repos lists every project it has: it is offered nothing else. The job has a lease, to send back with heartbeats and the result. On a team board it takes a runner token (Authorization: Bearer kbr_...). On a personal board with RUNNER_KEY set, requests must be signed (src/runner-auth.js), else 403. leaving: true says you are stopping: you no longer count as online, and get {job: null}', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Runner only: take the next job: a check, a merge or a pull request; supports wait_seconds. Returns {job, waiting}. kinds lists the ones it can do (without it, no pull requests). repos lists every project it has: it is offered nothing else. scale reports {at_once, auto, max, reason, changed_at}. The job has a lease, to send back with heartbeats and the result. On a team board it takes a runner token (Authorization: Bearer kbr_...). On a personal board with RUNNER_KEY set, requests must be signed (src/runner-auth.js), else 403. leaving: true says you are stopping: you no longer count as online, and get {job: null}', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/runner/reads/claim': {
         post: {
