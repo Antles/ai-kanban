@@ -69,6 +69,9 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### Fixed
 
+- A check or an agent that was stopped at its time limit could leave something running that it had just started, or get to its next command
+  before it ended. It is now stopped as a whole, and the runner looks whether all of it is gone and tries again if not. If something can't be
+  ended, the check's output says what and why; for an agent, the log of `npm run loop` does.
 - A task whose scope names one file, such as `LOG.md`, was warned that it is protected because another file name is, such as `AGENTS.md`
   or `KICKOFF*.md`. A scope of a whole folder is still warned, since the folder could hold a file of that name.
 - The loop window no longer swaps out an agent that is waiting on the board. Some CLIs fold repeated `loop_next_turn` calls into one
