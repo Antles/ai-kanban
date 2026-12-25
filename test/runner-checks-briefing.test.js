@@ -17,14 +17,14 @@ const CHECKS = [
   { name: 'lint', command: 'npm run lint' },
 ];
 
-async function makeProject(key, { verification = true } = {}) {
+async function makeProject(key, { verification = true, checks = CHECKS } = {}) {
   const repo = tempRepo({ 'README.md': 'hi\n' });
   const res = await s.director('POST', '/api/projects', {
     key,
     repo_path: repo.dir,
     base_branch: 'main',
     hands_off: true,
-    checks: CHECKS,
+    checks,
     verification,
   });
   assert.equal(res.status, 201, JSON.stringify(res.body));
@@ -40,8 +40,9 @@ test('with verification on and a runner online, building briefings and prompts n
   const t1 = await s.rpc('create_task', { project: 'RON', title: 'first', status: 'todo' });
   const b1 = await s.rpc('claim_task', { task: t1.key }, 'ann');
   assert.match(b1.runner_checks, /The runner runs unit tests \(`npm test`\), replays \(`\.\/replay\.sh`, when changing sim\/\*\*\) on what you submit/);
-  assert.match(b1.runner_checks, /Run only the tests that cover your change/);
-  assert.doesNotMatch(b1.runner_checks, /npm run lint/, 'optional checks are not run by the runner');
+  const runnerClause = b1.runner_checks.match(/The runner runs .*? on what you submit/)[0];
+  assert.doesNotMatch(runnerClause, /lint|npm run lint/, 'optional checks are not said to be run by the runner');
+  assert.match(b1.runner_checks, /Run only the tests that cover your change and lint \(`npm run lint`\) \(the runner doesn't run it\)/);
 
   // claim_next_task
   await s.rpc('create_task', { project: 'RON', title: 'second', status: 'todo' });
@@ -59,18 +60,23 @@ test('with verification on and a runner online, building briefings and prompts n
   const turn = await s.rpc('loop_next_turn', { project: 'RON', agent: 'ann' });
   assert.equal(turn.action, 'implement');
   assert.equal(turn.task.runner_checks, b1.runner_checks);
-  assert.match(turn.instructions, /run only the tests that cover your change/);
+  assert.match(turn.instructions, /run only the tests that cover your change and lint \(`npm run lint`\) \(the runner doesn't run it\)/);
   assert.doesNotMatch(turn.instructions, /run the briefing checks/);
   assert.match(turn.instructions, /The runner runs unit tests \(`npm test`\), replays \(`\.\/replay\.sh`, when changing sim\/\*\*\) on what you submit/);
+  assert.doesNotMatch(turn.instructions.match(/The runner runs .*? on what you submit/)[0], /lint|npm run lint/);
 
   const mcpPrompt = buildTurnPrompt('RON', 'ann', turn, s.base);
-  assert.match(mcpPrompt, /run only the tests that cover your change/);
+  assert.match(mcpPrompt, /run only the tests that cover your change and lint \(`npm run lint`\) \(the runner doesn't run it\)/);
   assert.match(mcpPrompt, /unit tests \(`npm test`\)/);
 
   const textPrompt = buildTextPrompt(turn, { project: 'RON', agent: 'ann' });
-  assert.match(textPrompt, /# Checks the runner runs/);
-  assert.match(textPrompt, /run only the tests that cover your change/);
+  assert.match(textPrompt, /## Checks the runner runs\nThe runner runs these in a clean checkout after you finish[\s\S]*- unit tests: `npm test`\n- replays: `\.\/replay\.sh` \(when changing sim\/\*\*\)/);
+  assert.doesNotMatch(textPrompt.split('## Checks to run yourself')[0], /npm run lint/, 'optional check is not listed under runner checks');
+  assert.doesNotMatch(textPrompt, /## Checks that must pass/);
+  assert.match(textPrompt, /## Checks to run yourself\nThe runner doesn't run this:\n- lint: `npm run lint`/);
+  assert.match(textPrompt, /run only the tests that cover your change and lint \(`npm run lint`\) \(the runner doesn't run it\), and fix what fails/);
   assert.doesNotMatch(textPrompt, /Make the change, run the checks, and fix what fails/);
+  assert.doesNotMatch(textPrompt, /submit with that commit|\bsubmit\b/i, 'text-protocol agents do not submit to the board');
 
   // HTTP POST /api/tasks/:key/claim returns the briefing with runner_checks for an in_progress task too.
   const t4 = await s.rpc('create_task', { project: 'RON', title: 'fourth', status: 'todo' });
@@ -83,6 +89,25 @@ test('with verification on and a runner online, building briefings and prompts n
   const httpNext = await s.call('POST', '/api/projects/RON/claim-next', {}, 'dave');
   assert.equal(httpNext.status, 200);
   assert.equal(httpNext.body.task.runner_checks, b1.runner_checks);
+
+  // submit_for_review's checks field no longer tells builders to run every briefing check themselves.
+  const submitTool = (await s.mcp('tools/list')).tools.find((t) => t.name === 'submit_for_review');
+  assert.equal(submitTool.inputSchema.properties.checks.description, 'Results of the checks you ran.');
+
+  // Without optional checks, the optional-checks sentence and section are omitted.
+  await makeProject('RON2', { checks: CHECKS.filter((c) => c.name !== 'lint') });
+  const r2 = runnerClient({ url: s.base, projects: ['RON2'], name: 'r-no-opt' });
+  assert.equal(await r2.claim(0), null);
+  await s.rpc('create_task', { project: 'RON2', title: 'only required', status: 'todo' });
+  await s.rpc('loop_start', { project: 'RON2', goal: 'Build it', participants: ['ann', 'bob'] }, 'ann');
+  const reqTurn = await s.rpc('loop_next_turn', { project: 'RON2', agent: 'ann' });
+  assert.match(reqTurn.task.runner_checks, /Run only the tests that cover your change, commit, and submit with that commit\.$/);
+  assert.doesNotMatch(reqTurn.task.runner_checks, /doesn't run/);
+  assert.match(reqTurn.instructions, /run only the tests that cover your change, commit your changes/);
+  assert.doesNotMatch(reqTurn.instructions, /doesn't run/);
+  const reqText = buildTextPrompt(reqTurn, { project: 'RON2', agent: 'ann' });
+  assert.doesNotMatch(reqText, /Checks to run yourself|doesn't run/);
+  assert.match(reqText, /Make the change, run only the tests that cover your change, and fix what fails\./);
 });
 
 test('without a runner online, nothing changes across claim_task, claim_next_task, loop_next_turn, and prompts', async () => {

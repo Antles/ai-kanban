@@ -1131,6 +1131,11 @@ function runnerChecksFor(settings) {
   return settings.checks.filter((c) => c.required || c.required_when_paths?.length);
 }
 
+// Optional checks stay the agent's to run and report (see RunnerJobs.checksFor).
+function agentChecksFor(settings) {
+  return settings.checks.filter((c) => !c.required && !c.required_when_paths?.length);
+}
+
 function formatRunnerChecks(checks) {
   return checks
     .map((c) =>
@@ -1141,12 +1146,21 @@ function formatRunnerChecks(checks) {
     .join(', ');
 }
 
+function formatAgentChecks(checks) {
+  return checks.map((c) => `${c.name} (\`${c.command}\`)`).join(', ');
+}
+
 function runnerChecksText(checks) {
   return `The runner runs ${formatRunnerChecks(checks)} on what you submit, in a clean checkout, and sends it straight back if a check fails.`;
 }
 
-function runnerChecksNote(checks) {
-  return `${runnerChecksText(checks)} Run only the tests that cover your change, commit, and submit with that commit.`;
+function optionalChecksClause(optional) {
+  if (!optional.length) return '';
+  return ` and ${formatAgentChecks(optional)} (the runner doesn't run ${optional.length === 1 ? 'it' : 'them'})`;
+}
+
+function runnerChecksNote(checks, optional = []) {
+  return `${runnerChecksText(checks)} Run only the tests that cover your change${optionalChecksClause(optional)}, commit, and submit with that commit.`;
 }
 
 function reviewInstructions(task) {
@@ -2833,7 +2847,7 @@ export class Kanban {
       ...(lessons.length && { lessons }),
       ...(product && { product }),
       ...(checks.length && { checks }),
-      ...(runnerChecks && { runner_checks: runnerChecksNote(runnerChecks) }),
+      ...(runnerChecks && { runner_checks: runnerChecksNote(runnerChecks, agentChecksFor(settings)) }),
       ...(decisions.length && { decisions }),
     };
   }
@@ -6037,6 +6051,7 @@ export class Kanban {
         const task = await this.briefing(step.taskKey);
         const settings = readSettings(this.projectRow(step.projectKey));
         const runnerChecks = task.runner_checks ? runnerChecksFor(settings) : null;
+        const optionalChecks = runnerChecks ? agentChecksFor(settings) : [];
         return {
           action: 'implement',
           iteration: step.iteration,
@@ -6050,7 +6065,7 @@ export class Kanban {
             (task.workspace ? `${task.workspace.rule} ` : '') +
             (task.lessons ? 'Follow the lessons: they come from earlier reviews in this project. ' : '') +
             (runnerChecks
-              ? `Tick each criterion with check_criteria (with evidence), run only the tests that cover your change, commit your changes, and call submit_for_review. Pass the commit: ${runnerChecksText(runnerChecks)} `
+              ? `Tick each criterion with check_criteria (with evidence), run only the tests that cover your change${optionalChecksClause(optionalChecks)}, commit your changes, and call submit_for_review. Pass the commit: ${runnerChecksText(runnerChecks)} `
               : 'Tick each criterion with check_criteria (with evidence), run the briefing checks, commit your changes, and call submit_for_review. ' +
                 (settings.verification ? 'Pass the commit: a runner checks exactly that commit in a clean checkout, and sends it straight back if a check fails. ' : '')) +
             'Then call loop_next_turn again.',
