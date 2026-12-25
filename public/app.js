@@ -1711,10 +1711,12 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `made <code>${esc(a.detail.command)}</code> a check that all work has to pass${task ? `, from${task}` : ''}`;
     case 'verified':
       return `ran the checks on ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}${task ? ` for${task}` : ''}${on(a.detail)}: all passed`;
-    case 'verify_failed':
+    case 'verify_failed': {
+      const again = (a.detail.failed_checks ?? []).filter((c) => c.rerun?.passed).map((c) => esc(c.name));
       return `sent back${task}: ${a.detail.failed.length ? `${a.detail.failed.map(esc).join(', ')} failed` : esc(a.detail.message ?? 'it could not be checked')}${
-        a.detail.claimed_passed?.length ? ` <span class="warn">(reported as passed)</span>` : ''
-      }${on(a.detail)}`;
+        again.length ? ` (${again.join(', ')} passed when run again)` : ''
+      }${a.detail.claimed_passed?.length ? ` <span class="warn">(reported as passed)</span>` : ''}${on(a.detail)}`;
+    }
     case 'repo_checked':
       return `did the checks${task ? ` on${task}` : ''} that were skipped${a.detail.violations ? `: ${a.detail.violations} rule${a.detail.violations === 1 ? '' : 's'} broken` : ''}`;
     case 'merge_failed':
