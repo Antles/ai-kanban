@@ -1,9 +1,10 @@
 // A pretend `launchctl` for tests: it runs what a job's file says, the way launchd does, and starts it again when it ends badly. Nothing
-// is asked of the real one. FAKE_LAUNCHD is a folder with <label>.pid for each job that is loaded, and calls.txt.
+// is asked of the real one. In its own folder are <label>.pid for each job that is loaded, and calls.txt.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { installPrograms } from './fake-program.js';
 
 const me = fileURLToPath(import.meta.url);
 const plain = (text) => text.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
@@ -25,11 +26,9 @@ export function readJob(file) {
 
 export function installLaunchd(dir) {
   const state = path.join(dir, 'launchd');
-  fs.mkdirSync(state);
+  installPrograms(state, ['launchctl'], me);
   fs.writeFileSync(path.join(state, 'calls.txt'), '');
-  const file = path.join(state, 'launchctl');
-  fs.writeFileSync(file, `#!/bin/sh\nFAKE_LAUNCHD='${state}' exec '${process.execPath}' '${me}' "$@"\n`, { mode: 0o755 });
-  return { state, file, calls: () => fs.readFileSync(path.join(state, 'calls.txt'), 'utf8') };
+  return { state, calls: () => fs.readFileSync(path.join(state, 'calls.txt'), 'utf8') };
 }
 
 const alive = (pid) => {
@@ -41,7 +40,7 @@ const alive = (pid) => {
   }
 };
 const pidOf = (label) => {
-  const file = path.join(process.env.FAKE_LAUNCHD, `${label}.pid`);
+  const file = path.join(process.env.FAKE_PROGRAM_DIR, `${label}.pid`);
   const pid = fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8')) : 0;
   return pid && alive(pid) ? pid : 0;
 };
@@ -64,15 +63,15 @@ function supervise(file) {
   run();
 }
 
-async function main([command, ...args]) {
+async function main([, command, ...args]) {
   if (command === 'supervise') return supervise(args[0]);
-  fs.appendFileSync(path.join(process.env.FAKE_LAUNCHD, 'calls.txt'), `${[command, ...args].join(' ')}\n`);
+  fs.appendFileSync(path.join(process.env.FAKE_PROGRAM_DIR, 'calls.txt'), `${[command, ...args].join(' ')}\n`);
   if (command === 'enable') return;
   if (command === 'bootstrap') {
     const { label } = readJob(args[1]);
     if (pidOf(label)) throw new Error('Bootstrap failed: 5: Input/output error');
-    const child = spawn(process.execPath, [me, 'supervise', args[1]], { detached: true, stdio: 'ignore' });
-    fs.writeFileSync(path.join(process.env.FAKE_LAUNCHD, `${label}.pid`), String(child.pid));
+    const child = spawn(process.execPath, [me, 'launchctl', 'supervise', args[1]], { detached: true, stdio: 'ignore' });
+    fs.writeFileSync(path.join(process.env.FAKE_PROGRAM_DIR, `${label}.pid`), String(child.pid));
     child.unref();
     return;
   }
@@ -81,7 +80,7 @@ async function main([command, ...args]) {
   if (command === 'bootout') process.kill(pid, 'SIGTERM');
 }
 
-if (process.env.FAKE_LAUNCHD && process.argv[1] === me) {
+if (process.env.FAKE_PROGRAM_DIR && process.argv[1] === me) {
   main(process.argv.slice(2)).catch((err) => {
     console.error(err.message);
     process.exit(113);

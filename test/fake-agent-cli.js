@@ -1,19 +1,17 @@
 // Pretend `claude`, `codex` and `agy`, found on the PATH like the real ones. They answer whether they are signed in, and take turns: they
-// write a brief, make a first check, accept each other's work, and find nothing when they look for evidence. FAKE_CLIS is a folder with
-// state.json ({claude: {signed_in, pays, slow (ms for each turn)}}) and calls.jsonl, where each call is written down.
+// write a brief, make a first check, accept each other's work, and find nothing when they look for evidence. In the folder above
+// theirs are state.json ({claude: {signed_in, pays, slow (ms for each turn)}}) and calls.jsonl, where each call is written down.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { installPrograms } from './fake-program.js';
 
 export function installFakes(names) {
   const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? '/tmp', 'fake-clis-'));
-  fs.mkdirSync(path.join(dir, 'bin'));
   fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify(Object.fromEntries(Object.entries(names).map(([name, state]) => [name, { signed_in: true, pays: 'plan', ...state }]))));
   fs.writeFileSync(path.join(dir, 'calls.jsonl'), '');
-  for (const name of Object.keys(names)) {
-    fs.writeFileSync(path.join(dir, 'bin', name), `#!/bin/sh\nFAKE_CLIS='${dir}' exec '${process.execPath}' '${fileURLToPath(import.meta.url)}' ${name} "$@"\n`, { mode: 0o755 });
-  }
+  installPrograms(path.join(dir, 'bin'), Object.keys(names), fileURLToPath(import.meta.url));
   const calls = () => fs.readFileSync(path.join(dir, 'calls.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
   // Changes what a CLI says about itself, such as {signed_in: false}, also while a lead runs.
   const set = (name, state) => {
@@ -26,7 +24,7 @@ export function installFakes(names) {
 }
 
 async function main([name, ...args]) {
-  const dir = process.env.FAKE_CLIS;
+  const dir = path.dirname(process.env.FAKE_PROGRAM_DIR);
   const me = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'))[name];
   const note = (call) => fs.appendFileSync(path.join(dir, 'calls.jsonl'), `${JSON.stringify({ name, cwd: process.cwd(), ...call })}\n`);
   const said = args.join(' ');
@@ -80,7 +78,7 @@ async function main([name, ...args]) {
   reply('Done');
 }
 
-if (process.env.FAKE_CLIS && process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.env.FAKE_PROGRAM_DIR && process.argv[1] === fileURLToPath(import.meta.url)) {
   main(process.argv.slice(2)).catch((err) => {
     console.error(err.message);
     process.exit(1);
