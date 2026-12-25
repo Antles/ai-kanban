@@ -1096,7 +1096,7 @@ test('a long queue is for the lead to weigh: the board lets it choose, and it ca
   assert.equal(turn.action, 'choose');
   assert.equal(turn.team.waiting_for.review.tasks, 8);
   assert.match(turn.guidance, /say so in "later"/);
-  assert.match(turn.answer_format.later.at_most_unfinished, /Now it is 8/);
+  assert.match(turn.answer_format.later.at_most_unfinished, /Now it is 8\. Leave it out for half of them/);
   const later = (at_most_unfinished, why = 'The report needs a bet, but 8 tasks wait for bob <img src=x>') => ({ ranking: 'Trust', not_picked: ['Speed: nobody asked'], later: { why, at_most_unfinished } });
   for (const no of [8, -1, 2.5, 'soon']) assert.match((await answer(turn, 'ann', later(no))).body.error, /later\.at_most_unfinished: .* a whole number from 0 to 7/);
   assert.equal((await answer(turn, 'ann', later(6))).status, 200);
@@ -1120,13 +1120,46 @@ test('a long queue is for the lead to weigh: the board lets it choose, and it ca
   assert.equal(again.action, 'choose', 'without new evidence, since the last choice left this for later');
   assert.deepEqual(again.findings.map((f) => f.ref), ['F-001']);
   assert.ok((await activity(key)).some((a) => a.action === 'lead_chose' && /8 tasks wait/.test(a.detail.later)));
-  // Put off once more, in words alone: then it is one task fewer than now.
+  // Put off once more, in words alone: then it is half of the 6 that are left.
   assert.equal((await answer(again, 'ann', { later: 'Still too much' })).status, 200);
-  assert.equal((await leadOf(key)).bets.last_choice.later.at_most_unfinished, 5);
+  assert.equal((await leadOf(key)).bets.last_choice.later.at_most_unfinished, 3);
   assert.equal((await next(key, 'ann')).action, 'wait');
   // New evidence is a reason of its own, as always.
   await finding(key);
   assert.equal((await next(key, 'ann')).action, 'choose');
+});
+
+test('"later" without a number waits for half of the work, and not for each task', async () => {
+  const { key } = await lead({ kinds: ['use'] });
+  for (let i = 0; i < 8; i++) await handIn((await task(key)).key, 'ann');
+  const chose = []; // How many tasks were unfinished each time it was asked to choose.
+  for (let left = 8; left >= 0; left--) {
+    const turn = await next(key, 'ann');
+    if (turn.action === 'choose') {
+      chose.push(left);
+      // In words alone, or with the number left empty.
+      const res = await answer(turn, 'ann', left ? { later: left === 8 ? 'Too much is under way' : { why: 'Still too much', at_most_unfinished: null } } : { nothing: 'Not worth it after all' });
+      assert.equal(res.status, 200, res.body.error);
+    } else assert.equal(turn.action, 'wait', `${left} are unfinished`);
+    if (!left) break;
+    const { task: t } = await next(key, 'bob');
+    assert.equal((await post(`/api/tasks/${t.key}/review`, { verdict: 'accept', comment: 'Tried it' }, 'bob')).status, 200);
+  }
+  assert.deepEqual(chose, [8, 4, 2, 1, 0]);
+});
+
+test('"later" without a number counts what is unfinished after the answer: not what was finished meanwhile, but the fixes in it', async () => {
+  const { key } = await lead({ kinds: ['use'] });
+  const queue = [];
+  for (let i = 0; i < 6; i++) queue.push((await task(key)).key);
+  for (const ref of queue) await handIn(ref, 'ann');
+  const bug = (await post('/api/tasks', { project: key, title: 'A bug', type: 'bug' }, 'ann')).body.key;
+  const turn = await next(key, 'ann');
+  assert.match(turn.answer_format.later.at_most_unfinished, /Now it is 6/);
+  for (const ref of queue.slice(0, 3)) await finish(ref);
+  const res = await answer(turn, 'ann', { fixes: [{ task: bug, caused_by: 'unknown' }], how_much: 'One fix', later: 'Too much is under way' });
+  assert.equal(res.status, 200, res.body.error);
+  assert.equal((await leadOf(key)).bets.last_choice.later.at_most_unfinished, 2, 'half of the 3 that are left and the fix');
 });
 
 test('"later" leads to a new choice when the last task is done, and not to a rest', async () => {
@@ -1201,6 +1234,32 @@ test('fixes can go ahead while the bet is left for later', async () => {
   const { task: t } = await next(key, 'bob');
   await post(`/api/tasks/${t.key}/review`, { verdict: 'accept', comment: 'Tried it' }, 'bob');
   assert.equal((await next(key, 'ann')).action, 'choose');
+});
+
+test('one answer with a bet and a fix on the same finding is refused, and names it', async () => {
+  const { key, refs } = await lead({ kinds: ['use', 'use', 'use', 'use'] });
+  const [seen, twin, tracked, free] = refs;
+  const bug = (await post('/api/tasks', { project: key, title: 'A bug', type: 'bug' }, 'ann')).body.key;
+  assert.equal((await s.director('PATCH', `/api/projects/${key}/findings/${tracked}`, { same_as: bug })).status, 200);
+  const turn = await next(key, 'ann');
+  const fix = (ref) => ({ finding: ref, title: 'It works again', criteria: ['It does'], caused_by: 'unknown' });
+  const both = (bets, fixes) => answer(turn, 'ann', choice(bets, { no_research: 'None', fixes }));
+  const refused = async (bets, fixes, ...why) => {
+    const res = await both(bets, fixes);
+    assert.deepEqual([res.status, res.body.missing], [400, why.map((w) => `${w}. Take it out of one of them: a known bug is a fix, and anything else needs a bet`)]);
+  };
+  await refused([bet(seen)], [fix(seen)], `bets[0].evidence: ${seen} is also what fixes[0] is about`);
+  // The bet rests on more than that, and the fix is named by its task.
+  await refused([bet(free), bet([seen, tracked])], [fix(twin), { task: bug, caused_by: 'unknown' }], `bets[1].evidence: ${tracked} is also what fixes[1] is about`);
+  // Under another number it is the same finding.
+  await s.director('PATCH', `/api/projects/${key}/findings/${twin}`, { same_as: seen });
+  await refused([bet(twin)], [fix(seen)], `bets[0].evidence: ${seen} is also what fixes[0] is about`);
+  await refused([bet(seen)], [fix(twin)], `bets[0].evidence: ${seen} is also what fixes[0] is about`);
+  assert.deepEqual([(await leadOf(key)).bets.open, (await taskOf(bug)).status], [[], 'backlog'], 'nothing was saved');
+
+  const res = await both([bet(free)], [fix(seen), { task: bug, caused_by: 'unknown' }]);
+  assert.equal(res.status, 200, res.body.error);
+  assert.deepEqual([res.body.bets, res.body.fixes.length], [['B-001'], 2]);
 });
 
 test('a finding is not chosen again while the bet on it waits for its result', async () => {

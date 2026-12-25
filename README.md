@@ -835,6 +835,7 @@ Get the new version and start it: `git pull && docker compose up -d --build`, or
 [bundle](release/INSTALL.md). If the new version stores things differently, it first makes a backup named
 `...-before-upgrade.db`, even with scheduled backups off, and the log says where it is. The upgrade then happens
 in full or not at all. If it fails, the board stops, your data is as it was, and the version you had before can still use it.
+Afterwards, stop each `npm run loop` and `npm run lead` that still runs, and start it again: an older one can lose an agent's turn on a newer board.
 
 To go back after an upgrade that worked, start the version you had before. It refuses the newer board without touching it, and prints
 the command that restores the copy from before the upgrade. What was done on the board since then is lost.

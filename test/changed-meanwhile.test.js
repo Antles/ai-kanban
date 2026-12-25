@@ -309,6 +309,52 @@ test('nobody but the holder is told, and it does not hold up the Director or a r
   assert.equal((await s.call('POST', `/api/tasks/${key}/review`, { verdict: 'accept', feedback: 'Fine' }, 'bob')).status, 200);
 });
 
+test("on a team board, a subagent isn't told what was said under its token's name, but hears everybody else", async (t) => {
+  const team = await startServer();
+  t.after(() => team.close());
+  await team.director('POST', '/api/projects', { key: 'TM', name: 'TM', hands_off: true });
+  let cookie = '';
+  const send = async (method, at, body, headers) => {
+    const res = await fetch(team.base + at, { method, headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+    cookie = res.headers.get('set-cookie')?.split(';')[0] ?? cookie;
+    return { status: res.status, body: await res.json() };
+  };
+  const person = (at, body, headers = {}) => send('POST', at, body, { cookie, ...headers });
+  assert.equal((await person('/api/team-mode', { username: 'pat', password: 'correct horse battery' }, { 'x-role': 'director' })).status, 201);
+  const agent = async (name) => {
+    const { body } = await person('/api/teams/1/tokens', { name });
+    return (at, sent) => send('POST', at, sent, { authorization: `Bearer ${body.token}` });
+  };
+  const [ann, bob] = [await agent('ann'), await agent('bob')];
+  // Held by `as`; the others comment, each under the name it has there. What the holder's submit says of that.
+  const newsOf = async (as, ...comments) => {
+    const { key } = (await person('/api/tasks', { project: 'TM', title: 'A list', status: 'todo' })).body;
+    assert.equal((await ann(`/api/tasks/${key}/claim`, as)).body.assignee, as.agent ? `ann/${as.agent}` : 'ann');
+    for (const [who, sent] of comments) assert.equal((await who(`/api/tasks/${key}/comments`, { body: 'Half done', ...sent })).status, 201);
+    const { status, body } = await ann(`/api/tasks/${key}/submit`, { summary: 'Done', no_code: true, ...as });
+    return [status, body.changed_by_others];
+  };
+  const tests = { agent: 'tests' };
+  assert.deepEqual(await newsOf(tests, [ann, {}], [ann, tests]), [200, undefined], "its token's name, and its own");
+  const others = [ann, { agent: 'docs' }];
+  assert.deepEqual(await newsOf(tests, [ann, {}], others, [bob, {}], [person, {}]), [409, ['ann/docs', 'bob', 'pat'].map((who) => `New comment by ${who}: "Half done"`)]);
+  assert.deepEqual(await newsOf({}, [ann, {}], [ann, tests]), [409, ['New comment by ann/tests: "Half done"']], 'a subagent can have found something that its parent must know');
+});
+
+test('on a personal board, only what was said in its own name is no news: whose subagent an agent is, no name says there', async () => {
+  const as = { agent: 'tests' };
+  const key = await held({ claim: async (ref) => { await s.call('POST', `/api/tasks/${ref}/claim`, {}, 'ann'); } });
+  await s.call('POST', `/api/tasks/${key}/comments`, { body: 'Mine' }, 'ann');
+  await s.call('POST', `/api/tasks/${key}/comments`, { body: 'Mine too', agent: 'Ann' }, 'claude');
+  assert.equal((await DOORS.REST.submit(key)).status, 200);
+
+  const { key: other } = (await s.director('POST', '/api/tasks', { project: key.split('-')[0], title: 'More', status: 'todo' })).body;
+  await s.call('POST', `/api/tasks/${other}/claim`, as, 'claude');
+  await s.call('POST', `/api/tasks/${other}/comments`, { body: 'Skip the footer' }, 'claude');
+  const { status, body } = await s.call('POST', `/api/tasks/${other}/submit`, { summary: 'Done', ...as }, 'claude');
+  assert.deepEqual([status, body.changed_by_others], [409, ['New comment by claude: "Skip the footer"']], 'it can come from another session of that name');
+});
+
 test('where agents close their own tasks, moving to done is refused once too', async () => {
   for (const close of [
     (key) => rest('POST', `/api/tasks/${key}/move`, { status: 'done' }),

@@ -13,6 +13,7 @@ Each version says what changed and whether you need to do anything when you upgr
   while the agent doesn't know yet (`changes_unread_by`). An agent that only answers in text can't be told. If the wording of the criteria, the
   description or the scope changed, its work goes back to To Do with a note of what changed, and that doesn't count as a failed try. Comments and
   ticks go to the reviewer with the work. A script that sends heartbeats for an agent should send `by_program: true`, or it uses the news up.
+  An agent's own comments are no news to it. On a team board, neither are those under its token's name to a subagent (`token/name`).
 - **Several checks at once.** The runner, also the one that `npm run lead` and `npm run loop` start, finds out by itself how many checks to
   run side by side: more when work waits and the computer has room, fewer when the load gets high, checks get slow, or one fails and passes
   when run again. The log, the Loop view and the activity say how many and why. Merges into one branch still go one at a time. Nothing for
@@ -53,10 +54,12 @@ Each version says what changed and whether you need to do anything when you upgr
 - **The lead doesn't wait for the last work to be finished.** It used to choose only with To Do, In Progress and Review empty, so one slow test
   run kept every agent waiting. Now it looks and chooses again as soon as less is ready than its agents could build. It sees what is still
   being built, checked or merged, with the files, and can't choose that again. Nothing for you to do, but it uses more of your AI plans in the
-  same time: set a budget if you don't want that.
+  same time: set a budget if you don't want that. When all work waits for you, it isn't paused as stuck (`stuck_minutes`) while one of its
+  agents still looks for evidence, chooses or challenges.
 - **The lead decides how much it takes on.** There is no fixed number of bets or known bugs any more. It sees how many agents can build and how
   long work has waited for a check, a review or a merge, and says how much it takes on and why. The Lead view shows that. When too much is
-  waiting, it can leave a choice for later, and chooses again once fewer tasks are unfinished.
+  waiting, it can leave a choice for later, and chooses again once as few tasks are unfinished as it said, or half of them if it gave no
+  number. It deals with a finding once: a choice with a bet and a fix on the same one is refused.
 - **The lead looks for evidence:** on the web, by using the product, in its code and in the board's history. Another agent checks every finding
   before the lead chooses. These turns run in a copy that is thrown away, without the board, its keys or a way to push. One that reads the
   web can't run commands, and one that runs commands has no internet. Research needs agents that the bridge starts (`npm run loop`). The
@@ -176,8 +179,14 @@ Each version says what changed and whether you need to do anything when you upgr
 
 For the lead, update the board too (`docker compose up -d --build`). With an older one, `npm run lead` says so and starts nothing.
 
-Start `npm run loop` and `npm run lead` again after updating the board. One that still runs from before asks for an agent's news in its place and
-drops it, so until then its agents hear of changes to their task only when a new turn starts, as before.
+**After updating the board, stop every `npm run loop` and `npm run lead` that still runs, and start it again** with the same command as before. A lead
+with `--keep-running` is stopped with `npm run lead -- --stop <folder>`. The new board tells agents when somebody changes their task or comments on
+it, and a loop or lead that still runs from before can't handle that:
+
+- An agent that only answers in text can lose a turn. The board refuses its finished work once, because of a change or a comment that it hasn't
+  been told about. The old loop then gives up instead of handing the work in again. The work stays on its branch, and the task goes back to
+  To Do for another turn.
+- Other agents hear of changes to their task only when a new turn starts, as before: the old loop asks for their news in their place, and drops it.
 
 ## 1.0.0
 

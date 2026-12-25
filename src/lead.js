@@ -670,10 +670,19 @@ export class Lead {
     return this.waiting(projectId);
   }
 
+  // Who is busy with one of the lead's own turns, in words, or ''. These turns are no task, so the board shows nothing of them.
+  atWork(projectId, kinds = Object.keys(KINDS)) {
+    return this.q("SELECT kind, agent, about FROM lead_turns WHERE project_id = ? AND status = 'running' ORDER BY id")
+      .all(projectId)
+      .filter((t) => kinds.includes(t.kind))
+      .map((t) => ` ${t.agent} is ${KINDS[t.kind].doing(JSON.parse(t.about))}.`)
+      .join('');
+  }
+
   // Who prepares the next work while the last is still under way, or why nobody does yet, in words, or ''.
   meanwhile(projectId) {
-    const turns = this.q("SELECT kind, agent, about FROM lead_turns WHERE project_id = ? AND status = 'running' AND kind IN ('look', 'choose', 'challenge') ORDER BY id").all(projectId);
-    if (turns.length) return turns.map((t) => ` ${t.agent} is ${KINDS[t.kind].doing(JSON.parse(t.about))}.`).join('');
+    const turns = this.atWork(projectId, ['look', 'choose', 'challenge']);
+    if (turns) return turns;
     const later = this.kanban.bets.sayPutOff(projectId);
     return later && ` ${later}`;
   }

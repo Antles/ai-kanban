@@ -6032,6 +6032,9 @@ export class Kanban {
           const repeats = state?.at === at && state.why === about ? state.repeats + 1 : 1;
           if (repeats > MAX_IDLE_PLANS) {
             const stuck = extra.stuck?.length ? ` Stuck: ${extra.stuck.map((r) => `${r.key ?? ''} ${r.why}`.trim()).slice(0, 5).join('; ')}.` : '';
+            const busy = leading ? this.lead.atWork(project.id) : '';
+            // What that agent brings can change what there is to plan, so this isn't the end yet.
+            if (busy) return { _kind: 'wait', projectKey: project.key, reason: `Planned ${MAX_IDLE_PLANS} times in a row without changing the board.${stuck}${busy}` };
             return pause(`Planned ${MAX_IDLE_PLANS} times in a row without changing the board, so more turns would only cost money.${stuck}`);
           }
           this.q('UPDATE project_loops SET active_plan_agent = ?, active_plan_at = ?, plan_state = ?, updated_at = ? WHERE project_id = ?').run(
@@ -6119,6 +6122,7 @@ export class Kanban {
         let reason = 'Waiting for other agents to finish or produce new work.';
         if (stuck) {
           reason = `Nothing can move: ${stuck.slice(0, 5).map((r) => `${r.key ?? ''} ${r.why}`.trim()).join('; ')}.`;
+          if (leading) reason += this.lead.atWork(project.id);
           const planners = stuck.some((r) => r.fixable) ? participants.filter((p) => p.roles.includes('plan')) : [];
           const since = Math.max(Date.parse(this.lastProgress(project.id)?.created_at ?? 0), Date.parse(fresh.resumed_at ?? 0), leading ? this.rests.couldGoOnSince(project, fresh, planners) : 0);
           // A lead has nobody who would notice a pause and end it. Where the way gets clear by itself, as when a person commits what a
