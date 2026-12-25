@@ -74,6 +74,8 @@ Each version says what changed and whether you need to do anything when you upgr
   runner that is stopped now says so. One that is killed still counts as online for 90 seconds.
 - Text that a git host doesn't show, on the line that opens a block of code, no longer reaches agents with a pull request's comments.
   Nor do link definitions (`[//]: # (like this)`), which are often used as hidden comments. A link that uses one keeps its text.
+  Nor do footnotes that nothing refers to, cells of a table beyond the width of its header, `<? ?>` and `<! >`, or a comment after what only
+  looks like a block of code. What is in code stays, and so does `<!--` inside a line without an end, since people see it.
 - A merge that would touch a file somebody has uncommitted work in now waits for that person, and the board says so. Before, the work was sent back
   after five tries as if something were wrong with it. A file that git ignores isn't written over any more either.
 - A merge that puts a file or a link in place of a submodule deleted the submodule's folder, with ignored files in it such as an `.env`, and

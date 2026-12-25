@@ -1,6 +1,6 @@
 // Pull requests for accepted work: which git hosts there are, and what a pull request says. The board only writes the text. The
 // runner pushes and talks to the git host (scripts/git-hosts.js), with a login that stays on its machine.
-import { withoutDefinitions } from './link-definitions.js';
+import { withoutHidden } from './hidden-text.js';
 
 export const GIT_HOSTS = {
   github: { label: 'GitHub', pull: 'pull request' },
@@ -105,18 +105,12 @@ const MAX_OUTSIDE = 30_000;
 // Characters that show nothing, or turn text around.
 const UNSEEN = /[\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]|[\u{e0000}-\u{e007f}]/gu;
 
-// What people see of a comment on the git host. An HTML comment is hidden from them there, with whatever is in it, but an agent would read
-// it. In code it isn't one: whichever starts first counts.
-const CODE_OR_HIDDEN = new RegExp(`${CODE.source}|<!--[\\s\\S]*?(?:-->|(?![\\s\\S]))`, 'gm');
-// What follows the marks on the line that opens a block isn't shown there either. Only the name of a language is kept.
-const FENCE_LINE = /^( {0,3}(?:`{3,}|~{3,}))([^\n]*)/;
-const fenceLine = (_, marks, rest) => marks + (rest.trim().match(/^[a-z0-9+#.-]{1,20}(?=\s|$)/i)?.[0] ?? '');
-// Link definitions go first, while the text is still as the git host gets it: what isn't a line end or a space there decides what is one.
+// What people see of a comment on the git host. What Markdown and HTML hide from them there would still be read by an agent. That goes first,
+// while the text is as the git host gets it: what isn't a line end or a space there decides what is hidden.
 export const visible = (markdown) =>
-  withoutDefinitions(String(markdown ?? '').replace(/\r\n?/g, '\n'))
+  withoutHidden(String(markdown ?? '').replace(/\r\n?/g, '\n'))
     .replace(/[\u2028\u2029]/g, '\n')
     .replace(UNSEEN, '')
-    .replace(CODE_OR_HIDDEN, (part) => (part.startsWith('<!--') ? '' : part.replace(FENCE_LINE, fenceLine)))
     .replace(/[ \t]+$/gm, '')
     .trim();
 export const quoted = (text) => text.split('\n').map((l) => `> ${l}`.trimEnd()).join('\n');
