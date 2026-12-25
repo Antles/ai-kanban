@@ -587,6 +587,11 @@ If you run one of the last three, please report how it went. For anything else, 
 [`agents.example.json`](agents.example.json) to `agents.json`: any command that takes a prompt and edits files can join.
 Two of the same kind need their own names: `--agents ann=claude,bob=claude`, or with a model each: `ann=claude:opus,bob=claude:sonnet`.
 
+In the implement and review turns of a headless Claude started with `--agents`, `BASH_DEFAULT_TIMEOUT_MS` is set to
+`1800000` (30 minutes) unless your environment or the agent's `env` in `agents.json` already sets it, so that long
+background commands aren't stopped after 10 minutes. This also raises the default timeout of foreground commands. A turn
+still ends at its limit of 90 minutes (`--turn-timeout`).
+
 ### Watch and steer from Claude Code
 
 Run `npm run install:claude-loop` once, then type `/kanban-loop APP <goal>` in Claude Code. Claude starts the loop, opens a

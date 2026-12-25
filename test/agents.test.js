@@ -508,6 +508,69 @@ test('usage is reported per turn, against the task', async () => {
   assert.equal(s.app.kanban.scores.spentOnTask(s.app.kanban.taskRow(key).id).tokens, 15);
 });
 
+test('headless Claude implement and review turns get a 30 minute command timeout, unless one is set by hand', async (t) => {
+  const name = 'BASH_DEFAULT_TIMEOUT_MS';
+  const before = process.env[name];
+  t.after(() => (before === undefined ? delete process.env[name] : (process.env[name] = before)));
+  delete process.env[name];
+  const repo = tempRepo();
+  t.after(() => repo.remove());
+  repo.commit({ 'a.txt': 'a\n' });
+
+  // The command a turn would start, and what a program started with it finds in its environment.
+  const started = async (spec, action) => {
+    let command;
+    let seen;
+    const run = async (cmd, o) => {
+      command = cmd;
+      const out = await runCli({ ...cmd, bin: process.execPath, args: ['-e', `console.log(process.env.${name} ?? '')`] }, o);
+      seen = out.stdout.trim();
+      return out;
+    };
+    const api = async (method, at) => {
+      if (at.endsWith('/loop/next')) return { action, instructions: 'Do it', goal: 'g', task: { key: 'T-1', title: 'T' } };
+      return { status: 'done' };
+    };
+    const opts = { ...parseBridgeArgs(['T', '--once'], {}), url: 'http://b', apiKey: '', repo: repo.dir };
+    await createWorker(opts, spec, { run, api, log: () => {}, sleep: async () => {}, buildMcpPrompt: () => 'p' }).work();
+    return { set: command.env[name], seen: seen || undefined };
+  };
+  const claude = agentSpec('claude', builtin);
+  const custom = loadAgents({ file: agentsFile({ agents: { slow: { extends: 'claude' } } }) }).slow;
+  const given = { ...claude, env: { [name]: '5000' } };
+
+  for (const action of ['implement', 'review']) {
+    assert.deepEqual(await started(claude, action), { set: '1800000', seen: '1800000' }, action);
+    assert.deepEqual(await started(custom, action), { set: '1800000', seen: '1800000' }, `extends claude, ${action}`);
+    assert.deepEqual(await started(given, action), { set: '5000', seen: '5000' }, `agents.json, ${action}`);
+  }
+  assert.deepEqual(given.env, { [name]: '5000' });
+  assert.equal(claude.env?.[name], undefined, 'the spec is left as it was');
+  assert.equal(BUILTIN_AGENTS.claude.env?.[name], undefined);
+  assert.deepEqual(await started(claude, 'plan'), { set: undefined, seen: undefined });
+  assert.deepEqual(await started({ ...agentSpec('codex', builtin), protocol: 'mcp' }, 'implement'), { set: undefined, seen: undefined });
+
+  process.env[name] = '7000';
+  assert.deepEqual(await started(claude, 'implement'), { set: undefined, seen: '7000' });
+  assert.deepEqual(await started(given, 'review'), { set: '5000', seen: '5000' }, 'agents.json still comes first');
+});
+
+test('a lead turn does not get the command timeout of implement and review turns', async (t) => {
+  const name = 'BASH_DEFAULT_TIMEOUT_MS';
+  const before = process.env[name];
+  t.after(() => before !== undefined && (process.env[name] = before));
+  delete process.env[name];
+  const { opts, log } = await setup('LEADT', { ann: '', bob: '' });
+  await s.director('POST', '/api/projects/LEADT/loop/start', { mode: 'lead', goal: 'g' });
+  const commands = [];
+  const run = async (command) => (commands.push(command), { code: 0, stdout: '{}', stderr: '' });
+  // Claude's own limited command line, around a program that is surely installed.
+  const spec = { ...agentSpec('claude', builtin), agent: 'ann', bin: process.execPath };
+  await createWorker({ ...opts, once: true }, spec, { run, log: (m) => log.push(m), sleep: async () => {} }).work();
+  assert.ok(commands.length, log.join('\n'));
+  for (const command of commands) assert.deepEqual([command.apart, command.env[name]], [true, undefined]);
+});
+
 test('text agents need the merge queue, and the bridge says how to get it', async () => {
   await s.director('POST', '/api/projects', { key: 'NOQ', name: 'x', hands_off: true });
   const agents = loadAgents({ file: agentsFile({ agents: script('zed', '') }) });
