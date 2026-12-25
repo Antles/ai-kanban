@@ -75,6 +75,12 @@ Each version says what changed and whether you need to do anything when you upgr
   whose folder becomes a file, holds the merge up, and the board says so. On a Mac that includes names that differ only in upper and lower case.
 - On a Mac, a merge that only changes the case of a file's name (`Readme.md` to `README.md`) waited forever.
 - One Ctrl-C in `npm run runner` or `npm run loop` counted as two, since npm passes it on as well, and so it stopped at once.
+- With runners on several machines: a merge could go on without one that had landed before it, when that one had been queued first. A runner
+  whose token was revoked, or whose job was given to another machine, could still land its merge.
+- A reviewer that `npm run loop` starts, in a folder with uncommitted files or newer commits, read those instead of the submitted work. It now
+  reviews a copy of the submitted commit.
+- With pull requests, the check before a loop ends looked at the base branch as last fetched when the git host couldn't be reached. It waits now.
+- When the answer to a new task got lost on the way, `npm run loop` made the planned task a second time.
 
 ### Upgrading
 

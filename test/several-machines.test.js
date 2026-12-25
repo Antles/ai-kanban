@@ -364,6 +364,57 @@ test('without a git host, only a base branch that has the last merge is built on
   assert.deepEqual([(await get(three.key)).status, (await get(three.key)).handoff.merged.machine], ['done', 'bob-laptop']);
 });
 
+test('a merge that waited and landed late is not left out of the next one', async (t) => {
+  const { annMac, bobLaptop, annBot, bobBot, submit, run, get, db } = await team(t, { merge_queue: true });
+  const accept = (bot, key) => bot('POST', `/api/tasks/${key}/review`, { verdict: 'accept', feedback: 'Read it' });
+  const one = await submit(annBot, annMac, { 'b.txt': 'b\n' });
+  const two = await submit(annBot, annMac, { 'c.txt': 'c\n' });
+  const three = await submit(bobBot, bobLaptop, { 'd.txt': 'd\n' });
+  await run(annMac);
+  await run(bobLaptop);
+  for (const { key } of [one, two]) await accept(bobBot, key);
+  // The merge that was queued first has to wait, so the second lands before it.
+  db.exec("UPDATE runner_jobs SET not_before = '2999-01-01T00:00:00.000Z' WHERE id = (SELECT MIN(id) FROM runner_jobs WHERE kind = 'merge')");
+  await run(annMac);
+  assert.deepEqual([(await get(one.key)).status, (await get(two.key)).status], ['review', 'done']);
+  share(annMac, bobLaptop, 'main');
+  bobLaptop.git('merge', '-q', '--ff-only', 'FETCH_HEAD');
+  await wait(5); // Not in the same millisecond.
+  db.exec('UPDATE runner_jobs SET not_before = NULL');
+  await run(annMac);
+  assert.equal((await get(one.key)).status, 'done');
+
+  // bob's base branch has the second merge, but not the one that landed last.
+  await accept(annBot, three.key);
+  const before = bobLaptop.git('rev-parse', 'main');
+  assert.match(await run(bobLaptop), /not_here/);
+  assert.equal(bobLaptop.git('rev-parse', 'main'), before);
+  assert.equal((await get(three.key)).status, 'review');
+});
+
+test('a runner whose token is revoked during a merge does not land it', async (t) => {
+  const { ann, annMac, annBot, bobBot, submit, run, client, get } = await team(t, { merge_queue: true });
+  const { key } = await submit(annBot, annMac, { 'b.txt': 'b\n' });
+  await run(annMac);
+  await bobBot('POST', `/api/tasks/${key}/review`, { verdict: 'accept', feedback: 'Read it' });
+  const before = annMac.git('rev-parse', 'main');
+  const opts = { projects: [], token: annMac.token.secret, repos: { APP: annMac.dir }, workDir, checkTimeoutMinutes: 1, once: true };
+  const real = client(annMac);
+  const revoked = {
+    ...real,
+    claimReads: async () => ({ reads: [] }),
+    claim: async (...args) => {
+      const job = await real.claim(...args);
+      if (job) assert.equal((await ann('DELETE', `/api/tokens/${annMac.token.id}`)).status, 200);
+      return job;
+    },
+  };
+  // It is turned away when it asks for the next job.
+  await assert.rejects(runRunner(opts, { client: revoked, log: () => {} }), (err) => err.status === 401);
+  assert.equal(annMac.git('rev-parse', 'main'), before);
+  assert.equal((await get(key)).status, 'review');
+});
+
 test('with a git host, a machine fetches what it lacks, and the base branch is the host’s', async (t) => {
   const host = await fakeGitHub();
   t.after(() => host.close());
@@ -384,6 +435,27 @@ test('with a git host, a machine fetches what it lacks, and the base branch is t
   assert.match(await run(bobLaptop, { hosts: host.hosts }), /APP: checking the base branch/);
   const base = db.prepare("SELECT result FROM runner_jobs WHERE kind = 'base'").get();
   assert.equal(JSON.parse(base.result).base_sha, commit);
+});
+
+test('the check that ends a loop does not pass an old base branch when the git host can’t be reached', async (t) => {
+  const host = await fakeGitHub();
+  t.after(() => host.close());
+  const { ann, annMac, annBot, run, db } = await team(t, { pull_requests: 'github' });
+  host.git('fetch', '-q', annMac.dir, 'main:main');
+  annMac.git('remote', 'set-url', 'origin', host.origin);
+  await ann('POST', '/api/projects/APP/loop/start', { goal: 'Ship', participants: ['ann-claude', 'bob-codex'] });
+  assert.equal((await annBot('POST', '/api/projects/APP/loop/complete', { summary: 'All done' })).status, 200);
+  host.down = true;
+  for (let i = 0; i < 6; i += 1) {
+    await run(annMac, { hosts: host.hosts });
+    db.exec('UPDATE runner_jobs SET not_before = NULL');
+  }
+  const job = () => db.prepare("SELECT status, result FROM runner_jobs WHERE kind = 'base'").get();
+  assert.equal(job().status, 'queued', 'not passed, and not failed however long it takes');
+  assert.match(JSON.parse(job().result).message, /couldn't be fetched/);
+  host.down = false;
+  await run(annMac, { hosts: host.hosts });
+  assert.equal(job().status, 'passed');
 });
 
 test('a commit id from another machine is never an option for git', async (t) => {

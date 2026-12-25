@@ -250,6 +250,41 @@ test('unfinished work is committed on its branch and handed back with a note', a
   assert.equal(fs.existsSync(path.join(repo.dir, 'half.txt')), false);
 });
 
+test('a reviewer reads the submitted commit, whatever lies in the task’s folder', async () => {
+  const seen = path.join(dir, 'seen');
+  const { worker, repo, log } = await setup('OLD', { ann: '', bob: `fs.writeFileSync(${JSON.stringify(seen)}, fs.readFileSync('a.txt', 'utf8')); console.log('VERDICT: accept\\nFEEDBACK: fine');` }, { verification: false });
+  const { key } = await kit.work(repo, 'OLD', { 'a.txt': 'round 2\n' });
+  const folder = path.join(repo.dir, '.kanban', 'worktrees', key);
+  // The reviewer's folder is still at the round before, with a file that was never committed.
+  repo.git('worktree', 'add', '-q', '--detach', folder, 'main');
+  fs.writeFileSync(path.join(folder, 'a.txt'), 'round 1, not committed\n');
+  await worker('bob', { opts: { once: true } }).work();
+  assert.equal((await kit.get(key)).reviews.at(-1).event, 'accepted', log.join('\n'));
+  assert.equal(fs.readFileSync(seen, 'utf8'), 'round 2\n');
+  assert.equal(fs.readFileSync(path.join(folder, 'a.txt'), 'utf8'), 'round 1, not committed\n', 'and the folder is left as it was');
+});
+
+test('a planned task whose answer got lost is not made twice', async () => {
+  const plan = JSON.stringify({ tasks: [{ title: 'Only once', criteria: ['C'] }, { title: 'And this', criteria: ['C'] }] });
+  const { worker, repo, opts, log } = await setup('TWICE', { ann: `console.log('\\u0060\\u0060\\u0060json\\n' + ${JSON.stringify(plan)} + '\\n\\u0060\\u0060\\u0060');`, bob: '' });
+  const real = boardApi(opts, 'ann');
+  const lost = new Set();
+  const api = async (method, at, body) => {
+    if (at.endsWith('/loop/next')) return { action: 'plan', instructions: 'Plan', goal: 'g' };
+    const out = await real(method, at, body);
+    // The board has saved it, and the answer doesn't arrive.
+    if (method === 'POST' && at === '/api/tasks' && !lost.has(body.title)) {
+      lost.add(body.title);
+      throw new TypeError('fetch failed');
+    }
+    return out;
+  };
+  await worker('ann', { opts: { once: true, repo: repo.dir }, api }).work();
+  const titles = (await s.call('GET', '/api/tasks?project=TWICE')).body.map((t) => t.title).sort();
+  assert.deepEqual(titles, ['And this', 'Only once'], log.join('\n'));
+  assert.equal(lost.size, 2);
+});
+
 test('a turn that ends while the board is away is handed in when it is back, not done again', async () => {
   const { worker, log, opts, repo } = await setup('AWAY', { ann: "fs.appendFileSync('turns.txt', 'one\\n'); console.log('SUMMARY: done\\nCRITERION 1: seen');", bob: "console.log('VERDICT: accept\\nFEEDBACK: fine');" }, { verification: false });
   const { key } = (await s.call('POST', '/api/tasks', { project: 'AWAY', title: 'T', status: 'todo', criteria: ['C'] })).body;

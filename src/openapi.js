@@ -517,7 +517,11 @@ export function buildOpenApi(baseUrl) {
         TaskCreate: {
           type: 'object',
           required: ['project', 'title'],
-          properties: { project: { type: 'string' }, ...taskInputProps },
+          properties: {
+            project: { type: 'string' },
+            ...taskInputProps,
+            request_id: { type: 'string', maxLength: 64, description: 'Made up by the caller, one for each task it wants. Sent again by the same agent, the task made the first time is returned (POST /api/tasks only)' },
+          },
         },
         TaskPatch: { type: 'object', properties: { ...taskInputProps, ...actingAgent } },
         Question: {
