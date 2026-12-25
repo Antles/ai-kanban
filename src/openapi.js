@@ -889,7 +889,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/loop/next': {
         parameters: [projectKey],
-        post: { summary: 'Claim next loop turn (implement, review, plan, verify_completion, wait, or stop; in lead mode also a lead turn, with lead_turn: {id, kind, limits, folder}); supports wait_seconds long-poll. A worker that holds its agent to the limits of a turn says to which: isolated: ["web", "read", "run"] (or true for all). Turns that read the web only go to those. While a lead rests, the answer is wait, with rest: {why, note, since, until}', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Claim next loop turn (implement, review, plan, verify_completion, wait, or stop; in lead mode also a lead turn, with lead_turn: {id, kind, limits, folder}); supports wait_seconds long-poll: use 55 (the server takes 0-240, but no real client has been shown to hold a call that long). A worker that holds its agent to the limits of a turn says to which: isolated: ["web", "read", "run"] (or true for all). Turns that read the web only go to those. While a lead rests, the answer is wait, with rest: {why, note, since, until}', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/loop/release': {
         parameters: [projectKey],
