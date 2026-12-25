@@ -18,7 +18,7 @@ const repo = path.join(home, 'ai-kanban');
 const port = await freePort();
 const KEYS = { api: randomBytes(12).toString('hex'), director: randomBytes(12).toString('hex') };
 // Its own home, so that nothing of yours is replaced (/kanban-loop), but your way to Docker.
-const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(KANBAN_|COMPOSE_)/.test(k))), HOME: path.join(home, 'home'), DOCKER_CONFIG: process.env.DOCKER_CONFIG ?? path.join(os.homedir(), '.docker') };
+const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(KANBAN_|COMPOSE_)/.test(k))), HOME: path.join(home, 'home'), KANBAN_UPDATE_PROOF: '1', DOCKER_CONFIG: process.env.DOCKER_CONFIG ?? path.join(os.homedir(), '.docker') };
 const sh = (bin, args, opts = {}) => execFileSync(bin, args, { cwd: fs.existsSync(repo) ? repo : home, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts })?.trim();
 const git = (...args) => sh('git', args);
 const docker = (...args) => sh('docker', args);

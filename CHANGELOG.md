@@ -64,7 +64,8 @@ Each version says what changed and whether you need to do anything when you upgr
   being built, checked or merged, with the files, and can't choose that again. Nothing for you to do, but it uses more of your AI plans in the
   same time: set a budget if you don't want that. When all work waits for you, it isn't paused as stuck (`stuck_minutes`) while one of its
   agents still looks for evidence, chooses or challenges.
-- **One command brings a new version to your board, with proof:** `npm run update-board`, for a board that runs with Docker from a clone. It looks for keys
+- **Not ready yet: one command that brings a new version to your board, with proof.** `npm run update-board` only says so for now and changes nothing, since a cut-off
+  update could lose work. It is for a board that runs with Docker from a clone. It looks for keys
   and names of your other projects in what is new, runs every test on Linux and here, and tries the upgrade on a copy of your data without a
   network. Then it lets the lead finish its turns, exchanges the version and compares loops and claims with before. The board is away for a few seconds. If
   something is wrong afterwards, it goes back by itself and says what agents had done meanwhile. README, "Upgrading, and going back".

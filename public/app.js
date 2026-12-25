@@ -701,10 +701,9 @@ ${
       state.auth?.mode === 'team'
         ? ''
         : `    <div class="setting-row">
-      <label class="field grow"><span>After a merge into the main branch, run</span><input name="deliver_command" value="${esc(project.deliver_command ?? '')}" placeholder="npm run update-board" spellcheck="false">
+      <label class="field grow"><span>After a merge into the main branch, run</span><input name="deliver_command" value="${esc(project.deliver_command ?? '')}" placeholder="npm run deploy" spellcheck="false">
         <small>Leave it empty, and nothing reaches your users by itself. With a command, the project lead brings them finished work: each time work that passed its review is on the main branch, the
-          runner starts this in the repo on its machine, as you. For AI Kanban itself, <code>npm run update-board</code> tests the new version, tries it on a copy of your data, exchanges it, and goes back if
-          something is wrong. Only you can set this, not an agent.</small></label>
+          runner starts this in the repo on its machine, as you. Only you can set this, not an agent.</small></label>
     </div>`
     }
   </details>`;

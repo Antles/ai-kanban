@@ -3542,9 +3542,8 @@ export class Kanban {
     if (!building && task.status !== 'review') return null;
     const found = acceptedBeforeConflict(this.taskEvents(task.id));
     if (!found || (building && !found.latest)) return null;
-    const note = building
-      ? reworkNote(found, mergeStep(Boolean(settings.pull_requests), settings.base_branch ?? task.repo?.base_branch))
-      : reviewNote(found, task.handoff?.commit_sha ?? task.handoff?.commit);
+    const base = [Boolean(settings.pull_requests), settings.base_branch ?? task.repo?.base_branch];
+    const note = building ? reworkNote(found, mergeStep(...base)) : reviewNote(found, task.handoff?.commit_sha ?? task.handoff?.commit, ...base);
     return { commit: found.commit, conflicts: found.files, note };
   }
 

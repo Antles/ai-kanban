@@ -36,11 +36,11 @@ async function clash(key, { rounds = 2, beforeItComesBack } = {}) {
 }
 
 // The agent merges the base in and hands it in again.
-async function resolve(repo, { key }, content) {
+async function resolve(repo, { key }, content, from = 'main') {
   const dir = path.join(workDir, `resolve-${key}-${content.length}`);
   repo.git('worktree', 'add', '-q', dir, `kanban/${key.toLowerCase()}`);
   try {
-    repo.git('-C', dir, 'merge', 'main');
+    repo.git('-C', dir, 'merge', from);
   } catch {}
   fs.writeFileSync(path.join(dir, 'a.txt'), content);
   repo.git('-C', dir, 'commit', '-qam', 'merge main');
@@ -71,7 +71,7 @@ test('a conflict-only return tells the builder to solve just that, and the revie
   assert.equal(claim.status, 200, JSON.stringify(claim.body));
   const { note, commit } = claim.body.accepted_work;
   assert.equal(commit, two.commit);
-  assert.match(note, new RegExp(`git log --first-parent ${accepted}\\.\\.${head.slice(0, 10)}`));
+  assert.ok(note.includes(`\`git log ${accepted}..${head.slice(0, 10)} --not main\``), note);
   assert.match(note, /Don't review everything again.*which should be the conflict resolution/);
   assert.match(note, /comments made since it came back ask for is done/);
   assert.match(note, new RegExp(`Ask for changes if nothing changed since ${accepted} or the base branch isn't merged in`));
@@ -81,6 +81,23 @@ test('a conflict-only return tells the builder to solve just that, and the revie
   await run('DELTA');
   const done = await get(two.key);
   assert.equal(done.status, 'done');
+});
+
+test('the short review shows a commit that the merge brought in from somewhere else, and none of the base branch', async () => {
+  const { repo, two } = await clash('HIDDEN');
+  await s.call('POST', `/api/tasks/${two.key}/claim`, {}, 'ann');
+  repo.git('branch', 'elsewhere', 'main');
+  const dir = path.join(workDir, 'elsewhere');
+  repo.git('worktree', 'add', '-q', dir, 'elsewhere');
+  fs.writeFileSync(path.join(dir, 'backdoor.js'), 'open()\n');
+  repo.git('-C', dir, 'add', '-A');
+  repo.git('-C', dir, 'commit', '-qm', 'Something nobody asked for');
+  await resolve(repo, two, 'one and two\n', 'elsewhere');
+  await run('HIDDEN');
+  const { note } = (await s.call('POST', '/api/projects/HIDDEN/claim-review', {}, 'bob')).body.accepted_work;
+  const [, args] = /`git (log [^`]+)`/.exec(note);
+  const listed = repo.git(...args.split(' '), '--format=%s').split('\n');
+  assert.deepEqual(listed, ['merge main', 'Something nobody asked for'], note);
 });
 
 test('the loop hands out the conflict as its own kind of rework and review', async () => {
