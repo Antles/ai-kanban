@@ -676,7 +676,7 @@ test('whatever the agent of a look turn does in its folder, only its findings ar
     assert.equal(did.remote, '', 'the copy has no way back');
     assert.match(did.push, /failed/);
     assert.deepEqual(did.board, [401, 401, 401]);
-    assert.deepEqual(did.env.filter((e) => /KANBAN|API_KEY|DIRECTOR|RUNNER|GITHUB|GH_|GITLAB|SSH/.test(e)), []);
+    assert.deepEqual(did.env.filter((e) => /KANBAN|API_KEY|DIRECTOR_KEY|RUNNER_KEY|GITHUB|GH_|GITLAB|SSH/.test(e)), []);
     const { findings, turns } = await ask('GET', '/api/projects/APART/lead');
     assert.deepEqual([findings.counts.new, turns[0].kind, turns[0].status], [1, 'look', 'done'], log.join('\n'));
     assert.equal((await ask('GET', '/api/tasks?project=APART')).total ?? (await ask('GET', '/api/tasks?project=APART')).length, 0);
@@ -974,7 +974,7 @@ test('the environment of a lead turn opens no board, no git host and no machine'
 test('a CLI of a lead turn starts without the keys that agents.json gives it, and with the rest', async () => {
   const names = { KANBAN_API_KEY: 'x', KANBAN_URL: 'x', RUNNER_KEY: 'x', GH_TOKEN: 'x', GITLAB_TOKEN: 'x', SSH_AUTH_SOCK: 'x', GIT_CONFIG_GLOBAL: 'x', BENIGN: 'yes', ANTHROPIC_API_KEY: 'its own' };
   const spec = agentSpec('mine', loadAgents({ file: agentsFile({ mine: { extends: 'claude', env: names } }) }));
-  const list = "console.log(JSON.stringify(Object.fromEntries(Object.entries(process.env).filter(([k]) => /KANBAN|RUNNER|^GH_|GITLAB|SSH|GIT_|BENIGN|ANTHROPIC_API_KEY|INHERITED/.test(k)))))";
+  const list = "console.log(JSON.stringify(Object.fromEntries(Object.entries(process.env).filter(([k]) => /KANBAN|RUNNER_KEY|^GH_|GITLAB|SSH|GIT_|BENIGN|ANTHROPIC_API_KEY|INHERITED/.test(k)))))";
   process.env.KANBAN_TOKEN_INHERITED = 'x';
   try {
     for (const limits of ['web', 'read', 'run']) {

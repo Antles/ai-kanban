@@ -264,7 +264,7 @@ test('of two that start on one repo in the same moment, one goes on, and it hand
   // In a window of its own there is nothing to turn on in the background.
   const again = await m.lead(m.repo.dir, '--keep-running');
   assert.equal(again.code, 1);
-  assert.match(again.out, /It runs in another window, and ends with that\. To have it in the background instead: npm run lead -- --stop/);
+  assert.match(again.out, mac ? /It runs in another window, and ends with that\. To have it in the background instead: npm run lead -- --stop/ : /--keep-running is for a Mac/);
   assert.equal(m.plist(), undefined);
 
   const began = Date.now();

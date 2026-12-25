@@ -225,18 +225,18 @@ test('there is one update for each day on which the lead ran, and one that is ov
   assert.match((await s.call('GET', '/api/projects/NOLEAD/updates/latest')).body.error, /has no update yet/);
 });
 
-const LOOKED = "INSERT INTO lead_turns (project_id, kind, question, about, agent, status, answer, started_at, seen_at, ended_at) VALUES (?1, 'look', 'q', ?2, 'ann', 'done', ?3, ?4, ?4, ?4)";
+const LOOKED = "INSERT INTO lead_turns (project_id, kind, question, about, agent, status, answer, started_at, seen_at, ended_at) VALUES (?, 'look', 'q', ?, 'ann', 'done', ?, ?, ?, ?)";
 test('no internet at one look does not deny what another one found', async () => {
   const key = await lead();
   const [id, at] = [idOf(key), new Date().toISOString()];
   const says = async () => section(await update(key), 'wrong').map((i) => i.text);
-  sql(LOOKED, id, '{"look":"research"}', '{"found":2}', at);
-  sql(LOOKED, id, '{"look":"code"}', '{"found":1}', at);
+  sql(LOOKED, id, '{"look":"research"}', '{"found":2}', at, at, at);
+  sql(LOOKED, id, '{"look":"code"}', '{"found":1}', at, at, at);
   assert.deepEqual(await says(), []);
-  sql(LOOKED, id, '{"look":"research"}', '{"offline":true}', at);
+  sql(LOOKED, id, '{"look":"research"}', '{"offline":true}', at, at, at);
   assert.deepEqual(await says(), ['No page opened at 1 of its 2 looks on the web.']);
   sql("DELETE FROM lead_turns WHERE project_id = ? AND json_extract(answer, '$.found') = 2", id);
-  sql(LOOKED, id, '{"look":"research"}', '{"offline":true}', at);
+  sql(LOOKED, id, '{"look":"research"}', '{"offline":true}', at, at, at);
   assert.deepEqual(await says(), ['No page opened at any of its 2 looks on the web.']);
 });
 
@@ -248,7 +248,7 @@ test('what went wrong is said: work given up, turns that came to nothing, no int
   const day = new Date(`${TODAY()}T00:00:00`).toISOString();
   sql("UPDATE tasks SET status = 'backlog', shelved = 1 WHERE project_id = ? AND number = ?", id, t.number);
   sql("INSERT INTO activity (project_id, task_id, task_key, actor, action, detail, created_at) SELECT project_id, id, ?, 'system', 'shelved', '{}', ? FROM tasks WHERE project_id = ? AND number = ?", t.key, at, id, t.number);
-  sql(LOOKED, id, '{"look":"research"}', '{"offline":true}', at);
+  sql(LOOKED, id, '{"look":"research"}', '{"offline":true}', at, at, at);
   sql("INSERT INTO lead_turns (project_id, kind, question, about, agent, status, note, started_at, seen_at, ended_at) VALUES (?, 'look', 'q', '{}', 'ann', 'failed', 'it gave no JSON block', ?, ?, ?)", id, at, at, at);
   sql("INSERT INTO lead_rests (project_id, why, note, started_at, until, ended_at) VALUES (?, 'usage', 'Every agent is out of usage', ?, ?, ?)", id, new Date(Date.parse(day) - 5 * HOUR).toISOString(), at, new Date(Math.min(Date.parse(day) + 30 * 60_000, Date.now())).toISOString());
   const wrong = section(await update(key), 'wrong').map((i) => i.text).join(' | ');
@@ -566,8 +566,8 @@ test('an email or a page about days that are over tells what was so then, and no
   // Built yesterday, and checked after midnight.
   await done(key, 'One month', { epic: b.epic });
   await next(key, 'ann');
-  sql("UPDATE tasks SET created_at = ?1, completed_at = ?1 WHERE project_id = ?2 AND type <> 'epic'", noon(1), id);
-  sql("UPDATE bets SET accepted_at = ?1, built_at = ?2, in_hands = json_set(in_hands, '$.at', ?2) WHERE project_id = ?3", noon(2), noon(1), id);
+  sql("UPDATE tasks SET created_at = ?, completed_at = ? WHERE project_id = ? AND type <> 'epic'", noon(1), noon(1), id);
+  sql("UPDATE bets SET accepted_at = ?, built_at = ?, in_hands = json_set(in_hands, '$.at', ?) WHERE project_id = ?", noon(2), noon(1), noon(1), id);
   await check(key, 'helped');
   sql('DELETE FROM lead_days WHERE project_id = ?', id);
   for (const d of [3, 2, 1]) sql('INSERT INTO lead_days (project_id, day, data) VALUES (?, ?, ?)', id, day(d), d === 3 ? JSON.stringify({ sections: [], announced: [`${key}/${b.ref}`] }) : null);
@@ -606,7 +606,7 @@ test('a page about yesterday counts what was finished then, and what the board k
   assert.deepEqual(section(await page(), 'needs').map((i) => i.text), ['Built, and waiting for you to say that users have it: A calendar.'], 'what needs a person is as it is now');
   // All of it was finished yesterday, and a tag of yesterday was noticed today.
   sql('UPDATE tasks SET completed_at = ? WHERE project_id = ? AND number = ?', noon, id, two);
-  sql("UPDATE bets SET built_at = ?1, in_hands = json_object('how', 'tagged', 'tag', 'v3', 'at', ?1, 'seen', ?2) WHERE project_id = ?3", noon, new Date().toISOString(), id);
+  sql("UPDATE bets SET built_at = ?, in_hands = json_object('how', 'tagged', 'tag', 'v3', 'at', ?, 'seen', ?) WHERE project_id = ?", noon, noon, new Date().toISOString(), id);
   assert.deepEqual(await says(), ["A calendar. Users don't have it yet."]);
   assert.deepEqual(section(await update(key, TODAY()), 'changed').map((i) => i.text), ['A calendar. Users have it now (v3).']);
 });
@@ -683,7 +683,7 @@ test('a bet that users got and that somebody stopped, on a day without work, is 
     await next(key, 'ann');
     const old = new Date(Date.now() - 48 * HOUR).toISOString();
     sql('UPDATE tasks SET completed_at = ? WHERE project_id = ?', old, idOf(key));
-    sql('UPDATE bets SET accepted_at = ?1, built_at = ?1 WHERE project_id = ?2', old, idOf(key));
+    sql('UPDATE bets SET accepted_at = ?, built_at = ? WHERE project_id = ?', old, old, idOf(key));
     await ok(s.director('POST', `/api/projects/${key}/bets/${b.ref}/delivered`, {}));
     await ok(s.director('POST', `/api/projects/${key}/bets/${b.ref}/stop`, {}));
     const u = await update(key);
@@ -893,7 +893,7 @@ test('what needs a person and what went wrong are never left out, and agents tha
   await out('gus', { why: 'uncapped', reason: 'x', fix: fixes[0] });
   await out('hal', { why: 'missing', reason: 'x', fix: fixes[1] });
   const at = new Date(Date.now() - 1000).toISOString();
-  sql(LOOKED, id, '{"look":"research"}', '{"offline":true}', at);
+  sql(LOOKED, id, '{"look":"research"}', '{"offline":true}', at, at, at);
   sql("INSERT INTO lead_turns (project_id, kind, question, about, agent, status, note, started_at, seen_at, ended_at) VALUES (?, 'look', 'q', '{}', 'ann', 'failed', ?, ?, ?, ?)", id, long, at, at, at);
   const given = await ok(post('/api/tasks', { project: key, title: long.slice(0, 190), status: 'todo' }, 'ann'));
   sql("UPDATE tasks SET status = 'backlog', shelved = 1 WHERE project_id = ? AND number = ?", id, given.number);

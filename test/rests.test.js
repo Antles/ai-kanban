@@ -581,7 +581,8 @@ test('one Ctrl-C through npm lets the bridge finish its turn, and the runner giv
         await new Promise((r) => setTimeout(r, 50));
       }
       process.kill(-child.pid, 'SIGINT');
-      assert.equal(await gone, 0, said);
+      // Where a shell stays in between (Ubuntu's does), npm says that Ctrl-C ended it, once all is done.
+      assert.ok((await gone) === 0 || child.signalCode === 'SIGINT', said);
       assert.equal(said.match(says)?.length, 1, said);
     } finally {
       try {

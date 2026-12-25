@@ -129,9 +129,9 @@ export class Updates {
   // Closes the days that are over: of every project each minute and at the start of the board, and of one (`only`) before it is asked about.
   // A day on which no agent could work counts too, since then somebody has to hear of it. One on which nobody started an agent doesn't.
   tick(at = Date.now(), only = null) {
-    const stuck = this.q("SELECT r.project_id FROM lead_rests r JOIN project_loops l ON l.project_id = r.project_id WHERE r.why = 'usage' AND r.ended_at IS NULL AND r.until > ?1 AND l.status = 'running' AND json_extract(l.config, '$.mode') = 'lead' AND (?2 IS NULL OR r.project_id = ?2)").all(new Date(at).toISOString(), only);
+    const stuck = this.q("SELECT r.project_id FROM lead_rests r JOIN project_loops l ON l.project_id = r.project_id WHERE r.why = 'usage' AND r.ended_at IS NULL AND r.until > ? AND l.status = 'running' AND json_extract(l.config, '$.mode') = 'lead' AND (? IS NULL OR r.project_id = ?)").all(new Date(at).toISOString(), only, only);
     for (const { project_id: id } of stuck) this.ran(id, at);
-    const open = this.q('SELECT project_id, day FROM lead_days WHERE data IS NULL AND (?1 IS NULL OR project_id = ?1) ORDER BY day').all(only);
+    const open = this.q('SELECT project_id, day FROM lead_days WHERE data IS NULL AND (? IS NULL OR project_id = ?) ORDER BY day').all(only, only);
     for (const { project_id: id, day } of open) {
       if (day >= this.today(id, at)) continue;
       const project = this.q('SELECT * FROM projects WHERE id = ?').get(id);
