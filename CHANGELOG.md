@@ -18,10 +18,13 @@ Each version says what changed and whether you need to do anything when you upgr
   when run again. The log, the Loop view and the activity say how many and why. Merges into one branch still go one at a time. Nothing for
   you to do. To fix the number, use `--checks <n>`, or `--concurrency <n>` with `npm run runner`, which did one at a time until now.
 - A merge no longer runs the checks again when the merged files are exactly the ones that passed when the work was submitted: same checks, same
-  setup command, same runner on the same machine. The task says which run it rests on (`merge.proven_by`: job and commit). If any of that differs
-  or isn't known, everything runs as before. Update the runner with the board. A runner tells the board an id of its machine (hashed) and one of
-  its own, kept in its work folder; where the system has no machine id (many containers), everything runs as before. A check that passes only by
-  chance, or that reads git history, gets no second run.
+  setup command, same time limit, same runner on the same machine, and no earlier failed run of those checks on that commit (whether on submission
+  or at a merge). The task says which run it rests on (`merge.proven_by`: job and commit). If any of that differs or isn't known, everything runs
+  as before. Update the runner with the board. A runner tells the board an id of its machine (hashed), one of its own kept in its work folder, and
+  its check time limit; where the system has no machine id (many containers), everything runs as before. The runner's environment isn't compared:
+  if you restart a runner with different environment variables, change the setup command or the checks (or pass a different `--check-timeout`)
+  if the checks must run again. A check that passes only by chance (without having failed on that commit before), or that reads git history,
+  gets no second run.
 - Long briefings reach Claude Code agents in the tool's answer, not as a file: `claim_task`, `claim_next_task`, `claim_review` and
   `loop_next_turn` declare a limit of 100,000 characters (Claude Code's own is 50,000). Nothing for you to do; an agent that is already
   connected gets it when it reconnects.
