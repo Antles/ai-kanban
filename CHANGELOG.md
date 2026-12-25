@@ -75,6 +75,8 @@ Each version says what changed and whether you need to do anything when you upgr
   whose folder becomes a file, holds the merge up, and the board says so. On a Mac that includes names that differ only in upper and lower case.
 - On a Mac, a merge that only changes the case of a file's name (`Readme.md` to `README.md`) waited forever.
 - One Ctrl-C in `npm run runner` or `npm run loop` counted as two, since npm passes it on as well, and so it stopped at once.
+- The short answers of the MCP tools left out what the runner still has to do. Accepting work that waits to be merged looked as if nothing
+  had happened. `submit_for_review` now says where the checks are (`verification`), and `review_task` where the merge or pull request is (`merge`).
 
 ### Upgrading
 
