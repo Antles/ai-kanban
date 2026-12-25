@@ -21,6 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { GitReader } from '../src/git.js';
+import { withoutKeys } from '../src/keys.js';
 import { ReadRefused, answerRead } from '../src/repo-reads.js';
 import { gitHost } from '../src/pull-request.js';
 import { signedHeaders } from '../src/runner-auth.js';
@@ -127,7 +128,7 @@ export function git(cwd, args, { allowFail = false, env = {}, timeout = 0 } = {}
     execFile(
       'git',
       ['-C', cwd, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args],
-      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', ...env } },
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout, env: { ...withoutKeys(), GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', ...env } },
       (err, stdout, stderr) => {
         const out = { ok: !err, code: err ? err.code : 0, stdout: stdout.trimEnd(), stderr: `${String(stderr).trim()}${err?.killed ? `\nIt took longer than ${timeout / 1000} seconds.` : ''}`.trim() };
         if (err && !allowFail) reject(new GitFailure(`git ${args[0]} failed: ${out.stderr || out.stdout || err.message}`));

@@ -7,6 +7,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { withoutKeys } from './keys.js';
 
 const READ_ONLY = new Set(['rev-parse', 'log', 'diff', 'merge-base', 'show', 'for-each-ref']);
 // Options that would make a query write a file or run an external program.
@@ -61,7 +62,7 @@ export class GitReader {
           encoding: 'utf8',
           timeout: this.timeout,
           maxBuffer: 16 * 1024 * 1024,
-          env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat' },
+          env: { ...withoutKeys(), GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat' },
         },
         (err, stdout, stderr) => {
           if (!err) return resolve(stdout.trimEnd());
