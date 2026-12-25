@@ -494,7 +494,7 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
   const stop = new AbortController();
   if (signal?.aborted) stop.abort();
   signal?.addEventListener('abort', () => stop.abort(), { once: true });
-  // Runs one where none does, and looks again while agents work: one that was stopped a moment ago still seems to be there for a while,
+  // Runs one where none does, and looks again while agents work: one that was killed a moment ago still seems to be there for a while,
   // and one that somebody runs apart can end at any time. Without it, nothing would be checked or merged any more.
   const lacksRunner = async (p) =>
     Boolean(p.verification || p.merge_queue || p.pull_requests || p.repo_source === 'runner') && !(await hasRunnerHere(await board('GET', `${at}/runner`), runnerOpts));

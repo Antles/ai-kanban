@@ -986,6 +986,8 @@ export function runnerClient(opts, fetchFn = fetch) {
     claimReads: (waitSeconds) => call('POST', '/api/runner/reads/claim', { projects: repos, wait_seconds: waitSeconds }, {}, opts.signal),
     // Not opts.signal, which is why it is leaving. A board that can't be reached finds out by itself.
     leaveReads: () => call('POST', '/api/runner/reads/claim', { projects: repos, leaving: true }, {}, AbortSignal.timeout(3000)).catch(() => {}),
+    // With no kinds, a board from before this gives it no job.
+    leave: () => call('POST', '/api/runner/claim', { kinds: [], projects: opts.projects, repos: [], leaving: true }, {}, AbortSignal.timeout(3000)).catch(() => {}),
     answerRead: (id, answer) => call('POST', `/api/runner/reads/${encodeURIComponent(id)}/answer`, answer),
     claimPulls: async (fresh) => call('POST', '/api/runner/pulls/claim', { projects: opts.projects, repos: (await look()).keys, fresh }, {}, opts.signal),
     reportPulls: (id, seen) => call('POST', `/api/runner/pulls/${encodeURIComponent(id)}/report`, seen),
@@ -1169,7 +1171,8 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
   } finally {
     done.abort();
     await Promise.all([reading, following, mailing]);
-    if (reads) await beside.leaveReads();
+    // Stopped, it says so. One that only ran out of work (once) is expected back, and keeps its place among the machines.
+    await Promise.all([reads && beside.leaveReads(), opts.signal?.aborted && client.leave()]);
   }
 }
 

@@ -60,6 +60,8 @@ Each version says what changed and whether you need to do anything when you upgr
 
 - The loop window no longer swaps out an agent that is waiting on the board. Some CLIs fold repeated `loop_next_turn` calls into one
   line, so the screen barely changes. It now takes a still screen and no such call for `--stall-minutes`.
+- A loop started again right after it was stopped had no runner for up to two minutes, because the board still counted the old one. A
+  runner that is stopped now says so. One that is killed still counts as online for 90 seconds.
 - Text that a git host doesn't show, on the line that opens a block of code, no longer reaches agents with a pull request's comments.
 - A merge that would touch a file somebody has uncommitted work in now waits for that person, and the board says so. Before, the work was sent back
   after five tries as if something were wrong with it. A file that git ignores isn't written over any more either.
