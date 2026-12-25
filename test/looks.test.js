@@ -629,7 +629,8 @@ test('a task\'s last "submitted" line says how many page files and images of its
     attach(task, 'bob', 'theirs.png', 'image/png');
     attach(task, 'ann', 'log.txt', 'text/plain');
     // Submitted once, and there is no handoff: neither number.
-    s.app.kanban.log(s.app.kanban.projectRow(project).id, null, await create(project), 'ann', 'submitted', { summary: 'Long ago' });
+    const bare = s.app.kanban.taskRow(await create(project));
+    s.app.kanban.log(bare.project_id, bare.id, `${project}-${bare.number}`, 'ann', 'submitted', { summary: 'Long ago' });
   }
   const files = s.app.kanban.history.files(s.app.kanban.projectRow(key));
   const text = (name) => files.find((f) => f.path === `board-history/${name}`).text;
