@@ -54,6 +54,13 @@ Each version says what changed and whether you need to do anything when you upgr
   run kept every agent waiting. Now it looks and chooses again as soon as less is ready than its agents could build. It sees what is still
   being built, checked or merged, with the files, and can't choose that again. Nothing for you to do, but it uses more of your AI plans in the
   same time: set a budget if you don't want that.
+- **One command brings a new version to your board, with proof:** `npm run update-board`, for a board that runs with Docker from a clone. It looks for keys
+  and names of your other projects in what is new, runs every test on Linux and here, and tries the upgrade on a copy of your data without a
+  network. Then it lets the lead finish its turns, exchanges the version and compares loops and claims with before. The board is away for a few seconds. If
+  something is wrong afterwards, it goes back by itself and says what agents had done meanwhile. README, "Upgrading, and going back".
+- **The lead can bring finished work to your users by itself,** after each reviewed merge into the main branch: write the command for that into Project settings,
+  under Repository (`deliver_command`). What fails becomes the next bug to fix. It is off until you do, agents can't switch it on, and it is there on
+  personal boards only.
 - **The lead decides how much it takes on.** There is no fixed number of bets or known bugs any more. It sees how many agents can build and how
   long work has waited for a check, a review or a merge, and says how much it takes on and why. The Lead view shows that. When too much is
   waiting, it can leave a choice for later, and chooses again once fewer tasks are unfinished.

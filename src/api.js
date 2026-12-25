@@ -82,7 +82,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
 
   // Projects
   router.get('/api/projects', () => kanban.listProjects());
-  router.post('/api/projects', (ctx) => created(ctx, kanban.createProject(ctx.body, ctx.actor)));
+  router.post('/api/projects', (ctx) => created(ctx, kanban.createProject(ctx.body, ctx.actor, { role: ctx.role })));
   router.get('/api/projects/:key', (ctx) => kanban.getProject(ctx.params.key));
   router.patch('/api/projects/:key', (ctx) => kanban.updateProject(ctx.params.key, ctx.body, ctx.actor, { role: ctx.role }));
   router.delete('/api/projects/:key', (ctx) => kanban.deleteProject(ctx.params.key, ctx.actor, { role: ctx.role }));
@@ -199,6 +199,10 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   router.post('/api/runner/mails/claim', (ctx) => kanban.mails.claim(ctx.actor, ctx.body, { ...runner(ctx), base: ctx.baseUrl }));
   router.post('/api/runner/mails/off', (ctx) => kanban.mails.off(ctx.actor, ctx.body));
   router.post('/api/runner/mails/:id/report', (ctx) => kanban.mails.report(ctx.params.id, ctx.actor, ctx.body, runner(ctx)));
+  // What is on the main branch, on its way to the people who use it (src/deliveries.js)
+  router.post('/api/runner/deliveries/claim', (ctx) => (runner(ctx), kanban.deliveries.claim(ctx.actor, ctx.body)));
+  router.post('/api/runner/deliveries/start', (ctx) => (runner(ctx), kanban.deliveries.start(ctx.actor, ctx.body)));
+  router.post('/api/runner/deliveries/:id/report', (ctx) => (runner(ctx), kanban.deliveries.report(ctx.params.id, ctx.actor, ctx.body)));
   router.post('/api/runner/jobs/:id/heartbeat', (ctx) => kanban.jobs.heartbeat(ctx.params.id, ctx.actor, ctx.body, runner(ctx)));
   router.post('/api/runner/jobs/:id/finish', (ctx) => kanban.jobs.finish(ctx.params.id, ctx.actor, ctx.body, runner(ctx)));
 

@@ -136,6 +136,7 @@ const projectSettingsProps = {
     description: "The runner pushes accepted work to kanban/<key> on the repo's origin and opens a pull request (on GitLab, a merge request) there, or updates the task's. On a team board it pushes the branch before the review, once the checks have passed, so that a reviewer on another machine can fetch it. Never with force, never to the base branch. The task stays in review until it is merged. 400 together with merge_queue, or without repo_path. The host's login stays on the runner's machine",
   },
   setup_command: { type: 'string', nullable: true, description: 'Run by the runner in each clean checkout before the checks, e.g. npm ci' },
+  deliver_command: { type: 'string', nullable: true, default: null, description: "What brings the main branch to the people who use it, e.g. npm run update-board. While the project's lead runs, the runner starts it in the project's folder on its machine, each time reviewed work has been merged into the main branch. Exit 0: users have it. 75: something else was in the way, so it is tried again later. Anything else: the work is the trouble, and a bug is filed with what it printed. It gets KANBAN_PROJECT, KANBAN_COMMIT, KANBAN_URL and KANBAN_DELIVERY. Only for the Director, also when a project is created, and only on a personal board" },
   stale_claim_hours: { type: 'number', default: 24, description: 'Flag in_progress tasks idle this long (0 = off); the claim is kept' },
   claim_ttl_minutes: { type: 'number', default: 0, description: 'Auto-release inactive claims, review locks, and pinned rework after this many minutes (0 = off)' },
   max_review_rounds: { type: 'integer', default: 0, description: 'Max review rejections before unassigning and flagging review_limit_reached (0 = unlimited)' },
@@ -946,7 +947,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/lead': {
         parameters: [projectKey],
-        get: { summary: 'The project lead: its mode and status, what it is doing (now), the brief with who wrote each part (ready: it has all it needs; settled: nothing in it is left to draft or check), and its latest turns', responses: { 200: json({ type: 'object' }), ...errors } },
+        get: { summary: 'The project lead: its mode and status, what it is doing (now), the brief with who wrote each part (ready: it has all it needs; settled: nothing in it is left to draft or check), its latest turns, and whether finished work goes to users by itself (delivers: the project has a deliver_command) and how the last time went (delivery: {commit, state: running|done|failed|later, tasks, reason, said, task, again_at}, or null)', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/brief': {
         parameters: [projectKey],
@@ -1159,6 +1160,28 @@ export function buildOpenApi(baseUrl) {
         post: {
           summary: 'Whether it went out. After trouble it is handed out again later',
           requestBody: body({ type: 'object', properties: { sent: { type: 'boolean' }, problem: { type: 'string' }, why: { type: 'string', enum: ['login', 'tls', 'refused', 'away', 'unsure'], description: 'unsure: the mail server took it and never confirmed. That counts as sent' } } }),
+          responses: { 200: json({ type: 'object' }), ...errors },
+        },
+      },
+      '/api/runner/deliveries/claim': {
+        post: {
+          summary: 'Runner only: the projects whose finished work goes to users by itself (deliver_command) and has some that they may not have yet. The runner looks whether it is on the main branch',
+          requestBody: body({ type: 'object', required: ['projects'], properties: { projects: { type: 'array', items: { type: 'string' } } } }),
+          responses: { 200: json({ type: 'object', properties: { deliveries: { type: 'array', items: { type: 'object', properties: { project: { type: 'string' }, command: { type: 'string' }, main: { type: 'string', nullable: true, description: 'The name of the main branch, if the project says' }, from: { type: 'string', nullable: true, description: 'Users have everything up to this commit. null: say with start where the main branch is, and which works are on it' }, failed: { type: 'string', description: 'A later commit that could not be brought. It is time once something came after it' }, works: { type: 'array', items: { type: 'string' }, description: "Commits of accepted work that users don't have" } } } } } }), ...errors },
+        },
+      },
+      '/api/runner/deliveries/start': {
+        post: {
+          summary: 'Runner only: it starts the command now, for this commit of the main branch. covers: which of the works are in it. For a project whose from was null, it only says where the main branch is, and nothing starts. 409 while one is under way',
+          requestBody: body({ type: 'object', required: ['project', 'commit'], properties: { project: { type: 'string' }, commit: { type: 'string' }, covers: { type: 'array', items: { type: 'string' } } } }),
+          responses: { 200: json({ type: 'object', properties: { id: { type: 'integer' }, project: { type: 'string' }, commit: { type: 'string' }, from: { type: 'string' } } }), ...errors },
+        },
+      },
+      '/api/runner/deliveries/{id}/report': {
+        parameters: [pathParam('id', 'The id that start returned')],
+        post: {
+          summary: 'Runner only: how it goes, at least every few minutes, and how it ended. done: the bets whose work is all there are with users. failed: a bug is filed. later: it is tried again',
+          requestBody: body({ type: 'object', properties: { state: { type: 'string', enum: ['done', 'failed', 'later'], description: 'Without it, the command still runs' }, said: { type: 'string', description: 'The end of what it printed' } } }),
           responses: { 200: json({ type: 'object' }), ...errors },
         },
       },

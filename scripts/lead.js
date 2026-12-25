@@ -27,6 +27,7 @@ import { NotSetUp, addBoard, readMail, setUpMail } from './mailer.js';
 import { isStill, newProcess, onStop, outliveReader, thisProcess } from './processes.js';
 import { loadRepos } from './repos.js';
 import { git, parseRunnerArgs, readEnvFile, runCommand, runnerClient, withCheckout } from './runner.js';
+import { afterUpdate, askedToFinish } from './update-note.js';
 
 const HERE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const LOCAL = ['localhost', '127.0.0.1', '[::1]'];
@@ -422,11 +423,12 @@ async function askForCap(open, ask) {
 }
 
 // What is remembered of each lead that was started here: {url, key, repo, base, ours, agents | chosen, pid?, started?, since?, log?}. ours:
-// whether this command started its board. One file each, since two of them can start in the same moment.
+// whether this command started its board. goes_on: it goes on by itself after an update of the board (update-board.js). One file each, since
+// two of them can start in the same moment.
 const leadFile = (files, url, key) => path.join(files.data, 'leads', `${labelOf(key, url)}.json`);
 // Beside it: the program in the background that has no lead to run now, and what it waits for.
 const waitsFile = (files, url, key) => leadFile(files, url, key).replace(/json$/, 'waits');
-function leadsOf(files) {
+export function leadsOf(files) {
   const dir = path.join(files.data, 'leads');
   const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort() : [];
   return names.map((f) => readJson(path.join(dir, f))).filter(Boolean).map((l) => ({ ...l, label: labelOf(l.key, l.url) }));
@@ -652,15 +654,15 @@ AI Kanban lead for ${short(repo.dir)}
   if (opts.stayAwake) keepAwake();
   const mail = mailOf(files, env);
   if (mail.account) addBoard(mail.file, board.url);
-  save({ ...thisProcess(), ...(opts.background && { log: mine.log }) });
+  save({ ...thisProcess(), goes_on: true, ...(opts.background && { log: mine.log }) });
   undo.length = 0;
   if (opts.background) say(`The lead of ${key} goes on with ${specs.map((s) => s.agent).join(' and ')}`);
   tell(`\nThe lead of ${key} ${led ? 'goes on' : 'has started'}. Watch it, or change its mind, at ${board.url}/#/${key}, under Lead.\nCtrl-C stops it after the turns that are running. The same command goes on from there. To have it go on without this window, and after a restart: add --keep-running${mail.account || mail.trouble ? '' : '\nOne update a day tells what came of it, in the Lead view. To have it by email too: npm run lead -- --email'}\n`);
   const watching = new AbortController();
   const beside = [opts.background ? null : showBrief(api, key, say, watching.signal), keepBoard({ ...at, url: board.url, apiKey: board.apiKey }, { files, signal: watching.signal, say, exec, every: boardEvery, ...(server && { server }) })];
   try {
-    const ended = await run({ ...bridge, project: key, url: board.url, apiKey: board.apiKey ?? '', agents: agents.list, begun: true, repos: { [key]: repo.dir }, runner: { mailFile: mail.file } }, { state, signal, agents: known, exec });
-    return { key, api, ended };
+    const ended = await run({ ...bridge, project: key, url: board.url, apiKey: board.apiKey ?? '', agents: agents.list, begun: true, repos: { [key]: repo.dir }, runner: { mailFile: mail.file, dataDir: files.data } }, { state, signal, agents: known, exec });
+    return { key, api, ended, url: board.url };
   } finally {
     watching.abort();
     await Promise.all(beside);
@@ -905,7 +907,11 @@ async function main() {
   const state = { stopping: false };
   const stop = new AbortController();
   let working = false;
-  onStop(['SIGINT', 'SIGTERM', 'SIGHUP'], (signal, again) => {
+  let asked = false; // By whoever updates the board (update-board.js), and not by the person.
+  let next = null; // The program that took over from this one after that.
+  onStop(['SIGINT', 'SIGTERM', 'SIGHUP'], async (signal, again) => {
+    // Ctrl-C reaches both by itself.
+    if (next) return signal === 'SIGINT' ? undefined : next.kill(signal);
     state.stopping = true;
     if (again || !working || signal !== 'SIGINT') {
       stopNow(stop);
@@ -913,12 +919,48 @@ async function main() {
       if (!working) setTimeout(() => process.exit(1), 1500);
       return;
     }
-    console.log('\nStopping after the turns that are running. Ctrl-C again to stop now.');
+    asked = await askedToFinish(FILES);
+    console.log(`\n${asked ? 'The board gets a new version. The lead lets the turns end that are running, waits for that, and then goes on.' : 'Stopping after the turns that are running.'} Ctrl-C ${asked ? 'to stop it instead' : 'again to stop now'}.`);
   });
-  if (opts.background) return keepLead(opts, { state, signal: stop.signal, run: (...args) => ((working = true), runAgents(...args)) });
-  const out = await startLead(opts, { ask: terminal ? askFor(false) : null, pause: terminal ? 5 : 0, state, signal: stop.signal, run: (...args) => ((working = true), runAgents(...args)) });
-  if (out.already || out.kept) return out.undone ? 1 : 0;
-  return out.ended.every((e) => ['missing', 'refused', 'broken'].includes(e.ended)) ? 1 : 0;
+  // The board is away for a moment then, and what the lead itself runs is exchanged too.
+  await afterUpdate(FILES, { said: () => console.log('The board gets a new version now. The lead starts after that.'), signal: stop.signal });
+  const deps = { state, signal: stop.signal, run: (...args) => ((working = true), runAgents(...args)) };
+  let code = 1;
+  let at = opts;
+  if (opts.background) code = await keepLead(opts, deps);
+  else {
+    const out = await startLead(opts, { ...deps, ask: terminal ? askFor(false) : null, pause: terminal ? 5 : 0 });
+    if (out.already || out.kept) return out.undone ? 1 : 0;
+    code = out.ended.every((e) => ['missing', 'refused', 'broken'].includes(e.ended)) ? 1 : 0;
+    at = out;
+  }
+  if (!asked || stop.signal.aborted) return code;
+  working = false;
+  outOfTheWay(at);
+  await afterUpdate(FILES, { signal: stop.signal });
+  return stop.signal.aborted ? code : goOn((child) => (next = child));
+}
+
+// So that whoever updates the board sees that this lead has finished its turns, and goes on by itself.
+export function outOfTheWay({ key, url }, files = FILES) {
+  const file = leadFile(files, url, key);
+  writeJson(file, { ...readJson(file), waits_for_update: process.pid });
+}
+
+// Goes on in the same window as the version that is there now. This program still has the old one in memory, so it only stays to wait for the
+// other, and starts it once more after the next update.
+const START_AGAIN = 79;
+async function goOn(started) {
+  if (process.env.KANBAN_LEAD_IN === String(process.ppid)) return START_AGAIN;
+  for (;;) {
+    const child = spawn(process.execPath, [...process.execArgv, ...process.argv.slice(1)], { stdio: 'inherit', env: { ...process.env, KANBAN_LEAD_IN: String(process.pid) } });
+    started(child);
+    const code = await new Promise((resolve, reject) => {
+      child.on('error', reject);
+      child.on('exit', (ended) => resolve(ended ?? 1));
+    });
+    if (code !== START_AGAIN) return code;
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

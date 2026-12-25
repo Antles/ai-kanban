@@ -165,7 +165,9 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
      Once users have a bet, an agent that didn't build it checks whether it helped (`check_result`), or tries the version before and the
      version after without knowing which is which (`trial`). Repeat the measure as it was written down, don't look for a nicer one, and say
      in `what_else` what else changed: without that, the answer is refused. `cant_tell` is a fine result. Where the brief says that users
-     have what is `delivered`, whoever deploys says so with `POST /api/projects/:key/bets/all/delivered`.
+     have what is `delivered`, whoever deploys says so with `POST /api/projects/:key/bets/all/delivered`. With `deliver_command` that happens by
+     itself: the runner brings what is on the main branch to users, and `delivery` in `GET /api/projects/:key/lead` says how the last time went.
+     When it fails, a task "Fix what keeps finished work from users" has what the command printed. Find the cause there, and don't run the command yourself.
    - `caused_by` on a finding or a fix is the finished task that brought the fault in. Look it up with `git blame`, and say `unknown` rather
      than guess.
 13. **Proof.** In a project with `verification`, a runner checks out the exact commit you submit into a clean folder and
@@ -257,6 +259,7 @@ Each project may set these (`GET /api/projects/:key` shows them). A project with
 | merge_queue  | Project setting: `true` has the runner merge accepted work into the base branch, one task at a time, testing each merge first. Needs `repo_path`. |
 | pull_requests | Project setting, off by default: `"github"` or `"gitlab"` has the runner push accepted work to `kanban/<key>` on the repo's `origin` and open a pull request (on GitLab, a merge request), or update the one the task has. Never with `merge_queue`. The Director turns it on. The task shows it as `pull_request: {host, number, url, state, branch, head_sha, looked_at, checks?, trouble?}`. The runner looks at it every minute: `state` is `open`, `closed` or `merged`; `checks` is `{state, total, failed: [{name, url}]}` as the host has them; `trouble` says why the runner can't see it now. |
 | setup_command | Project setting: what the runner runs in a clean checkout before the checks, e.g. `npm ci`. |
+| deliver_command | Project setting, empty by default: what brings the main branch to the people who use it, e.g. `npm run update-board`. While the project's lead runs, the runner starts it after a merge of reviewed work into the main branch. Exit 0: users have it. 75: something else was in the way, tried again later. Anything else: a bug is filed. Only the Director sets it, also when a project is created (403), and only on a personal board (400). |
 | brief_sections | Project setting `[{title?, match: {labels?, epic?, type?}, body}]`: extra standing rules appended to `agent_brief` in the briefings of matching tasks (the briefing's `brief_sections` names the ones that applied). |
 | protected_paths | Project setting `[{glob, unlock_label?}]`: files no task may change unless it has the unlocking label (`tests/golden/**` unlocked by `golden-change`). Touching one is flagged on submit. In a hands-off project they are open: a change is listed in the handoff's `protected_changes`, not flagged. |
 | glossary     | Project setting `[{term, avoid, allow?}]` (import one from a CONTEXT.md with `POST /api/projects/:key/glossary/import`). Creating or editing a task, and submitting, return `warnings` when text uses an avoided word ("user" where the term is "Customer"). Reword; it never blocks. |

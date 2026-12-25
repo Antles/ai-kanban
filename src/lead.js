@@ -659,6 +659,9 @@ export class Lead {
       ...(mode === 'lead' && { research: { ...this.kanban.looks.research(project, JSON.parse(loop.participants)), sees_code: this.kanban.looks.seesCode(project.id) }, looks: this.kanban.loopConfig(loop).look_turns }),
       findings: { counts: this.kanban.findings.counts(project.id), latest: this.kanban.findings.list(project.key, { limit: 10 }).findings.map(({ sightings, ...f }) => ({ ...f, sightings: sightings.slice(0, 1) })) },
       bets: this.kanban.bets.overview(project.id),
+      // Whether what is finished reaches users by itself, and how the last time went (deliveries.js).
+      delivers: Boolean(this.kanban.settingsFor(project.id).deliver_command),
+      delivery: this.kanban.deliveries.view(project.id),
       turns: turns.map((t) => this.formatTurn(t)),
     };
   }
@@ -666,7 +669,7 @@ export class Lead {
   now(projectId) {
     const { todo, in_progress: doing, review } = this.kanban.boardSummary(projectId);
     const rest = this.kanban.rests.current(projectId);
-    if (!['budget', 'usage'].includes(rest?.why) && !this.briefStep(projectId) && todo + doing + review) return `Building: ${todo} to do, ${doing} in progress, ${review} in review.${this.meanwhile(projectId)}${this.kanban.jobs.sayHeld(projectId)}`;
+    if (!['budget', 'usage'].includes(rest?.why) && !this.briefStep(projectId) && todo + doing + review) return `Building: ${todo} to do, ${doing} in progress, ${review} in review.${this.meanwhile(projectId)}${this.kanban.deliveries.sayNow(projectId)}${this.kanban.jobs.sayHeld(projectId)}`;
     return this.waiting(projectId);
   }
 

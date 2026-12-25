@@ -376,6 +376,32 @@ Only time in which the lead could have gone on counts as being stuck (`stuck_min
 
 **Sharing agents with other loops.** In the trial, one experiment used up a subscription that another project's loop needed. So the choosing and challenging turns are told which other running loops of the team use the same agents. A bet says how many turns it needs, and an experiment gets 20 at most. The board can't see how much of a subscription is left, so this lowers the risk and doesn't remove it.
 
+### Bringing finished work to users (KB-152)
+
+Up to here a round ends on the main branch, and users have what is there only once somebody brings it to them. For AI Kanban itself that was half an hour by hand after each round: look for keys, test on Linux, try the upgrade on a copy, back up, restart, compare. Now a project can name a command for it, `deliver_command`, and the lead does it.
+
+- **Only where the Director allowed it.** The setting is the permission. Agents can't write it, not even in a project they create. It is refused on a team board, since the command runs on one person's machine and changes what others use. It needs a lead that runs: a loop with a goal starts nothing.
+- **When.** The runner looks at the main branch each minute (at `origin` every five). It is time when the commit of an accepted task has got there that no delivery has brought. Commits of a person go along, but start nothing. Somebody who squashes the lead's branch into one commit takes its commits away, and then nothing is seen to arrive. Switching it on starts nothing either: what is there already goes with the first work that comes after.
+- **How it went** is the exit code. 0: users have it, and the bets whose work is all in it count as delivered. 75: something was in the way that says nothing about the work, such as Docker that isn't running. It is tried again after 15 minutes, then up to three hours apart, and the daily update names it under what needs you. Anything else: the work is at fault. One bug is filed with what the command printed, and the next try waits for new work on the main branch.
+- **It outlives the lead.** The command can end the program that started it, since `update-board` asks the lead to make room. So it runs in a process of its own (`scripts/deliver.js`), which tells the board how it went as soon as that is back. Nothing heard for ten minutes counts as something in the way.
+
+**`npm run update-board`** is that command for AI Kanban, and works by hand too. README, "Upgrading, and going back", lists its eight steps. What was decided on the way:
+
+- **Checked where nobody can reach it.** After the backup, the new version opens the real data without a port, and is compared with the board as it was a moment before. A fault that shows there costs a few seconds and no work. Only what shows later, in the 80 seconds that follow, can cost what agents did meanwhile.
+- **Two versions side by side** on two copies, the one that runs now and the next. A loop that runs out of time in both is no fault of the new one, so the old one is the measure and not a list of what may change.
+- **Going back** puts the old image and the backup in place, since an older version refuses a newer database. What was done in between is listed, written to `data/updates/`, and the database that has it stays beside the board's own. It isn't played back: that would be guessing.
+- **Whose doing was it?** A loop that isn't running any more, or a claim that is gone, counts as a fault only if the board did it by itself, and it wasn't due.
+- **Killed in the middle.** `data/update.json` says how far it was. The next run first takes back an exchange that wasn't finished.
+- **Ctrl-C** ends it at any moment before the exchange, and the last look at that is right before the exchange begins. From there on, and while an exchange that wasn't finished is taken back, no call to Docker hears it (`toTheEnd` in `scripts/board-docker.js`): the way back needs Docker as much as the way there.
+- **The lead** gets the same signal as Ctrl-C, finishes its turns, waits, and starts itself again with the new files in the same window. One of a version before this can't, and goes on in the background.
+- **Turned down:** two boards at a time on one database, and a switch without any break. A few seconds do no harm, since agents and the lead try again by themselves.
+
+| Road, for runners | For |
+|---|---|
+| `POST /api/runner/deliveries/claim` | Which projects may have something: `from` (users have everything up to there), `failed`, and `works`, the commits to look for |
+| `POST /api/runner/deliveries/start` | It starts for `commit`, which `covers` these works |
+| `POST /api/runner/deliveries/:id/report` | `said`, and at the end `state`: `done`, `failed` or `later` |
+
 ### The daily update
 
 One page for each day on which the lead ran, for somebody who didn't watch (D-011, D-031). `src/updates.js` makes it, `src/update-page.js` and `public/updates.js` show it.

@@ -360,6 +360,9 @@ compares it with this section.
 | `POST /api/runner/mails/claim` | no | no | yes | The lead's daily updates to send by email |
 | `POST /api/runner/mails/off` | no | no | own | End the emails to one receiver |
 | `POST /api/runner/mails/:id/report` | no | no | own | Whether that worked |
+| `POST /api/runner/deliveries/claim` | no | no | yes | Finished work on its way to users. On a team board there is none: `deliver_command` is for personal ones |
+| `POST /api/runner/deliveries/start` | no | no | yes | As above |
+| `POST /api/runner/deliveries/:id/report` | no | no | own | As above |
 | `POST /api/runner/jobs/:id/heartbeat` | no | no | own | |
 | `POST /api/runner/jobs/:id/finish` | no | no | own | |
 | `GET /api/projects/:key/milestones` | viewer | yes | no | |

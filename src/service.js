@@ -20,6 +20,7 @@ import { History } from './history.js';
 import { BUDGET_FIELDS, PERIODS, Rests } from './rests.js';
 import { isZone } from './calendar.js';
 import { Mails } from './mails.js';
+import { Deliveries } from './deliveries.js';
 import { Updates } from './updates.js';
 import { Results } from './results.js';
 import { FirstCheck } from './first-check.js';
@@ -546,6 +547,17 @@ SETTINGS.setup_command = {
   // Run by the runner in each clean checkout before the checks ("npm ci").
   default: null,
   norm: (value) => text(value, 'setup_command', { max: 2000 }) || null,
+};
+
+SETTINGS.deliver_command = {
+  // What brings the main branch to the people who use it ("npm run update-board"). The runner starts it on its machine, in the project's folder,
+  // after a merge of reviewed work into the main branch, while the project has a lead that runs (deliveries.js).
+  default: null,
+  norm(value, { kanban }) {
+    const command = text(value, 'deliver_command', { max: 2000 }) || null;
+    if (command && kanban.teams.mode() === 'team') throw new ApiError(400, 'deliver_command is for personal boards: it runs on the machine of whoever runs the runner, and changes what others use');
+    return command;
+  },
 };
 
 // Hands-off: the project runs without the Director. Finished work is signed off by an agent that didn't
@@ -1223,6 +1235,7 @@ export class Kanban {
     this.results = new Results(this);
     this.updates = new Updates(this);
     this.mails = new Mails(this);
+    this.deliveries = new Deliveries(this);
     this.firstCheck = new FirstCheck(this);
     this.runs = new LoopRuns(this);
     this.teams = new Teams(this);
@@ -1372,7 +1385,8 @@ export class Kanban {
 
   // On a team board input.team says which team will own it, if the caller is an admin of several. `team` is for callers inside
   // the board; a personal board's input doesn't get to pick.
-  async createProject(input, actor, { team } = {}) {
+  async createProject(input, actor, { team, role = 'agent' } = {}) {
+    if (input.deliver_command && role !== 'director') throw directorOnly('let a project bring its work to users by itself (deliver_command)');
     const teamId = this.access.limited ? this.access.teamForNewProject(input.team) : this.teams.forNewProject(team);
     if (input.repo_path) await this.assertRepoPath(input.repo_path);
     const key = String(input.key ?? '').trim().toUpperCase();
@@ -1425,6 +1439,7 @@ export class Kanban {
       if (before.pull_requests && !settings.pull_requests) this.jobs.stopPushing(row.id);
       if (!before.pull_requests && settings.pull_requests) this.jobs.startPushing(row.id);
       if (before.research_sees_code && !settings.research_sees_code) this.lead.hideCode(row.id);
+      if (Boolean(before.deliver_command) !== Boolean(settings.deliver_command)) this.deliveries.switched(row.id, Boolean(settings.deliver_command));
       this.log(row.id, null, null, actor, 'project_updated', {
         name,
         ...(brief !== row.agent_brief && { brief: 'edited' }),
