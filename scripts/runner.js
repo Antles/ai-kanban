@@ -435,6 +435,45 @@ function inPlaceOf(home, file, known, as) {
 }
 
 const above = (file) => file.split('/').slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join('/'));
+const few = (list) => `${list.slice(0, 5).join(', ')}${list.length > 5 ? ` and ${list.length - 5} more` : ''}`;
+const listOf = async (dir, ...args) => (await git(dir, args)).stdout.split('\0').filter(Boolean);
+
+// Files that git was told to look away from, and that aren't as they were committed. "S": skip-worktree. A small letter: assume-unchanged.
+async function hiddenWork(dir, among = () => true) {
+  const hidden = (await listOf(dir, 'ls-files', '-z', '-v')).filter((l) => /^[Sa-z] /.test(l)).map((l) => l.slice(2)).filter((f) => among(f) && fs.existsSync(path.join(dir, f)));
+  const theirs = [];
+  for (const f of hidden) {
+    const [here, known] = await Promise.all([['hash-object', '--', f], ['rev-parse', `HEAD:${f}`]].map((args) => git(dir, args, { allowFail: true })));
+    if (here.stdout !== known.stdout) theirs.push(f);
+  }
+  return theirs;
+}
+
+// What is lost when a submodule's folder is deleted, as [kind, place]. A file that isn't in a commit, ignored or not. And when its .git folder
+// is in there too, commits that no remote has. After `git submodule add` those are in the .git folder of the repo around it, and stay. git says
+// nothing of all that when it is asked about the repo around it. top: the submodule whose folder goes, with those inside it.
+async function lostWith(home, sub, top = sub) {
+  const dir = path.join(home, sub);
+  if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return [];
+  if (!fs.readdirSync(dir).includes('.git')) return filesIn(home, sub).map((f) => ['file', f]); // not fetched here
+  const onDisk = fs.realpathSync.native; // big and small letters too
+  try {
+    const [store, root] = (await git(dir, ['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'])).stdout.split('\n');
+    if (onDisk(root) !== onDisk(dir)) throw new Error('That was the answer of the repo around it.');
+    const [status, hidden, index] = await Promise.all([
+      listOf(dir, 'status', '--porcelain', '-z', '--no-renames', '--untracked-files=all', '--ignored', '--ignore-submodules=all'),
+      hiddenWork(dir),
+      listOf(dir, 'ls-files', '-z', '-s'),
+    ]);
+    const lost = [...new Set([...status.map((l) => l.slice(3)), ...hidden])].map((f) => ['file', `${sub}/${f}`]);
+    const goes = onDisk(store).startsWith(onDisk(path.join(home, top)) + path.sep);
+    if (goes && (await git(dir, ['rev-list', '--max-count=1', '--all', '--not', '--remotes'])).stdout) lost.push(['commits', sub]);
+    for (const l of index.filter((l) => l.startsWith('160000 '))) lost.push(...(await lostWith(home, `${sub}/${l.slice(l.indexOf('\t') + 1)}`, top)));
+    return lost;
+  } catch {
+    return [['unread', sub]];
+  }
+}
 
 // Why the merge can't be brought to where the base branch is checked out, as {message, fix}, or null: somebody is in the middle of something
 // there, or has work in a place that it would change. That is what is changed or staged and not committed, also when git was told to look away
@@ -443,13 +482,15 @@ async function inTheWay(job, baseSha, mergedSha) {
   const home = await homeOf(job.repo_path, job.base_branch);
   if (!home) return null;
   if (home.doing) return { message: `Somebody is in the middle of a ${home.doing} of ${job.base_branch} in ${home.path}`, fix: `Finish it, or end it with git ${home.doing} --abort. The merge is tried again by itself.` };
-  const list = async (...args) => (await git(home.path, args)).stdout.split('\0').filter(Boolean);
-  const [changed, added, edited, staged] = await Promise.all([
-    list('diff', '-z', '--name-only', '--no-renames', baseSha, mergedSha),
-    list('diff', '-z', '--name-only', '--no-renames', '--diff-filter=A', baseSha, mergedSha),
+  const list = (...args) => listOf(home.path, ...args);
+  const [raw, edited, staged] = await Promise.all([
+    list('diff', '-z', '--raw', '--no-renames', '--ignore-submodules=none', baseSha, mergedSha),
     list('diff', '-z', '--name-only', '--no-renames', 'HEAD'),
     list('diff', '-z', '--cached', '--name-only', '--no-renames', 'HEAD'),
   ]);
+  // ":100644 120000 <sha> <sha> T", then the file. 000000: there is none, 160000: a submodule.
+  const changes = raw.flatMap((l, i) => (i % 2 ? [] : [{ file: raw[i + 1], was: l.slice(1, 7), is: l.slice(8, 14) }]));
+  const changed = changes.map((c) => c.file);
   // Most Macs take D and d for the same name, and an accent for the same in both of its spellings. git has looked which disk this is.
   const disk = (await git(home.path, ['config', '--type=bool', '--get-regexp', '^core\\.(ignorecase|precomposeunicode)$'], { allowFail: true })).stdout;
   const as = (f) => {
@@ -459,22 +500,38 @@ async function inTheWay(job, baseSha, mergedSha) {
   const touched = new Set(changed.map(as));
   const folders = new Set(changed.flatMap(above).map(as));
   const theirs = [...edited, ...staged].filter((f) => touched.has(as(f)) || folders.has(as(f)) || above(f).some((d) => touched.has(as(d))));
-  // "S": skip-worktree. A small letter: assume-unchanged.
-  const hidden = (await list('ls-files', '-z', '-v')).filter((l) => /^[Sa-z] /.test(l)).map((l) => l.slice(2)).filter((f) => touched.has(as(f)) && fs.existsSync(path.join(home.path, f)));
-  for (const f of hidden) {
-    const [here, known] = await Promise.all([['hash-object', '--', f], ['rev-parse', `HEAD:${f}`]].map((args) => git(home.path, args, { allowFail: true })));
-    if (here.stdout !== known.stdout) theirs.push(f);
+  theirs.push(...(await hiddenWork(home.path, (f) => touched.has(as(f)))));
+  const known = changes.filter((c) => c.was !== '000000').map((c) => c.file);
+  for (const c of changes.filter((c) => c.was === '000000')) theirs.push(...inPlaceOf(home.path, c.file, known, as));
+  // A file or a link in place of a submodule, or of a folder above it. git deletes the submodule's folder then, whatever is in it. When a
+  // submodule is only removed, or another one comes there, git leaves the folder.
+  const put = new Set(changes.filter((c) => !['000000', '160000'].includes(c.is)).map((c) => as(c.file)));
+  const subs = [];
+  const lost = [];
+  for (const { file } of changes.filter((c) => c.was === '160000' && [c.file, ...above(c.file)].some((f) => put.has(as(f))))) {
+    const found = await lostWith(home.path, file);
+    if (found.length) subs.push(file);
+    lost.push(...found);
   }
-  const made = new Set(added);
-  const known = changed.filter((f) => !made.has(f));
-  for (const f of added) theirs.push(...inPlaceOf(home.path, f, known, as));
-  const files = [...new Map(theirs.reverse().map((f) => [as(f), f])).values()].sort();
+  const within = new Set(subs.map(as));
+  const files = [...new Map(theirs.reverse().map((f) => [as(f), f])).values()].filter((f) => ![f, ...above(f)].some((place) => within.has(as(place)))).sort();
+  const why = [];
+  const fix = [];
   if (files.length) {
-    return {
-      message: `${job.base_branch} is checked out in ${home.path}, and there is work in ${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''} that isn't committed`,
-      fix: 'Commit it, or move it away. The merge is tried again by itself.',
-    };
+    why.push(`there is work in ${few(files)} that isn't committed`);
+    fix.push('Commit it, or move it away.');
   }
+  if (subs.length) {
+    const of = (kind) => lost.filter(([k]) => k === kind).map(([, place]) => place);
+    const what = [...of('commits').map((f) => `commits in ${f} that no remote has`), ...of('unread').map((f) => `${f}, which git can't read`), ...of('file')];
+    why.push(`the merge would delete the folder of the submodule${subs.length > 1 ? 's' : ''} ${few(subs)} there, with work in it that is nowhere else: ${few(what)}`);
+    const ways = [
+      [of('file').length && 'move the files away', of('commits').length && 'push the commits'].filter(Boolean).join(' and '),
+      'move everything, with its .git, somewhere else and leave the folder empty',
+    ];
+    fix.push(`In ${few(subs)}: ${ways.filter(Boolean).join(', or ')}.`);
+  }
+  if (why.length) return { message: [`${job.base_branch} is checked out in ${home.path}`, ...why].join(', and '), fix: [...fix, 'The merge is tried again by itself.'].join(' ') };
   // Whatever else git would refuse, such as a lock that a program left behind. This only asks.
   const asked = await git(home.path, ['read-tree', '-n', '-m', '-u', 'HEAD', mergedSha], { allowFail: true });
   return asked.ok ? null : refused(job, home, asked);
