@@ -4,8 +4,9 @@ import { randomInt } from 'node:crypto';
 import { betRef } from './bets.js';
 import { findingRef, line } from './findings.js';
 import { Looks } from './looks.js';
-import { ReadRefused, RepoUnavailable } from './repo-reads.js';
+import { ReadRefused, RepoUnavailable, inTurns } from './repo-reads.js';
 import { clock } from './rests.js';
+import { roundsOf } from './rounds.js';
 import { ApiError, agentName, now, requireAgent, text } from './validate.js';
 
 export const RESULTS = ['helped', 'not_enough', 'no_help', 'cant_tell'];
@@ -17,7 +18,8 @@ const HERE_MS = DAY_MS;
 const MAX_FAILURES = 3;
 // How long after a try that failed the next one waits. What was missing, such as a git host that was away or a clone that is behind, may be there by then.
 const TRY_AGAIN_MS = [10 * 60_000, 60 * 60_000];
-const MAX_SIDE_EFFECTS = 5;
+// Against a broken answer only.
+const MAX_SIDE_EFFECTS = 50;
 const MAX_ALSO = 30;
 const MAX_SENT = 100;
 // Fewer results than this say nothing about a kind of evidence.
@@ -43,7 +45,7 @@ const isSha = (value) => /^[0-9a-f]{7,64}$/i.test(value ?? '');
 const same = (a, b) => line(a, 1000).toLowerCase() === line(b, 1000).toLowerCase();
 
 const byTime = (a, b) => Date.parse(a.at) - Date.parse(b.at);
-// Where the work of a finished task is, from its handoff: {commit, work, there, at, by, proven, before, before_at}. work: the commit that was
+// Where the work of a finished task is, from its handoff: {commit, work, there, at, by, proven, onHost, before, before_at}. work: the commit that was
 // accepted. there: it was on the base branch already when the runner came to merge it. What the runner names then is the tip of that branch, which
 // can be anybody's. Only the runner's word counts for before. The commit under a merged one won't do: after a rebase it has the first part of the work.
 function landing({ handoff, done_at: done }) {
@@ -54,7 +56,7 @@ function landing({ handoff, done_at: done }) {
   const there = Boolean(merged) && !onHost && merged.base_sha === merged.sha;
   // What was there already: nobody knows since when.
   const known = onHost ? { sha: merged.base_sha ?? pull?.base_sha, at: merged.based_at ?? pull?.at } : there ? null : { sha: merged?.base_sha, at };
-  return { commit: (there ? null : merged?.sha) ?? work, work, there, at, by, proven: Boolean(merged), ...(known?.sha && { before: known.sha, before_at: known.at ?? at }) };
+  return { commit: (there ? null : merged?.sha) ?? work, work, there, at, by, proven: Boolean(merged), onHost, ...(known?.sha && { before: known.sha, before_at: known.at ?? at }) };
 }
 
 // The lead turns that check a bet, as KINDS in lead.js has them.
@@ -138,11 +140,11 @@ export class Results {
     return last ? { stage: last.stage ?? null, since: last.since } : { stage: bet.stage ?? null, since: bet.stage_since ?? bet.accepted_at };
   }
 
-  // What was finished for a bet since a moment, in the order it was first finished: [{key, by, commit, commits, there, at, first}]. by: everybody who
+  // What was finished for a bet since a moment, in the order it was first finished: [{key, by, commit, commits, there, at, first, merged_at}]. by: everybody who
   // handed in a round of it. commit: where it is on the base branch, as far as the board knows. A task that was opened again has several
   // (commits). there: those that were on the base branch already when they were accepted. A task that starts from there and needs no change hands in
   // the last commit of somebody else, so nobody knows whose they are. first: the first landing that names one. A task that was given up on or deleted after it had landed still counts: what it
-  // brought is there.
+  // brought is there. merged_at: when the board last heard that the runner had merged it, or null.
   landed(bet, since = bet.accepted_at) {
     if (!bet.epic_id) return [];
     const { key: project } = this.q('SELECT key FROM projects WHERE id = ?').get(bet.project_id);
@@ -170,6 +172,7 @@ export class Results {
           there: [...new Set(named.filter((l) => l.there && !commits.includes(l.commit)).map((l) => l.commit))],
           at: all[0].at,
           first: named[0] ?? null,
+          merged_at: all.filter((l) => l.proven && !l.onHost).map((l) => l.done_at).sort().at(-1) ?? null,
         };
       })
       .sort(byTime);
@@ -232,6 +235,24 @@ export class Results {
     return this.q("SELECT text FROM briefs WHERE project_id = ? AND part = 'in_hands_when'").get(projectId)?.text ?? 'merged';
   }
 
+  // Whether users have all work as soon as it is finished. A lead's finished work can still have to go from its branch to the main branch (rounds.js).
+  atOnce(projectId) {
+    return this.inHandsWhen(projectId) === 'merged' && !roundsOf(this.kanban.settingsFor(projectId));
+  }
+
+  // Since when users have a built bet where they have what is merged, or null while they don't. In a project with rounds that is when the last round
+  // with a part of it was merged, and they have that merge. What the runner didn't merge is in no round, so nothing waits for it.
+  merged(bet) {
+    const parts = this.landed(bet).filter((t) => t.merged_at);
+    if (!parts.length || this.atOnce(bet.project_id)) return { how: 'merged', at: bet.built_at };
+    const round = this.kanban.rounds.tookIn(bet.project_id, parts.map((t) => t.merged_at).sort().at(-1));
+    if (!round) return null;
+    const { number, merged_sha: commit, at } = round;
+    // The main branch can have the work of a round without its commits (Rounds.commits), so the merge stands for them.
+    const as = Object.fromEntries(parts.filter((t) => t.commit).map((t) => [t.commit, commit]));
+    return { how: 'merged', round: number, ...(commit && { commit, as }), at: [at, bet.built_at].sort().at(-1) };
+  }
+
   dueAt(bet) {
     const { at } = JSON.parse(bet.in_hands);
     return new Date(Date.parse(at) + (JSON.parse(bet.terms).check_after_days ?? 0) * DAY_MS).toISOString();
@@ -254,10 +275,11 @@ export class Results {
   }
 
   reached(project, bet, hands, by, ts) {
+    // "merged" follows from the tasks, so it is no news, except where a round brought them.
+    const news = hands.how !== 'merged' || Boolean(hands.round);
     // seen: when the board learned of it. A tag can be days old by then, and the daily update of that day is out.
-    this.q('UPDATE bets SET in_hands = ?, updated_at = ? WHERE id = ?').run(JSON.stringify({ ...hands, ...(hands.at !== ts && hands.how !== 'merged' && { seen: ts }) }), ts, bet.id);
-    // "merged" follows from the tasks, so it is no news.
-    if (hands.how !== 'merged') this.kanban.log(project.id, null, null, by, 'bet_in_hands', { bet: betRef(bet.number), how: hands.how, ...(hands.tag && { tag: hands.tag }) });
+    this.q('UPDATE bets SET in_hands = ?, updated_at = ? WHERE id = ?').run(JSON.stringify({ ...hands, ...(hands.at !== ts && news && { seen: ts }) }), ts, bet.id);
+    if (news) this.kanban.log(project.id, null, null, by, 'bet_in_hands', { bet: betRef(bet.number), how: hands.how, ...(hands.tag && { tag: hands.tag }), ...(hands.round && { round: hands.round }) });
   }
 
   // What follows for built bets from the time that passed and the turns that failed. In a tx. Whether something changed.
@@ -265,7 +287,8 @@ export class Results {
     let changed = false;
     const merged = this.inHandsWhen(project.id) === 'merged';
     for (const bet of this.waitingForUsers(project.id)) {
-      if (merged) this.reached(project, bet, { how: 'merged', at: bet.built_at }, 'system', ts);
+      const hands = merged && this.merged(bet);
+      if (hands) this.reached(project, bet, hands, 'system', ts);
       else if (Date.parse(ts) - Date.parse(bet.built_at) >= MAX_WAIT_DAYS * DAY_MS) this.save(project, bet, { result: 'cant_tell', way: 'none', why: `It never reached users: ${MAX_WAIT_DAYS} days after it was built they still didn't have it.`, by: 'system' }, ts);
       else continue;
       changed = true;
@@ -292,15 +315,16 @@ export class Results {
     try {
       const git = this.kanban.repoFor(project.id);
       if (!git) trouble = "The board doesn't know the project's repository, so it can't see tags.";
+      const rounds = this.kanban.rounds.stands(project.id);
       for (const bet of git ? bets : []) {
         const commits = [...new Set(this.landed(bet).map((t) => t.commit).filter(Boolean))];
-        const tag = commits.length && (await this.tagWith(git, commits));
+        const tag = commits.length && (await this.tagWith(git, commits, rounds));
         if (!tag) continue;
         const ts = now();
         this.kanban.tx(() => {
           const fresh = this.q('SELECT * FROM bets WHERE id = ?').get(bet.id);
           if (fresh?.state !== 'built' || fresh.in_hands) return;
-          this.reached(project, fresh, { how: 'tagged', tag: tag.name, commit: tag.sha, at: [tag.date, fresh.built_at].sort().at(-1) }, 'system', ts);
+          this.reached(project, fresh, { how: 'tagged', tag: tag.name, commit: tag.sha, ...(tag.as && { as: tag.as }), at: [tag.date, fresh.built_at].sort().at(-1) }, 'system', ts);
         });
         this.kanban.emit('lead.updated', project.key, null, { actor: 'system' });
       }
@@ -311,15 +335,32 @@ export class Results {
     this.tagsLookedAt.set(project.id, { at: Date.now(), trouble });
   }
 
-  // The oldest tag that contains all of these commits.
-  async tagWith(git, commits) {
-    let both = null;
+  // The oldest tag that has the work of all these commits: {name, sha, date, as?}, or null. It contains them, or the commit that a round with them went
+  // to the main branch as (rounds: Rounds.stands). as: {commit: the one that the tag contains in its place}, for those that it doesn't contain itself.
+  async tagWith(git, commits, rounds = []) {
+    const found = [];
     for (const commit of commits) {
-      const tags = await git.tagsWith(commit);
-      if (!tags?.length) return null;
-      both = both ? both.filter((t) => tags.some((x) => x.name === t.name)) : tags;
+      // Asked first: where several machines have the code, the one that has this commit answers what follows.
+      const sha = rounds.length ? await git.resolve(commit) : null;
+      const tags = new Map(((await git.tagsWith(commit)) ?? []).map((t) => [t.name, t]));
+      for (const t of sha ? await this.tagsOfRounds(git, sha, rounds) : []) if (!tags.has(t.name)) tags.set(t.name, t);
+      if (!tags.size) return null;
+      found.push(tags);
     }
-    return both[0] ?? null;
+    const older = (a, b) => Date.parse(a.date) - Date.parse(b.date) || (a.name < b.name ? -1 : 1);
+    const [tag] = [...found[0].values()].filter((t) => found.every((tags) => tags.has(t.name))).sort(older);
+    if (!tag) return null;
+    const as = commits.map((commit, i) => [commit, found[i].get(tag.name).as]).filter(([, stands]) => stands);
+    return { name: tag.name, sha: tag.sha, date: tag.date, ...(as.length && { as: Object.fromEntries(as) }) };
+  }
+
+  // The tags that contain a round with this commit in its history: [{name, sha, date, as}].
+  async tagsOfRounds(git, sha, rounds) {
+    const tags = await inTurns(rounds, async ({ head, commit }) => {
+      const its = (await git.tagsWith(commit)) ?? [];
+      return its.length && (await git.mergeBase(sha, head)) === sha ? its.map((t) => ({ ...t, as: commit })) : [];
+    });
+    return tags.flat();
   }
 
   // Somebody says that users have a bet now, or with "all", everything that is built: the end of a deploy script, or a person.
@@ -358,14 +399,16 @@ export class Results {
   nowOf(bet) {
     if (!bet.in_hands) {
       const how = this.inHandsWhen(bet.project_id);
-      if (how === 'merged') return 'Built. Whether it helped is checked next.';
+      if (how === 'merged' && this.merged(bet)) return 'Built. Whether it helped is checked next.';
+      if (how === 'merged') return "Built, but users don't have it yet. It waits for the round with its work to be merged into the main branch.";
       if (how === 'delivered') return "Built, but users don't have it yet. It waits for somebody to say that they do.";
       const trouble = this.tagsLookedAt.get(bet.project_id)?.trouble;
       const none = !this.landed(bet).some((t) => t.commit) && ' None of its tasks names a commit, so no tag can show it: say here when users have it.';
       return `Built, but users don't have it yet. It waits for a tag that contains it.${none || (trouble ? ` ${trouble}` : '')}`;
     }
-    const { at, tag } = JSON.parse(bet.in_hands);
-    const has = `Users have it since ${day(at)}${tag ? ` (${tag})` : ''}.`;
+    const { at, tag, round } = JSON.parse(bet.in_hands);
+    const from = tag ?? (round && `round ${round}`);
+    const has = `Users have it since ${day(at)}${from ? ` (${from})` : ''}.`;
     if (this.dueAt(bet) > now()) return `${has} Whether it helped is checked from ${day(this.dueAt(bet))} on.`;
     const running = this.kanban.bets.running(bet.project_id, bet.id);
     if (running) return `${has} ${running.agent} is checking whether it helped.`;
@@ -384,16 +427,21 @@ export class Results {
 
   // ------------------------------------------------------------- who checks
 
+  // The participants that review, have been here lately, and can do what the check of this bet needs.
+  here(project, bet, loop) {
+    const seen = JSON.parse(loop?.seen ?? '{}');
+    const needs = RESULT_TURNS.check_result.needs(JSON.parse(bet.terms));
+    return JSON.parse(loop?.participants ?? '[]')
+      .filter((p) => p.roles.includes('review') && Date.now() - Date.parse(seen[p.agent.toLowerCase()] ?? 0) < HERE_MS && Looks.may(this.kanban.looks.known(project.id, p.agent), needs))
+      .map((p) => p.agent);
+  }
+
   // The participants that may check a bet now. One that built no part of it, if there is one here. Otherwise the one that built least, and
   // the result says so (D-019).
   checkers(project, bet, loop) {
-    const seen = JSON.parse(loop?.seen ?? '{}');
     const builders = this.builders(bet);
     const authors = JSON.parse(bet.authors);
-    const needs = RESULT_TURNS.check_result.needs(JSON.parse(bet.terms));
-    const here = JSON.parse(loop?.participants ?? '[]')
-      .filter((p) => p.roles.includes('review') && Date.now() - Date.parse(seen[p.agent.toLowerCase()] ?? 0) < HERE_MS && Looks.may(this.kanban.looks.known(project.id, p.agent), needs))
-      .map((p) => ({ agent: p.agent, built: this.builtBy(bet, p.agent), proposed: authors.some((a) => this.kanban.oneAgent(a, p.agent)) }));
+    const here = this.here(project, bet, loop).map((agent) => ({ agent, built: this.builtBy(bet, agent), proposed: authors.some((a) => this.kanban.oneAgent(a, agent)) }));
     const free = here.filter((p) => !p.built && builders.every((b) => this.kanban.reviewers.may(project.id, b, p.agent)));
     if (free.length) return free.some((p) => !p.proposed) ? free.filter((p) => !p.proposed) : free;
     const least = Math.min(...here.map((p) => p.built));
@@ -425,7 +473,10 @@ export class Results {
     const older = { commit: before.commit, ...(without.length && { without }) };
     about.since = before.at;
     // commit null: the base branch as it is. has: what must be in it. Whoever makes the folder looks, since a clone can be behind.
-    const after = { commit: JSON.parse(bet.in_hands).commit ?? null, has: this.landed(bet).map((t) => t.commit).filter(isSha) };
+    // as: the tag (tagWith) or the main branch (merged) has the commit of a round in place of some of them, and one round can stand for many.
+    const { commit = null, as } = JSON.parse(bet.in_hands);
+    const parts = this.landed(bet).map((t) => t.commit).filter(isSha);
+    const after = { commit, has: as ? [...new Set(parts.map((c) => as[c] ?? c))] : parts };
     // Only a worker can keep from its agent which version is which.
     if (where === 'trial' && before.commit && limits) {
       const newer = randomInt(1, 3);
@@ -441,6 +492,23 @@ export class Results {
     const on = this.q("SELECT assignee FROM tasks WHERE epic_id = ? AND status = 'in_progress' AND assignee IS NOT NULL").all(bet.epic_id).map((t) => t.assignee);
     const builders = [...this.builders(bet), ...on];
     return builders.length > 0 && !builders.some((b) => this.kanban.oneAgent(b, name));
+  }
+
+  // The bet of a task (B-001) when `name` is the last agent here that could check what came of it without having built a part, or null.
+  // A part counts from when somebody took it on or submitted it, not only once it has landed.
+  lastToCheck(task, name) {
+    const bet = task.epic_id ? this.kanban.bets.ofEpic(task.epic_id) : null;
+    if (!bet) return null;
+    const project = { id: bet.project_id };
+    const parts = this.q(
+      `SELECT assignee AS agent FROM tasks WHERE epic_id = ? AND status = 'in_progress' AND assignee IS NOT NULL
+       UNION SELECT a.actor FROM activity a JOIN tasks t ON t.id = a.task_id WHERE t.epic_id = ? AND a.action = 'submitted'`,
+    ).all(bet.epic_id, bet.epic_id);
+    const builders = [...new Set([...this.builders(bet), ...parts.map((p) => p.agent)])];
+    const free = this.here(project, bet, this.kanban.loopRow(bet.project_id)).filter((agent) => this.kanban.bets.mayJudge(project, builders, agent));
+    const others = free.filter((agent) => !this.kanban.oneAgent(agent, name));
+    if (others.length === free.length) return null; // It couldn't check it anyway.
+    return others.some((agent) => this.kanban.reviewers.may(project.id, name, agent)) ? null : betRef(bet.number);
   }
 
   // ------------------------------------------------------------- what the turns get

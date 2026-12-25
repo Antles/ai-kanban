@@ -7,6 +7,8 @@ import { LOOK_TURNS, Looks, MAX_ALTERNATIVES } from './looks.js';
 import { quoted } from './pull-request.js';
 import { clock } from './rests.js';
 import { RESULT_TURNS, readCommits } from './results.js';
+import { ROUND_TURNS } from './rounds.js';
+import { TEAM_TURNS } from './staffing.js';
 import { ApiError, flag, interruption, list, now, obj, oneOf, requireAgent, same, text } from './validate.js';
 
 export const LOOP_MODES = ['goal', 'lead'];
@@ -20,7 +22,7 @@ export const BRIEF_PARTS = {
   different: { title: 'What makes it different', ask: 'What this product should stay or become the best at' },
   signals: { title: 'Signals', ask: 'Where we can see that it got better: a number, a kind of report, or a check that anyone can repeat' },
   off_limits: { title: 'Off limits', ask: 'What the lead must not do or spend' },
-  in_hands_when: { title: "In users' hands when", ask: 'When a change reaches them, and the lead checks whether it helped: merged (as soon as it is on the base branch), tagged (once a version is tagged) or delivered (once somebody says so, each time)' },
+  in_hands_when: { title: "In users' hands when", ask: 'When a change reaches them, and the lead checks whether it helped: merged (as soon as it is on the base branch, or on the main branch where finished rounds go there by themselves), tagged (once a version is tagged) or delivered (once somebody says so, each time)' },
 };
 const PARTS = Object.keys(BRIEF_PARTS);
 // What an agent that builds something gets to know about the product. The alternatives are words from the web, so they stay out.
@@ -50,7 +52,7 @@ const KINDS = {
       'Give a source for what you can point to: a file, or a decision (D-001). Leave the source out for anything you worked out yourself, and it is marked as a guess. A guess is fine, and a source that does not say it is not. ' +
       (parts.includes('alternatives') ? 'For alternatives, name what you know. Another agent looks them up. ' : '') +
       (parts.includes('in_hands_when')
-        ? 'For in_hands_when, write merged, also if people still have to update: whether a change helped is then checked on the base branch. Write tagged only if this repo tags its versions, and delivered only if a script or a doc says who reports each delivery. Name that as the source: until a version is tagged or somebody reports it, nothing is checked. '
+        ? 'For in_hands_when, write merged, also if people still have to update: whether a change helped is then checked on the branch that finished work goes to. Write tagged only if this repo tags its versions, and delivered only if a script or a doc says who reports each delivery. Name that as the source: until a version is tagged or somebody reports it, nothing is checked. '
         : '') +
       (parts.includes('off_limits') ? 'For off_limits, write what the decisions and docs rule out, or that nothing is written down. ' : '') +
       'You have no web access for this, and you change no files.',
@@ -78,6 +80,8 @@ const KINDS = {
   ...BET_TURNS,
   ...LOOK_TURNS,
   ...RESULT_TURNS,
+  ...TEAM_TURNS,
+  ...ROUND_TURNS,
 };
 
 // Whether a turn can be held to what it may touch when it goes to an agent with these limits.
@@ -305,7 +309,7 @@ export class Lead {
           return { id: row.id, again: true };
         }
         this.end(row, 'failed', `${row.agent} got it ${MAX_HANDED} times and never answered`);
-      } else if (!participants.some((p) => this.kanban.oneAgent(p.agent, row.agent))) {
+      } else if (!participants.some((p) => this.kanban.oneAgent(p.agent, row.agent)) && !this.kanban.leadTeam.isLeaving(this.kanban.loopRow(project.id), row.agent)) {
         this.end(row, 'released', `${row.agent} left the loop`);
       } else if (ttlMinutes > 0 && this.kanban.awake.since(row.seen_at) >= ttlMinutes * 60_000) {
         this.end(row, 'failed', `Nothing was heard from ${row.agent} for ${ttlMinutes} minutes`);
@@ -322,10 +326,18 @@ export class Lead {
     return this.hand(project, { ...step, about: { ...step.about, ...(step.kind === 'check_brief' && { web: Boolean(limits?.includes('web')) }) } }, asked);
   }
 
+  // Before the work of the board: whether the team still fits it (staffing.js). In a tx.
+  staffing(project, asked) {
+    if (!asked.roles.includes('plan') || this.briefStep(project.id)) return null;
+    return this.hand(project, this.kanban.staffing.step(project, asked.ts), asked);
+  }
+
   // After the reviews: what another agent proposed is challenged, whether a bet helped is checked, and what others found too, before more is
   // built. A rest for want of ideas holds none of it up. In a tx.
   judge(project, asked) {
-    if (!asked.roles.includes('review') || this.briefStep(project.id)) return null;
+    if (this.briefStep(project.id)) return null;
+    const round = this.hand(project, this.kanban.rounds.reviewFor(project, asked), asked);
+    if (round || !asked.roles.includes('review')) return round;
     return this.hand(project, this.kanban.bets.challengeFor(project, asked.name), asked) ?? this.hand(project, this.kanban.results.checkFor(project, asked), asked) ?? this.hand(project, this.kanban.looks.checkFor(project, asked), asked);
   }
 
@@ -394,6 +406,8 @@ export class Lead {
     if (row.kind in BET_TURNS) return this.kanban.bets.material(row, about, project, used);
     if (row.kind in LOOK_TURNS) return this.kanban.looks.material(row, about, project);
     if (row.kind in RESULT_TURNS) return this.kanban.results.material(row, about, project);
+    if (row.kind in TEAM_TURNS) return this.kanban.staffing.material(row, about, project);
+    if (row.kind in ROUND_TURNS) return this.kanban.rounds.material(row, about);
     if (row.kind !== 'draft_brief') return {};
     const rows = this.briefRows(row.project_id);
     const goal = this.kanban.loopRow(row.project_id)?.goal;
@@ -474,6 +488,10 @@ export class Lead {
     return this.kanban.looks.check_findings(...args);
   }
 
+  staff(...args) {
+    return this.kanban.staffing.staff(...args);
+  }
+
   look_up(row, about, answer, problems, ts) {
     if (answer.offline === true) return { offline: true, keep: { offline: true } };
     const words = this.alternativesFrom(answer, problems, ts.slice(0, 10));
@@ -481,6 +499,10 @@ export class Lead {
     const what = this.write(row.project_id, 'alternatives', words.text, { by: row.agent, outside: true, ts });
     this.kanban.log(row.project_id, null, null, row.agent, 'alternatives_looked_up', { alternatives: words.found });
     return { [what]: ['alternatives'], alternatives: words.found };
+  }
+
+  review_round(...args) {
+    return this.kanban.rounds.reviewed(...args);
   }
 
   choose(...args) {
@@ -658,7 +680,9 @@ export class Lead {
       brief: { ready: !this.lacksBrief(rows), settled: !this.lacksBrief(rows) && !this.briefStep(project.id), parts: PARTS.map((p) => this.formatPart(p, rows[p])) },
       ...(mode === 'lead' && { research: { ...this.kanban.looks.research(project, JSON.parse(loop.participants)), sees_code: this.kanban.looks.seesCode(project.id) }, looks: this.kanban.loopConfig(loop).look_turns }),
       findings: { counts: this.kanban.findings.counts(project.id), latest: this.kanban.findings.list(project.key, { limit: 10 }).findings.map(({ sightings, ...f }) => ({ ...f, sightings: sightings.slice(0, 1) })) },
+      ...(mode === 'lead' && { team: { ...this.kanban.leadTeam.summary(loop), agents: this.kanban.leadTeam.seats(project, loop), ...this.kanban.staffing.view(loop) } }),
       bets: this.kanban.bets.overview(project.id),
+      ...(mode === 'lead' && { rounds: this.kanban.rounds.format(project.id) }),
       // Whether what is finished reaches users by itself, and how the last time went (deliveries.js).
       delivers: Boolean(this.kanban.settingsFor(project.id).deliver_command),
       delivery: this.kanban.deliveries.view(project.id),
@@ -669,8 +693,8 @@ export class Lead {
   now(projectId) {
     const { todo, in_progress: doing, review } = this.kanban.boardSummary(projectId);
     const rest = this.kanban.rests.current(projectId);
-    if (!['budget', 'usage'].includes(rest?.why) && !this.briefStep(projectId) && todo + doing + review) return `Building: ${todo} to do, ${doing} in progress, ${review} in review.${this.meanwhile(projectId)}${this.kanban.deliveries.sayNow(projectId)}${this.kanban.jobs.sayHeld(projectId)}`;
-    return this.waiting(projectId);
+    if (!['budget', 'usage'].includes(rest?.why) && !this.briefStep(projectId) && todo + doing + review) return `Building: ${todo} to do, ${doing} in progress, ${review} in review.${this.meanwhile(projectId)}${this.kanban.deliveries.sayNow(projectId)}${this.kanban.jobs.sayHeld(projectId)}${this.kanban.rounds.say(projectId)}`;
+    return `${this.waiting(projectId) ?? ''}${this.kanban.rounds.say(projectId)}`;
   }
 
   // Who is busy with one of the lead's own turns, in words, or ''. These turns are no task, so the board shows nothing of them.

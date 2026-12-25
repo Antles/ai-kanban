@@ -131,7 +131,7 @@ test('an answer that says too little, or cites the wrong kind of source, is refu
   for (const part of [/findings\[0\]: url says where you saw it, and nothing else \(it has file\)/, /findings\[1\]\.quote/, /findings\[2\]\.url/]) assert.match(missing, part);
   assert.equal((await leadOf(key)).findings.counts.new ?? 0, 0);
   assert.match((await send(turn, 'ann', { answer: {} })).body.error, /at least one, or say in not_found/);
-  assert.match((await send(turn, 'ann', { answer: look(...Array.from({ length: 7 }, () => web())) })).body.error, /at most 6/);
+  assert.match((await send(turn, 'ann', { answer: look(...Array.from({ length: 51 }, () => web())) })).body.error, /at most 50/);
 });
 
 // ------------------------------------------------------------------- open sessions and no internet

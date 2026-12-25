@@ -63,6 +63,37 @@ test('import upserts on external_id, links by external_id, and re-importing chan
   assert.deepEqual([t1After.priority, t1After.status, t1After.assignee], ['urgent', 'in_progress', 'agent']);
 });
 
+test('import tells updated from unchanged by what it changed, also within one millisecond', async (t) => {
+  await s.call('POST', '/api/projects', { key: 'IC' });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const run = async (tasks) => {
+    const { status, body } = await s.call('POST', '/api/projects/IC/import', { tasks });
+    assert.equal(status, 200, JSON.stringify(body));
+    return Object.fromEntries(['created', 'updated', 'unchanged'].map((k) => [k, body[k].map((e) => e.external_id)]));
+  };
+  const get = async (id) => (await s.call('GET', `/api/tasks?project=IC&external_id=${id}`)).body[0];
+  const epic = { external_id: 'E1', type: 'epic', title: 'Epic' };
+  const one = { external_id: 'T1', title: 'One', description: 'Old', labels: ['a'], criteria: ['Works'] };
+  const two = { external_id: 'T2', title: 'Two' };
+  await run([epic, one, two]);
+  const created = await get('T1');
+  const nothing = { created: [], updated: [], unchanged: ['E1', 'T1', 'T2'] };
+  assert.deepEqual(await run([epic, one, two]), nothing);
+
+  // A field.
+  const edited = { ...one, description: 'New' };
+  assert.deepEqual(await run([epic, edited, two]), { created: [], updated: ['T1'], unchanged: ['E1', 'T2'] });
+  assert.equal((await get('T1')).description, 'New');
+  // Links, which are set in a second step.
+  const links = [epic, { ...edited, epic: 'E1' }, { ...two, depends_on: ['T1'] }];
+  assert.deepEqual(await run(links), { created: [], updated: ['T1', 'T2'], unchanged: ['E1'] });
+  assert.deepEqual([(await get('T1')).epic, (await get('T2')).depends_on], [(await get('E1')).key, [(await get('T1')).key]]);
+  // Both at once: listed once.
+  assert.deepEqual(await run([epic, { ...edited, title: 'Uno', epic: null }]), { created: [], updated: ['T1'], unchanged: ['E1'] });
+  assert.deepEqual(await run([epic, { ...edited, title: 'Uno', epic: null }, links[2]]), nothing);
+  assert.equal((await get('T1')).updated_at, created.updated_at, 'the clock stood still');
+});
+
 test('import is all or nothing and names the bad item', async () => {
   const before = (await s.call('GET', '/api/tasks?project=IE')).body.length;
   const res = await s.call('POST', '/api/projects/IE/import', { tasks: [{ external_id: 'T09', title: 'ok' }, { external_id: 'T10', status: 'nope', title: 'x' }] });

@@ -1,146 +1,19 @@
 // The one command that brings the main branch to the board that people use (KB-152): scripts/update-board.js, whole, on a real board of the
 // version from before, one of the next, and agents that work on it meanwhile. Only Docker is left out (test/local-board.js);
-// test/proof/update-board.js tries that part.
-import { describe, test as single, before, after } from 'node:test';
+// test/proof/update-board.js tries that part. What happens when it is cut off is in test/update-cut-off.test.js.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import { MIGRATIONS } from '../src/db.js';
 import { DockerBoard, Later } from '../scripts/board-docker.js';
 import { thisProcess } from '../scripts/processes.js';
-import { differences, doneSince, parseUpdateArgs, unexplained, updateBoard } from '../scripts/update-board.js';
+import { differences, doneSince, unexplained } from '../scripts/update-board.js';
 import { afterUpdate, askedToFinish, readNote, writeNote } from '../scripts/update-note.js';
-import { LocalBoard, boardRepo } from './local-board.js';
+import { NEXT, failure, updateKit } from './update-kit.js';
 
-const NEXT = MIGRATIONS.length + 1;
-const ends = [];
-// Each has a board and a repo of its own, and most of the time they wait.
-const tests = [];
-const test = (...args) => tests.push(args);
-let repo;
-let first;
-let home;
-const realHome = process.env.HOME;
-const versions = {};
-const HOST = 'src/index.js';
-// What a version does by itself in the board's process a moment after its start, for the tests of versions that do harm.
-const soon = (when, code) => (text) => `${text}\nif (${when}) setTimeout(() => { ${code} }, 400);\n`;
-const PAUSE = "app.kanban.tx(() => { app.kanban.db.exec(\"UPDATE project_loops SET status = 'paused', stop_reason = 'It got that wrong'\"); app.kanban.log(1, null, null, 'system', 'loop_paused', {}); });";
-
-before(() => {
-  home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'update-home-'))); // where the runner keeps its checkouts
-  process.env.HOME = home;
-  repo = boardRepo();
-  first = repo.git('rev-parse', 'HEAD');
-  // Each from the first one, as a merge into the main branch would bring it. All but one change the database, as versions do.
-  const from = (name, files) => {
-    repo.git('checkout', '-q', '-B', name, first);
-    versions[name] = repo.change({ 'src/version-note.js': `export const NOTE = '${name}';\n`, ...files }, `Make it ${name}`);
-  };
-  const migration = (sql) => ({ 'src/db.js': (text) => text.replace(/\n\];\n/, `\n  \`${sql}\`,\n];\n`) });
-  from('good', migration('CREATE TABLE added (id INTEGER PRIMARY KEY);'));
-  from('same-schema', {});
-  from('loses-comments', migration('DELETE FROM comments;'));
-  from('pauses', { [HOST]: soon('true', PAUSE) });
-  from('wont-start', { [HOST]: (text) => `${text}\nif (process.env.LIVE) throw new Error('No start today');\n` });
-  from('harms-aside', { [HOST]: (text) => `${text}\nif (process.env.ASIDE) app.kanban.db.exec("DELETE FROM comments");\n` });
-  from('harms-later', { ...migration('CREATE TABLE added (id INTEGER PRIMARY KEY);'), [HOST]: (text) => `${text}\nif (process.env.LIVE && !process.env.ASIDE) setTimeout(() => { ${PAUSE} }, 1500);\n` });
-  from('keyed', { 'src/key.js': `export const KEY = 'ghp_${'a1'.repeat(18)}';\n` });
-  from('named', { 'docs/notes.md': 'As we did it in Secret Garden.\n' });
-  repo.git('checkout', '-q', 'main');
-});
-after(async () => {
-  for (const end of ends.reverse()) await end();
-  process.env.HOME = realHome;
-  fs.rmSync(home, { recursive: true, force: true });
-  repo.remove();
-});
-
-// A board of the first version with a loop that runs, a task that somebody holds, and one that is under review. allowed: deliver_command is set.
-async function inUse({ to = 'good', allowed = true, live } = {}) {
-  const mine = { dir: fs.realpathSync(fs.mkdtempSync(path.join(repo.dir, '..', 'update-repo-'))) };
-  repo.git('clone', '-q', repo.dir, mine.dir);
-  const git = (...args) => repo.git('-C', mine.dir, ...args);
-  git('remote', 'remove', 'origin');
-  git('config', 'user.name', 't');
-  git('config', 'user.email', 't@t');
-  const place = await LocalBoard.start({ dir: mine.dir }, first, { live });
-  const files = { env: path.join(mine.dir, '.env'), data: path.join(mine.dir, 'data') };
-  ends.push(async () => {
-    await place.end();
-    fs.rmSync(mine.dir, { recursive: true, force: true });
-  });
-  const call = async (method, at, body, agent = 'human', role = agent === 'human' ? 'director' : undefined) => {
-    const out = await place.ask(method, at, body, { agent, role });
-    assert.ok(out.status >= 200 && out.status < 300, `${method} ${at}: ${JSON.stringify(out.body)}`);
-    return out.body;
-  };
-  await call('POST', '/api/projects', { key: 'APP', name: 'App', repo_path: mine.dir, hands_off: true, ...(allowed && { deliver_command: 'npm run update-board' }) });
-  await call('POST', '/api/projects', { key: 'GARDEN', name: 'Secret Garden', hands_off: true });
-  for (const title of ['Held', 'Reviewed', 'Free', 'Free too', 'Free as well']) await call('POST', '/api/tasks', { project: 'APP', title, status: 'todo', criteria: ['It works'] });
-  await call('POST', '/api/projects/APP/loop/start', { goal: 'Finish it', participants: [{ agent: 'ann' }, { agent: 'bob' }] });
-  await call('POST', '/api/tasks/APP-1/claim', {}, 'ann');
-  await call('POST', '/api/tasks/APP-1/heartbeat', { minutes: 120 }, 'ann');
-  await call('POST', '/api/tasks/APP-1/comments', { body: 'Half of it is there' }, 'ann');
-  await call('POST', '/api/tasks/APP-2/claim', {}, 'ann');
-  await call('POST', '/api/tasks/APP-2/criteria', { items: [0], evidence: 'Seen' }, 'ann');
-  await call('POST', '/api/tasks/APP-2/submit', { summary: 'Done', no_code: true }, 'ann');
-  await call('POST', '/api/tasks/APP-2/claim-review', {}, 'bob');
-  // The next version gets to the main branch.
-  git('branch', '-q', 'incoming', versions[to]);
-  const lines = [];
-  const update = (opts = {}, more = {}) => {
-    place.signal = more.signal;
-    return updateBoard({ ...parseUpdateArgs([], {}), commit: versions[to], watch: 2, hold: 1, from: first, ...opts }, {
-      say: (l) => lines.push(l), repo: mine.dir, files, place, login: { isOn: () => false }, leadWait: 100, loopCommand: { before: async () => 'none', after: async () => '' }, ...more,
-    }).finally(() => (place.signal = undefined));
-  };
-  // A main branch without "origin": what is merged there is what is new.
-  const merge = () => git('update-ref', 'refs/heads/main', versions[to]);
-  return { place, call, git, update, merge, files, said: () => lines.join('\n'), dir: mine.dir };
-}
-// A lead of this board that ends its turns 700 ms after it was asked to. waits: it knows of updates, and otherwise it just ends.
-async function leadOf(b, key, waits, url = b.place.url) {
-  const file = path.join(b.files.data, 'leads', `ai-kanban.lead.${key.toLowerCase()}.${new URL(url).port}.json`);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify({ url, key, repo: `/code/${key}`, chosen: 'claude' }));
-  const program = `
-    const fs = require('node:fs'); const file = ${JSON.stringify(file)};
-    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), pid: process.pid, started: Math.round(performance.timeOrigin) }));
-    process.on('SIGINT', () => setTimeout(() => {
-      if (!${waits}) process.exit(0);
-      fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), waits_for_update: process.pid }));
-    }, 700));
-    setInterval(() => {}, 1000); console.log('up');`;
-  const child = spawn(process.execPath, ['-e', program], { stdio: ['ignore', 'pipe', 'inherit'] });
-  ends.push(async () => child.kill('SIGKILL'));
-  await once(child.stdout, 'data');
-  return child;
-}
-// The tests of the project itself are not what is tested here.
-const checks = (b) => b.call('PATCH', '/api/projects/APP', { checks: [{ name: 'tests', command: 'true', required: true }] });
-// The folder still has the version from before, though its main branch has moved: as after a merge elsewhere and a fetch.
-async function ready(opts) {
-  const b = await inUse(opts);
-  await checks(b);
-  const origin = `${b.dir}-origin`;
-  b.git('clone', '-q', '--bare', b.dir, origin);
-  ends.push(async () => fs.rmSync(origin, { recursive: true, force: true }));
-  b.git('--git-dir', origin, 'update-ref', 'refs/heads/main', versions[opts?.to ?? 'good']);
-  b.git('remote', 'add', 'origin', origin);
-  return b;
-}
-const failure = (promise) => promise.then(() => assert.fail('It went through'), (err) => err);
-const untouched = async (b, was) => {
-  assert.equal(b.place.now?.child.pid, was, 'the board was never away');
-  assert.deepEqual(await b.place.left(), []);
-  assert.equal(b.git('rev-parse', 'main'), first);
-  assert.equal(readNote(b.files), null);
-};
+const { test, run, versions, ready, leadOf, untouched, worksOnNew, dir } = updateKit('updating a board');
 
 test('one command brings a board in use to the next version: loops, claims and all that is written stay', { timeout: 120_000 }, async () => {
   const b = await ready();
@@ -172,7 +45,7 @@ test('one command brings a board in use to the next version: loops, claims and a
   for (let step = 1; step <= 8; step++) assert.match(said, new RegExp(`^${step}/8  `, 'm'));
   assert.deepEqual(b.place.asked, ['test 22.13', 'build', 'copies', 'keep', 'stop', 'aside', 'open', 'tidy']);
   assert.match(said, /2 projects and 5 tasks are the same in every column, and the database went from version \d+ to \d+/);
-  assert.match(said, /1 running loop and 2 claims: the same in both versions after 2 seconds/);
+  assert.match(said, /1 running loop and 2 claims: the same in both versions after 1 seconds/);
   assert.match(said, /APP-1: a heartbeat keeps the claim/);
   assert.match(said, /APP: ann asked for a turn and got "\w+" after \d+ seconds, as in the version that runs now/);
   assert.match(said, /the database is sound/);
@@ -192,7 +65,6 @@ test('one command brings a board in use to the next version: loops, claims and a
   assert.deepEqual(fs.readdirSync(path.join(b.place.home, 'backups')).filter((f) => f.endsWith('.db')), [out.backup]);
 
   // Once more: there is nothing to do.
-  b.place.commit = versions.good;
   assert.equal((await b.update({ from: '' })).already, true);
 });
 
@@ -234,6 +106,24 @@ test('tests that fail, a key and the name of another project each stop it at the
   await untouched(b, pid);
 });
 
+test('what was taken out again on the way ends the first run, and every run says what it could not look at', { timeout: 60_000 }, async () => {
+  const b = await ready({ to: 'taken-out' });
+  const { pid } = b.place.now.child;
+  b.place.suite = { ...b.place.suite, passed: false, failed: ['test/a.test.js'] };
+  let err = await failure(b.update());
+  assert.match(err.message, /^Stopped at step 1 of 8\. This shouldn't be in there:\n {2}src\/key\.js:1 as commit \w+ had it: a GitHub token\n/m);
+  assert.match(err.message, /the name of a file in commit \w+: the name of another project of yours/);
+  assert.match(err.message, /is on main already, and can't be taken back by a new commit\. If it is a key, make a new one\./);
+  err = await failure(b.update());
+  assert.match(err.message, /^Stopped at step 2 of 8/);
+  assert.match(b.said(), /Said before, and still there:\n.*src\/key\.js:1 as commit/);
+  assert.match(b.said(), /: nothing else found in what this can read\n/);
+  assert.match(b.said(), /It couldn't look at all of it\. Look at this yourself:\n {7}the texts of the pull requests: /);
+  for (const file of ['shot', '…']) assert.ok(b.said().includes(`       docs/${file}.png: only the plain text in it was looked at`), b.said());
+  assert.doesNotMatch(b.said() + err.message, /ghp_|secret-garden/i);
+  await untouched(b, pid);
+});
+
 for (const [to, live, why] of [['wont-start', { LIVE: '1' }, /It didn't start\. What it said:.*No start today/s], ['harms-aside', {}, /The new version changes what is on the board:\n  APP has 0 instead of 1 comments/]]) {
   test(`what goes wrong before anybody can reach the new version takes nobody's work: ${to}`, { timeout: 60_000 }, async () => {
     const b = await ready({ to, live });
@@ -241,33 +131,23 @@ for (const [to, live, why] of [['wont-start', { LIVE: '1' }, /It didn't start\. 
     const err = await failure(b.update());
     assert.match(err.message, /^Stopped at step 7 of 8\./);
     assert.match(err.message, why);
-    assert.match(err.message, /The board is back on the version from before, with its data\. Nobody could reach the new one, so nothing is lost\.$/);
+    assert.match(err.message, /The board is back on the version from before, and nothing had touched its data\.$/);
     assert.equal(b.place.running, b.place.image);
     assert.deepEqual(differences(was, await b.place.facts()), []);
-    assert.equal(b.git('rev-parse', 'HEAD'), first);
+    assert.equal(b.git('rev-parse', 'HEAD'), versions.first);
     assert.equal(readNote(b.files), null);
   });
 }
 
-test('when a check fails after people are on it, the board goes back with its data, and it says what agents did meanwhile', { timeout: 60_000 }, async () => {
+test('when a check fails after people are on it, the board goes back with its data, and it says what agents did meanwhile', { timeout: 120_000 }, async () => {
   const b = await ready({ to: 'harms-later', live: { LIVE: '1' } });
   const was = await b.place.facts();
-  let opened = false;
-  const working = (async () => {
-    while (!opened) {
-      await new Promise((r) => setTimeout(r, 50));
-      if ((await b.place.facts().catch(() => was)).version !== NEXT || !b.place.running || !(await b.place.runs())) continue;
-      if ((await b.place.ask('POST', '/api/tasks/APP-1/comments', { body: 'The other half is there now' }, { agent: 'ann' })).status !== 201) continue;
-      opened = true;
-      await b.place.ask('POST', '/api/tasks', { project: 'APP', title: 'Found on the way', description: 'It breaks when it is empty' }, { agent: 'ann' });
-    }
-  })();
-  const err = await failure(b.update({ watch: 4 }));
-  await working;
+  const work = worksOnNew(b);
+  const err = await failure(b.update({ watchOpen: 20 }).finally(work.stop));
   assert.match(err.message, /^Stopped at step 8 of 8\. Something changed that nobody did:\n  The loop of APP is paused, and nobody did that: It got that wrong/);
   assert.match(err.message, /The board is back on the version from before, with its data\./);
   assert.match(err.message, /this was done on the new one, and isn't on the board any more:\n  \d\d:\d\d  ann wrote a comment on APP-1\n  \d\d:\d\d  ann made APP-6\n/);
-  const file = /All that was written is in (\S+\.md), and the database as it was left is (kanban\.db\.replaced-\S+), next/.exec(err.message);
+  const file = /All that was written is in (\S+\.md)\. The database as it was left is (kanban\.db\.replaced-\S+), next/.exec(err.message);
   const kept = fs.readFileSync(file[1], 'utf8');
   assert.match(kept, /The other half is there now/);
   assert.match(kept, /APP-6: Found on the way[\s\S]*It breaks when it is empty/);
@@ -277,34 +157,7 @@ test('when a check fails after people are on it, the board goes back with its da
   assert.deepEqual(is.damage, []);
   assert.equal(is.version, MIGRATIONS.length);
   assert.equal(b.place.running, b.place.image);
-  assert.equal(b.git('rev-parse', 'HEAD'), first);
-});
-
-// As it is when the machine goes off right after the old board was stopped and its data copied, and the new version has begun to change it.
-async function cutOff(b) {
-  await b.place.stop();
-  const image = await b.place.build(versions.good);
-  const { backup, facts } = await b.place.keepData(image);
-  const aside = await b.place.openAside(image);
-  await aside.ready();
-  await aside.end();
-  b.git('merge', '-q', '--ff-only', versions.good);
-  const gone = spawn('true');
-  await once(gone, 'exit');
-  writeNote(b.files, { pid: gone.pid, started: 1, phase: 'exchange', asked: [], from: first, to: versions.good, main: 'main', main_before: first, old_image: b.place.image, image, backup, before: facts });
-  b.place.asked.length = 0;
-}
-
-test('an update that was killed in the middle of the exchange is taken back first', { timeout: 60_000 }, async () => {
-  const b = await ready();
-  const was = await b.place.facts();
-  await cutOff(b);
-  b.place.suite = { ...b.place.suite, passed: false, failed: ['test/a.test.js'] };
-  const err = await failure(b.update());
-  assert.match(b.said(), /The last update was cut off in the middle of the exchange\. First the board goes back.*\nThe board is back on the version from before, with its data\. Nobody could reach the new one/);
-  assert.match(err.message, /Stopped at step 2.*Nothing on your board has changed\.$/s);
-  assert.deepEqual(differences(was, await b.place.facts()), []);
-  assert.equal(b.git('rev-parse', 'HEAD'), first);
+  assert.equal(b.git('rev-parse', 'HEAD'), versions.first);
 });
 
 test('without a person in front of it, it runs only where the Director has allowed that, and never on a team board', { timeout: 60_000 }, async () => {
@@ -334,9 +187,43 @@ test('without a person in front of it, it runs only where the Director has allow
   assert.match((await failure(b.update({}, { terminal: true }))).message, /This is a team board/);
 });
 
+test('by hand too, users have the bets whose work is all there, also when a round went to the main branch as one commit without its history', { timeout: 60_000 }, async () => {
+  const b = await ready({ to: 'same-schema' });
+  // On the lead's branch: the work of two tasks, and what came after the round. The commit on the main branch has the files, and none of these.
+  const onLead = (parent) => b.git('commit-tree', `${versions['same-schema']}^{tree}`, '-p', parent, '-m', 'Work');
+  const one = onLead(versions.first);
+  const two = onLead(one);
+  const later = onLead(two);
+  const works = [[one, two], [two, later], [versions['same-schema']], [null]];
+  const keys = [];
+  for (const [i, shas] of works.entries()) {
+    const { key: epic } = await b.call('POST', '/api/projects/APP/epics', { title: `Bet ${i + 1}` });
+    const tasks = [];
+    for (const sha of shas) {
+      const { key } = await b.call('POST', '/api/tasks', { project: 'APP', title: 'A part', status: 'todo', epic });
+      await b.call('POST', `/api/tasks/${key}/move`, { status: 'done' });
+      tasks.push([key, sha]);
+    }
+    keys.push([epic, tasks]);
+  }
+  const db = new DatabaseSync(b.place.db);
+  const idOf = (key) => db.prepare('SELECT id FROM tasks WHERE project_id = 1 AND number = ?').get(Number(key.split('-')[1])).id;
+  for (const [i, [epic, tasks]] of keys.entries()) {
+    db.prepare("INSERT INTO bets (project_id, number, epic_id, kind, title, terms, state, authors, created_at, updated_at, accepted_at, built_at) VALUES (1, ?, ?, 'change', 'A bet', '{\"helps\":\"Builders\"}', 'built', '[\"ann\"]', '2026', '2026', '2026', '2026')").run(i + 1, idOf(epic));
+    for (const [key, sha] of tasks) if (sha) db.prepare('UPDATE tasks SET handoff = ? WHERE id = ?').run(JSON.stringify({ submitted_by: 'ann', merged: { sha, at: '2026-12-01T00:00:00.000Z' } }), idOf(key));
+  }
+  db.prepare("INSERT INTO rounds (project_id, number, state, head_sha, pushed_sha, merged_sha, upto, created_at, updated_at) VALUES (1, 1, 'merged', ?, ?, ?, '2026', '2026', '2026')").run(two, versions['same-schema'], versions['same-schema']);
+  db.close();
+
+  await b.update();
+  assert.match(b.said(), /your users have B-003 and B-001 now, and the lead checks next whether that helped/);
+  const { bets } = await b.call('GET', '/api/projects/APP/bets');
+  assert.deepEqual(Object.fromEntries(bets.map((x) => [x.ref, x.in_hands?.how ?? null])), { 'B-001': 'delivered', 'B-002': null, 'B-003': 'delivered', 'B-004': null });
+});
+
 test('leads are asked to finish, wait for the end, and go on: by themselves, or started again if they are of an older version', { timeout: 60_000 }, async () => {
   const b = await ready({ to: 'same-schema' });
-  const [knows, older, elsewhere] = [await leadOf(b, 'NEW', true), await leadOf(b, 'OLD', false), await leadOf(b, 'FAR', false, 'http://127.0.0.1:1')];
+  const [knows, older, elsewhere] = [await leadOf(b, 'NEW', true), await leadOf(b, 'OLD', false), await leadOf(b, 'FAR', false, { url: 'http://127.0.0.1:1' })];
   const started = [];
   const out = await b.update({}, { startLead: async (l) => (started.push(l.key), assert.equal(readNote(b.files), null, 'the update is over'), '/log') });
   assert.equal(out.done, true);
@@ -358,15 +245,19 @@ test('whoever stops it before the exchange keeps the version that runs, also whe
   assert.ok(err instanceof Later);
   assert.match(err.message, stopped);
   await untouched(b, pid);
-  // The leads are out of the way 700 ms after they were asked. It was stopped before that, and looks again after it.
-  const [knows, older] = [await leadOf(b, 'NEW', true), await leadOf(b, 'OLD', false)];
+  // It is stopped while the leads finish their turns, and when it looks again, they have made room.
+  const [knows, older] = [await leadOf(b, 'NEW', true, { long: true }), await leadOf(b, 'OLD', false, { long: true })];
   stop = new AbortController();
   const started = [];
-  const running = failure(b.update({}, { signal: stop.signal, leadWait: 2500, startLead: async (l) => (started.push(l.key), '/log') }));
-  while (!/the lead of OLD finishes the turns/.test(b.said())) await new Promise((r) => setTimeout(r, 20));
-  assert.equal(readNote(b.files).phase, 'leads');
-  setTimeout(() => stop.abort(), 200);
-  err = await running;
+  const moment = async (at) => {
+    if (at !== 'waiting for the leads' || stop.signal.aborted) return;
+    assert.equal(readNote(b.files).phase, 'leads');
+    assert.match(b.said(), /the lead of OLD finishes the turns/);
+    stop.abort();
+    await Promise.all([knows.finish(), older.finish()]);
+  };
+  err = await failure(b.update({}, { signal: stop.signal, moment, startLead: async (l) => (started.push(l.key), '/log') }));
+  assert.ok(stop.signal.aborted);
   assert.ok(err instanceof Later);
   assert.match(err.message, stopped);
   assert.equal(older.exitCode, 0, 'it had made room');
@@ -400,34 +291,12 @@ test('an exchange that has begun goes to its end, whoever stops it', { timeout: 
 });
 
 test('going back goes to its end too, whoever stops it', { timeout: 60_000 }, async () => {
-  const b = await ready({ to: 'wont-start', live: { LIVE: '1' } });
+  const b = await ready({ to: 'wont-open', live: { LIVE: '1' } });
   const was = await b.place.facts();
   const err = await failure(b.update({}, { signal: stopsAt(b, 'putDataBack') }));
-  assert.match(err.message, /No start today/);
-  assert.match(err.message, /The board is back on the version from before, with its data\. Nobody could reach the new one, so nothing is lost\.$/);
+  assert.match(err.message, /No start for everybody/);
+  assert.match(err.message, /The board is back on the version from before, with its data\.\nThe record of the new one shows nothing that anybody did there\. The database as it was left is kanban\.db\.replaced-/);
   assert.equal(b.place.running, b.place.image);
-  assert.ok(await b.place.runs());
-  assert.deepEqual(differences(was, await b.place.facts()), []);
-  assert.equal(readNote(b.files), null);
-});
-
-test('whoever stops it while an earlier update is taken back gets the board back, and no new version', { timeout: 60_000 }, async () => {
-  const b = await ready();
-  const was = await b.place.facts();
-  await cutOff(b);
-  const signal = stopsAt(b, 'putDataBack');
-  const { putDataBack } = b.place;
-  let note;
-  b.place.putDataBack = function (...args) {
-    note = readNote(b.files);
-    return putDataBack.apply(this, args);
-  };
-  const err = await failure(b.update({}, { signal }));
-  assert.equal(note.pid, process.pid, 'it is under way again, so leads and other updates wait');
-  assert.ok(err instanceof Later);
-  assert.match(err.message, /^It was stopped\./);
-  assert.match(b.said(), /The board is back on the version from before, with its data/);
-  assert.deepEqual(b.place.asked, ['stop', 'open']);
   assert.ok(await b.place.runs());
   assert.deepEqual(differences(was, await b.place.facts()), []);
   assert.equal(readNote(b.files), null);
@@ -436,34 +305,40 @@ test('whoever stops it while an earlier update is taken back gets the board back
 test('what is asked of Docker is refused or cut short once somebody has stopped it, and never during the exchange', { timeout: 30_000 }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pretend-docker-'));
   const at = (file) => path.join(dir, file);
-  // A board that runs, and needs half a second to stop.
+  // A board that runs. Docker says when it begins to stop it, and goes on once it is told to. No times: a busy machine would mix them up.
   fs.writeFileSync(at('running'), 'true\n');
+  fs.writeFileSync(at('name'), 'c1\n');
   fs.writeFileSync(at('container'), JSON.stringify([{ Image: 'old', Name: '/board', Config: { Image: 'board:latest', Labels: { 'com.docker.compose.project': 'mine', 'com.docker.compose.project.config_files': '/code/docker-compose.yml' } }, NetworkSettings: {}, Mounts: [] }]));
   fs.writeFileSync(at('image'), JSON.stringify([{ Config: {} }]));
   fs.writeFileSync(at('docker'), `#!/bin/sh
 cd '${dir}'
+waits() { for i in $(seq 1000); do [ -f go ] && return; sleep 0.05; done; }
 case "$*" in
   version*) echo 29 ;;
-  "ps -a"*) echo "running c1 mine" ;;
+  "ps -a"*) echo "running $(cat name) mine" ;;
   *State.Running*) cat running ;;
   "inspect --format {{.Image}}"*) echo new ;;
   inspect*) cat container ;;
   "image inspect"*) cat image ;;
-  stop*) sleep 0.5; echo false > running ;;
-  compose*" up "*) sleep 0.2; echo true > running ;;
-  compose*" ps "*) echo c2 ;;
-  exec*) cat > /dev/null; sleep 0.3; echo '{"status":200,"body":{"ok":true}}' ;;
+  stop*) echo > stopping; waits; echo false > running ;;
+  compose*" up "*) echo true > running; echo c2 > name ;;
+  exec*) cat > /dev/null; echo > asking; waits; echo '{"status":200,"body":{"ok":true}}' ;;
 esac
 `, { mode: 0o755 });
+  const begun = async (file) => {
+    while (!fs.existsSync(at(file))) await new Promise((r) => setTimeout(r, 20));
+  };
   const { PATH } = process.env;
   process.env.PATH = `${dir}${path.delimiter}${PATH}`;
   try {
     const stop = new AbortController();
     const place = await DockerBoard.find('/code', { signal: stop.signal });
     await place.toTheEnd(async () => {
-      setTimeout(() => stop.abort(), 150);
-      await place.stop();
-      assert.ok(stop.signal.aborted);
+      const stopping = place.stop();
+      await begun('stopping');
+      stop.abort();
+      fs.writeFileSync(at('go'), '');
+      await stopping;
       assert.equal(await place.runs(), false);
       assert.deepEqual(await place.open('new'), { ok: true });
       assert.equal((await place.ask('GET', '/api/health')).status, 200);
@@ -477,8 +352,11 @@ esac
     // Cut short in the middle: an error too, and not taken for what Docker answered.
     const later = new AbortController();
     const other = await DockerBoard.find('/code', { signal: later.signal });
-    setTimeout(() => later.abort(), 150);
-    await Promise.all([assert.rejects(other.stop(), stopped), assert.rejects(other.ask('GET', '/api/health'), stopped)]);
+    for (const file of ['go', 'stopping', 'asking']) fs.rmSync(at(file));
+    const both = [assert.rejects(other.stop(), stopped), assert.rejects(other.ask('GET', '/api/health'), stopped)];
+    await Promise.all([begun('stopping'), begun('asking')]);
+    later.abort();
+    await Promise.all(both);
     assert.equal(fs.readFileSync(at('running'), 'utf8'), 'true\n');
   } finally {
     process.env.PATH = PATH;
@@ -487,7 +365,7 @@ esac
 });
 
 test('a lead stays away while the version is exchanged, and only then', async () => {
-  const files = { data: path.join(repo.dir, 'data') };
+  const files = { data: path.join(dir(), 'data') };
   assert.equal(await afterUpdate(files), false);
   writeNote(files, { ...thisProcess(), phase: 'trying', asked: [] });
   assert.equal(await afterUpdate(files), false, 'while it is tried, a lead can work');
@@ -530,17 +408,4 @@ test('what a board did by itself is told apart from what somebody did', () => {
   assert.match(said.long, /Handed in as commit abc:\n\nAll of it/);
 });
 
-test('the command is locked until a cut-off update can lose nothing, also when the lead starts it', async () => {
-  // Without a PATH there is no Docker and no git, so that nothing could happen here if the lock were gone.
-  for (const env of [{}, { KANBAN_DELIVERY: '1', KANBAN_PROJECT: 'APP', KANBAN_COMMIT: 'abc' }]) {
-    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('../scripts/update-board.js', import.meta.url))], { env: { ...env, PATH: '' } });
-    let said = '';
-    for (const out of [child.stdout, child.stderr]) out.on('data', (d) => (said += d));
-    const code = await new Promise((resolve) => child.on('close', resolve));
-    assert.match(said, /This command isn't ready yet, and nothing was changed/);
-    // Something in the way, and no fault of what was delivered.
-    assert.equal(code, 75);
-  }
-});
-
-describe('updating a board', { concurrency: 4 }, () => tests.forEach((args) => single(...args)));
+run();

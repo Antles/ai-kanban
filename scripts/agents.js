@@ -71,7 +71,7 @@ export const BUILTIN_AGENTS = {
     trust: 'claude',
     signed_out: { ask: ['auth', 'status'], says: '"loggedIn":\\s*false', fix: 'run claude and sign in' },
     // Claude Code takes another model by itself when a plan doesn't have one of these.
-    models: ['opus', 'sonnet'],
+    models: ['opus', 'sonnet', 'haiku', 'fable'],
     // A key or a cloud account pays per use. claude.ai and the token of `claude setup-token` are a subscription.
     pays: { ask: ['auth', 'status'], plan: '"authMethod":\\s*"(claude\\.ai|oauth_token)"', use: '"authMethod":\\s*"(api_key|third_party)"' },
     limits: {
@@ -310,6 +310,7 @@ function normAgent(name, raw, base = {}) {
     if (!Array.isArray(ask) || typeof plan !== 'string' || typeof use !== 'string') throw new Error(`agents.${name}.pays must be "plan" (a subscription, or a model of your own), "use" (a key that costs money per use), or {ask, plan, use}`);
   }
   if (spec.signed_out && (!Array.isArray(spec.signed_out.ask) || typeof spec.signed_out.says !== 'string')) throw new Error(`agents.${name}.signed_out must be {ask: [args], says: "pattern", fix: "what to do"}`);
+  if (spec.models && !(Array.isArray(spec.models) ? spec.models.every((m) => typeof m === 'string') : Array.isArray(spec.models.ask))) throw new Error(`agents.${name}.models must be a list of names, or {ask: [args], read: "lines" or "json"}`);
   if (spec.trust !== undefined && !TRUST_CHECKS.includes(spec.trust)) throw new Error(`agents.${name}.trust must be one of: ${TRUST_CHECKS.join(', ')}`);
   // Your own patterns come on top of the shared ones.
   if (spec.usage_limit) strings(spec.usage_limit, 'usage_limit', name).forEach((p) => new RegExp(p, 'i'));
@@ -345,7 +346,7 @@ export function loadAgents({ file, env = process.env } = {}) {
 
 export function agentSpec(name, agents) {
   const wanted = String(name).trim();
-  const spec = agents[wanted] ?? agents[ALIASES[wanted.toLowerCase()] ?? wanted.toLowerCase()];
+  const spec = [wanted, ALIASES[wanted.toLowerCase()], wanted.toLowerCase()].filter((name) => name && Object.hasOwn(agents, name)).map((name) => agents[name])[0];
   if (!spec) throw new Error(`Unknown agent CLI "${name}". Expected one of: ${Object.keys(agents).join(', ')} (add your own in agents.json)`);
   return spec;
 }
@@ -711,18 +712,25 @@ export async function howItPays(spec, ask) {
   return new RegExp(spec.pays.plan, 'i').test(said) ? 'plan' : 'unknown';
 }
 
+// The models of a CLI: [{name, old}], or null when nobody can tell. old: there is a newer one in its place.
+async function listModels(spec, ask) {
+  if (Array.isArray(spec.models)) return spec.models.map((name) => ({ name }));
+  if (!spec.models) return null;
+  const said = await ask(spec.bin, spec.models.ask).then((r) => r.stdout, () => '');
+  if (spec.models.read !== 'json') return [...said.matchAll(/^([\w.-]+)\t/gm)].map((m) => ({ name: m[1] }));
+  try {
+    return JSON.parse(said).models.filter((m) => m.visibility !== 'hide').map((m) => ({ name: m.slug, old: Boolean(m.upgrade) }));
+  } catch {
+    return [];
+  }
+}
+export const modelsOf = async (spec, ask) => (await listModels(spec, ask))?.map((m) => m.name) ?? null;
+
 // Two different models of one CLI, so that one can check the other: [names], or [] when it can't be told. Of a list, the first is what the
 // CLI prefers, and the second the first one of another kind: not the same model with less effort, nor an older version of it.
 export async function twoModels(spec, ask) {
   if (Array.isArray(spec.models)) return spec.models.slice(0, 2);
-  if (!spec.models) return [];
-  const said = await ask(spec.bin, spec.models.ask).then((r) => r.stdout, () => '');
-  let names = [];
-  if (spec.models.read === 'json') {
-    try {
-      names = JSON.parse(said).models.filter((m) => m.visibility !== 'hide' && !m.upgrade).map((m) => m.slug);
-    } catch {}
-  } else names = [...said.matchAll(/^([\w.-]+)\t/gm)].map((m) => m[1]).filter((m, i, all) => m.endsWith('-high') || !all.some((o) => o.endsWith('-high')));
+  const names = ((await listModels(spec, ask)) ?? []).filter((m) => !m.old).map((m) => m.name).filter((m, i, all) => spec.models.read === 'json' || m.endsWith('-high') || !all.some((o) => o.endsWith('-high')));
   const kind = (name) => name.replace(/-(low|medium|high|xhigh)$/, '').split('-').at(-1);
   const other = names.find((m) => kind(m) !== kind(names[0]));
   return names.length > 1 ? [names[0], other ?? names[1]] : [];

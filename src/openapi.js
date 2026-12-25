@@ -1,7 +1,7 @@
 import { BET_STATES } from './bets.js';
 import { FINDING_KINDS, FINDING_STATES } from './findings.js';
 import { BRIEF_PARTS } from './lead.js';
-import { INTERRUPTED } from './validate.js';
+import { CANT_WORK, INTERRUPTED } from './validate.js';
 import { VERSION } from './version.js';
 import {
   STATUSES,
@@ -38,6 +38,27 @@ const changedByOthers = {
 };
 const holderOnly = { 403: json(ref('Error'), 'Another agent holds the task (the message names it)') };
 const projectKey = pathParam('key', 'Project key like APP');
+const loopParticipants = {
+  type: 'array',
+  description: 'The whole list. For a lead, an entry with a cli is started by the program that runs the lead',
+  items: {
+    oneOf: [
+      { type: 'string', description: 'An agent that does everything' },
+      {
+        type: 'object',
+        required: ['agent'],
+        properties: {
+          agent: { type: 'string' },
+          roles: { type: 'array', items: { type: 'string', enum: ['plan', 'implement', 'review'] }, description: 'All of them by default' },
+          provider: { type: 'string', description: 'Who makes its model, for projects that want a reviewer from another vendor' },
+          cli: { type: ['string', 'null'], description: 'The agent CLI: a built-in name such as claude, or one from agents.json on the computer that runs the lead. Left out, it stays as it is. null: not started by that program' },
+          model: { type: 'string', description: 'One that the CLI lists. Needs a cli. Left out while a cli is given: the one that the CLI uses by itself' },
+        },
+      },
+    ],
+  },
+};
+const startedWith = { type: 'string', description: "For a program that starts the lead: the list it was started with, so that the next start knows whether that is another one" };
 const runId = pathParam('id', 'Numeric id');
 
 const taskInputProps = {
@@ -113,6 +134,8 @@ const projectSettingsProps = {
       'questions never park a task, agents may tick prerequisites, and protected_paths are open to agents (changes are noted in handoff.protected_changes). Unset, it follows the server HANDS_OFF environment variable',
   },
   research_sees_code: { type: 'boolean', default: false, description: "Whether the project lead's research turns, which read the web, may have the code in their folder. A page could then try to get some of it into a search or an address: leave it off for private code, and turn it on for public code, where the lead can then say what the product does already. For the Director or an admin" },
+  merge_rounds: { type: 'boolean', default: true, description: "Whether a project lead brings its finished rounds from the base branch to the main branch by itself, after a final review by another agent and passing checks: as one pull request where the repo has a git host, else with a merge on the runner's machine. Needs merge_queue and a base_branch of the lead's own. For the Director or an admin" },
+  main_branch: { type: ['string', 'null'], description: "Where finished rounds go (merge_rounds). null: the runner takes the repo's main branch. For the Director or an admin" },
   user_projects: { type: 'array', items: { type: 'string' }, description: 'Projects of the same team whose agents use what this one makes: the project lead also reads what went wrong there, and shows it here. Empty by default. For the Director or an admin' },
   reviewer_rule: {
     type: 'string',
@@ -127,7 +150,8 @@ const projectSettingsProps = {
     default: false,
     description: 'The host runner proves each submission: it runs the required checks on the exact commit in a clean checkout, and agents cannot review or finish work without a pass. 400 without repo_path and a check that is required',
   },
-  merge_queue: { type: 'boolean', default: false, description: 'Accepted work stays in review until the runner has merged it into the base branch, tested as merged, one task at a time. 400 without repo_path' },
+  merge_queue: { type: 'boolean', default: false, description: 'Accepted work stays in review until the runner has merged it into the base branch, tested as merged, one task at a time. A check that fails there is run once more on the same merged files: if it passes, the work lands and merge.checks says failed_first. The checks are skipped only when the merged files are exactly those of the submitted commit, and the same checks passed on it with nothing beside them (merge.proven_by). 400 without repo_path' },
+  merge_batch_size: { type: 'integer', minimum: 1, maximum: 20, default: 1, description: 'Most accepted merges the runner tests together before landing them as one commit each. 1 turns batches off (default). If a batch fails, it is split until the one at fault is found and sent back' },
   pull_requests: {
     type: 'string',
     nullable: true,
@@ -136,9 +160,9 @@ const projectSettingsProps = {
     description: "The runner pushes accepted work to kanban/<key> on the repo's origin and opens a pull request (on GitLab, a merge request) there, or updates the task's. On a team board it pushes the branch before the review, once the checks have passed, so that a reviewer on another machine can fetch it. Never with force, never to the base branch. The task stays in review until it is merged. 400 together with merge_queue, or without repo_path. The host's login stays on the runner's machine",
   },
   setup_command: { type: 'string', nullable: true, description: 'Run by the runner in each clean checkout before the checks, e.g. npm ci' },
-  deliver_command: { type: 'string', nullable: true, default: null, description: "What brings the main branch to the people who use it, e.g. npm run update-board. While the project's lead runs, the runner starts it in the project's folder on its machine, each time reviewed work has been merged into the main branch. Exit 0: users have it. 75: something else was in the way, so it is tried again later. Anything else: the work is the trouble, and a bug is filed with what it printed. It gets KANBAN_PROJECT, KANBAN_COMMIT, KANBAN_URL and KANBAN_DELIVERY. Only for the Director, also when a project is created, and only on a personal board" },
+  deliver_command: { type: 'string', nullable: true, default: null, description: "What brings the main branch to the people who use it, e.g. npm run deploy. While the project's lead runs, the runner starts it in the project's folder on its machine, each time reviewed work has been merged into the main branch. Exit 0: users have it. 75: something else was in the way, so it is tried again later. Anything else: the work is the trouble, and a bug is filed with what it printed. It gets KANBAN_PROJECT, KANBAN_COMMIT, KANBAN_URL and KANBAN_DELIVERY. Only for the Director, also when a project is created, and only on a personal board" },
   stale_claim_hours: { type: 'number', default: 24, description: 'Flag in_progress tasks idle this long (0 = off); the claim is kept' },
-  claim_ttl_minutes: { type: 'number', default: 0, description: 'Auto-release inactive claims, review locks, and pinned rework after this many minutes (0 = off)' },
+  claim_ttl_minutes: { type: 'number', default: 0, description: 'Auto-release inactive claims, review locks, and rework pinned to the agent that built it after this many minutes (0 = off)' },
   max_review_rounds: { type: 'integer', default: 0, description: 'Max review rejections before unassigning and flagging review_limit_reached (0 = unlimited)' },
   capture_label: { type: 'string', default: 'capture', description: 'Label quick captures from /capture get, and that triage looks for' },
   repo_path: { type: 'string', nullable: true, description: 'Absolute path of the top of the git checkout (read-only). 400 unless it is the top of a git repo inside the folder the server can see (KANBAN_REPOS in Docker)' },
@@ -341,6 +365,20 @@ export function buildOpenApi(baseUrl) {
                 accepted_by: { type: 'string' },
                 waits_for: { type: 'string' },
                 waits_for_machines: { type: 'array', items: { type: 'string' } },
+                checks: {
+                  type: 'array',
+                  description: 'Once the runner has merged it: the checks it ran on the merge',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      name: { type: 'string' },
+                      passed: { type: 'boolean' },
+                      duration_ms: { type: 'integer' },
+                      failed_first: { type: 'boolean', description: 'Only when true: it failed on the merge, and passed when it was run again on the same files. A comment on the task has the output of the failure' },
+                    },
+                  },
+                },
+                proven_by: { type: 'object', properties: { job_id: { type: 'integer' }, commit: { type: 'string' } }, description: 'Only when the merge skipped its checks: the earlier run it rests on. The merged files are exactly those of this commit, and the same checks passed on it with nothing beside them, on the same runner, and never failed on those files' },
                 machine: { type: 'string', description: 'The runner that did it' },
                 owner: { type: 'string', description: 'Whose machine that is, on a team board' },
                 problem: { type: 'string', description: 'Why it is not merged or in a pull request yet: the login, the network, the host, or no machine that has all it takes. The work stays accepted' },
@@ -515,8 +553,22 @@ export function buildOpenApi(baseUrl) {
                   },
                 },
                 decisions: { type: 'array', items: ref('Decision'), description: 'Briefings only: up to 10 decisions tagged with the task\'s labels or epic' },
+                other_decisions: {
+                  type: 'object',
+                  description: 'Briefings only, when there are decisions that `decisions` doesn\'t carry: untagged ones first, then tagged ones, each newest first. At most 1,500 characters as JSON',
+                  properties: {
+                    note: { type: 'string', description: 'How to read one' },
+                    list: { type: 'array', items: { type: 'object', properties: { id: { type: 'string', example: 'D-001' }, title: { type: 'string', description: 'Long ones are shortened' } } } },
+                    not_listed: { type: 'integer', description: 'How many more there is no room for; left out when 0' },
+                  },
+                },
                 checks: { type: 'array', items: { type: 'object' }, description: 'Briefings only: the project checks to run and report' },
-                runner_checks: { type: 'string', description: 'Building briefings only, when verification is on and a runner is online: names the checks the runner will run and asks to run only the tests covering the change' },
+                runner_checks: { type: 'string', description: 'Building briefings only, when verification is on and a runner is online: names the checks the runner will run and asks to run only the tests covering the change, and the required checks that are quick' },
+                quick_checks: {
+                  type: 'array',
+                  items: { type: 'object', properties: { name: { type: 'string' }, seconds: { type: 'integer' } } },
+                  description: 'Only with runner_checks: the required checks that take the runner 10 seconds or less when they pass (the middle one of up to 5 runs), so worth running before handing in',
+                },
                 accepted_work: {
                   type: 'object',
                   description: 'Only for accepted work that a merge conflict sent back: for whoever solves it, and then for its reviewer',
@@ -571,7 +623,7 @@ export function buildOpenApi(baseUrl) {
             rationale: { type: 'string' },
             date: { type: 'string', format: 'date' },
             source_task: { type: 'string', nullable: true },
-            tags: { type: 'array', items: { type: 'string' }, description: 'Briefings of tasks with a matching label or epic include it' },
+            tags: { type: 'array', items: { type: 'string' }, description: 'Briefings of tasks with a matching label or epic include it; other briefings give its title (other_decisions), as far as there is room' },
             created_by: { type: 'string' },
           },
         },
@@ -902,12 +954,15 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/loop': {
         parameters: [projectKey],
-        get: { summary: "Get project autonomous loop state and board summary. out_of_usage is there when a participant can't work now: [{agent, until, why, reason, fix}]", responses: { 200: json({ type: 'object' }), ...errors } },
-        patch: { summary: 'Update, pause, resume, or stop a project loop. wake: true ends the rest of a lead that found nothing worth doing', responses: { 200: json({ type: 'object' }), ...errors } },
+        get: { summary: "Get project autonomous loop state and board summary. out_of_usage is there when a participant can't work now: [{agent, until, why, reason, fix}]. team is there for a lead: {followed (a program runs its agents), started_with, leaving, clis}", responses: { 200: json({ type: 'object' }), ...errors } },
+        patch: {
+          summary: 'Update, pause, resume, or stop a project loop. wake: true ends the rest of a lead that found nothing worth doing. A change of the participants of a lead that runs counts at once: the program that runs its agents starts those that are new, and lets those that are gone finish their turn',
+          requestBody: body({ type: 'object', properties: { participants: loopParticipants, started_with: startedWith } }),
+          responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/loop/start': {
         parameters: [projectKey],
-        post: { summary: 'Configure and start a continuous autonomous project loop. mode "goal" (the default) ends when the goal is met. mode "lead" works from the project\'s brief and never ends by itself; it needs two agents, and on a team board an admin. A lead rests when it has used budget_minutes, budget_tokens or budget_cost_usd of its budget_period (day or week); all of them are off by default. time_zone, such as Europe/Berlin, says when its days begin and end, also in the daily update', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Configure and start a continuous autonomous project loop. mode "goal" (the default) ends when the goal is met. mode "lead" works from the project\'s brief and never ends by itself; it needs two agents, and on a team board an admin. A lead rests when it has used budget_minutes, budget_tokens or budget_cost_usd of its budget_period (day or week); all of them are off by default. time_zone, such as Europe/Berlin, says when its days begin and end, also in the daily update', requestBody: body({ type: 'object', properties: { participants: loopParticipants, started_with: startedWith } }), responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/loop/next': {
         parameters: [projectKey],
@@ -925,8 +980,27 @@ export function buildOpenApi(baseUrl) {
         parameters: [projectKey],
         post: {
           summary: "Say that an agent is out of usage until about then, or can't work for another reason, so that the board can say so. Its next loop/next says that it is back. When every agent of a lead is out, the lead rests",
-          requestBody: body({ type: 'object', required: ['until'], properties: { until: { type: 'string', format: 'date-time' }, why: { type: 'string', enum: INTERRUPTED, default: 'usage' }, reason: { type: 'string', description: "The CLI's own words" }, fix: { type: 'string', description: 'What a person can do about it' } } }),
+          requestBody: body({ type: 'object', required: ['until'], properties: { until: { type: 'string', format: 'date-time' }, why: { type: 'string', enum: CANT_WORK, default: 'usage' }, reason: { type: 'string', description: "The CLI's own words" }, fix: { type: 'string', description: 'What a person can do about it' } } }),
           responses: { 200: json({ type: 'object', properties: { out_of_usage: { type: 'array', items: { type: 'object', properties: { agent: { type: 'string' }, until: { type: 'string' }, why: { type: 'string' } } } } } }), ...errors },
+        },
+      },
+      '/api/projects/{key}/loop/team': {
+        parameters: [projectKey],
+        post: {
+          summary: 'For the program that runs the agents of a lead: says which ones run and which it can\'t start, and gets the team that is wanted. Every few seconds; one that is silent for a minute has given it up. One program at a time: follows is false while another one does it',
+          requestBody: body({
+            type: 'object',
+            required: ['program'],
+            properties: {
+              program: { type: 'string', description: 'Which program this is. The same one after a restart' },
+              host: { type: 'object', description: 'What the computer has, for the lead to decide on its team with: {cpus, load_per_cpu, clis: [{cli, provider, state: ready|signed_out|missing, models, pays: plan|use|unknown}]}' },
+              running: { type: 'array', items: { type: 'object', required: ['agent'], properties: { agent: { type: 'string' }, provider: { type: 'string' } } } },
+              cant: { type: 'array', items: { type: 'object', required: ['agent', 'why'], properties: { agent: { type: 'string' }, why: { type: 'string', enum: CANT_WORK, description: 'refused: its CLI, model or name isn\'t one that this computer may start' }, reason: { type: 'string' }, fix: { type: 'string', description: 'What a person can do about it' } } } },
+              clis: { type: 'array', items: { type: 'string' }, description: 'The agent CLIs that it knows, for whoever chooses' },
+              ends: { type: 'boolean', description: 'It stops now' },
+            },
+          }),
+          responses: { 200: json({ type: 'object', properties: { project: { type: 'string' }, follows: { type: 'boolean' }, status: { type: 'string' }, lead: { type: 'boolean' }, participants: loopParticipants } }), ...errors },
         },
       },
       '/api/projects/{key}/loop/swap': {
@@ -947,7 +1021,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/lead': {
         parameters: [projectKey],
-        get: { summary: 'The project lead: its mode and status, what it is doing (now), the brief with who wrote each part (ready: it has all it needs; settled: nothing in it is left to draft or check), its latest turns, and whether finished work goes to users by itself (delivers: the project has a deliver_command) and how the last time went (delivery: {commit, state: running|done|failed|later, tasks, reason, said, task, again_at}, or null)', responses: { 200: json({ type: 'object' }), ...errors } },
+        get: { summary: 'The project lead: its mode and status, what it is doing (now), the brief with who wrote each part (ready: it has all it needs; settled: nothing in it is left to draft or check), its latest turns, and whether finished work goes to users by itself (delivers: the project has a deliver_command) and how the last time went (delivery: {commit, state: running|done|failed|later, tasks, reason, said, task, again_at}, or null). While it leads, team has its agents: {followed, started_with, leaving, clis, agents: [{agent, roles, cli, model, state, why, reason, fix, until, since}]}, with state working, ready, starting, not_started (no program runs the team), cant, away or leaving', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/brief': {
         parameters: [projectKey],
@@ -962,6 +1036,13 @@ export function buildOpenApi(baseUrl) {
             },
           }),
           responses: { 200: json({ type: 'object' }), ...errors },
+        },
+      },
+      '/api/projects/{key}/rounds': {
+        parameters: [projectKey],
+        get: {
+          summary: "Which commit on the main branch stands for a lead's finished round (merge_rounds), the newest first, 50 at most. A round can go there as one commit with its files and none of its history. Once commit is there, so is the work of every commit in the history of head. GET /api/projects/{key}/lead says how the latest round is doing",
+          responses: { 200: json({ type: 'object', properties: { rounds: { type: 'array', items: { type: 'object', properties: { number: { type: 'integer' }, state: { type: 'string', description: 'merged, or how far it is. One that is not merged is here once it was pushed as a commit of its own' }, tasks: { type: 'array', items: { type: 'string' } }, head: { type: 'string', description: "The commit of the lead's branch that was reviewed" }, commit: { type: 'string', description: 'The commit that it goes to the main branch as, or the merge that brought it' } } } } } }), ...errors },
         },
       },
       '/api/projects/{key}/bets': {
@@ -1116,19 +1197,19 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/lessons': {
         parameters: [projectKey, { name: 'status', in: 'query', schema: { type: 'string' }, description: 'candidate, active, retired (comma-separated)' }],
-        get: { summary: 'Rules learned from reviews', responses: { 200: json({ type: 'array', items: { type: 'object' } }), ...errors } },
+        get: { summary: 'Rules learned from reviews. not_shown: why an active one is in no briefing. That is the board\'s own rule to run a whole check, where a runner checks the work; one that a person wrote or set to active is always shown', responses: { 200: json({ type: 'array', items: { type: 'object' } }), ...errors } },
         post: { summary: 'Add a lesson', responses: { 201: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/lessons/{id}': {
         parameters: [projectKey, { name: 'id', in: 'path', required: true, schema: { type: 'string' }, example: 'L-3' }],
-        patch: { summary: 'Edit, activate or retire a lesson. With other words it is another lesson: how often it was shown and came up again starts from nothing', responses: { 200: json({ type: 'object' }), ...errors } },
+        patch: { summary: 'Edit, activate or retire a lesson. With other words it is another lesson: how often it was shown and came up again starts from nothing. A person who sets one to active that has not_shown puts it into briefings', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/runner': {
         parameters: [projectKey],
         get: { summary: 'Whether a runner is connected, how many checks it runs at once and why (at_once, auto, max, reason, changed_at), the machines that have this project (machines: [{name, owner, online, last_seen_at, at_once?, auto?, max?, reason?, changed_at?}]), the queue, and recent results with the machine and owner they came from', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/runner/claim': {
-        post: { summary: 'Runner only: take the next job: a check, a merge or a pull request; supports wait_seconds. Returns {job, waiting}. kinds lists the ones it can do (without it, no pull requests). repos lists every project it has: it is offered nothing else. scale reports {at_once, auto, max, reason, changed_at}. The job has a lease, to send back with heartbeats and the result. identity: {machine, runner}, two ids that stay the same when this runner starts again; timeout_ms: the check time limit in ms. A merge that carries proven: {job_id, commit} may run no check when the merged files are exactly that commit\'s: send proven_by: job_id with the result. Send identity, timeout_ms and the job\'s setup_command with every result of a check or a merge, or no merge can rest on it. On a team board it takes a runner token (Authorization: Bearer kbr_...). On a personal board with RUNNER_KEY set, requests must be signed (src/runner-auth.js), else 403. leaving: true says you are stopping: you no longer count as online, and get {job: null}', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Runner only: take the next job: a check, a merge or a pull request; supports wait_seconds. Returns {job, waiting}. kinds lists the ones it can do (without it, no pull requests). repos lists every project it has: it is offered nothing else. batch: true lets the board return up to merge_batch_size queued merges for the same project in job.batch (each with its own lease, to finish separately); a commit on which a check failed before comes by itself. scale reports {at_once, auto, max, reason, changed_at}. The job has a lease, to send back with heartbeats and the result. identity: {machine, runner}, two ids that stay the same when this runner starts again; timeout_ms: the check time limit in ms. A merge that carries proven: {job_id, commit} may run no check when the merged files are exactly that commit\'s: send proven_by: job_id with the result. Send identity, timeout_ms and the job\'s setup_command with every result of a check or a merge, or no merge can rest on it. On a team board it takes a runner token (Authorization: Bearer kbr_...). On a personal board with RUNNER_KEY set, requests must be signed (src/runner-auth.js), else 403. leaving: true says you are stopping: you no longer count as online, and get {job: null}', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/runner/reads/claim': {
         post: {
@@ -1167,7 +1248,7 @@ export function buildOpenApi(baseUrl) {
         post: {
           summary: 'Runner only: the projects whose finished work goes to users by itself (deliver_command) and has some that they may not have yet. The runner looks whether it is on the main branch',
           requestBody: body({ type: 'object', required: ['projects'], properties: { projects: { type: 'array', items: { type: 'string' } } } }),
-          responses: { 200: json({ type: 'object', properties: { deliveries: { type: 'array', items: { type: 'object', properties: { project: { type: 'string' }, command: { type: 'string' }, main: { type: 'string', nullable: true, description: 'The name of the main branch, if the project says' }, from: { type: 'string', nullable: true, description: 'Users have everything up to this commit. null: say with start where the main branch is, and which works are on it' }, failed: { type: 'string', description: 'A later commit that could not be brought. It is time once something came after it' }, works: { type: 'array', items: { type: 'string' }, description: "Commits of accepted work that users don't have" } } } } } }), ...errors },
+          responses: { 200: json({ type: 'object', properties: { deliveries: { type: 'array', items: { type: 'object', properties: { project: { type: 'string' }, command: { type: 'string' }, main: { type: 'string', nullable: true, description: 'The name of the main branch, if the project says' }, from: { type: 'string', nullable: true, description: 'Users have everything up to this commit. null: say with start where the main branch is, and which works are on it' }, failed: { type: 'string', description: 'A later commit that could not be brought. It is time once something came after it' }, works: { type: 'array', items: { type: 'string' }, description: "Commits of accepted work that users don't have" }, rounds: { type: 'array', items: { type: 'object', properties: { head: { type: 'string' }, commit: { type: 'string' } } }, description: 'Finished rounds of the lead, if there are any. Once commit is on the main branch, so is the work in the history of head, though the main branch may not have that history' } } } } } }), ...errors },
         },
       },
       '/api/runner/deliveries/start': {
@@ -1206,7 +1287,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/runner/jobs/{id}/finish': {
         parameters: [runId],
-        post: { summary: 'Runner only: report a job\'s result: {status: passed|failed|retry|not_here, lease, message?, checks?}. not_here with lacks: commit|base means that this machine lacks it, and the job goes to another. checks: [{name, passed, exit_code?, timed_out?, duration_ms, output_tail, rerun?, beside_others?, fails_on_base?}]. rerun: {passed, exit_code?, timed_out?, duration_ms} is how a check that failed on a submitted commit did when it ran once more on the same commit; the check stays failed. beside_others, of the same form, is how a check did first, when it failed beside other checks: that is no verdict, so it ran again alone, and passed says how that went. The task\'s verification.checks then have failed_beside_others: true, and no merge rests on that run. fails_on_base: true when a failed check fails on the base branch too. 409 when the job was handed to someone else since. For a pull request also {pull_request: {number, url, head_sha, created}}, and with retry a fix that a person can follow, and wait_seconds when the git host wants to be left alone. For a merge that somebody\'s uncommitted work is in the way of: retry with held: true, message and fix. It is tried again every minute (or after wait_seconds, if that is longer), uses up no tries and never sends the work back. retry with busy: true uses up none either: something of the runner\'s own came in between, such as another merge. For a check or a merge also identity, timeout_ms and setup_command, as the claim had them, and most_at_once: how many jobs the runner had at once while the checks ran, this one included. A merge only rests on a run that says 1. proven_by: the job id of the claim\'s proven, for a merge that ran no check; 400 when no such run is on record', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Runner only: report a job\'s result: {status: passed|failed|retry|not_here, lease, message?, checks?}. not_here with lacks: commit|base means that this machine lacks it, and the job goes to another. checks: [{name, passed, exit_code?, timed_out?, duration_ms, output_tail, rerun?, beside_others?, fails_on_base?}]. rerun: {passed, exit_code?, timed_out?, duration_ms} is how a check that failed did when it ran once more on the same files. On a submitted commit the check stays failed. A merge, a lead\'s round and a check of the base branch pass with it if every check that failed passed then: send passed: false and the rerun. The activity names the checks. For a merge the task\'s merge.checks have failed_first: true and a comment has the output; the final review of a round gets the output. A retry of such a merge brings those checks along, so that this isn\'t lost. beside_others, of the same form, is how a check did first, when it failed beside other checks: that is no verdict, so it ran again alone, and passed says how that went. The task\'s verification.checks then have failed_beside_others: true, and no merge rests on that run. fails_on_base: true when a failed check fails on the base branch too, and base_failed_first: true when it failed there once and passed when run again. 409 when the job was handed to someone else since, or its task was taken back. In the second case a result with a pull_request or a merged_sha is written down all the same, and the answer is {status: "cancelled"}: send it, or nobody knows that the pull request is open or the work landed. For a pull request also {pull_request: {number, url, head_sha, created}}, and with retry a fix that a person can follow, and wait_seconds when the git host wants to be left alone. For a merge that somebody\'s uncommitted work is in the way of: retry with held: true, message and fix. It is tried again every minute (or after wait_seconds, if that is longer), uses up no tries and never sends the work back. retry with busy: true uses up none either: something of the runner\'s own came in between, such as another merge. For a merge from job.batch, failed_together: true says that the checks failed while others of the batch were on it: from then on it carries no proven. For a check or a merge also identity, timeout_ms and setup_command, as the claim had them, and most_at_once: how many jobs the runner had at once while the checks ran, this one included, and tree: the git tree of the commit. A merge only rests on a run that says 1 and names its tree, and not when a check failed on another commit of the task with that tree. proven_by: the job id of the claim\'s proven, for a merge that ran no check; 400 when no such run is on record', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/tasks/{ref}/heartbeat': {
         parameters: [taskRef],
@@ -1246,7 +1327,7 @@ export function buildOpenApi(baseUrl) {
             'Your other in_progress tasks are not handed out; they are listed in held [{key, title, last_activity_at, waiting_on_director?}], with or without a task. ' +
             'Then your rework (tasks review sent back to you), then the top To Do task in board order (highest priority first, then position) ' +
             'that is unblocked, not waiting on the Director, and unassigned or pre-assigned to you. Assigns it to you and moves it to in_progress. ' +
-            'The task is a full briefing (TaskDetail without activity, plus agent_brief, matching decisions, and context_drift: what to do first when the context changed since the task was written). Returns {"task": null, "reasons": [...]} when nothing is available.',
+            'The task is a full briefing (TaskDetail without activity, plus agent_brief, matching decisions, the titles of others (other_decisions), and context_drift: what to do first when the context changed since the task was written). Returns {"task": null, "reasons": [...]} when nothing is available.',
           parameters: [{ $ref: '#/components/parameters/agent' }],
           requestBody: body({
             type: 'object',

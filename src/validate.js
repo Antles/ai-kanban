@@ -34,6 +34,8 @@ export function oneOf(value, allowed, field) {
 // Why an agent stopped before its work was over, when that says nothing about the work: it goes back without counting as a failure.
 // changed: somebody changed what the task asks for meanwhile, and the agent couldn't be told.
 export const INTERRUPTED = ['usage', 'signed_out', 'offline', 'asleep', 'stopped', 'missing', 'uncapped', 'asking', 'broken', 'changed'];
+// Why an agent can't work now, as the board shows it. refused: the program that runs the agents won't start it as it was asked to.
+export const CANT_WORK = [...INTERRUPTED, 'refused'];
 // out_of_usage: true is how the first agents said it.
 export const interruption = (input) => (input?.interrupted ? oneOf(input.interrupted, INTERRUPTED, 'interrupted') : input?.out_of_usage === true ? 'usage' : null);
 

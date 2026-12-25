@@ -21,10 +21,11 @@ export const readJson = (file) => {
 };
 
 // All of it or nothing, also when the machine goes off meanwhile: half a file would look like none.
-export function writeWhole(file, text, { mode } = {}) {
+// flush: it is on the disk before this returns, for what has to be known after a power cut.
+export function writeWhole(file, text, { mode, flush = false } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const fresh = `${file}.${process.pid}`;
-  fs.writeFileSync(fresh, text, { mode });
+  fs.writeFileSync(fresh, text, { mode, flush });
   fs.renameSync(fresh, file);
 }
 export const writeJson = (file, value, options) => writeWhole(file, `${JSON.stringify(value, null, 2)}\n`, options);

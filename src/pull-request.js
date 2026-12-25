@@ -98,6 +98,13 @@ export function pullRequestText(task) {
   return { title: `${task.key}: ${oneLine(task.title, 200)}`, body: `${BODY_START}\n${body}\n\n${foot}\n${BODY_END}` };
 }
 
+// The body of the pull request of a lead's round (rounds.js), whose parts are harmless on a git host already. The runner puts them together:
+// only it can tell which tasks the main branch has already. tasks: [{text}], those that the round brings.
+export function roundBody({ intro, review }, tasks) {
+  const parts = [intro, tasks.length && `### What it brings\n\n${tasks.map((t) => t.text).join('\n')}`, review];
+  return `${BODY_START}\n${cut(parts.filter(Boolean).join('\n\n'), MAX_BODY)}\n\n*Opened by AI Kanban.*\n${BODY_END}`;
+}
+
 // ---------------------------------------------------------------- the other way: from the git host to an agent
 
 const MAX_COMMENT = 6_000;

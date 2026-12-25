@@ -28,7 +28,7 @@ Possible fix: when both normalised globs end in a literal last segment, the two 
 };
 const SCOPES = {
   title: 'Scope-vs-protected_paths warning fires for unrelated globs',
-  claim: `The project's protected_paths are AGENTS.md, KICKOFF*.md, tools/review/rubric-*.json, docs/review/phase1-*.md and docs/review/phase2-blind.md. Creating tasks with scope LOG.md, lib/**, live/**, tests/** or .gitignore warns "Scope LOG.md is protected (tools/review/rubric-*.json); only the Director can add rubric-change", and the same for every pair. None of these globs can match a protected path. The overlap check looks like it treats any two globs as overlapping.`,
+  claim: `The project's protected_paths are AGENTS.md, KICKOFF*.md, tools/review/rubric-*.json, docs/review/phase1-*.md and docs/review/phase2-blind.md. Creating tasks with scope LOG.md, lib/**, app/**, tests/** or .gitignore warns "Scope LOG.md is protected (tools/review/rubric-*.json); only the Director can add rubric-change", and the same for every pair. None of these globs can match a protected path. The overlap check looks like it treats any two globs as overlapping.`,
 };
 
 test('a finding needs a place where it was seen and what shows it; without, it is refused with what is missing', async () => {

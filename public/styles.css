@@ -1302,6 +1302,8 @@ body.capture-page { overflow: auto; display: block; }
 .bet-list, .finding-body ul:not(.sightings), .bet-choice ul { margin: var(--space-1) 0 0; padding-left: var(--space-5); }
 .brief-origin { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
 .loop-banner { background: var(--surface-3); border: var(--hairline) solid var(--border-strong); border-radius: var(--radius-md); padding: var(--space-3); display: flex; flex-direction: column; gap: var(--space-2); }
+/* Paths and file names, as the runner and the reviewer write them. */
+.round-card { overflow-wrap: anywhere; }
 .loop-limits { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-6); }
 .loop-limit { min-width: 140px; }
 .loop-limit progress { display: block; width: 100%; height: var(--space-1); margin-top: var(--space-1); appearance: none; border: 0; border-radius: var(--radius-full); overflow: hidden; background: var(--surface-4); color: var(--accent); }
@@ -1324,6 +1326,10 @@ body.capture-page { overflow: auto; display: block; }
 .lesson-list li:last-child, .run-list li:last-child { border-bottom: 0; }
 .lesson-list li > :first-child, .run-list .loop-status { flex: none; }
 .lesson-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.run-list [data-seat], .lesson-list .lesson-held { flex-wrap: wrap; row-gap: 0; }
+[data-seat] .lesson-text, .lesson-held .lesson-text { flex-basis: 14rem; }
+.team-buttons { flex: none; display: flex; margin-left: auto; }
+.run-list .finding-form { flex: 1; }
 .run-list a { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .questions-section.has-open { border: var(--hairline) solid color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 5%, transparent); border-radius: var(--radius-lg); padding: var(--space-3); }
 .question { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-2) 0; }

@@ -68,8 +68,10 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
     later: null, // seconds, for Retry-After
     noChecks: false,
     drop: null, // "POST": does what it is asked, and the answer never arrives
+    opening: null, // called once and waited for, when somebody opens a pull request, before it is there
     broken: null, // /\/11$/: what is asked there gets no answer but an error
     asked: null, // called once, when somebody asks which pull requests a branch has
+    noPulls: false, // GitHub's answer to a token that may push but not open a pull request
     pulls: [],
     calls: [],
     large: new Map(), // files of Git LFS, by their hash
@@ -102,6 +104,12 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
     host.asked = null;
     asked?.();
   };
+  const opens = async (method, path) => {
+    const { opening } = host;
+    if (!opening || method !== 'POST' || !/\/(pulls|merge_requests)$/.test(path)) return;
+    host.opening = null;
+    await opening();
+  };
   const when = () => new Date().toISOString();
   const roleOf = (by) => (host.roles ? (host.roles[by] ?? 'nobody') : 'member');
   const page = (all, query) => all.slice((Number(query.get('page') ?? 1) - 1) * Number(query.get('per_page') ?? 30)).slice(0, Number(query.get('per_page') ?? 30));
@@ -127,19 +135,27 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
   }
 
   function api(method, route, query, input) {
-    if (route === '') return [200, { full_name: 'acme/app', default_branch: 'main', permissions: { push: host.canPush, pull: true } }];
+    if (route === '') return [200, { full_name: 'acme/app', default_branch: 'main', private: !host.roles, permissions: { push: host.canPush, pull: true } }];
     const brief = (p) => ({ ...p, html_url: `${host.url}/acme/app/pull/${p.number}` });
     if (route === '/pulls' && method === 'GET') {
       meanwhile();
       return [200, host.pulls.filter((p) => `acme:${p.head.ref}` === query.get('head') && (query.get('state') === 'all' || p.state === query.get('state'))).map(brief).reverse()];
     }
     if (route === '/pulls' && method === 'POST') {
+      if (host.noPulls) return [403, { message: 'Resource not accessible by personal access token' }];
       const refused = (message) => [422, { message: 'Validation Failed', errors: [{ resource: 'PullRequest', code: 'custom', message }] }];
       if (host.pulls.some((p) => p.state === 'open' && p.head.ref === input.head)) return refused(`A pull request already exists for acme:${input.head}.`);
       if (!fs.existsSync(fileOf(input.head))) return refused('Head sha can\'t be blank');
       const pull = { number: 11 + host.pulls.length, state: 'open', merged_at: null, title: input.title, body: input.body, head: { ref: input.head }, base: { ref: input.base }, wrote: [], checks: {} };
       host.pulls.push(pull);
       return [201, brief(pull)];
+    }
+    const merging = method === 'PUT' && host.pulls.find((p) => route === `/pulls/${p.number}/merge`);
+    if (merging) {
+      if (host.guarded) return [405, { message: 'Protected branch update failed: at least 1 approving review is required' }];
+      if (merging.state !== 'open' || input.sha !== host.head(merging)) return [409, { message: 'Head branch was modified' }];
+      host.merge(merging.number, 'runner');
+      return [200, { merged: true }];
     }
     const pull = host.pulls.find((p) => route === `/pulls/${p.number}`);
     if (pull && method === 'PATCH') return [200, brief(Object.assign(pull, input))];
@@ -230,6 +246,7 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
       url.pathname = url.pathname.slice(at.length);
       if (url.pathname.startsWith('/api/v4/')) {
         host.calls.push({ method: req.method, path: url.pathname, auth });
+        await opens(req.method, url.pathname);
         const send = (out) => reply(req, res, host.broken?.test(url.pathname) ? [500, { message: 'Try again later' }] : out);
         const by = whose(auth.replace(/^Bearer /, ''));
         if (!by) return send([401, { message: '401 Unauthorized' }]);
@@ -239,6 +256,7 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
     }
     if (url.pathname.startsWith('/api/v3/')) {
       host.calls.push({ method: req.method, path: url.pathname, auth });
+      await opens(req.method, url.pathname);
       const send = (out) => reply(req, res, host.broken?.test(url.pathname) ? [500, { message: 'Try again later' }] : out);
       if (auth !== `Bearer ${host.token}`) return send([401, { message: 'Bad credentials' }]);
       if (!url.pathname.startsWith('/api/v3/repos/acme/app')) return send([404, { message: 'Not Found' }]);
@@ -304,8 +322,9 @@ export async function hosted(t, s, key, settings = {}, opts = {}) {
     await s.call('POST', `/api/tasks/${task}/claim`, {}, 'ann');
     const res = await s.call('POST', `/api/tasks/${task}/submit`, { summary: 'Second round', commit, checks: [{ name: 'test', passed: true }] }, 'ann');
     assert.equal(res.status, 200, JSON.stringify(res.body));
-    await prove();
-    assert.equal((await review(task, 'accept')).status, 200);
+    const log = await prove();
+    const verdict = await review(task, 'accept');
+    assert.equal(verdict.status, 200, [JSON.stringify(verdict.body), ...(log ?? [])].join('\n'));
     return run();
   };
   // Pushes from another clone, as a person on the team would.

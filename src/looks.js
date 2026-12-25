@@ -6,7 +6,10 @@ import { ApiError } from './validate.js';
 
 // web: search and open pages, no commands. read: read the folder, no web and no commands. run: commands in the folder, no web.
 export const LIMITS = ['web', 'read', 'run'];
-const MAX_FINDINGS = 6;
+// How many findings one look brings is for the agent that looks. This only keeps a broken answer from filling the board.
+const MAX_FINDINGS = 50;
+// What one check turn takes on, so that it stays small enough to do well. What is left is checked by the next one.
+const MAX_PER_CHECK = 6;
 export const MAX_ALTERNATIVES = 8;
 const MAX_KNOWN = 25;
 const MAX_FAILURES = 2;
@@ -73,7 +76,7 @@ export const LOOK_TURNS = {
       "You gather evidence for choosing what to improve next. You don't choose, and a finding is not an idea: write what you saw, not what to build. " +
       HOW[about.look](about) +
       'Look for evidence against your first impression too. Only what you opened or ran in this session counts, not your memory. ' +
-      `"known" is what was found before: don't repeat it, follow it up. If you see one of those again somewhere else, give its number in same_as. At most ${MAX_FINDINGS} findings, and three that hold are worth more than six that might. ` +
+      `"known" is what was found before: don't repeat it, follow it up. If you see one of those again somewhere else, give its number in same_as. Three findings that hold are worth more than six that might, and each one costs another agent a check. ` +
       'Another agent opens every source and tries to prove you wrong, so claim no more than what you saw carries. With nothing worth noting, leave findings empty. You change no files that matter: the folder is thrown away.',
     format: ({ look, sees_code: code }) => ({
       looked_into: 'What you looked into under this question, and why that',
@@ -260,7 +263,7 @@ export class Looks {
     const busy = new Set(this.turns(project.id, 'check_findings').filter((t) => t.status === 'running').flatMap((t) => t.about.findings));
     const mine = this.unchecked(project.id).filter((f) => !busy.has(f.id) && this.kanban.bets.mayJudge(project, [f.by], name));
     for (const group of Object.keys(GROUPS)) {
-      const found = mine.filter((f) => groupOf(f.kind) === group).slice(0, MAX_FINDINGS);
+      const found = mine.filter((f) => groupOf(f.kind) === group).slice(0, MAX_PER_CHECK);
       if (!found.length || !Looks.mayCheck(limits, group)) continue;
       return {
         kind: 'check_findings',

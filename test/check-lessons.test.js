@@ -154,3 +154,79 @@ test('a lesson from before reaches no briefing while a runner checks the work, a
   await connect('UNCHECKED');
   assert.deepEqual(await told('UNCHECKED'), [old, other]);
 });
+
+// A project whose runner checks the work, with the lesson that the board wrote about `npm test` before that.
+async function held(key, settings = {}) {
+  await project(key, { checks: [check('test', 'npm test'), check('lint', 'npm run lint')], ...settings });
+  const { kanban } = s.app;
+  for (let i = 0; i < 3; i++) {
+    const row = kanban.taskRow(await newTask(key));
+    kanban.tx(() => kanban.lessons.sawCheckFail(row, 'test'));
+  }
+  await runnerClient({ url: s.base, projects: [key], name: `r-${key}` }).claim(0);
+  const list = async () => (await s.call('GET', `/api/projects/${key}/lessons`)).body;
+  assert.deepEqual((await list()).map((l) => [l.text, l.status, l.created_by]), [[ruleFor('test', 'npm test'), 'active', 'runner']]);
+  return { list, at: `/api/projects/${key}/lessons` };
+}
+
+test('the list says when a lesson is in no briefing because a runner checks the work, and a person who sets it to active puts it there', async () => {
+  const { list, at } = await held('SWITCH');
+  assert.deepEqual(await told('SWITCH'), []);
+  assert.match((await list())[0].not_shown, /^No briefing has it: a runner checks the work .* a person sets it to active\.$/);
+  // An agent's word isn't a person's, and the answer says that it changed nothing.
+  const agent = await s.call('PATCH', `${at}/L-1`, { status: 'active' }, 'bob');
+  assert.deepEqual([agent.status, agent.body.status], [200, 'active']);
+  assert.match(agent.body.not_shown, /a runner checks/);
+  assert.deepEqual(await told('SWITCH'), []);
+
+  // It is active already.
+  const person = await s.director('PATCH', `${at}/L-1`, { status: 'active' });
+  assert.deepEqual([person.status, person.body.status, person.body.not_shown], [200, 'active', undefined]);
+  assert.deepEqual(await told('SWITCH'), [ruleFor('test', 'npm test')]);
+  assert.deepEqual((await list()).map((l) => [l.not_shown, l.shown]), [[undefined, 1]]);
+
+  // Switched off, it is gone as any other.
+  await s.director('PATCH', `${at}/L-1`, { status: 'retired' });
+  assert.deepEqual([await told('SWITCH'), (await list())[0].not_shown], [[], undefined]);
+});
+
+test('without a runner that checks the work, the list says nothing about a lesson that is shown', async () => {
+  const { list } = await held('NORUN', { verification: false });
+  assert.equal((await list())[0].not_shown, undefined);
+  assert.deepEqual(await told('NORUN'), [ruleFor('test', 'npm test')]);
+});
+
+test('a lesson that a person wrote is shown where a runner checks the work, also in the words of the board', async () => {
+  // The same rule as the board's, in nearly the same words: it is the one that is there.
+  const same = await held('SAME');
+  const made = await s.director('POST', same.at, { text: 'Run `npm test` (test) before you submit; the runner keeps rejecting work that fails it.' });
+  assert.deepEqual([made.status, made.body.id, made.body.status, made.body.not_shown], [201, 'L-1', 'active', undefined]);
+  assert.deepEqual(await told('SAME'), [ruleFor('test', 'npm test')]);
+
+  // About another check, it isn't, however alike the two read. An agent's stays out, and says so.
+  const other = await held('OTHER');
+  const lint = ruleFor('lint', 'npm run lint');
+  const byAgent = await s.call('POST', other.at, { text: lint }, 'bob');
+  assert.deepEqual([byAgent.body.id, byAgent.body.text], ['L-2', lint]);
+  assert.match(byAgent.body.not_shown, /a runner checks/);
+  assert.deepEqual(await told('OTHER'), []);
+  assert.equal((await s.director('POST', other.at, { text: lint })).body.not_shown, undefined);
+  assert.deepEqual(await told('OTHER'), [lint]);
+
+  // Other words for the board's, that still are the board's to look at.
+  const words = await held('WORDS');
+  const reworded = ruleFor('test', 'npm test -- --bail');
+  assert.equal((await s.director('PATCH', `${words.at}/L-1`, { text: reworded })).body.not_shown, undefined);
+  assert.deepEqual(await told('WORDS'), [reworded]);
+
+  // Written with a review.
+  await held('REVIEW');
+  for (const n of [1, 2]) {
+    const key = await newTask('REVIEW');
+    assert.deepEqual(await told('REVIEW'), [], `review ${n}`);
+    await s.rpc('claim_task', { task: key }, 'ann');
+    await s.rpc('submit_for_review', { task: key, summary: 'done', no_code: true }, 'ann');
+    assert.equal((await s.director('POST', `/api/tasks/${key}/review`, { verdict: 'changes_requested', feedback: 'No', lesson: lint })).status, 200);
+  }
+  assert.deepEqual(await told('REVIEW'), [lint]);
+});

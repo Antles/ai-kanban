@@ -221,11 +221,23 @@ test('an agent that hangs up while waiting is not given work it will never see',
     ['/api/projects/GONE/loop/next', { agent: 'ann', wait_seconds: 20 }],
     ['/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'loop_next_turn', arguments: { project: 'GONE', agent: 'ann', wait_seconds: 20 } } }],
   ]) {
-    // The signal of the request that the board holds: it says when the board has seen the hang-up.
-    const { waitForChange } = s.app.kanban;
+    // The signal of the request that the board holds: it says when the board has seen the hang-up. The loop goes on only once there is work
+    // for whoever waited, so that it would hand it out if it didn't look whether they are still there.
+    const { waitForChange, nextLoopTurn } = s.app.kanban;
     let held;
-    s.app.kanban.waitForChange = (project, ms, signal) => waitForChange(project, ms, (held = signal));
-    t.after(() => (s.app.kanban.waitForChange = waitForChange));
+    let answer;
+    let goOn;
+    const work = new Promise((r) => (goOn = r));
+    s.app.kanban.waitForChange = async (project, ms, signal) => {
+      const event = await waitForChange(project, ms, (held = signal));
+      await work;
+      return event;
+    };
+    s.app.kanban.nextLoopTurn = (...args) => (answer = nextLoopTurn.apply(s.app.kanban, args));
+    t.after(() => {
+      goOn();
+      Object.assign(s.app.kanban, { waitForChange, nextLoopTurn });
+    });
     const until = async (what) => {
       for (let i = 0; !what(); i++) {
         assert.ok(i < 500, 'the board never got there');
@@ -238,9 +250,12 @@ test('an agent that hangs up while waiting is not given work it will never see',
     hangUp.abort();
     await assert.rejects(poll);
     await until(() => held.aborted);
-    await new Promise((r) => setTimeout(r, 50));
     const key = await task('GONE', 'Work');
-    assert.equal((await get(key)).status, 'todo');
+    goOn();
+    assert.equal((await answer).action, 'wait');
+    const { status, assignee } = await get(key);
+    assert.deepEqual([status, assignee], ['todo', null], 'nobody got it');
+    Object.assign(s.app.kanban, { waitForChange, nextLoopTurn });
     await s.director('DELETE', `/api/tasks/${key}`);
   }
 });

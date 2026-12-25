@@ -39,6 +39,23 @@ export class Awake {
     return this.naps.reduce((ms, nap) => ms - Math.max(0, nap.to - Math.max(nap.from, from)), at - from);
   }
 
+  // Milliseconds awake from one time to another, both in ms.
+  between(from, to) {
+    this.look();
+    return this.naps.reduce((ms, nap) => ms - Math.max(0, Math.min(nap.to, to) - Math.max(nap.from, from)), to - from);
+  }
+
+  // The time, in ms, from which the machine was awake for `ms` up to `to`.
+  before(ms, to) {
+    this.look();
+    let from = to - ms;
+    for (const nap of [...this.naps].sort((a, b) => b.to - a.to)) {
+      const asleep = Math.min(nap.to, to) - nap.from;
+      if (asleep > 0 && nap.to > from) from -= asleep;
+    }
+    return from;
+  }
+
   stop() {
     clearInterval(this.timer);
   }

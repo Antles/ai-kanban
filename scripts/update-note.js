@@ -1,9 +1,13 @@
 // What the program that updates the board (update-board.js) writes down while it is at it: data/update.json. The lead reads it, since it has to
 // be out of the way meanwhile, and the next update does, in case this one was killed in the middle.
 //
-// {pid, started, phase, asked: [pids of leads], from, to, image, backup, ...}. phase: "trying" (the board is as it was), "leads" (the same, and
-// the leads finish their turns), "exchange" (the board is away, or runs where nobody can reach it), "open" (people and agents are on the new
-// version, which is still being watched) or "restored" (it is on its way back, and its data is the one from before again).
+// {pid, started, phase, asked: [pids of leads], from, to, old_image, image, backup, since, lost, ...}. phase:
+//   "trying"    the board is as it was
+//   "leads"     the same, and the leads finish their turns
+//   "exchange"  the board is stopped. Its data, its folder and the name that Docker Compose starts it by are as they were
+//   "open"      those three change now, and people and agents get to the new version, which is still being watched
+//   "restored"  it is on its way back, and its data is the one from before again
+// since: the last thing in the board's record when it was stopped. What comes after that is somebody's work. lost: what was set aside on the way back.
 import fs from 'node:fs';
 import path from 'node:path';
 import { readJson, writeJson } from './files.js';
@@ -17,7 +21,7 @@ const pause = (ms, signal) =>
   });
 
 export const readNote = (files) => readJson(fileIn(files));
-export const writeNote = (files, note) => writeJson(fileIn(files), note, { mode: 0o600 });
+export const writeNote = (files, note) => writeJson(fileIn(files), note, { mode: 0o600, flush: true });
 export const endNote = (files) => fs.rmSync(fileIn(files), { force: true });
 
 // Whether the board isn't as it was, so that this has to be brought to an end, one way or the other.

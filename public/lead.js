@@ -2,12 +2,13 @@
 // The words of the brief can come from an agent or the web, so everything here is escaped or goes through markdown().
 import { betsHtml } from './bets.js';
 import { findingsHtml, placeOf } from './findings.js';
+import { listWith, seatFrom, teamHtml } from './lead-team.js';
 import { esc, markdown } from './markdown.js';
 import { menuButton } from './menu.js';
 import { addressOf, hereZone, updateHtml } from './updates.js';
 
-const TURN_NAMES = { draft_brief: 'Drafted the brief', check_brief: 'Checked the brief', choose: 'Chose what to build', challenge: 'Challenged a bet', look: 'Looked for evidence', check_findings: 'Checked what was found', look_up: 'Looked up what users could use instead', check_result: 'Checked whether a bet helped', trial: 'Tried two versions as a user' };
-const NOW_NAMES = { draft_brief: 'Drafting the brief', check_brief: 'Checking the brief', choose: 'Choosing what to build', challenge: 'Challenging a bet', look: 'Looking for evidence', check_findings: 'Checking what was found', look_up: 'Looking up what users could use instead', check_result: 'Checking whether a bet helped', trial: 'Trying two versions as a user' };
+const TURN_NAMES = { staff: 'Decided who works in the team', review_round: 'Reviewed the round', draft_brief: 'Drafted the brief', check_brief: 'Checked the brief', choose: 'Chose what to build', challenge: 'Challenged a bet', look: 'Looked for evidence', check_findings: 'Checked what was found', look_up: 'Looked up what users could use instead', check_result: 'Checked whether a bet helped', trial: 'Tried two versions as a user' };
+const NOW_NAMES = { staff: 'Deciding who works in the team', review_round: 'Reviewing the round', draft_brief: 'Drafting the brief', check_brief: 'Checking the brief', choose: 'Choosing what to build', challenge: 'Challenging a bet', look: 'Looking for evidence', check_findings: 'Checking what was found', look_up: 'Looking up what users could use instead', check_result: 'Checking whether a bet helped', trial: 'Trying two versions as a user' };
 const TURN_STATE = { running: ['chip-waiting', 'now'], done: ['chip-proven', 'done'], failed: ['chip-blocked', 'failed'], released: ['chip-pending', 'given back'] };
 const IN_HANDS = [
   { value: 'merged', label: 'Merged', hint: 'They use the base branch' },
@@ -26,14 +27,16 @@ function researchHtml({ research, looks }) {
 }
 
 // Why an agent can't work, other than its usage.
-const CANT = { signed_out: 'is signed out', offline: 'has no connection', missing: 'can’t be started', uncapped: 'may cost money with each use, and has no limit', asking: 'stopped at a question before it started' };
+const CANT = { signed_out: 'is signed out', offline: 'has no connection', missing: 'can’t be started', uncapped: 'may cost money with each use, and has no limit', asking: 'stopped at a question before it started', refused: 'isn’t started' };
+// What kept it from being started is in the reason, and without that the fix says little.
+const because = (o) => (o.why === 'refused' && o.reason ? `: ${esc(o.reason.replace(/\.$/, ''))}` : '');
 // Which agents can't work, and what a person can do about it. The Loop view shows the same.
 export const outHtml = (out, { fullDate }) =>
   (out ?? [])
     .map((o) => {
       const at = `<time datetime="${esc(o.until)}">${esc(fullDate(o.until))}</time>`;
       const state = (o.why ?? 'usage') === 'usage' ? `is out of usage until about ${at}` : (CANT[o.why] ?? `can’t work now${o.reason ? ` (${esc(o.reason)})` : ''}`);
-      return `<p class="small"><strong>${esc(o.agent)} ${state}.</strong>${o.fix ? ` To put that right: ${esc(o.fix)}.` : ''}</p>`;
+      return `<p class="small"><strong>${esc(o.agent)} ${state}${because(o)}.</strong>${o.fix ? ` To put that right: ${esc(o.fix)}.` : ''}</p>`;
     })
     .join('');
 
@@ -55,7 +58,7 @@ function restHtml({ rest, spent, out_of_usage: out, now }, { fullDate }) {
     rest ? `<p><strong>Resting until ${time(rest.until)}.</strong> ${esc(rest.note)}</p>` : `<p>${esc(now)}</p>`,
     next && `<p class="muted small">${next}</p>`,
     // What a person can put right stands out. The rest is only good to know.
-    ...(out ?? []).filter((o) => o.fix).map((o) => `<p class="small"><strong>${esc(o.agent)} ${CANT[o.why] ?? 'can’t work now'}.</strong> To put that right: ${esc(o.fix)}. The others go on meanwhile.</p>`),
+    ...(out ?? []).filter((o) => o.fix).map((o) => `<p class="small"><strong>${esc(o.agent)} ${CANT[o.why] ?? 'can’t work now'}${because(o)}.</strong> To put that right: ${esc(o.fix)}. The others go on meanwhile.</p>`),
     ...(out ?? []).filter(odd).map((o) => `<p class="small"><strong>${esc(o.agent)} can’t work now.</strong> ${esc(o.reason)}. It tries again at about ${time(o.until)}, and the others go on meanwhile.</p>`),
     rest?.why !== 'usage' && idle.length && `<p class="muted small">${idle.map((o) => (['usage', undefined].includes(o.why) ? `${esc(o.agent)} is out of usage until about ${time(o.until)}` : `${esc(o.agent)} ${CANT[o.why] ?? `can’t work now${o.reason ? ` (${esc(o.reason)})` : ''}`}, and tries again at about ${time(o.until)}`)).join('. ')}.</p>`,
     used.length && `<p class="muted small">Used ${spent.period === 'day' ? 'today' : 'this week'}: ${used.join(', ')}.</p>`,
@@ -151,6 +154,22 @@ function partHtml(p, view) {
   </section>`;
 }
 
+const ROUND_STATES = { preparing: 'the runner is checking it', review: 'waits for its final review', changes: 'didn’t pass, and waits for the fixes', merging: 'passed, and is being merged', merged: 'merged', nothing: 'there was nothing to merge', dropped: 'dropped' };
+
+// The finished work on its way to the main branch.
+function roundHtml(rounds) {
+  const r = rounds?.latest;
+  if (!rounds?.on && !r) return '';
+  const pull = r?.pull_request;
+  return `<div class="review-card round-card"><h3>Finished rounds</h3>
+    ${rounds.on ? `<p class="muted small">From <code>${esc(rounds.from)}</code> to ${rounds.to ? `<code>${esc(rounds.to)}</code>` : 'the main branch'}, after a final review. You can switch this off in the project’s settings.</p>` : '<p class="muted small">Switched off.</p>'}
+    ${r ? `<p><strong>Round ${r.number}</strong>: ${esc(ROUND_STATES[r.state] ?? r.state)}${pull ? ` · <a href="${esc(pull.url)}" target="_blank" rel="noopener">#${pull.number}</a>` : ''}${r.tasks.length ? ` · ${esc(r.tasks.join(', '))}` : ''}</p>` : ''}
+    ${r?.failed_first ? `<p class="small">${esc(r.failed_first.join(', '))} failed first on this round, and passed when run again.</p>` : ''}
+    ${r?.review ? `<p class="small"><strong>${esc(r.review.by)}:</strong> ${esc(r.review.reason)}</p>` : ''}
+    ${r?.problem ? `<div class="loop-banner"><p class="small"><strong>It waits:</strong> ${esc(r.problem.replace(/(?<![.!?])$/, '.'))}${r.fix ? ` ${esc(r.fix)}` : ''}</p></div>` : ''}
+  </div>`;
+}
+
 function turnsHtml(turns, { ago, fullDate }) {
   if (!turns.length) return '';
   return `<div class="review-card"><h3>What the lead did</h3>
@@ -165,11 +184,13 @@ function turnsHtml(turns, { ago, fullDate }) {
       .join('')}</ul></div>`;
 }
 
-// The whole view as HTML. view: {participants, editing, draft, onPick, ago, fullDate, taskLink}, findings: {data, ...} as findings.js
+// The whole view as HTML. view: {participants, editing, draft, onPick, ago, fullDate, taskLink, seat (of the team, as lead-team.js has it)}, findings: {data, ...} as findings.js
 // wants it, bets: {open, stopping, reason, from} as bets.js does, and updates: {shown, days, picked} as updates.js does
 export function leadHtml(lead, view) {
   return `<div class="review-main">${headHtml(lead, view)}
+    ${lead.team && ['running', 'paused'].includes(lead.status) ? teamHtml(lead.team, view) : ''}
     ${view.updates ? updateHtml(view.updates, view) : ''}
+    ${roundHtml(lead.rounds)}
     ${lead.mode === 'lead' ? deliveryHtml(lead, view) : ''}
     ${lead.bets && view.bets ? betsHtml(lead.bets, { ...view, ...view.bets }) : ''}
     <div class="review-card"><h2>The brief</h2>
@@ -185,6 +206,7 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
   let editing = null;
   let draft = '';
   let agents = null; // What is typed in the start form, so that a live update doesn't undo it.
+  let seat = null; // The agent of the team that is being changed: {was, seat}.
   const noFindings = () => ({ data: null, filter: 'open', open: new Set(), dismissing: null, reason: '', adding: null });
   let found = noFindings();
   const noBets = () => ({ open: new Set(), stopping: null, reason: '' });
@@ -199,7 +221,7 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
       root.innerHTML = placeholder();
       return;
     }
-    root.innerHTML = leadHtml(lead, { participants: agents ?? participants(), editing, draft, onPick: (value) => patchBrief({ in_hands_when: value }, 'Saved'), ago, fullDate, taskLink, bets, updates, onUpdate, findings: { ...found, onFilter } });
+    root.innerHTML = leadHtml(lead, { participants: agents ?? participants(), editing, draft, seat, onPick: (value) => patchBrief({ in_hands_when: value }, 'Saved'), ago, fullDate, taskLink, bets, updates, onUpdate, findings: { ...found, onFilter } });
   }
 
   async function onFilter(filter) {
@@ -216,7 +238,7 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
     const key = projectKey();
     if (!key) return;
     if (lead?.project !== key) {
-      [lead, editing, draft, agents, found, bets, updates] = [null, null, '', null, noFindings(), noBets(), noUpdates()];
+      [lead, editing, draft, agents, seat, found, bets, updates] = [null, null, '', null, null, noFindings(), noBets(), noUpdates()];
       render();
     }
     const { filter } = found;
@@ -244,8 +266,17 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
   }), done);
   const patchBrief = (body, done) => change(api(url('brief'), { method: 'PATCH', body }), done);
 
+  // was: the agent that the list has now under that name, null for one that is new. to: what it is to be, null to take it out.
+  const patchTeam = (was, to, done) => change(api(url('loop'), { method: 'PATCH', body: { participants: listWith(lead.team.agents.filter((a) => a.state !== 'leaving'), { was, seat: to }) } }).then((r) => {
+    seat = null;
+    return r;
+  }), done);
+
   root.addEventListener('input', (e) => {
-    if (e.target.closest('[data-form="brief"]')) draft = e.target.value;
+    if (e.target.closest('[data-form="team"]')) {
+      const { elements } = e.target.form;
+      seat.seat = { agent: elements.agent.value, cli: elements.cli.value, model: elements.model.value, roles: [...elements.role].filter((r) => r.checked).map((r) => r.value) };
+    } else if (e.target.closest('[data-form="brief"]')) draft = e.target.value;
     else if (e.target.name === 'participants') agents = e.target.value;
     else if (e.target.closest('[data-form="finding"]')) found.adding[e.target.name] = e.target.value;
     else if (e.target.closest('[data-form="dismiss"]')) found.reason = e.target.value;
@@ -258,6 +289,12 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
     if (form.dataset.form === 'lead') {
       const body = { mode: 'lead', time_zone: hereZone(), participants: parseParticipants(form.elements.participants.value) };
       if (await change(api(url('loop/start'), { method: 'POST', body }), 'Started the lead')) onLoop();
+      return;
+    }
+    if (form.dataset.form === 'team') {
+      const { was } = seat;
+      if (!seat.seat.roles.length) return void toast('Choose at least one thing that it does');
+      if (await patchTeam(was, seatFrom(seat.seat), was === null ? 'Added. It starts within seconds' : 'Saved')) onLoop();
       return;
     }
     if (form.dataset.form === 'finding') {
@@ -333,6 +370,16 @@ export function createLeadView({ root, api, attempt, toast, ago, fullDate, taskL
     } else if (action === 'cancel') {
       editing = null;
       render();
+    } else if (['team-add', 'team-edit', 'team-cancel'].includes(action)) {
+      const was = e.target.closest('[data-seat]')?.dataset.seat ?? null;
+      const { cli = '', model = '', roles = ['plan', 'implement', 'review'] } = lead.team.agents.find((a) => a.agent === was) ?? {};
+      seat = action === 'team-cancel' ? null : { was, seat: { agent: was ?? '', cli, model, roles } };
+      render();
+      root.querySelector(`[data-form="team"] [name="${was === null ? 'agent' : 'cli'}"]`)?.focus();
+    } else if (action === 'team-out') {
+      const { seat: name } = e.target.closest('[data-seat]').dataset;
+      const busy = lead.team.agents.find((a) => a.agent === name)?.state === 'working';
+      if (await patchTeam(name, null, busy ? `${name} leaves after its turn` : `${name} is out of the team`)) onLoop();
     } else if (action === 'add' || action === 'add-cancel') {
       found.adding = action === 'add' ? {} : null;
       render();

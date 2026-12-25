@@ -773,6 +773,44 @@ export const MIGRATIONS = [
     ended_at TEXT
   );
   CREATE INDEX deliveries_project ON deliveries(project_id, id);`,
+
+  // KB-156: the team of a lead, next to its participants: the program that starts and ends the agents, those that leave once their turn is
+  // over, and the list that the program was started with.
+  "ALTER TABLE project_loops ADD COLUMN team TEXT NOT NULL DEFAULT '{}';",
+  // KB-149: the rounds of a lead on their way to the main branch (src/rounds.js). state: preparing, review, changes, merging, merged,
+  // nothing or dropped. tasks: the keys of what it brings. waits: ids of the tasks it waits for after it didn't pass. upto: work that lands
+  // later is the next round's. reviews, checks, pull ({number, url, host}) and problem ({message, fix}) are JSON.
+  `CREATE TABLE rounds (
+    id         INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    number     INTEGER NOT NULL,
+    state      TEXT NOT NULL,
+    job_id     INTEGER,
+    head_sha   TEXT,
+    base_sha   TEXT,
+    pushed_sha TEXT,
+    main       TEXT,
+    merged_sha TEXT,
+    tasks      TEXT NOT NULL DEFAULT '[]',
+    waits      TEXT NOT NULL DEFAULT '[]',
+    reviews    TEXT NOT NULL DEFAULT '[]',
+    checks     TEXT NOT NULL DEFAULT '[]',
+    pull       TEXT,
+    problem    TEXT,
+    upto       TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX rounds_project ON rounds (project_id, id);`,
+
+  // KB-157: which CLI and model each turn of a lead was, so that it can see how each has done (staffing.js).
+  `ALTER TABLE lead_clock ADD COLUMN cli TEXT;
+  ALTER TABLE lead_clock ADD COLUMN model TEXT;`,
+
+  // KB-180: the person who wrote a lesson or switched it on, or null when only agents and the board itself did. Who switched on one that is
+  // there already wasn't written down, but who wrote it was.
+  `ALTER TABLE lessons ADD COLUMN by_person TEXT;
+  UPDATE lessons SET by_person = created_by WHERE lower(created_by) IN ('director', 'human') OR created_by COLLATE NOCASE IN (SELECT username FROM users);`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

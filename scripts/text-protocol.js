@@ -9,11 +9,21 @@ const section = (title, body) => (body ? `## ${title}\n${body}` : '');
 const bullets = (list) => list.map((l) => `- ${l}`).join('\n');
 const clip = (s, max) => (String(s ?? '').length > max ? `${String(s).slice(0, max)}\n… (cut)` : String(s ?? ''));
 
-function taskSections(t) {
+// Whole, under a heading of its own: a decision can have several paragraphs or lists.
+const decisionText = (d) => `### ${d.id}: ${d.title}\n${d.decision}${d.rationale ? `\n\nWhy: ${d.rationale}` : ''}`;
+
+// The decisions that the briefing only names. The board keeps its list within 1,500 characters as JSON, and as text, with these words, it is
+// shorter. closing: the line of the answer in which the agent can name one.
+const otherDecisionsText = ({ list, not_listed: more }, closing) =>
+  `You can't open these here. If a title seems to matter for this work, name it in ${closing}.\n${bullets([...list.map((d) => `${d.id}: ${d.title}`), ...(more ? [`and ${more} more`] : [])])}`;
+
+function taskSections(t, closing) {
   return [
     section('Task', `${t.key}: ${t.title}\n\n${t.description || ''}`.trim()),
     section('Acceptance criteria', has(t.criteria) ? t.criteria.map((c, i) => `${i + 1}. ${c.text}${c.done ? ` (done${c.evidence ? `: ${clip(c.evidence, 300)}` : ''})` : ''}`).join('\n') : ''),
     section('Project conventions', t.agent_brief),
+    section('Decisions that hold for this task', has(t.decisions) ? t.decisions.map(decisionText).join('\n\n') : ''),
+    section('Other decisions of the project, by title', t.other_decisions ? otherDecisionsText(t.other_decisions, closing) : ''),
     section('Who the product is for', productText(t.product)),
     section('Lessons from earlier reviews', has(t.lessons) ? bullets(t.lessons.map((l) => l.text)) : ''),
     section('Read first', has(t.context) ? bullets(t.context.map((c) => (typeof c === 'string' ? c : (c.path ?? c.ref ?? JSON.stringify(c))))) : ''),
@@ -23,6 +33,27 @@ function taskSections(t) {
 }
 const comments = (t, count = 6) =>
   section('Latest comments, newest last', has(t.comments) ? t.comments.slice(-count).map((c) => `${c.author}: ${clip(c.body, 3000)}`).join('\n\n') : '');
+
+// Rework that another agent built before: whose it was, why it isn't theirs now, and what they said about it.
+function takeoverSections(from) {
+  if (!from) return [];
+  const { author, why, builders = [], branch, commit, review, handoff } = from;
+  const more = builders.filter((b) => b !== author);
+  return [
+    section(
+      'Whose work you take over',
+      [
+        `${author} built this before, and now it is yours. Why: ${why}.`,
+        more.length ? `Built an earlier round too: ${more.join(', ')}.` : '',
+        branch ? `Its branch: ${branch}${commit ? ` (${commit.slice(0, 10)})` : ''}.` : commit ? `Its commit: ${commit.slice(0, 10)}.` : '',
+        review ? `What sent it back last: ${review.heading}${review.by === 'runner' ? '' : ` by ${review.by}`} (review round ${review.round}).` : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    ),
+    section(`What ${handoff?.submitted_by ?? author} said about it`, clip(handoff?.summary, 4000)),
+  ];
+}
 
 const PLAN_FORMAT = `${FENCE}json
 {
@@ -161,17 +192,29 @@ export function buildTextPrompt(turn, { project, agent, ...at }) {
     const byRunner = checks.filter((c) => c.required || c.required_when_paths?.length);
     const byAgent = checks.filter((c) => !byRunner.includes(c));
     const line = (c) => `${c.name}: \`${c.command}\``;
+    // Those of the runner's that are quick (quick_checks) are worth running before that too.
+    const quick = byRunner.flatMap((c) => (t.quick_checks ?? []).filter((q) => q.name === c.name).map((q) => ({ ...c, seconds: q.seconds })));
+    const own = byAgent.length > 0 || quick.length > 0;
     const runnerLine = (c) => (c.required ? line(c) : `${line(c)} (when changing ${c.required_when_paths.join(', ')})`);
     const checkSections = t.runner_checks
       ? [
           section('Checks the runner runs', `The runner runs these in a clean checkout after you finish, and sends the task back if one fails:\n${bullets(byRunner.map(runnerLine))}`),
-          section('Checks to run yourself', byAgent.length ? `The runner doesn't run ${byAgent.length === 1 ? 'this' : 'these'}:\n${bullets(byAgent.map(line))}` : ''),
+          section(
+            'Checks to run yourself',
+            [
+              byAgent.length ? `The runner doesn't run ${byAgent.length === 1 ? 'this' : 'these'}:\n${bullets(byAgent.map(line))}` : '',
+              quick.length ? `The runner runs ${quick.length === 1 ? 'this' : 'these'} too, but quickly, so find out before it does:\n${bullets(quick.map((c) => `${runnerLine(c)}, ${c.seconds} s`))}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n'),
+          ),
         ]
       : [section('Checks that must pass', checks.length ? bullets(checks.map(line)) : '')];
-    const whatToRun = t.runner_checks ? `run only the tests that cover your change${byAgent.length ? ' and the checks to run yourself' : ''}` : 'run the checks';
+    const whatToRun = t.runner_checks ? `run only the tests that cover your change${own ? ' and the checks to run yourself' : ''}` : 'run the checks';
     lines.push(
       t.accepted_work ? `# Resolve a merge conflict in accepted work\n${t.accepted_work.note}` : `# Do this task${turn.is_rework ? ' again: it was sent back, and the latest comments say why' : ''}`,
-      ...taskSections(t),
+      ...taskSections(t, 'SUMMARY (or BLOCKED)'),
+      ...takeoverSections(turn.rework_from),
       section('Where it was left', t.checkpoint?.body),
       comments(t),
       ...checkSections,
@@ -192,7 +235,7 @@ BLOCKED: <why, and what the next agent should know>`,
     const h = t.handoff ?? {};
     lines.push(
       `# Review another agent's work`,
-      ...taskSections(t),
+      ...taskSections(t, 'FEEDBACK'),
       section(`What ${h.submitted_by ?? 'the author'} says`, clip(h.summary, 4000)),
       section('The check it gives the project', h.first_check ? `\`${h.first_check.command}\`${h.first_check.setup ? `, after \`${h.first_check.setup}\`` : ''}. Once this is merged, all work has to pass it. The runner has tried that it passes. Break something that people use, and see whether it fails.` : ''),
       section('How to try it', clip(h.verify, 3000)),

@@ -115,6 +115,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   router.post('/api/projects/:key/loop/next', (ctx) => kanban.nextLoopTurn(ctx.params.key, ctx.body.agent ?? ctx.actor, ctx.body, ctx.signal));
   router.post('/api/projects/:key/loop/release', (ctx) => kanban.releasePlan(ctx.params.key, ctx.body, ctx.actor));
   router.post('/api/projects/:key/loop/resting', (ctx) => kanban.rests.report(ctx.params.key, ctx.body, ctx.actor));
+  router.post('/api/projects/:key/loop/team', (ctx) => kanban.leadTeam.sync(ctx.params.key, ctx.body));
   router.post('/api/projects/:key/loop/swap', (ctx) => kanban.swapLoopParticipant(ctx.params.key, ctx.body, as(ctx), { role: ctx.role }));
   router.post('/api/projects/:key/loop/complete', (ctx) => kanban.proposeLoopCompletion(ctx.params.key, ctx.body, as(ctx)));
   router.post('/api/projects/:key/loop/verify', (ctx) =>
@@ -124,6 +125,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   // The project lead: its brief, its turns and their answers
   router.get('/api/projects/:key/lead', (ctx) => kanban.lead.get(ctx.params.key));
   router.patch('/api/projects/:key/brief', (ctx) => kanban.lead.updateBrief(ctx.params.key, ctx.body, as(ctx), { role: ctx.role }));
+  router.get('/api/projects/:key/rounds', (ctx) => kanban.rounds.list(ctx.params.key));
   router.get('/api/projects/:key/bets', (ctx) => kanban.bets.list(ctx.params.key, ctx.query));
   router.get('/api/projects/:key/bets/:id', (ctx) => kanban.bets.get(ctx.params.key, ctx.params.id));
   router.post('/api/projects/:key/bets/:id/delivered', (ctx) => kanban.results.delivered(ctx.params.key, ctx.params.id, ctx.body, as(ctx), { role: ctx.role }));
@@ -172,8 +174,8 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   router.post('/api/projects/:key/usage', (ctx) => created(ctx, kanban.scores.report(ctx.params.key, ctx.body, ctx.actor)));
   router.get('/api/projects/:key/scoreboard', (ctx) => kanban.scores.scoreboard(ctx.params.key, ctx.query));
   router.get('/api/projects/:key/lessons', (ctx) => kanban.lessons.list(ctx.params.key, ctx.query));
-  router.post('/api/projects/:key/lessons', (ctx) => created(ctx, kanban.lessons.create(ctx.params.key, ctx.body, as(ctx))));
-  router.patch('/api/projects/:key/lessons/:id', (ctx) => kanban.lessons.update(ctx.params.key, ctx.params.id, ctx.body));
+  router.post('/api/projects/:key/lessons', (ctx) => created(ctx, kanban.lessons.create(ctx.params.key, ctx.body, as(ctx), { role: ctx.role })));
+  router.patch('/api/projects/:key/lessons/:id', (ctx) => kanban.lessons.update(ctx.params.key, ctx.params.id, ctx.body, as(ctx), { role: ctx.role }));
 
   // The host runner (scripts/runner.js): takes jobs and reports what it saw. Agents can read the status only.
   const runner = (ctx) => {

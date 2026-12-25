@@ -1,5 +1,6 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,6 +19,9 @@ before(async () => {
   log = path.join(dir, 'calls.log');
   const wrapper = path.join(dir, 'git');
   fs.writeFileSync(wrapper, `#!/bin/sh\necho "$*" >> "${log}"\nif [ -f "${dir}/slow" ]; then sleep 0.3; fi\nexec git "$@"\n`, { mode: 0o755 });
+  // A Mac looks at a new program before it runs it the first time, which on a busy one can outlast the time git gets. So that happens here.
+  execFileSync(wrapper, ['--version']);
+  fs.rmSync(log);
   s = await startServer();
   repo = tempRepo();
   repo.commit({ 'docs/combat.md': 'C-SPARK-1\n', 'docs/economy.md': 'x' }, 'docs');

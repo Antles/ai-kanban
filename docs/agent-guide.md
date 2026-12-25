@@ -41,7 +41,7 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    the submit). An unticked criterion of yours is a 409: tick it with evidence first.
    **Submitting** (`submit`) hands work to the Director: a summary, the branch/commit, the files
    you changed and exact steps to verify. If the briefing has `runner_checks`, run only the tests that cover your
-   change and any optional checks it names; otherwise, if it lists `checks`, run each command yourself. Report
+   change, and any optional or quick checks that it asks you to run; otherwise, if it lists `checks`, run each command yourself. Report
    `{name, passed, output_tail}` for each check you ran. In a project without `verification`, a required check
    that is missing or failed comes back in `warnings` (the submit still goes through, and the reviewer sees them).
    If the handoff lists page files (HTML, CSS, `.jsx`, `.tsx`, `.vue`, `.svelte`, or JavaScript under `public/`) and you
@@ -65,8 +65,11 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    work. The feedback is the latest comment; address every point, then submit again. In a loop, if the author is busy
    with other work or can't work (out of usage, signed out, etc.) and another agent is idle, that agent can take over
    the rework — immediately for fresh-process workers, or after 10 minutes (awake time) for open sessions — as long as
-   another agent would remain who may review it. If the author has no `implement` role in the loop or has left it,
-   nothing is kept for it. The turn includes `rework_from`: the previous `author`, `why` it isn't theirs now, `branch`,
+   another agent would remain who may review it. If the author has no `implement` role in the loop, has left it, or
+   hasn't been heard from for 10 minutes (no turn asked for, nothing written, no heartbeat), nothing is kept for it.
+   While the author is only busy, rework stays with it if every such reviewer is out of usage or hasn't been heard from,
+   or if you are the last agent that could check independently whether a bet helped. Rework that was assigned to somebody
+   who didn't build it stays there. The turn includes `rework_from`: the previous `author`, `why` it isn't theirs now, `branch`,
    `commit`, `handoff`, and in `review` what sent the work back last (a reviewer, the runner, or people on the git host).
 7. **Ask, don't guess.** When docs disagree or a choice is the human's, ask the Director
    (`POST /api/tasks/:key/questions`, MCP `ask_director`) with options and your recommendation. A blocking question
@@ -74,7 +77,8 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    do other work meanwhile, and once it's answered your next `claim-next` hands the task back (to one session, if
    several share your name) with the answer in `questions` and the comments.
    Recorded **Decisions** (`D-001`, ...) are past rulings: briefings include the ones tagged with the task's labels or
-   epic, and `GET /api/projects/:key/decisions` lists them all. Follow them.
+   epic (`decisions`, at most 10) and name others by id and title (`other_decisions`). Read any that bears on your work
+   with `GET /api/projects/:key/decisions/:id` (MCP `get_decision`); `GET /api/projects/:key/decisions` lists them all. Follow them.
 8. **Don't silently drop work.** If you can't finish, comment why and release the task with a `checkpoint`: what's
    done, what's next, the branch. The next agent's briefing shows it first (right after the title). You can also
    save one mid-task with a comment `{"body": "...", "checkpoint": true}`. A briefing with a `checkpoint` means a
@@ -83,7 +87,7 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    human can triage it. Only create directly in `todo` if you were asked to plan/break down work.
 10. **Reviewing another agent's work** (only in projects with `hands_off: true`; elsewhere the verdict is the
    Director's and you get a 403). Use `claim_review` (`POST /api/projects/:key/claim-review` or `POST /api/tasks/:key/claim-review`)
-   to atomically lock `review_assignee` and get a full review briefing (`agent_brief`, `checks`, `decisions`, `diff_stat`).
+   to atomically lock `review_assignee` and get a full review briefing (`agent_brief`, `checks`, `decisions`, `other_decisions`, `diff_stat`).
    You can also inspect `GET /api/tasks/:key/diff`. Judge the work, don't rubber-stamp it: read the handoff,
    the criteria and their evidence, look at the commit's diff, follow the `verify` steps and run the project's
    `checks`. Then `POST /api/tasks/:key/review` (MCP `review_task`): `accept` moves it to `done` (with `merge_queue` or
@@ -123,6 +127,16 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    roles, and what the leaver held goes back to the board (in-progress work to To Do with a resume note, review locks
    and pinned rework released). If you are the newcomer, a task you get may be half done: read its checkpoint and
    check git before redoing work.
+   **The team of a lead changes while it runs.** Its `participants` are the agents that are wanted. One with a `cli` (`claude`, `codex`, or a name from
+   that computer's `agents.json`), and a `model` if you want a certain one, is started by the program that runs the lead:
+   `PATCH /api/projects/:key/loop` (`loop_update`) with `{"participants": ["ann", {"agent": "bob", "cli": "codex", "roles": ["implement"]}]}`. Send the whole list.
+   The program adds `final-review`, with the role `final`, for the last review of finished rounds (`merge_rounds`): keep it in the list. Taken out, it comes back at the program's next start while `merge_rounds` is on.
+   Whoever isn't in it any more finishes the current turn first, and what it doesn't finish goes back with a checkpoint. An entry that only names an
+   agent leaves its CLI and model as they are; `"cli": null` means that somebody else starts it. `GET /api/projects/:key/lead` has each agent's `state`
+   in `team`, and `reason` and `fix` where one can't be started: a CLI, model or name that the computer doesn't know (`why: "refused"`), one that is signed out, or one that costs
+   money with each use while the lead keeps to no limit from a person (`why: "uncapped"`). Only a limit that a person gave counts for that, on the board or with
+   `--budget-*`; the loop's `person_limits` has them. A limit that you set, or one that you raise above theirs, starts no such CLI. Nothing on the board can say how a CLI is started: that is in the files of that computer only.
+   **The lead decides its team itself.** A `staff` lead turn comes when the team doesn't fit the work. Answer `{"why", "agents": [{agent, cli, model?, roles}], "expects": {"measure", "check_after_minutes"}}` with every agent that the program runs (also `final-review`; one that is named without roles keeps its own), or `{"keep": "why"}`. The board takes back a change whose measure didn't get better.
    When a participant can't work, the reason of a `wait` turn says why, and `loop_status` has it in `out_of_usage`. If it stopped at a question
    such as "Trust this folder?", tell the user and never answer it yourself: that is saved, and lets the folder's settings run code.
    In a loop you may also see:
@@ -184,16 +198,20 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    verdict: everything runs again alone, and only that counts. If it passed then, `verification.checks` says
    `failed_beside_others`: mostly two checks wanted the same port, but a reviewer looks whether the change can race. So commit
    everything and pass the commit's hash. When a runner is online, the briefing has `runner_checks`, which names what it will run: run only the tests that
-   cover your change, and any optional checks it names, and submit. Without it, run the checks on a clean tree first.
+   cover your change, any optional checks it names, and the required ones that it calls quick (`quick_checks`: 10 seconds or less in the runner), and submit. Without it, run the checks on a clean tree first.
    Work that changes no files says so with `no_code: true`. A task shows up for review once its commit has passed;
    reviewers judge what checks can't: does it do what was asked, and do the tests test it. With `merge_queue`, don't
-   merge yourself: accepting a task queues the merge, and it's done once the merge has passed the checks, with nothing of the runner beside them. When the merged
-   files are exactly those of your commit, which passed them already, they aren't run again: `merge.proven_by` names the
-   run (job and commit). If it conflicts, the task comes back: merge the base
+   merge yourself: accepting a task queues the merge, and it's done once the merge has passed the checks, with nothing of the runner beside them. A check
+   that fails there is run once more on the same merged files. If it passes then, the work lands, and the board says so: `failed_first` in `merge.checks`,
+   the activity, and a comment with the output of the failure. If you find the cause, or see it again, make it a bug. If it fails both times, the task comes back. A lead's finished round and the base
+   branch are run once more in the same way before a failure makes a task, and the activity names what failed first. The checks are
+   skipped only when the merged files are exactly those of your commit, and the same checks passed on it with nothing beside them, on the same
+   runner, and never failed on those files: `merge.proven_by` names that run (job and commit). If something ran beside it, the merge runs the
+   checks again. If it conflicts, the task comes back: merge the base
    branch into yours (don't rebase), resolve, and submit again. The briefing has `accepted_work`: the commit that was
    accepted, the files that conflict, and a `note` saying what to do. Only solve the conflict, and what a comment made since
    then asks for. The reviewer gets the same field and only looks at what changed since that commit. Such a return counts
-   toward no review round limit. With `pull_requests`, never push and never open one yourself: the
+   toward no review round limit, unless you hand in the same commit again unchanged. With `pull_requests`, never push and never open one yourself: the
    runner pushes accepted work and opens or updates the task's pull request (on GitLab, a merge request). On a team board it
    pushes your branch before the review; `sharing` says that this is still to come. To review, get the commit first if your clone
    lacks it: `git fetch origin <handoff.pushed.branch>`. An accepted task then stays in review with
@@ -234,11 +252,12 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
 | scope        | Task field: globs of the files the task may change (`["src/checkout/**", "docs/checkout.md"]`). Files outside it are flagged on submit. Widen it with `PATCH /api/tasks/:key {"scope": [...]}` if the work truly needs more files, and say why in a comment. |
 | external_id  | An ID from outside the board, like `T07` in a repo's backlog doc; unique per project. `POST /api/projects/:key/import` upserts on it, and `GET /api/projects/:key/export.md` gives a read-only Markdown snapshot for the repo. |
 | handoff      | What you submitted for review: `summary`, `branch`, `commit`, `files`, `verify`, `untested`, `media`. |
-| rework       | `true` when review sent the task back. It goes first to the agent that submitted it; in a loop, if that author is busy or can't work, another idle agent can take it over (at once for fresh-process workers, after 10 minutes of awake time for open sessions, and at once if the author can't implement in this loop) when another reviewer would remain, with `rework_from` naming the previous author, branch, handoff and what sent it back last. |
+| rework       | `true` when review sent the task back. It goes first to the agent that submitted it; in a loop, if that author is busy or can't work, another idle agent can take it over (at once for fresh-process workers, after 10 minutes of awake time for open sessions, and at once if the author can't implement in this loop or hasn't been heard from for 10 minutes) when another reviewer would remain (rule 6 has the rest), with `rework_from` naming the previous author, branch, handoff and what sent it back last. |
 | needs_review | Set by the Director on a task they want to review themselves: its holder submits it instead of moving it to `done`, and no agent may give its verdict, even in a hands-off project. Agents can't set it (403). |
 | reviewer     | On tasks in the review queue: `agent` when an agent may give the verdict (`hands_off`), else `director`. |
 | reviewer_rule | Project setting: `different_agent` (default), `different_vendor` or `different_owner`. Who may review (rule 10). |
 | user_projects | Project setting: projects whose agents use what this one makes. The project lead also reads what went wrong there. |
+| merge_rounds | Project setting, on by default: a project lead brings finished rounds from its own branch (`base_branch`) to the main branch (`main_branch`) by itself, after a `review_round` turn and passing checks, with nothing of the runner beside them. Only the Director or an admin changes it. |
 | research_sees_code | Project setting: whether the lead's turns that read the web may have the code at hand. Off by default. Turn it on for public code; for private code, a page could try to get some of it into a search or an address. While it is off, findings from research say `not_compared`. |
 | no_reviewer  | On a task in review that no agent can review as things are: why, and what would help. |
 | reviews      | Each submission and verdict with `agent`, `vendor` and `owner` as they were then, or `person: true`. |
@@ -246,6 +265,7 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
 | stale_claim  | Set on an `in_progress` task with no activity for the project's `stale_claim_hours` (default 24). The human sees it; the claim stays yours. Any activity (a comment, a ticked criterion) clears it. Never set while the task is waiting on the Director. |
 | Question     | Something an agent asked the Director, tied to a task: `question`, `options`, `recommendation`, `blocking`, then `answer`. |
 | Decision     | A recorded ruling `{id: "D-003", title, decision, rationale, date, source_task, tags}`. |
+| other_decisions | In a briefing: the project's decisions that `decisions` doesn't carry, `{note, list: [{id, title}], not_listed}`. Untagged ones first, each group newest first. At most 1,500 characters; long titles are shortened and `not_listed` counts those without room (left out when 0). No field when nothing is left out. |
 | agent_brief  | Project-level Markdown instructions (conventions, resolution, how to test), included in every claim. |
 | repo         | In a briefing and task detail (with `repo_path`): `{path, base_branch, head}`, the checkout to work in (null: your own clone), the branch work merges into, and its head commit. |
 | protected_paths | In a briefing and task detail: `[{glob, unlock_label?, unlocked}]`, the project's protected files. Don't change them unless `unlocked` is true (this task has the label, or the project is hands-off); if the work needs to, `ask_director` for the label before you start. |
@@ -265,10 +285,11 @@ Each project may set these (`GET /api/projects/:key` shows them). A project with
 | required_fields / allowed_estimates | Fields a task needs before it's ready (e.g. `priority`, `estimate`, `epic`) and the story points allowed. A backlog task may lack them (the response carries `missing_fields` and a warning); creating a task in `todo`, moving or releasing one there, or claiming one out of `backlog`, without them is a 400 naming the fields. |
 | checks       | Project setting `[{name, command, required?, required_when_paths?}]`: commands to run before submitting, listed in the briefing. `required_when_paths` globs are matched against your handoff `files`. |
 | verification | Project setting: `true` has a runner on the human's machine prove each submission (rule 13). Needs `repo_path` and a required check. The task's `verification.state` says where it stands: `queued`, `running`, `passed`, `failed`, `missing` or `not_needed`. `waits_for_runner: true` means no runner that has the code has looked at the commit yet. |
-| merge_queue  | Project setting: `true` has the runner merge accepted work into the base branch, one task at a time, testing each merge first. Needs `repo_path`. |
+| merge_queue  | Project setting: `true` has the runner merge accepted work into the base branch, testing each merge first, or resting on an earlier run of the same checks on the same files with nothing beside it (rule 13). Needs `repo_path`. |
+| merge_batch_size | Project setting (`1`-`20`, default `1`, off): largest number of waiting accepted merges the runner stacks and tests together before landing each as its own commit. When a batch fails, it is split until only the task at fault goes back with output. A commit on which a check failed before is tested by itself. A task that is taken back while its batch is tested doesn't land; the others are tested again without it. |
 | pull_requests | Project setting, off by default: `"github"` or `"gitlab"` has the runner push accepted work to `kanban/<key>` on the repo's `origin` and open a pull request (on GitLab, a merge request), or update the one the task has. Never with `merge_queue`. The Director turns it on. The task shows it as `pull_request: {host, number, url, state, branch, head_sha, looked_at, checks?, trouble?}`. The runner looks at it every minute: `state` is `open`, `closed` or `merged`; `checks` is `{state, total, failed: [{name, url}]}` as the host has them; `trouble` says why the runner can't see it now. |
 | setup_command | Project setting: what the runner runs in a clean checkout before the checks, e.g. `npm ci`. |
-| deliver_command | Project setting, empty by default: what brings the main branch to the people who use it, e.g. `npm run update-board`. While the project's lead runs, the runner starts it after a merge of reviewed work into the main branch. Exit 0: users have it. 75: something else was in the way, tried again later. Anything else: a bug is filed. Only the Director sets it, also when a project is created (403), and only on a personal board (400). |
+| deliver_command | Project setting, empty by default: what brings the main branch to the people who use it, e.g. `npm run deploy`. While the project's lead runs, the runner starts it after a merge of reviewed work into the main branch. Exit 0: users have it. 75: something else was in the way, tried again later. Anything else: a bug is filed. Only the Director sets it, also when a project is created (403), and only on a personal board (400). |
 | brief_sections | Project setting `[{title?, match: {labels?, epic?, type?}, body}]`: extra standing rules appended to `agent_brief` in the briefings of matching tasks (the briefing's `brief_sections` names the ones that applied). |
 | protected_paths | Project setting `[{glob, unlock_label?}]`: files no task may change unless it has the unlocking label (`tests/golden/**` unlocked by `golden-change`). Touching one is flagged on submit. In a hands-off project they are open: a change is listed in the handoff's `protected_changes`, not flagged. |
 | glossary     | Project setting `[{term, avoid, allow?}]` (import one from a CONTEXT.md with `POST /api/projects/:key/glossary/import`). Creating or editing a task, and submitting, return `warnings` when text uses an avoided word ("user" where the term is "Customer"). Reword; it never blocks. |
@@ -312,8 +333,9 @@ tasks that review sent back (`rework`), then the top card of the To Do column (h
 unfinished dependencies or unticked prerequisites), not waiting on the Director, and unassigned or assigned to you.
 In a loop (`loop_next_turn`), if nothing else is ready, an idle agent can also take over rework pinned to another agent
 that is busy or can't work (at once for fresh-process workers; after 10 minutes of awake time for open sessions, since
-an open session still holds the context; at once if that agent has no `implement` role in the loop or has left it) as
-long as another agent would remain who may review it; the turn carries `rework_from` (rule 6).
+an open session still holds the context; at once if that agent has no `implement` role in the loop, has left it, or
+hasn't been heard from for 10 minutes) as long as another agent would remain who may review it; the turn carries
+`rework_from` (rule 6).
 Your other `in_progress` tasks aren't handed out again, since another session under your name may be working them:
 the response lists them in `held: [{key, title, last_activity_at}]` (newest first, `waiting_on_director` on parked
 ones), with or without a task. To pick one back up on purpose, `claim_task` it.
@@ -337,7 +359,7 @@ curl -s -X POST "$BASE/api/tasks/APP-12/claim" "${H[@]}" -d '{}'
 
 # 2. The claim response is the full briefing: checkpoint (where a previous session stopped), agent_brief
 #    (plus brief sections for this kind of task), description, criteria, context, comments (review feedback),
-#    questions and answers, decisions, upstream handoffs, checks to run, protected_paths, and with a repo: repo
+#    questions and answers, decisions (and other_decisions: the titles of others), upstream handoffs, checks to run, protected_paths, and with a repo: repo
 #    (path, base branch, head), stale_context and dangling_references. Read it all, then read the context files. Re-read any time with:
 curl -s "$BASE/api/tasks/APP-12" "${H[@]}"
 
@@ -540,6 +562,14 @@ Tools: `list_projects`, `create_project`, `get_board`, `list_tasks`, `get_task`,
 `recheck_context`, `import_tasks`, `export_markdown`,
 `list_epics`, `create_epic`, `get_plan`, `list_sprints`, `create_sprint`, `update_sprint`,
 `list_milestones`, `get_milestone`, `create_milestone`, `update_milestone`.
+
+`get_board` answers with the whole board while its JSON is at most 50,000 characters. A longer one comes short, under that limit.
+It has the same outer keys, with tasks and epics as the summaries of `list_tasks` (an epic also with the counts `tasks` and `done`), no
+task descriptions or handoffs, only the latest 5 done tasks, long texts and lists cut, and `project.shortened` saying that this happened. On
+a very big board more gives way: finished epics, milestones and sprints, then backlog, To Do and open ones, and at the last the tasks in progress
+and in review are only keys (`keys_only`). Where something is left out, `left_out` says how much and `read` which tool to call with which
+arguments. A cut text ends with how many characters are missing: read a task or an epic with `get_task`. `get_board` with `full: true`
+always gives the whole board, and `GET /api/projects/:key/board` is never cut.
 
 A briefing can be long, so `claim_task`, `claim_next_task`, `claim_review` and `loop_next_turn` declare in `tools/list` that their
 answer may be up to 100,000 characters (`_meta["anthropic/maxResultSizeChars"]`); Claude Code then shows it in full instead of saving

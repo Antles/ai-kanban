@@ -20,10 +20,8 @@ const NO_LONGER = { new: 'nobody has checked it', wrong: 'it was wrong', dismiss
 const MOST_AT_ONCE = 50;
 // What is under way, as a choosing turn gets it. It is short, is made shorter when it would crowd out the findings, and says what it leaves out.
 const MAX_UNDER_WAY = { tasks: 40, files: 6, tasks_size: 12_000, bets: 20, bets_size: 7_000 };
-const MAX_BUGS_SEEN = 3;
-// What a big bet may build before its smallest version has helped, and what one follow-up may take.
-const MAX_FIRST_TASKS = 3;
-const MAX_EXPERIMENT_TURNS = 20;
+// How many tasks the smallest version of a big bet, or a follow-up, takes when the bet doesn't say. The lead says (first_tasks).
+const USUAL_FIRST_TASKS = 3;
 const MAX_TURNS = 200;
 const MAX_CHANGES = 2;
 const MAX_PLANS = 2;
@@ -72,6 +70,7 @@ const BET_FORMAT = {
   outcomes: [{ if: 'Only for an experiment. What it may show', then: 'What we do then' }],
   big: false,
   smallest: 'Only if big: the smallest version that shows whether the idea works',
+  first_tasks: `Only if big: how many tasks that smallest version takes, and at most as many a follow-up. ${USUAL_FIRST_TASKS} if left out`,
   competitor: 'Only if it comes from what a competitor has: why these users would care, and how it fits what makes this product different',
 };
 
@@ -91,7 +90,7 @@ export const BET_TURNS = {
           `Send the whole bet again, not only what changed. ${SHORT} You change no files and run no commands.`
         : 'Go in this order. ' +
           '1. What would help these users most? Rank what the findings and the open work point to by that alone, and write the ranking down before you think about effort. Between ideas of similar value, the one from research goes first, then what users report. ' +
-          `2. What is the smallest version of it? If nobody knows whether it would work, make it an experiment: at most ${MAX_EXPERIMENT_TURNS} agent turns, and it says what we do for each outcome. If it is big (a major feature, or a change of direction), say what the smallest version is that shows whether the idea works. Only that is built first. ` +
+          `2. What is the smallest version of it? If nobody knows whether it would work, make it an experiment: as few agent turns as answer the question (say how many in "turns"), and it says what we do for each outcome. If it is big (a major feature, or a change of direction), say what the smallest version is that shows whether the idea works. Only that is built first. ` +
           '3. How would we see that it helped? The measure is about what users get, never about which files change. ' +
           'A bet rests on findings. One that holds only partly counts in its narrower wording. For each finding with compare: true, look in the code and write under "here" what the product does about it today: if it is there already, don\'t bet on it. ' +
           'That a competitor has something is no evidence by itself. ' +
@@ -715,7 +714,7 @@ export class Bets {
       measured_in: where,
       check_after_days: this.whole(problems, bet.check_after_days, `${at}check_after_days`, where === 'history' ? 1 : 0, MAX_CHECK_DAYS, `how many days after users have it we look${where === 'history' ? ' (in the history something has to happen first)' : ''}`),
       gives_up_when: say('gives_up_when', 600, 'what would make us stop'),
-      turns: this.whole(problems, bet.turns, `${at}turns`, 1, kind === 'experiment' ? MAX_EXPERIMENT_TURNS : MAX_TURNS, `about how many agent turns it takes${kind === 'experiment' ? ' (make a larger experiment smaller)' : ''}`),
+      turns: this.whole(problems, bet.turns, `${at}turns`, 1, MAX_TURNS, 'about how many agent turns it takes'),
     };
     if (!['product', 'history', 'trial'].includes(where)) problems.push(`${at}measured_in must be product, history or trial`);
     if (where === 'history' && bet.counted_by) {
@@ -733,6 +732,7 @@ export class Bets {
     }
     const big = bet.big === true || String(bet.big).toLowerCase() === 'true';
     if (big) terms.smallest = say('smallest', 1000, 'it is big, so say what its smallest version is that shows whether the idea works');
+    if (big && bet.first_tasks !== undefined && bet.first_tasks !== null) terms.first_tasks = this.whole(problems, bet.first_tasks, `${at}first_tasks`, 1, MOST_AT_ONCE, 'how many tasks its smallest version takes');
     const competitor = say('competitor', 800);
     if (competitor) terms.competitor = competitor;
     return { title, kind, big, terms, evidence };
@@ -830,7 +830,7 @@ export class Bets {
   bugsSeen(project, agent, given, ts) {
     const findings = [];
     const lost = [];
-    for (const raw of array(given).slice(0, MAX_BUGS_SEEN)) {
+    for (const raw of array(given).slice(0, MOST_AT_ONCE)) {
       const { title, claim, affects, file, quote, same_as: sameAs } = object(raw);
       try {
         const made = this.kanban.findings.insert(project, { kind: 'code', title, claim, affects, file, quote, same_as: sameAs }, agent, { ts });
@@ -1072,13 +1072,18 @@ export class Bets {
     this.q('UPDATE bets SET planned = planned + 1 WHERE id = ?').run(bet.id);
   }
 
+  firstTasks(bet) {
+    return JSON.parse(bet.terms).first_tasks ?? USUAL_FIRST_TASKS;
+  }
+
   // What a planning turn for a bet gets.
   planTurn(betId) {
     const row = this.q('SELECT * FROM bets WHERE id = ?').get(betId);
     const project = this.q('SELECT * FROM projects WHERE id = ?').get(row.project_id);
     const { now: _, ...bet } = this.format(row);
     const { total, shelved } = this.tasksOf(row);
-    const room = ['smallest', 'follow_up'].includes(row.stage) ? MAX_FIRST_TASKS - (total - shelved) : null;
+    const first = this.firstTasks(row);
+    const room = ['smallest', 'follow_up'].includes(row.stage) ? first - (total - shelved) : null;
     const underWay = this.underWay(project.id, row);
     return {
       bet,
@@ -1089,9 +1094,9 @@ export class Bets {
       instructions:
         `${bet.ref} was accepted. Plan its tasks: small, each checkable by itself, in status "todo", with epic "${bet.epic}". ` +
         (row.stage === 'smallest'
-          ? `It is a big bet, so plan only its smallest version, in at most ${MAX_FIRST_TASKS} tasks. The rest follows once that has helped. `
+          ? `It is a big bet, so plan only its smallest version, in at most ${first} tasks. The rest follows once that has helped. `
           : row.stage === 'follow_up'
-            ? `It is built, and a check found that it helps, but not enough: see its last result. Plan one follow-up in at most ${MAX_FIRST_TASKS} tasks, about what follow_up in that result says. There is no second one. `
+            ? `It is built, and a check found that it helps, but not enough: see its last result. Plan one follow-up in at most ${first} tasks, about what follow_up in that result says. There is no second one. `
             : row.stage === 'rest'
               ? 'It is a big bet whose smallest version is built and has helped: see its last result. Plan the rest now, from what that result showed. Leave out what turned out to be of no use. '
               : '') +
@@ -1142,8 +1147,9 @@ export class Bets {
     if (this.unannounced(bet)) throw new ApiError(409, `${ref} is a big bet, and its smallest version helped. The rest is planned once a daily update has named it, ${this.kanban.updates.goesOut(bet.project_id)}, so that a person can object first${apart}`);
     if (!['smallest', 'follow_up'].includes(bet.stage)) return;
     const { total, shelved } = this.tasksOf(bet);
-    if (total - shelved < MAX_FIRST_TASKS) return;
-    throw new ApiError(409, `${bet.stage === 'smallest' ? `${ref} is a big bet, and has the ${MAX_FIRST_TASKS} tasks that its smallest version may take. The rest is planned once that has helped` : `${ref} has the ${MAX_FIRST_TASKS} tasks that a follow-up may take`}${apart}`);
+    const first = this.firstTasks(bet);
+    if (total - shelved < first) return;
+    throw new ApiError(409, `${bet.stage === 'smallest' ? `${ref} is a big bet, and has the ${first} tasks that its smallest version may take. The rest is planned once that has helped` : `${ref} has the ${first} tasks that a follow-up may take`}${apart}`);
   }
 
   // A person objects. Work on the bet stops at once; what is merged stays.

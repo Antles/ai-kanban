@@ -941,7 +941,7 @@ test('when somebody takes the limit away while the lead runs, an agent that pays
     await until(async () => (await out()) === 'zed: uncapped');
     // The bridge tells the board first, and writes its line once the board has answered.
     await until(() => log.some((l) => l.startsWith('zed: it may cost money')));
-    assert.match(log.join('\n'), /zed: it may cost money with each use, and the lead has no limit .*To put that right: start the lead again with a limit.* or as soon as that is over/);
+    assert.match(log.join('\n'), /zed: it may cost money with each use, and the lead has no limit from a person .*To put that right: start the lead again with a limit.* or as soon as that is over/);
     const last = asked().zed;
     await until(() => at > Date.now() + 9 * HOUR);
     assert.equal(asked().zed, last, 'also after its longest rest');

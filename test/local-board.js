@@ -1,5 +1,6 @@
 // A board that runs as plain programs on this machine, in the place of the one in Docker (scripts/board-docker.js), so that the update of a board
 // can be tried whole and without Docker. An "image" is a folder with the files of one commit. What is asked of a container is asked of a program.
+// byHand() is what a person does with Docker Compose.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -68,7 +69,7 @@ class Program {
 
   async ready() {
     for (const until = Date.now() + 30_000; Date.now() < until && (await this.runs()); await new Promise((r) => setTimeout(r, 50))) if ((await this.ask('GET', '/api/health')).status === 200) return;
-    throw new Error(`It didn't start. What it said:\n${this.said}`);
+    throw Object.assign(new Error(`It didn't start. What it said:\n${this.said}`), { failed: true });
   }
 
   async end() {
@@ -85,15 +86,24 @@ export class LocalBoard extends DockerBoard {
   static async start(repo, commit, { live = {} } = {}) {
     const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'local-board-')));
     const board = new LocalBoard('local', repo.dir);
-    Object.assign(board, { docker: async () => assert.fail('no Docker here'), home, live, programs: new Set(), asked: [], commit: null, created: new Date().toISOString(), port: await freePort(), suite: { passed: true, failed: [], again: [], files: 100, output: '', seconds: 60 } });
+    Object.assign(board, { docker: async () => assert.fail('no Docker here'), home, live, programs: new Set(), asked: [], commit: null, commits: new Map(), files: [path.join(repo.dir, 'docker-compose.yml')], project: 'local', created: new Date().toISOString(), port: await freePort(), suite: { passed: true, failed: [], again: [], files: 100, output: '', seconds: 60 } });
     board.db = path.join(home, 'live', 'kanban.db');
     fs.mkdirSync(path.dirname(board.db));
     board.url = `http://127.0.0.1:${board.port}`;
-    board.image = await board.build(commit);
+    // What "docker compose up" starts: the image that the name means now.
+    board.tag = 'local:latest';
+    board.tagged = (await board.build(commit)).id;
     board.asked.length = 0;
-    board.commit = commit;
-    await board.up(board.image);
-    return board;
+    await board.up(board.tagged);
+    return board.look();
+  }
+
+  // docker compose up -d, or with --build. It starts nothing if that version runs already.
+  async byHand({ build = false } = {}) {
+    if (build) this.tagged = (await this.build(execFileSync('git', ['-C', this.repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim())).id;
+    if ((await this.now?.runs()) && this.now.dir === this.tagged) return;
+    await this.now?.end();
+    await this.up(this.tagged);
   }
 
   async up(image) {
@@ -101,23 +111,38 @@ export class LocalBoard extends DockerBoard {
     await this.now.ready();
   }
 
+  // The container that is there, also when it is stopped.
   async look() {
+    this.image = this.now?.dir ?? this.last ?? this.tagged;
+    this.commit = this.commits.get(this.image) ?? null;
     return this;
   }
-  async clearUp() {}
+  async clearUp() {
+    await this.apart?.end();
+  }
   async check() {}
-  async tidy() {
+  async tidy(names) {
     this.asked.push('tidy');
+    return names;
+  }
+  async replaced() {
+    return this.now?.dir !== this.image;
+  }
+
+  // The "image" of a commit.
+  dirOf(commit) {
+    return path.join(this.home, `image-${commit.slice(0, 12)}`);
   }
 
   async build(commit) {
     this.asked.push('build');
-    const dir = path.join(this.home, `image-${commit.slice(0, 12)}`);
+    const dir = this.dirOf(commit);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir);
       execFileSync('sh', ['-c', `git -C "${this.repo}" archive --format=tar ${commit} | tar x -C "${dir}"`]);
     }
-    return dir;
+    this.commits.set(dir, commit);
+    return { name: `local:${commit.slice(0, 12)}`, id: dir };
   }
 
   async testOnLinux(commit, node) {
@@ -149,11 +174,12 @@ export class LocalBoard extends DockerBoard {
   }
   async keepImage(before) {
     this.asked.push('keep');
-    return `before-${before.slice(0, 12)}`;
+    return { name: `local:before-${before.slice(0, 12)}`, id: this.image };
   }
 
   async stop() {
     this.asked.push('stop');
+    this.last = this.now?.dir ?? this.last;
     await this.now?.end();
     this.now = null;
   }
@@ -164,13 +190,29 @@ export class LocalBoard extends DockerBoard {
     return run(process.execPath, [...quiet, '-e', script], { cwd: image, env });
   }
 
-  async openAside(image) {
+  async openAside(image, backup) {
     this.asked.push('aside');
-    return new Program(this, image, this.db, await freePort(), { ...this.live, ASIDE: '1' }).start();
+    const dir = path.join(this.home, 'copy-aside');
+    fs.mkdirSync(dir);
+    fs.copyFileSync(path.join(this.home, 'backups', backup), path.join(dir, 'kanban.db'));
+    this.apart = new Program(this, image, path.join(dir, 'kanban.db'), await freePort(), { ...this.live, ASIDE: '1' }).start();
+    const { end } = this.apart;
+    this.apart.end = async () => {
+      await end.call(this.apart);
+      fs.rmSync(dir, { recursive: true, force: true });
+    };
+    return this.apart;
   }
 
+  // cantStart(image): why Docker itself couldn't start this one, for the tests of that.
   async open(image) {
     this.asked.push('open');
+    this.tagged = image;
+    if (this.now?.dir === image && (await this.now.runs())) return;
+    await this.now?.end();
+    [this.now, this.last] = [null, image];
+    const why = this.cantStart?.(image);
+    if (why) throw new Error(why);
     await this.up(image);
     this.running = image;
   }
@@ -196,7 +238,7 @@ export class LocalBoard extends DockerBoard {
 }
 
 // Once somebody has stopped the update (place.signal), each of these is refused, as every call to Docker is (run() in board-docker.js). What clears up isn't.
-for (const [from, names] of [[LocalBoard, ['look', 'check', 'tidy', 'build', 'testOnLinux', 'copies', 'keepImage', 'stop', 'beside', 'openAside', 'open', 'ask', 'facts', 'runs', 'ready']], [Program, ['ask', 'facts', 'ready']]]) {
+for (const [from, names] of [[LocalBoard, ['look', 'check', 'tidy', 'replaced', 'build', 'testOnLinux', 'copies', 'keepImage', 'stop', 'beside', 'openAside', 'open', 'ask', 'facts', 'runs', 'ready']], [Program, ['ask', 'facts', 'ready']]]) {
   for (const name of names) {
     const real = from.prototype[name];
     from.prototype[name] = async function (...args) {

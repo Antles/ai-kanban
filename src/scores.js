@@ -96,7 +96,7 @@ export class Scores {
   // runner, a reviewer, or a failed merge.
   submissions(projectId, since = '') {
     const events = this.q(
-      `SELECT a.task_id, a.actor, a.action, a.detail, a.created_at, t.type FROM activity a JOIN tasks t ON t.id = a.task_id
+      `SELECT a.id, a.task_id, a.actor, a.action, a.detail, a.created_at, t.type FROM activity a JOIN tasks t ON t.id = a.task_id
        WHERE a.project_id = ? AND a.created_at >= ? AND a.action IN ('claimed', 'submitted', 'reviewed', 'verify_failed', 'merge_failed', 'merged', 'pull_request_changes') ORDER BY a.id`,
     ).all(projectId, since);
     const out = [];
@@ -106,12 +106,15 @@ export class Scores {
     for (const e of events) {
       const detail = JSON.parse(e.detail);
       if (e.action === 'claimed') {
-        claimed.set(e.task_id, e);
+        // An agent that claims what it is at work on already only reads its briefing again: its time goes on from the first claim.
+        const again = detail.changes?.status?.[0] === 'in_progress' && same(detail.changes.assignee?.[0], e.actor);
+        if (!again || !claimed.has(e.task_id)) claimed.set(e.task_id, e);
         continue;
       }
       if (e.action === 'submitted') {
         const start = claimed.get(e.task_id);
         const s = {
+          id: e.id,
           task_id: e.task_id,
           type: e.type,
           agent: e.actor,

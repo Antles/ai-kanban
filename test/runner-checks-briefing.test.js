@@ -169,3 +169,76 @@ test('with verification off, nothing changes even when a runner is online', asyn
   assert.match(turn.instructions, /run the briefing checks/);
   assert.doesNotMatch(turn.instructions, /runner/);
 });
+
+test('required checks that the runner lately passed quickly are named as worth running before handing in', async () => {
+  const checks = [
+    { name: 'unit tests', command: 'npm test', required: true },
+    { name: 'types', command: 'npm run types', required: true },
+    { name: 'replays', command: './replay.sh', required_when_paths: ['sim/**'] },
+    { name: 'lint', command: 'npm run lint' },
+  ];
+  const repo = await makeProject('QUICK', { checks });
+  repo.commit({ 'README.md': 'hi\n' });
+  const runner = runnerClient({ url: s.base, projects: ['QUICK'], name: 'r-quick' });
+  assert.equal(await runner.claim(0), null);
+  let n = 0;
+  const brief = async () => s.rpc('claim_task', { task: (await s.rpc('create_task', { project: 'QUICK', title: `task ${++n}`, status: 'todo' })).key }, `agent${n}`);
+  // Hands in work and says how each check of it went: {name: ms}, or {name: -ms} for one that failed.
+  const ran = async (times, { file = 'sim/a.txt' } = {}) => {
+    const task = await brief();
+    repo.git('checkout', '-q', '-B', `w${n}`, 'main');
+    const commit = repo.commit({ [file]: `${n}\n` });
+    repo.git('checkout', '-q', 'main');
+    assert.equal((await s.call('POST', `/api/tasks/${task.key}/submit`, { summary: 'did it', commit }, `agent${n}`)).status, 200);
+    const job = await runner.claim(0);
+    const results = Object.entries(times).map(([name, ms]) => ({ name, passed: ms > 0, exit_code: ms > 0 ? 0 : 1, duration_ms: Math.abs(ms), output_tail: '' }));
+    const passed = results.every((r) => r.passed);
+    await runner.finish(job.id, { status: passed ? 'passed' : 'failed', lease: job.lease, checks: results });
+    // Out of the way of the loop below.
+    if (passed) assert.equal((await s.director('POST', `/api/tasks/${task.key}/review`, { verdict: 'accept' })).status, 200);
+  };
+  const quick = async () => (await brief()).quick_checks;
+
+  const before = await brief();
+  assert.equal(before.quick_checks, undefined, 'nothing is known yet');
+  assert.doesNotMatch(before.runner_checks, /quick/);
+
+  // How soon it fails says nothing about how long it takes.
+  await ran({ 'unit tests': -300, types: -300, replays: -300 });
+  assert.equal(await quick(), undefined);
+
+  await ran({ 'unit tests': 95_000, types: 2_100, replays: 10_000 });
+  const b = await brief();
+  assert.deepEqual(b.quick_checks, [{ name: 'types', seconds: 2 }, { name: 'replays', seconds: 10 }]);
+  assert.match(b.runner_checks, /commit, and submit with that commit\. Before you hand it in, also run the required checks that are quick in the runner: types \(`npm run types`, 2 s\), replays \(`\.\/replay\.sh`, 10 s, when changing sim\/\*\*\)\.$/);
+
+  // In the turn, and in the prompt of an agent that only reads text.
+  await s.rpc('create_task', { project: 'QUICK', title: 'in the loop', status: 'todo' });
+  await s.rpc('loop_start', { project: 'QUICK', goal: 'Build it', participants: ['ann', 'bob'] }, 'ann');
+  const turn = await s.rpc('loop_next_turn', { project: 'QUICK', agent: 'ann' });
+  assert.match(turn.instructions, /if a check fails\. Before you hand it in, also run the required checks that are quick in the runner: types \(`npm run types`, 2 s\), replays .*\. Then call loop_next_turn again\.$/);
+  const text = buildTextPrompt(turn, { project: 'QUICK', agent: 'ann' });
+  assert.match(text, /## Checks to run yourself\nThe runner doesn't run this:\n- lint: `npm run lint`\nThe runner runs these too, but quickly, so find out before it does:\n- types: `npm run types`, 2 s\n- replays: `\.\/replay\.sh` \(when changing sim\/\*\*\), 10 s\n/);
+  assert.match(text, /run only the tests that cover your change and the checks to run yourself, and fix/);
+  const only = buildTextPrompt({ ...turn, task: { ...turn.task, checks: turn.task.checks.filter((c) => c.name === 'types') } }, { project: 'QUICK', agent: 'ann' });
+  assert.match(only, /## Checks to run yourself\nThe runner runs this too, but quickly, so find out before it does:\n- types: `npm run types`, 2 s\n/);
+  assert.match(only, /run only the tests that cover your change and the checks to run yourself, and fix/);
+  // A reviewer is told that they have passed.
+  await s.rpc('submit_for_review', { task: turn.task.key, summary: 'done', no_code: true }, 'ann');
+  assert.equal((await s.rpc('claim_review', { task: turn.task.key }, 'bob')).quick_checks, undefined);
+
+  // One slow run is chance, more aren't.
+  await ran({ 'unit tests': 95_000, types: 2_300, replays: 9_000 });
+  await ran({ 'unit tests': 95_000, types: 40_000, replays: 10_400 });
+  assert.deepEqual((await quick()).map((q) => q.name), ['types', 'replays']);
+  await ran({ 'unit tests': 95_000, types: 40_000, replays: 10_400 });
+  await ran({ 'unit tests': 95_000, types: 40_000, replays: 10_400 });
+  assert.equal(await quick(), undefined);
+
+  // With another command it is another check, of which nothing is known.
+  await s.director('PATCH', '/api/projects/QUICK', { checks: checks.map((c) => (c.name === 'types' ? { ...c, command: 'npm run types:fast' } : c)) });
+  await ran({ 'unit tests': 95_000, types: 700 }, { file: 'b.txt' });
+  assert.deepEqual(await quick(), [{ name: 'types', seconds: 1 }]);
+  await s.director('PATCH', '/api/projects/QUICK', { checks });
+  assert.equal(await quick(), undefined);
+});

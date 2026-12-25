@@ -22,7 +22,9 @@ import { Login, labelOf, nodePath } from './at-login.js';
 import { boardFetch, rest, tooOldForLead } from './board-fetch.js';
 import { readJson, writeJson } from './files.js';
 import { findChecks, ranNothing } from './find-checks.js';
-import { assertNotKept, execChild, hereZone, parseBridgeArgs, participantsOf, runAgents, stopNow, uncapped, unknownOption } from './loop-bridge.js';
+import { HOSTS, hostKind, parseRemote } from './git-hosts.js';
+import { changedOnBoard, inWords, isSeat, namedSeats, seatsOf, teamAtStart } from './lead-team.js';
+import { assertNotKept, execChild, hereZone, parseBridgeArgs, runAgents, stopNow, uncapped, unknownOption } from './loop-bridge.js';
 import { NotSetUp, addBoard, readMail, setUpMail } from './mailer.js';
 import { isStill, newProcess, onStop, outliveReader, thisProcess } from './processes.js';
 import { loadRepos } from './repos.js';
@@ -51,7 +53,7 @@ const WITH_VALUE = ['--budget-minutes', '--budget-tokens', '--budget-cost', '--p
 export function parseLeadArgs(argv = process.argv.slice(2), env = process.env) {
   const opts = { folder: '', key: '', agents: '', base: '', test: '', setup: '', url: '', stopBoard: false, help: false, keepRunning: false, stayAwake: false, background: false, status: false, stop: false, bridge: [] };
   const flags = { '-h': 'help', '--help': 'help', '--stop-board': 'stopBoard', '--keep-running': 'keepRunning', '--stay-awake': 'stayAwake', '--background': 'background', '--status': 'status', '--stop': 'stop' };
-  const own = { '--key': 'key', '--agents': 'agents', '--base': 'base', '--test': 'test', '--setup': 'setup', '--url': 'url' };
+  const own = { '--key': 'key', '--agents': 'agents', '--base': 'base', '--test': 'test', '--setup': 'setup', '--url': 'url', '--rounds': 'rounds' };
   try {
     assertNotKept(env, 'npm run lead', 'scripts/lead.js', '~/code/my-app --looks 2');
   } catch (err) {
@@ -80,6 +82,7 @@ export function parseLeadArgs(argv = process.argv.slice(2), env = process.env) {
   // npm runs this in its own folder. A relative path is meant from where the person is.
   if (opts.folder) opts.folder = path.resolve(env.INIT_CWD || process.cwd(), opts.folder.replace(/^~(?=$|\/)/, os.homedir()));
   opts.key = opts.key.toUpperCase();
+  if (opts.rounds !== undefined && !['on', 'off'].includes(opts.rounds)) throw new Stop('--rounds is on or off.');
   return opts;
 }
 
@@ -342,7 +345,8 @@ export async function ensureProject(api, repo, { key: wanted, base: asked, repos
   const isHere = (p) => (p.repo_source === 'runner' ? here[p.key] === repo.dir : p.repo_path && real(p.repo_path) === repo.dir);
   const known = wanted ? projects.find((p) => p.key === wanted) : projects.find(isHere);
   if (known && isHere(known)) {
-    const moved = asked && known.base_branch !== repo.base;
+    // With a merge queue, --base says where finished rounds go (see ownBranch).
+    const moved = asked && !known.merge_queue && known.base_branch !== repo.base;
     return { project: moved ? await api('PATCH', `/api/projects/${known.key}`, { base_branch: repo.base }) : known, isNew: false };
   }
   if (known && (known.repo_path || here[known.key])) throw new Stop(`${known.key} is another repo on this board (${known.repo_path ?? here[known.key]}). Leave out --key, or choose another one.`);
@@ -359,6 +363,59 @@ export async function ensureProject(api, repo, { key: wanted, base: asked, repos
   const listed = fs.existsSync(reposFile) ? JSON.parse(fs.readFileSync(reposFile, 'utf8')) : {};
   fs.writeFileSync(reposFile, `${JSON.stringify({ ...listed, [key]: repo.dir }, null, 2)}\n`);
   return { project: await put({ repo_source: 'runner' }), isNew: true };
+}
+
+// ------------------------------------------------------------------ where finished work goes
+
+// The branches a lead may make for itself: not one that is there with other work on it.
+const LEAD_BRANCHES = ['lead', 'kanban-lead', 'kanban-lead-2', 'kanban-lead-3'];
+
+// Gives the lead a branch of its own, so that finished rounds can be reviewed as a whole before they go to the main branch (src/rounds.js).
+// wanted: --base, where they go. Returns the project as it is then.
+export async function ownBranch(api, repo, project, { wanted = '' } = {}) {
+  // With pull requests, each task goes to the main branch by itself.
+  if (!project.merge_queue || project.pull_requests) return project;
+  const tip = async (name) => (await git(repo.dir, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}^{commit}`], { allowFail: true })).stdout;
+  const usual = await lookAtRepo(repo.dir).then((r) => r.base, () => repo.base);
+  const main = wanted || project.main_branch || usual;
+  const current = project.base_branch?.replace(/^origin\//, '');
+  let lead = current && current !== main && (await tip(current)) ? current : null;
+  if (!lead) {
+    const start = await tip(main);
+    for (const name of LEAD_BRANCHES.filter((n) => n !== main)) {
+      const there = await tip(name);
+      if (there && there !== start) continue;
+      if (!there) await git(repo.dir, ['branch', name, start]);
+      lead = name;
+      break;
+    }
+    if (!lead) throw new Stop(`The lead needs a branch of its own, and ${and(LEAD_BRANCHES)} all have work on them. Set base_branch in the project's settings to the one it may use.`);
+  }
+  if (project.base_branch === lead && project.main_branch === main) return project;
+  return api('PATCH', `/api/projects/${project.key}`, { base_branch: lead, main_branch: main });
+}
+
+// Where finished rounds go, in one line, or null for a project that has none. hosts: the runner's logins, to ask who can read there.
+export async function whereRoundsGo(repo, project, hosts = {}) {
+  if (!project.merge_queue || project.pull_requests || !project.main_branch) return null;
+  const again = `npm run lead -- ${typed(repo.dir)} --rounds`;
+  const main = project.main_branch;
+  if (project.merge_rounds === false) return `Finished rounds stay on ${project.base_branch}: nothing reaches ${main} until you merge it. To have the lead bring them there: ${again} on`;
+  const remote = await git(repo.dir, ['remote', 'get-url', '--push', 'origin'], { allowFail: true });
+  const kind = remote.ok ? await hostKind(remote.stdout, hosts) : null;
+  let where = `the branch ${main} here (nothing is pushed, so nobody else sees it)`;
+  if (kind) {
+    const at = parseRemote(remote.stdout);
+    const readers = await HOSTS[kind]
+      .connect(remote.stdout, { ...hosts[kind], dir: repo.dir })
+      .then((host) => host.about())
+      .then(
+        (about) => (about.private === false ? 'public: anybody can read it' : about.private ? 'not public' : "the host doesn't say whether it is public"),
+        () => "whether it is public can't be seen without a login that works",
+      );
+    where = `${at.host}/${at.repo}, branch ${main} (${readers}), as a pull request`;
+  }
+  return `Finished rounds go to ${where}, after a final review by another agent. To turn that off: ${again} off`;
 }
 
 // ------------------------------------------------------------------ the tests
@@ -395,12 +452,12 @@ export async function tryTests(repo, { test = '', setup = '', workDir, timeoutMs
 // ------------------------------------------------------------------ all of it
 
 // What the lead may do here, and where its work goes. Said before anything runs.
-export function introduction({ repo, agents, project, waits }) {
+export function introduction({ repo, agents, project, waits, rounds = null }) {
   const pulls = project?.pull_requests;
   return `What it does on this machine
   - Its agents run commands and change files as you, without asking. Use a machine or an account where that's fine.
   - Each change gets a folder of its own (.kanban/ in the repo, which git ignores). Your files, and what you haven't committed${repo.uncommitted ? ` (${repo.uncommitted} ${repo.uncommitted === 1 ? 'change' : 'changes'} now)` : ''}, stay as they are. Finished work that touches the same file waits until you commit.
-  - ${pulls ? `Finished work goes to ${pulls === 'gitlab' ? 'GitLab as a merge request' : 'GitHub as a pull request'}, as the project's settings say.` : `Finished work is merged into ${repo.base} here, once the tests pass and a second agent has accepted it. Nothing is pushed or released.`}
+  - ${pulls ? `Finished work goes to ${pulls === 'gitlab' ? 'GitLab as a merge request' : 'GitHub as a pull request'}, as the project's settings say.` : rounds ? `Each finished task is merged into ${repo.base} here, once the tests pass and a second agent has accepted it.\n  - ${rounds}` : `Finished work is merged into ${repo.base} here, once the tests pass and a second agent has accepted it. Nothing is pushed or released.`}
   - It uses whatever AI usage it can get, and rests when that is used up. ${waits ?? 'To limit it, add for example --budget-minutes 240 --per day.'}
   - It looks things up on the web, without showing your code to the turns that do. If your code is public, you can allow that in Project settings.${
     agents.alone ? '\n  - A second AI company would catch more than two models of one do. Install and sign in to another CLI, and run this again.' : ''
@@ -528,7 +585,7 @@ async function begin(opts, { say = console.log, ask = null, exec = execChild, fi
 
   const own = ownBoard(files);
   const ours = own?.url === board.url && (await isStill(own));
-  const { project: first, isNew, file, mine, running } = await oneAtATime(path.join(files.data, 'leads', `${createHash('sha256').update(repo.dir).digest('hex').slice(0, 16)}.lock`), async () => {
+  const { isNew, file, mine, running, project: first } = await oneAtATime(path.join(files.data, 'leads', `${createHash('sha256').update(repo.dir).digest('hex').slice(0, 16)}.lock`), async () => {
     const it = await ensureProject(api, repo, { key: opts.key, base: opts.base, reposFile });
     const file = leadFile(files, board.url, it.project.key);
     const was = fs.existsSync(file) ? fs.readFileSync(file) : null;
@@ -544,6 +601,10 @@ async function begin(opts, { say = console.log, ask = null, exec = execChild, fi
   const label = labelOf(key, board.url);
   const atLogin = !opts.background && login.isOn(label);
   const stopIt = `npm run lead -- --stop ${typed(repo.dir)}, and then this again.`;
+  if (opts.rounds) {
+    await api('PATCH', path_, { merge_rounds: opts.rounds === 'on' });
+    say(`Finished rounds of ${key} are ${opts.rounds === 'on' ? 'brought to the main branch by the lead' : 'left on its branch for you to merge'} from now on.`);
+  }
   if (running && !opts.background) {
     say(`The lead of ${key} is running already (process ${mine.pid}${atLogin ? ', in the background' : ''}). Watch it at ${board.url}/#/${key}, under Lead`);
     const done = await tellRunning({ opts, bridge, mine, api, at: `${path_}/loop`, again: stopIt, say });
@@ -567,9 +628,14 @@ async function begin(opts, { say = console.log, ask = null, exec = execChild, fi
   // Named once, they stay. One that can't work now doesn't keep the others from it.
   if (!agents) {
     const of = mine.agents ?? mine.chosen;
-    agents = !of ? await chooseAgents(found, exec) : mine.agents || opts.background ? named(of, true) : await chooseAgain(of, { known, found, exec, named });
+    agents = !of ? await chooseAgents(found, exec) : mine.agents || opts.background || changedOnBoard(loop) ? named(of, true) : await chooseAgain(of, { known, found, exec, named });
     specs = seats(agents.list, known, found, Boolean(of));
   }
+  const asked = seatsOf(specs, known);
+  // Somebody who names the agents now means those. Otherwise what was changed on the board since the last start stands.
+  const team = opts.agents ? asked : teamAtStart(loop, asked);
+  specs = specs.filter((s, i) => team.some((p) => isSeat(p, asked[i])));
+  if (inWords(namedSeats(team)) !== inWords(asked)) agents.words = `${inWords(namedSeats(team))}, as the team was changed on the board`;
   const tell = opts.background ? () => {} : say;
 
   tell(`
@@ -579,10 +645,17 @@ AI Kanban lead for ${short(repo.dir)}
   Agents   ${agents.words}
 `);
   const caps = { ...loop.config, ...bridge.budgets };
-  const open = opts.background ? [] : await uncapped(specs.filter((s) => !led || found.find((f) => f.name === s.kind)?.state === 'ready'), caps, (bin, args, o) => exec(bin, args, { ...o, timeout: 30_000 }));
+  // Only a limit that a person gave lets an agent that pays per use work, so one that an agent set doesn't spare the question.
+  const given = { ...loop.person_limits, ...bridge.budgets };
+  const open = opts.background ? [] : await uncapped(specs.filter((s) => !led || found.find((f) => f.name === s.kind)?.state === 'ready'), given, (bin, args, o) => exec(bin, args, { ...o, timeout: 30_000 }));
   if (open.length) Object.assign(bridge.budgets, await askForCap(open, ask));
   const limited = Object.entries(capOf).filter(([, [field]]) => (bridge.budgets[field] ?? caps[field]) > 0).map(([, [field, unit]]) => `${bridge.budgets[field] ?? caps[field]} ${unit}`);
-  tell(introduction({ repo, agents, project: first, waits: limited.length ? `You limited it to ${and(limited)} a ${bridge.budgets.budget_period ?? caps.budget_period ?? 'day'}.` : undefined }));
+  const ready = await ownBranch(api, repo, await api('GET', path_), { wanted: opts.base });
+  if (ready.merge_queue && !ready.pull_requests) repo.base = ready.base_branch;
+  const rounds = await whereRoundsGo(repo, ready, saved.hosts);
+  // In the background nobody watches, so the log has at least this.
+  if (opts.background && rounds) say(rounds);
+  tell(introduction({ repo, agents, project: ready, rounds, waits: limited.length ? `You limited it to ${and(limited)} a ${bridge.budgets.budget_period ?? caps.budget_period ?? 'day'}.` : undefined }));
   if (pause && !led) {
     say(`\nStarting in ${pause} seconds. Ctrl-C to stop.`);
     await rest(pause * 1000, signal);
@@ -618,18 +691,18 @@ AI Kanban lead for ${short(repo.dir)}
 
   // Started here and not by the bridge, so that whoever makes the first check finds what was tried.
   if (!led || loop.status !== 'running') {
-    await api('POST', `${path_}/loop/start`, { mode: 'lead', participants: participantsOf(specs), config: { ...(!loop.config?.time_zone && { time_zone: hereZone() }), ...bridge.budgets } });
+    await api('POST', `${path_}/loop/start`, { mode: 'lead', participants: team, started_with: inWords(asked), config: { ...(!loop.config?.time_zone && { time_zone: hereZone() }), ...bridge.budgets } });
     const task = list(await api('GET', `/api/tasks?project=${key}`), 'tasks').find((t) => t.external_id?.startsWith('lead:first-check') && t.status !== 'done');
     if (task && tried.failed.length) {
       const said = tried.failed.map((t) => `\`${t.command}\` ${t.why}:\n\`\`\`\n${t.output.replaceAll('```', "'''") || '(no output)'}\n\`\`\``).join('\n\n');
       await api('POST', `/api/tasks/${task.key}/comments`, { body: `Tried when the lead was started, in a clean checkout of ${repo.base}:\n\n${said}` });
     }
-  } else if (Object.keys(bridge.budgets).length) {
+  } else if (Object.keys(bridge.budgets).length || opts.agents) {
     // Also when it goes on in the background, which is told none of this.
-    await api('PATCH', `${path_}/loop`, bridge.budgets);
+    await api('PATCH', `${path_}/loop`, { ...bridge.budgets, ...(opts.agents && { participants: team, started_with: inWords(asked) }) });
   }
 
-  const save = (now) => writeJson(file, { url: board.url, key, repo: repo.dir, base: repo.base, ours, ...(opts.agents || mine.agents ? { agents: opts.agents || mine.agents } : { chosen: agents.list }), since: new Date().toISOString(), ...now });
+  const save = (now) => writeJson(file, { url: board.url, key, repo: repo.dir, base: ready.main_branch ?? repo.base, ours, ...(opts.agents || mine.agents ? { agents: opts.agents || mine.agents } : { chosen: agents.list }), since: new Date().toISOString(), ...now });
   if (opts.keepRunning) {
     const log = path.join(files.data, `lead-${key}.log`);
     save({ log });
@@ -656,7 +729,7 @@ AI Kanban lead for ${short(repo.dir)}
   if (mail.account) addBoard(mail.file, board.url);
   save({ ...thisProcess(), goes_on: true, ...(opts.background && { log: mine.log }) });
   undo.length = 0;
-  if (opts.background) say(`The lead of ${key} goes on with ${specs.map((s) => s.agent).join(' and ')}`);
+  if (opts.background) say(`The lead of ${key} goes on with ${and(team.map((p) => p.agent))}`);
   tell(`\nThe lead of ${key} ${led ? 'goes on' : 'has started'}. Watch it, or change its mind, at ${board.url}/#/${key}, under Lead.\nCtrl-C stops it after the turns that are running. The same command goes on from there. To have it go on without this window, and after a restart: add --keep-running${mail.account || mail.trouble ? '' : '\nOne update a day tells what came of it, in the Lead view. To have it by email too: npm run lead -- --email'}\n`);
   const watching = new AbortController();
   const beside = [opts.background ? null : showBrief(api, key, say, watching.signal), keepBoard({ ...at, url: board.url, apiKey: board.apiKey }, { files, signal: watching.signal, say, exec, every: boardEvery, ...(server && { server }) })];
@@ -759,7 +832,7 @@ export async function leadStatus({ say = console.log, exec = execChild, files = 
     if (board.trouble) lines.push(`  ${board.trouble}`);
     if (waits) lines.push(`  ${waits}`);
     else if (!board.trouble && (alive || board.status !== 'running')) lines.push(`  ${board.status === 'running' ? inLocal(board.now) : `The lead is ${board.status} on the board.`}`);
-    for (const o of board.out_of_usage ?? []) lines.push(`  ${o.agent}: ${o.fix ? `${{ signed_out: 'is signed out', missing: "can't be started", uncapped: 'has no limit', asking: 'stopped at a question' }[o.why] ?? "can't work"}. ${o.fix}` : `${o.why === 'usage' ? 'out of usage' : o.reason || o.why} until about ${local(o.until)}`}`);
+    for (const o of board.out_of_usage ?? []) lines.push(`  ${o.agent}: ${o.why === 'refused' ? `isn't started: ${o.reason}${o.fix ? `. ${o.fix}` : ''}` : o.fix ? `${{ signed_out: 'is signed out', missing: "can't be started", uncapped: 'has no limit', asking: 'stopped at a question' }[o.why] ?? "can't work"}. ${o.fix}` : `${o.why === 'usage' ? 'out of usage' : o.reason || o.why} until about ${local(o.until)}`}`);
     if (!alive && !waits && atLogin) lines.push(`  See the end of ${short(l.log ?? path.join(files.data, `lead-${l.key}.log`))}`);
     if (!alive && !waits) lines.push(`  To go on: npm run lead -- ${typed(l.repo)}${atLogin ? ' --keep-running' : ''}`);
     say(lines.join('\n'));
@@ -860,11 +933,13 @@ function usage() {
 It starts a board if none is running, uses the agent CLIs that are installed and signed in, and goes on until you stop it.
 Run it again on the same repo and it goes on where it was.
 
-  --agents <list>        Who works on it, e.g. claude,codex or a=claude:opus,b=claude:sonnet (default: all that are signed in)
+  --agents <list>        Who works on it, e.g. claude,codex or a=claude:opus,b=claude:sonnet (default: all that are signed in).
+                         You can change the team in the Lead view while it runs. That stays, until you give another list here
   --budget-cost <n>, --budget-tokens <n>, --budget-minutes <n>, --per day|week
                          What it may use before it rests until the next day or week (default: whatever your plans give)
   --test <command>       How to run the repo's tests, when it can't find that out (--setup <command>: what a clean copy needs first)
   --base <branch>        Where finished work goes (default: the repo's main branch)
+  --rounds on|off        Whether the lead brings finished rounds there itself, from its own branch, after a final review (default: on)
   --key <KEY>            The project's key on the board (default: made from the folder's name)
   --looks <n>            How often it looks for evidence before it chooses (default: 3)
   --url <url>            A board that runs somewhere else

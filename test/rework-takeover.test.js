@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
+import fs from 'node:fs';
 import { buildTurnPrompt } from '../scripts/loop-bridge.js';
+import { buildTextPrompt } from '../scripts/text-protocol.js';
 import { startServer, tempRepo } from './helpers.js';
 
 let s;
@@ -477,4 +479,181 @@ test('the turn shows what sent the work back last: the runner after an earlier r
   assert.deepEqual(host.turn.rework_from.review.outside, outside);
   assert.match(host.prompt, /What sent it back last: Changes requested on GitHub \(review round 2\):\nSomeone asked for changes\./);
   assert.match(host.turn.rework_from.review.feedback, /x \[…\]\n\n\(Cut here\. The comment on the task has all of it\.\)$/);
+});
+
+// Nobody has heard from `agent` for so long, in a loop that has run for longer.
+const silence = (key, agent, minutes) => {
+  const { kanban } = s.app;
+  const { id } = kanban.projectRow(key);
+  const at = new Date(Date.now() - minutes * 60_000).toISOString();
+  const began = new Date(Date.now() - (minutes + 60) * 60_000).toISOString();
+  kanban.q("UPDATE activity SET created_at = ? WHERE project_id = ? AND action IN ('loop_started', 'loop_updated')").run(began, id);
+  kanban.q('UPDATE activity SET created_at = ? WHERE project_id = ? AND LOWER(actor) = ?').run(at, id, agent);
+  kanban.q('UPDATE project_loops SET seen = json_set(seen, ?, ?) WHERE project_id = ?').run(`$.${agent}`, at, id);
+  kanban.q('UPDATE heard SET at = ? WHERE task_id IN (SELECT id FROM tasks WHERE project_id = ? AND ? IN (LOWER(assignee), LOWER(review_assignee)))').run(Date.parse(at), id, agent);
+};
+const outFor = async (key, agent, hours = 5) => {
+  const until = new Date(Date.now() + hours * 3600_000).toISOString();
+  const res = await s.call('POST', `/api/projects/${key}/loop/resting`, { agent, until, why: 'usage' }, agent);
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+};
+// ann built a task that cara sent back. busy: ann works on something else since.
+const sentBack = async (key, { participants = ['ann', 'bob', { agent: 'cara', roles: ['review'] }], open = false, busy = true, ttl } = {}) => {
+  await mkProject(key, participants);
+  if (ttl !== undefined) assert.equal((await s.director('PATCH', `/api/projects/${key}/loop`, { config: { claim_ttl_minutes: ttl } })).status, 200);
+  markWorkers(key, ['ann', 'bob', 'cara'], open ? null : undefined);
+  const task = await mkTask(key, 'Sent back');
+  const other = await mkTask(key, 'Other work');
+  await submitRework(task, 'ann', 'cara');
+  await s.call('POST', `/api/tasks/${other}/claim`, {}, busy ? 'ann' : 'maker');
+  return { task, other };
+};
+const staysWith = async (key, task, agent, why) => {
+  const turn = await fresh(key, 'bob');
+  assert.equal(turn.action, 'wait', turn.task?.key);
+  assert.match(turn.reason, why);
+  assert.equal((await s.call('GET', `/api/tasks/${task}`)).body.assignee, agent);
+};
+const takenBecause = async (key, task, why) => {
+  const turn = await fresh(key, 'bob');
+  assert.equal(turn.action, 'implement', turn.reason);
+  assert.equal(turn.task.key, task);
+  assert.equal(turn.rework_from.author, 'ann');
+  assert.match(turn.rework_from.why, why);
+  return turn;
+};
+
+test('rework stays with an author that is only busy while every other reviewer is out of usage or gone', async () => {
+  const nobody = (task) => new RegExp(`${task} is kept for ann because whoever else could review it \\(cara\\) can't work now or hasn't been heard from for 10 minutes\\.`);
+
+  const out = await sentBack('RWOUT', {});
+  await outFor('RWOUT', 'cara');
+  await staysWith('RWOUT', out.task, 'ann', nobody(out.task));
+  // So ann does it herself, and somebody who built nothing of it reviews it.
+  await s.call('POST', `/api/tasks/${out.other}/criteria`, { items: [0], evidence: 'Seen' }, 'ann');
+  await s.call('POST', `/api/tasks/${out.other}/submit`, { summary: 'Done.' }, 'ann');
+  assert.equal((await fresh('RWOUT', 'bob')).task.key, out.other);
+  assert.equal((await s.call('POST', `/api/tasks/${out.other}/review`, { verdict: 'accept' }, 'bob')).body.status, 'done');
+  const own = await fresh('RWOUT', 'ann');
+  assert.deepEqual([own.task.key, own.is_rework, own.rework_from], [out.task, true, undefined]);
+  await s.call('POST', `/api/tasks/${out.task}/submit`, { summary: 'Fixed.' }, 'ann');
+  const review = await fresh('RWOUT', 'bob');
+  assert.deepEqual([review.action, review.task.key], ['review', out.task]);
+
+  const gone = await sentBack('RWAWAY', {});
+  silence('RWAWAY', 'cara', 11);
+  await staysWith('RWAWAY', gone.task, 'ann', nobody(gone.task));
+  assert.equal((await fresh('RWAWAY', 'cara')).action, 'wait');
+  await takenBecause('RWAWAY', gone.task, /^busy with other work$/); // cara is back
+
+  // Without participants, everybody who ever wrote something counted.
+  const open = await sentBack('RWNAMES', { participants: [] });
+  silence('RWNAMES', 'cara', 3 * 24 * 60);
+  await staysWith('RWNAMES', open.task, 'ann', nobody(open.task));
+  await s.call('POST', `/api/tasks/${open.other}/comments`, { body: 'Back again.' }, 'cara');
+  await takenBecause('RWNAMES', open.task, /^busy with other work$/);
+});
+
+test('an author that can\'t work doesn\'t keep its rework until a reviewer is back', async () => {
+  const { task } = await sentBack('RWBOTH', {});
+  await outFor('RWBOTH', 'cara', 1);
+  await outFor('RWBOTH', 'ann', 5);
+  await takenBecause('RWBOTH', task, /^out of usage$/); // Although it still holds another task
+});
+
+test('rework that was given to somebody who didn\'t build it stays there, whether that is an agent or a person', async () => {
+  // To an agent, which is busy, out of usage, or not heard from
+  const { task, other } = await sentBack('RWHAND', { participants: ['ann', 'bob', 'cara', 'dan'], busy: false });
+  markWorkers('RWHAND', ['dan']);
+  assert.equal((await s.director('PATCH', `/api/tasks/${task}`, { assignee: 'dan' })).status, 200);
+  await s.call('POST', `/api/tasks/${other}/release`, {}, 'maker');
+  await s.call('POST', `/api/tasks/${other}/claim`, {}, 'dan');
+  const chosen = new RegExp(`${task} is assigned to dan, who didn't build it, so it stays there\\.`);
+  await staysWith('RWHAND', task, 'dan', chosen);
+  silence('RWHAND', 'dan', 20);
+  await staysWith('RWHAND', task, 'dan', chosen);
+  await outFor('RWHAND', 'dan');
+  await staysWith('RWHAND', task, 'dan', chosen);
+  // Once dan has submitted a round, it is dan's own like any other.
+  await s.call('POST', `/api/tasks/${task}/claim`, {}, 'dan');
+  await s.call('POST', `/api/tasks/${task}/submit`, { summary: 'Round 2.' }, 'dan');
+  await s.call('POST', `/api/tasks/${task}/review`, { verdict: 'changes', feedback: 'Not yet.' }, 'cara');
+  await outFor('RWHAND', 'dan');
+  const turn = await fresh('RWHAND', 'bob');
+  assert.deepEqual([turn.task?.key, turn.rework_from?.author, turn.rework_from?.builders], [task, 'dan', ['ann', 'dan']], turn.reason);
+
+  // To a person, in a loop without participants. Also when the claim time is over.
+  const open = await sentBack('RWSAM', { participants: [], busy: false, ttl: 30 });
+  assert.equal((await s.director('PATCH', `/api/tasks/${open.task}`, { assignee: 'sam' })).status, 200);
+  await s.call('POST', `/api/tasks/${open.other}/release`, {}, 'maker');
+  await s.call('POST', `/api/tasks/${open.other}/claim`, {}, 'sam');
+  const person = new RegExp(`${open.task} is assigned to sam, who didn't build it, so it stays there\\.`);
+  for (const minutes of [0, 11, 31]) {
+    backdateRework(open.task, minutes);
+    s.app.kanban.q('UPDATE activity SET created_at = ? WHERE task_id = ?').run(new Date(Date.now() - minutes * 60_000).toISOString(), s.app.kanban.taskRow(open.task).id);
+    await staysWith('RWSAM', open.task, 'sam', person);
+  }
+});
+
+test('rework of an author that nobody has heard from for 10 minutes is handed over, whatever the claim time is', async () => {
+  for (const [key, ttl, open] of [['RWGONE', 0, false], ['RWGONEB', 240, false], ['RWGONEC', 0, true]]) {
+    const { task } = await sentBack(key, { ttl, open, busy: false });
+    silence(key, 'ann', 9);
+    await staysWith(key, task, 'ann', new RegExp(`${task} is kept for ann while it is free`));
+    silence(key, 'ann', 11);
+    const turn = await takenBecause(key, task, /^not heard from for 11 minutes$/);
+    assert.match(turn.instructions, /ann built this before \(not heard from for 11 minutes, so you are taking over the rework\)\./);
+  }
+
+  // Its program stopped in the middle of another task, whose claim never ends. The reviewer is out, but will be back.
+  const { task, other } = await sentBack('RWGONED', { ttl: 0 });
+  await outFor('RWGONED', 'cara');
+  await s.call('POST', `/api/tasks/${other}/heartbeat`, { by_program: true }, 'ann');
+  silence('RWGONED', 'ann', 9);
+  await staysWith('RWGONED', task, 'ann', /whoever else could review it \(cara\) can't work now/);
+  silence('RWGONED', 'ann', 200);
+  await takenBecause('RWGONED', task, /^not heard from for 3 hours$/);
+});
+
+test('an author that said it needs longer, or whose loop has only just gone on, is not gone', async () => {
+  const held = await sentBack('RWHOLD', { ttl: 0 });
+  await outFor('RWHOLD', 'cara');
+  assert.equal((await s.call('POST', `/api/tasks/${held.other}/heartbeat`, { minutes: 60 }, 'ann')).status, 200);
+  silence('RWHOLD', 'ann', 40);
+  await staysWith('RWHOLD', held.task, 'ann', /whoever else could review it/);
+  silence('RWHOLD', 'ann', 61);
+  await takenBecause('RWHOLD', held.task, /^not heard from for 1 hour$/);
+
+  // Everybody was away while the loop was paused, and one of them has to ask first.
+  const { task } = await sentBack('RWPAUSE', { ttl: 0, busy: false });
+  silence('RWPAUSE', 'ann', 600);
+  for (const status of ['paused', 'running']) assert.equal((await s.director('PATCH', '/api/projects/RWPAUSE/loop', { status })).status, 200);
+  await staysWith('RWPAUSE', task, 'ann', /is kept for ann while it is free/);
+  silence('RWPAUSE', 'ann', 600); // Also moves the time at which the loop went on
+  await takenBecause('RWPAUSE', task, /^not heard from for 10 hours$/);
+});
+
+test('an agent that only answers in text, and the activity, are told whose work was taken over and why', async () => {
+  repo.git('branch', 'kanban/fix-1');
+  const { task } = await sentBack('RWTEXT', {});
+  await outFor('RWTEXT', 'ann');
+  const turn = await takenBecause('RWTEXT', task, /^out of usage$/);
+  const prompt = buildTextPrompt(turn, { project: 'RWTEXT', agent: 'bob' });
+  assert.match(
+    prompt,
+    /## Whose work you take over\nann built this before, and now it is yours\. Why: out of usage\.\nIts branch: kanban\/fix-1\.\nWhat sent it back last: Changes requested by cara \(review round 1\)\.\n\n## What ann said about it\ninitial attempt/,
+  );
+  const { rework_from: from, ...own } = turn;
+  assert.ok(from);
+  assert.doesNotMatch(buildTextPrompt(own, { project: 'RWTEXT', agent: 'bob' }), /take over|said about it/);
+
+  const app = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  const at = app.indexOf('function describeActivity(');
+  const names = { BRIEF_NAMES: {}, esc: (v) => String(v).replaceAll('<', '&lt;'), taskLink: (key) => key };
+  const describe = new Function(...Object.keys(names), `${app.slice(at, app.indexOf('\n}\n', at) + 2)}; return describeActivity;`)(...Object.values(names));
+  const { activity } = (await s.call('GET', `/api/tasks/${task}?activity=true`)).body;
+  const event = activity.find((a) => a.action === 'rework_unpinned');
+  assert.equal(describe(event), `gave the rework on ${task} to <b>bob</b>, who had nothing else to do. <b>ann</b> built it before (out of usage)`);
+  const ended = { action: 'rework_unpinned', task, detail: { previous_assignee: 'a<b', ttl_minutes: 30 } };
+  assert.equal(describe(ended), `opened the rework on ${task} to any agent: <b>a&lt;b</b>, who built it, didn't take it up in 30 minutes`);
 });

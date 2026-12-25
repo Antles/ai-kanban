@@ -7,10 +7,11 @@
 //   loginFix                              what to do about a token that isn't enough. Nothing over ssh, where git has a login of its own
 //   secrets                               what must never show up in a message
 //   refuses                               matches what it says about commits that it won't have, whoever pushes them
-//   about()                               {base, canPush}: its default branch, and whether this login may push
+//   about()                               {base, canPush, private}: its default branch, whether this login may push, and whether only some can read it
 //   find(branch)                          its newest pull requests: [{number, url, state: "open"|"closed"|"merged", body}]
 //   create({branch, base, title, body})   {number, url}
 //   update(number, {body, reopen})        {number, url}
+//   merge(number, sha)                    merges it, if its head is still sha
 //   look(number, known)                   what became of it (see look below)
 //   spent()                               when to go on, if its request limit is nearly used up: milliseconds from now, or 0
 // Whatever goes wrong is a HostTrouble, with a fix that a person can follow. It never says anything about the work itself.
@@ -74,6 +75,19 @@ const output = (cmd, args, { env = process.env, input = '', cwd = os.tmpdir() } 
     child.stdin?.on('error', () => {});
     child.stdin?.end(input);
   });
+
+// Which git host a remote's address is on, "github" or "gitlab", or null for none that is known: a folder, or another server. opts: the
+// hosts' own settings, whose url names a server of one's own.
+export async function hostKind(remote, opts = {}) {
+  const at = parseRemote(remote);
+  if (!at) return null;
+  if (at.protocol === 'ssh') at.host = await sshHost(at.host);
+  for (const kind of ['github', 'gitlab']) {
+    const own = opts[kind]?.url ? originOf(opts[kind].url) : null;
+    if (own && (at.protocol === 'ssh' ? own.hostname : own.host) === at.host) return kind;
+  }
+  return ['github', 'gitlab'].find((kind) => at.host.includes(kind)) ?? null;
+}
 
 // The host that ssh really connects to: "github-work" can be a name from ~/.ssh/config, for people with two accounts.
 async function sshHost(name) {
@@ -343,7 +357,7 @@ const github = {
       secrets: [token, basic],
       about: async () => {
         const repo = await call('GET', '');
-        return { base: repo.default_branch, canPush: repo.permissions?.push !== false };
+        return { base: repo.default_branch, canPush: repo.permissions?.push !== false, private: repo.private };
       },
       find: async (branch) => (await call('GET', `/pulls?state=all&per_page=30&head=${encodeURIComponent(`${owner}:${branch}`)}`)).map(brief),
       create: async ({ branch, base, title, body }) => brief(await call('POST', '/pulls', { head: branch, base, title, body })),
@@ -377,6 +391,7 @@ const github = {
         return { ...seen, checks: await checks(p.head.sha) };
       },
       update: async (number, { body, reopen }) => brief(await call('PATCH', `/pulls/${number}`, { ...(body !== undefined && { body }), ...(reopen && { state: 'open' }) })),
+      merge: async (number, sha) => void (await call('PUT', `/pulls/${number}/merge`, { sha, merge_method: 'merge' })),
     };
   },
 };
@@ -472,7 +487,7 @@ const gitlab = {
         if (p.merge_requests_access_level === 'disabled') throw new HostTrouble(`Merge requests are switched off for ${at.repo} on GitLab`, 'Switch them on there, under Settings, General, Visibility.');
         const role = Math.max(p.permissions?.project_access?.access_level ?? 0, p.permissions?.group_access?.access_level ?? 0);
         // Without a role it can still be an administrator. The push will tell.
-        return { base: p.default_branch, canPush: role === 0 || role >= DEVELOPER };
+        return { base: p.default_branch, canPush: role === 0 || role >= DEVELOPER, private: p.visibility === undefined ? undefined : p.visibility === 'private' };
       },
       find: async (branch) => {
         const { id } = await project();
@@ -520,6 +535,7 @@ const gitlab = {
         return { ...seen, checks: await checks(p, m.head_pipeline) };
       },
       update: async (number, { body, reopen }) => brief(await pulls('PUT', `/${number}`, { ...(body !== undefined && { description: body }), ...(reopen && { state_event: 'reopen' }) })),
+      merge: async (number, sha) => void (await pulls('PUT', `/${number}/merge`, { sha })),
     };
   },
 };

@@ -2,7 +2,7 @@
 // docs/design/lead.md. A lead has no finish line, so resting is its normal end of a cycle. Everything here is in the database, so a
 // restart of the board changes nothing.
 import { periodOf } from './calendar.js';
-import { ApiError, INTERRUPTED, agentName, now, oneOf, requireAgent, same, text } from './validate.js';
+import { ApiError, CANT_WORK, agentName, now, oneOf, requireAgent, same, text } from './validate.js';
 
 const HOUR = 60 * 60_000;
 // With nothing worth doing: this long, and twice as long each further time in a row.
@@ -17,6 +17,17 @@ const MAX_OUT_MS = 14 * 24 * HOUR;
 
 export const PERIODS = ['day', 'week'];
 export const BUDGET_FIELDS = ['budget_minutes', 'budget_tokens', 'budget_cost_usd', 'budget_period', 'time_zone'];
+// The limits that a person gave a loop. An agent can change a loop's limits too, so the board keeps these apart: an agent CLI that pays per use
+// only works while the lead keeps to one of them (loop-bridge.js). said: what this request of theirs names. run: the run that max_* were for.
+const LIMIT_FIELDS = ['budget_minutes', 'budget_tokens', 'budget_cost_usd', 'max_minutes', 'max_tokens', 'max_cost_usd'];
+export function personLimits(had, said, config, run) {
+  const named = LIMIT_FIELDS.filter((f) => said[f] !== undefined);
+  const next = { ...had };
+  for (const f of named) config[f] > 0 ? (next[f] = config[f]) : delete next[f];
+  if (!LIMIT_FIELDS.some((f) => next[f])) return undefined;
+  const days = named.length || said.budget_period !== undefined || said.time_zone !== undefined ? config : next;
+  return { ...next, budget_period: days.budget_period, time_zone: days.time_zone, run };
+}
 export const clock = (value) => `${new Date(value).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 // The parts of a turn that count, as [from, to] in ms: while the machine was awake, up to the most that one turn can count for. A turn
 // that runs on has no end yet, and is given the end that it is looked at.
@@ -45,7 +56,8 @@ function sayOne({ agent, why = 'usage', until, reason, fix }) {
   if (why === 'signed_out') return `${agent} is signed out, and goes on once somebody signs in${fix ? `: ${fix}` : ''}`;
   if (why === 'offline') return `${agent} has no connection. ${again}`;
   if (why === 'missing') return `${agent} can't be started${fix ? `: ${fix}` : ''}. ${again}`;
-  if (why === 'uncapped') return `${agent} may cost money with each use, and the lead has no limit that it could keep to${fix ? `: ${fix}` : ''}`;
+  if (why === 'uncapped') return `${agent} may cost money with each use, and the lead has no limit from a person that it could keep to${fix ? `: ${fix}` : ''}`;
+  if (why === 'refused') return `${agent} isn't started${reason ? `: ${reason.replace(/\.$/, '')}` : ''}${fix ? `. To put that right: ${fix}` : ''}`;
   return `${agent} can't work now${reason ? ` (${reason.replace(/\.$/, '')})` : ''}. ${again}`;
 }
 
@@ -189,12 +201,13 @@ export class Rests {
     return { period: config.budget_period, from, until, minutes: Math.round(this.minutesOfTurns(projectId, from) * 10) / 10, tokens, cost_usd: cost };
   }
 
-  // Minutes that the agents' turns took from one moment on, up to another one or now.
-  minutesOfTurns(projectId, from, until = null) {
+  // Minutes that the agents' turns took from one moment on, up to another one or now. agents: only the turns of these.
+  minutesOfTurns(projectId, from, until = null, agents = null) {
     const at = Date.now();
     const [first, last] = [Date.parse(from), until ? Date.parse(until) : at];
-    const ms = this.q('SELECT started_at, ended_at, naps FROM lead_clock WHERE project_id = ? AND (ended_at IS NULL OR ended_at >= ?)')
+    const ms = this.q('SELECT agent, started_at, ended_at, naps FROM lead_clock WHERE project_id = ? AND (ended_at IS NULL OR ended_at >= ?)')
       .all(projectId, from)
+      .filter((t) => !agents || agents.some((name) => same(name, t.agent)))
       .flatMap((t) => partsOf(t, t.ended_at ? Date.parse(t.ended_at) : at))
       .reduce((sum, [a, b]) => sum + Math.max(0, Math.min(b, last) - Math.max(a, first)), 0);
     return ms / 60_000;
@@ -230,7 +243,8 @@ export class Rests {
   }
 
   startClock(project, name, action, ts) {
-    this.q('INSERT INTO lead_clock (project_id, agent, action, started_at) VALUES (?, ?, ?, ?)').run(project.id, name, action, ts);
+    const seat = JSON.parse(this.kanban.loopRow(project.id)?.participants ?? '[]').find((p) => same(p.agent, name));
+    this.q('INSERT INTO lead_clock (project_id, agent, action, started_at, cli, model) VALUES (?, ?, ?, ?, ?, ?)').run(project.id, name, action, ts, seat?.cli ?? null, seat?.model ?? null);
   }
 
   // The machine slept, or the board wasn't running: no turn used that time.
@@ -271,6 +285,24 @@ export class Rests {
     return out.length ? ` ${out.map(sayOne).join('. ')}.` : '';
   }
 
+  // Keeps why an agent can't work now, and lets the lead rest when none can. Returns all that can't. In a tx.
+  cantWork(project, loop, name, { until, why, reason, fix }, ts) {
+    const known = JSON.parse(loop.out_of_usage)[name.toLowerCase()];
+    this.q('UPDATE project_loops SET out_of_usage = ? WHERE project_id = ?').run(JSON.stringify({ ...JSON.parse(loop.out_of_usage), [name.toLowerCase()]: { until, why, reason, ...(fix && { fix }) } }), project.id);
+    // Tried again and still the same: said once.
+    if ((known?.why ?? 'usage') !== why || (why === 'usage' && known?.until !== until) || (why === 'refused' && known?.reason !== reason)) {
+      this.kanban.log(project.id, null, null, name, 'loop_out_of_usage', { until, ...(why !== 'usage' && { why }), ...(reason && { reason }), ...(fix && { fix }) });
+    }
+    const others = this.outOfUsage(this.kanban.loopRow(project.id));
+    // One that only does the final review of a round (final) can't go on alone.
+    const working = JSON.parse(loop.participants).filter((p) => p.roles.join() !== 'final');
+    if (loop.status === 'running' && this.kanban.loopConfig(loop).mode === 'lead' && working.every((p) => others.some((o) => same(o.agent, p.agent)))) {
+      const first = others.map((o) => o.until).sort()[0];
+      this.start(project, 'usage', { note: others.every((o) => o.why === 'usage') ? `Every agent is out of usage: ${others.map((o) => `${o.agent} until about ${clock(o.until)}`).join(', ')}.` : `No agent can work now. ${others.map(sayOne).join('. ')}.`, until: first }, ts);
+    }
+    return others;
+  }
+
   // An agent's worker says that its CLI is out of usage until about then, or can't work for another reason (why), and what a person can do
   // about it (fix). The next time the agent asks for a turn, it is back.
   report(projectKey, input = {}, actor) {
@@ -278,27 +310,15 @@ export class Rests {
     const until = Date.parse(text(input.until, 'until', { max: 40, required: true }));
     if (!(until > Date.now() - HOUR) || until > Date.now() + MAX_OUT_MS) throw new ApiError(400, 'until must be a time within the next 14 days, like 2026-12-24T11:28:00Z');
     const reason = text(input.reason, 'reason', { max: 300 }) || '';
-    const why = input.why ? oneOf(input.why, INTERRUPTED, 'why') : 'usage';
+    const why = input.why ? oneOf(input.why, CANT_WORK, 'why') : 'usage';
     const fix = text(input.fix, 'fix', { max: 300 }) || '';
     const out = this.kanban.tx(() => {
       const project = this.kanban.projectRow(projectKey);
       const loop = this.kanban.loopRow(project.id);
       const participants = JSON.parse(loop?.participants ?? '[]');
       if (!participants.some((p) => same(p.agent, name))) throw new ApiError(409, `"${name}" is not a participant of the ${project.key} loop`);
-      const ts = now();
-      const all = { ...JSON.parse(loop.out_of_usage), [name.toLowerCase()]: { until: new Date(until).toISOString(), why, reason, ...(fix && { fix }) } };
-      this.q('UPDATE project_loops SET out_of_usage = ? WHERE project_id = ?').run(JSON.stringify(all), project.id);
-      this.stopClock(project.id, name, ts);
-      const known = JSON.parse(loop.out_of_usage)[name.toLowerCase()];
-      // Tried again and still the same: said once.
-      if ((known?.why ?? 'usage') !== why || (why === 'usage' && known?.until !== all[name.toLowerCase()].until)) {
-        this.kanban.log(project.id, null, null, name, 'loop_out_of_usage', { until: all[name.toLowerCase()].until, ...(why !== 'usage' && { why }), ...(reason && { reason }), ...(fix && { fix }) });
-      }
-      const others = this.outOfUsage(this.kanban.loopRow(project.id));
-      if (loop.status === 'running' && this.kanban.loopConfig(loop).mode === 'lead' && others.length === participants.length) {
-        const first = others.map((o) => o.until).sort()[0];
-        this.start(project, 'usage', { note: others.every((o) => o.why === 'usage') ? `Every agent is out of usage: ${others.map((o) => `${o.agent} until about ${clock(o.until)}`).join(', ')}.` : `No agent can work now. ${others.map(sayOne).join('. ')}.`, until: first }, ts);
-      }
+      this.stopClock(project.id, name, now());
+      const others = this.cantWork(project, loop, name, { until: new Date(until).toISOString(), why, reason, fix }, now());
       return { project: project.key, out_of_usage: others.map(({ agent, until: at, why: w }) => ({ agent, until: at, why: w })) };
     });
     this.kanban.emit('loop.updated', out.project, null, { actor: name });

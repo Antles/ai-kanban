@@ -385,7 +385,7 @@ verdicts and unlock labels (unless the project is hands-off), a task's **I revie
   description get a **Convert to criteria** button.
 - **Questions and Decisions.** Agents `ask_director` with options and a recommendation; a blocking question parks
   the task. Answer from the task or the Inbox, and tick **Record as decision** to create `D-001`… which future
-  briefings include for tasks with matching labels or epic.
+  briefings include for tasks with matching labels or epic. Others get its title, as far as there is room.
 - **Prerequisites** (per task): your setup steps. Until ticked, the task is blocked like a dependency.
 - **Checks**: commands agents must run and report on submit (optionally only when certain paths change).
   Missing or failed ones show as warnings in Review. The board never runs them; the [runner](#the-runner) can.
@@ -437,9 +437,11 @@ finished goal. The run stops when a *different* agent than the one proposing it 
   A check that fails is run once more, only to tell the agent whether the same commit can also pass.
   The board itself still never runs anything.
 - **One folder per task, one merge at a time.** Every task gets its own branch and git worktree, so agents don't trip over
-  each other. Accepted work is merged onto the current base, tested as merged, and only then lands. When the merged files are
+  each other. Accepted work is merged onto the current base, tested as merged, and only then lands. A check that fails there is run
+  once more on the same files: if it passes, the work lands, and the task says what failed first, with the output. A lead's finished round and the
+  base branch are run once more in the same way, so that one failure by chance makes no task. When the merged files are
   exactly the ones that passed on submission, they aren't tested twice: the task names the run it rests on. That takes the
-  same checks, setup command, time limit, runner and machine, with no failure on record for that commit, or everything runs again. If the base branch
+  same checks, setup command, time limit, runner and machine, with no failure on record for that commit or for another one of the task with the same files, or everything runs again. If the base branch
   itself breaks, the runner files an urgent fix and holds the rest until it's in.
 - **Failures change something.** Work that keeps being sent back goes to a planner, who rewrites or splits it, and then to
   an agent that hasn't failed it. After two new plans it's shelved and the loop carries on.
@@ -482,10 +484,11 @@ address where you can watch: `http://localhost:8080`, or the next free port. Fro
 3. **It looks for evidence, chooses, builds and checks,** as described below. When nothing is worth doing, it rests for some hours and looks again.
 
 > Its agents run commands and change files as you, without asking. Use a machine or an account where that's fine. Each change is made in a
-> folder of its own, so your files, and what you haven't committed, stay as they are. Finished work is merged into the main branch **on your
-> machine**, once the tests pass and a second agent has accepted it. To keep it apart from yours, make a branch for it
-> (`git branch lead` in your project) and add `--base lead`.
-> Nothing is pushed or released, unless you turn on [pull requests](#pull-requests).
+> folder of its own, so your files, and what you haven't committed, stay as they are. Finished work is merged into a branch of the lead's own
+> (`lead`), once the tests pass and a second agent has accepted it. **A finished round then goes to your main branch by itself**, after a
+> final review of it as a whole: as a pull request that the lead merges, if the repo has a GitHub or GitLab origin, else with a merge on your
+> machine. The review is by an agent that built none of the round, which the lead starts for it, and nothing private is pushed (names of your other projects, your home folder, keys). The command says which, and whether others can read it, before it starts. To merge it yourself instead: `--rounds off`.
+> Nothing is released.
 
 | To | |
 |---|---|
@@ -493,6 +496,7 @@ address where you can watch: `http://localhost:8080`, or the next free port. Fro
 | go on | The same command again. It knows the project |
 | limit it | `--budget-minutes 240 --per day`, or `--budget-tokens`, or `--budget-cost`. Otherwise it uses what your AI plans give, and rests when that is used up. If an agent pays for each use (an API key), it asks for a limit first |
 | choose who works | `--agents claude,codex`, or two models of one: `--agents a=claude:opus,b=claude:sonnet` |
+| change that while it runs | **Lead** view → Team: add an agent, give one another CLI, model or role, or take one out. It counts at once, and nobody's turn is cut off |
 | say how to test | `--test "make check"`, and `--setup "npm ci"` for what a clean copy needs first |
 | have it go on without the window (macOS) | add `--keep-running`. It runs in the background, and starts again when you log in and after a crash |
 | get the daily update by email | `npm run lead -- --email` |
@@ -555,10 +559,10 @@ A finding you add, or a task you put in To Do, is taken up at once. When all age
 
 **There is no budget unless you set one,** because a subscription has limits of its own. `--budget-minutes`, `--budget-tokens` and
 `--budget-cost`, with `--per day` or `--per week`, make it rest until the next day or week, in the time zone of whoever started it. An agent that pays for each use (an API key)
-needs one before the lead starts. Costs are what the agents report, and a turn that is ended for taking too long reports none.
+needs one before the lead starts, and only one that you gave counts: agents can change limits, but none of theirs starts such an agent. Costs are what the agents report, and a turn that is ended for taking too long reports none.
 
-**Whether a bet helped** is checked once your users have it: when it is merged, when a tag contains it, or when somebody says so
-(`curl -X POST …/api/projects/APP/bets/all/delivered -H 'x-agent: deploy'` at the end of a deploy script). The brief says which. An agent
+**Whether a bet helped** is checked once your users have it: when it is merged (into your main branch, if the lead brings its finished rounds there), when a tag
+contains it, or when somebody says so (`curl -X POST …/api/projects/APP/bets/all/delivered -H 'x-agent: deploy'` at the end of a deploy script). The brief says which. An agent
 that built no part of it repeats the check that was fixed before building, on the version before and the version after, and says what else
 changed. What nobody can count gets a trial: an agent does a user's task in both versions, without being told which one is newer. That shows
 whether something is easier to do, not whether people want it.
@@ -605,6 +609,16 @@ The design, with what comes next, is in [docs/design/lead.md](docs/design/lead.m
 If you run one of the last three, please report how it went. For anything else, including local models, copy
 [`agents.example.json`](agents.example.json) to `agents.json`: any command that takes a prompt and edits files can join.
 Two of the same kind need their own names: `--agents ann=claude,bob=claude`, or with a model each: `ann=claude:opus,bob=claude:sonnet`.
+
+**While a lead runs, its team is on the board.** Add, change or take out agents in the Lead view, with `loop_update`, or over HTTP. A new one starts
+within seconds, and one that you take out finishes its turn first. The board can only choose: a CLI has to be in the table above or in your
+`agents.json`, and a model has to be one that the CLI lists (or `models` in `agents.json`). How a CLI is started is never taken from the board. One
+that is signed out, or that costs money with each use while there is no limit of yours, isn't started, and the Lead view says why. The team stays after a restart
+with the same `--agents`; `npm run lead -- --agents ...` replaces it.
+
+**The lead also changes its team by itself,** when something shows that it doesn't fit: agents wait, work waits, the computer is overloaded, an agent
+keeps failing. `--agents` means "start with these". It says what a change should bring, and takes back one that didn't. It can't spend money without a
+limit of yours, or change what a CLI may do on your computer. To rule out a CLI, say so under "Off limits" in the brief.
 
 In the implement and review turns of a headless Claude started with `--agents`, `BASH_DEFAULT_TIMEOUT_MS` is set to
 `1800000` (30 minutes) unless your environment or the agent's `env` in `agents.json` already sets it, so that long
@@ -691,7 +705,8 @@ What it does with accepted work:
 - If something is wrong with the login or the connection, the work stays accepted (or waits for its review) and the task and your Inbox say how to fix it. The runner
   keeps trying. Only what an agent has to fix, such as a conflict or a file the host refuses, goes back to the agent.
 - Accepted work that only conflicts goes back to be merged, not redone: the agent is told to solve just the conflict, the next reviewer
-  checks what changed since the accepted commit, and it counts toward no review round limit. This goes for the merge queue too.
+  checks what changed since the accepted commit, and it counts toward no review round limit, unless the same commit is handed in again unchanged. This goes
+  for the merge queue too.
 - What agents and reviewers wrote can't notify people, close issues, or give GitLab orders such as `/merge`.
 
 Then the runner looks at open pull requests every minute, for as long as it runs. It asks, so the git host never has to reach your board:
@@ -786,12 +801,14 @@ POST   /api/projects/:key/loop/complete    POST /api/projects/:key/loop/verify
 GET    /api/projects/:key/bets             GET /api/projects/:key/bets/:id     (what the lead builds, and why)
 POST   /api/projects/:key/bets/:id/stop    (people only: work on it stops)
 POST   /api/projects/:key/bets/:id/delivered   (users have it now; "all" for every built one)
+GET    /api/projects/:key/rounds           (which commit on the main branch stands for which finished round of the lead)
 GET    /api/projects/:key/findings         POST /api/projects/:key/findings   (things seen that may matter to users)
 POST   /api/projects/:key/findings/history (looks for trouble that keeps coming back in the board's records)
 GET    /api/projects/:key/findings/:id     PATCH /api/projects/:key/findings/:id
 GET    /api/projects/:key/lead             PATCH /api/projects/:key/brief      (the project lead, and who the product is for)
 POST   /api/lead/turns/:id/answer          POST /api/lead/turns/:id/heartbeat      GET /api/lead/turns/:id/files
 POST   /api/projects/:key/loop/resting     (an agent is out of usage, or can't work for another reason, until about then)
+POST   /api/projects/:key/loop/team        (for the program that runs a lead's agents: who runs, who can't, and which team is wanted)
 GET    /api/projects/:key/loop/runs        GET  /api/projects/:key/loop/runs/:id[/report.html]
 GET    /api/projects/:key/updates          GET  /api/projects/:key/updates/:day[/page.html]  (the lead's daily update; latest, ?from=2026-12-01)
 GET    /api/projects/:key/scoreboard       POST /api/projects/:key/usage
@@ -842,28 +859,36 @@ Get the new version and start it: `git pull && docker compose up -d --build`, or
 in full or not at all. If it fails, the board stops, your data is as it was, and the version you had before can still use it.
 Afterwards, stop each `npm run loop` and `npm run lead` that still runs, and start it again: an older one can lose an agent's turn on a newer board.
 
-**One command will do it, with proof, but isn't ready yet:** if it is cut off, for example by a power cut, it could lose what was done since. Until that is put
-right it only says so and changes nothing. It is for people who run the board with Docker from a clone of its repo and work on it, or let agents work on it:
+**Or let one command do it, with proof,** if you run the board with Docker from a clone of its repo and work on it, or let agents work on it:
 
 ```sh
 npm run update-board
 ```
 
-This is how it will bring what is on the main branch (of `origin`, if there is one) to the board that runs from this folder:
+It brings what is on the main branch (of `origin`, if there is one) to the board that runs from this folder:
 
-1. It looks through the new lines, commit messages and pull requests for keys, and for names of your other projects.
+1. It looks for keys, and for names of your other projects: in the new lines and file names, also of commits on the way whose lines are gone again, in
+   files that aren't text, in commit messages and their authors, and in pull requests. It lists what it can't look into, such as pictures.
 2. It runs every test, on Linux with the oldest Node that is supported and on your machine.
 3. It builds the new version, from the commit and not from the files in your folder.
-4. It tries the upgrade on a copy of your data, without a network. Every project has to have the same tasks in the same columns.
+4. It tries the upgrade on a copy of your data, without a network, and as the new `docker-compose.yml` says. Every project has to have the same tasks in
+   the same columns.
 5. It watches the running loops there for 80 seconds, next to the version that you have now, and does what your agents do first: keep a claim, ask for a turn.
 6. It keeps the version you have now under a name of its own.
-7. It asks a lead that runs from here to finish its turns, and exchanges the version. The new one opens your data where nobody can reach it, and is compared
-   with before. Only then it is there for everybody. The board is away for a few seconds, or longer if it has gigabytes.
+7. It asks a lead that runs from here to finish its turns, and exchanges the version. The board is stopped, and the new one opens a copy of what it has then,
+   where nobody can reach it, and is compared with before. Only then it gets your data and is there for everybody. The board is away for some seconds, or
+   longer if it has gigabytes.
 8. It watches the loops and claims for another 80 seconds. Then the lead goes on, in the same window.
 
 The first thing that is wrong ends it, and up to step 6 nothing on your board has changed. If something is wrong after that, the board goes back to
-the version and the data from before by itself. If agents had already done something on the new one, it says what, and keeps all of it. Ctrl-C stops
+the version and the data from before by itself. If agents had already done something on the new one, it says what, and keeps all of it: the database as it was
+left stays in the board's data volume, under a name that it says. A version that went wrong isn't tried again by itself (`--again` does that). Ctrl-C stops
 it too, until the exchange begins in step 7. From there it goes on to the new version or back to the old one, since the board would be down otherwise.
+
+**If it is cut off,** by a power cut for example, start the board with `docker compose up -d`, or run the command again. It leaves a board alone that runs and
+answers, whichever version that is, so nothing that you did meanwhile is taken away. Two updates at the same time don't get in each other's way: the second
+one says so and ends.
+
 It asks a person in a terminal nothing. An agent or a script can only start it if you put it into the project's settings (`deliver_command`), and then
 the lead does it by itself after each reviewed merge. It needs room on the disk for three copies of the database for a while.
 `npm run update-board -- --help` has the options.
@@ -883,6 +908,7 @@ src/backups.js   backups and restore    src/admin.js   the operator's commands
 src/runner-jobs.js   proof, merges and PRs        src/scores.js     scoreboard, budgets
 src/lessons.js   lessons from reviews src/loop-runs.js  run reports
 src/lead.js      the project lead: its brief and its turns
+src/lead-team.js   its team while it runs (scripts/lead-team.js starts and ends the agents)
 src/findings.js  what was seen that may matter to users
 src/looks.js     looking for evidence, and having it checked
 src/bets.js      what the lead builds, the challenge before it, and when it is over

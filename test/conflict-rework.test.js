@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { startServer, tempRepo } from './helpers.js';
 import { runnerKit, workDir } from './runner-helpers.js';
-import { acceptedBeforeConflict } from '../src/accepted.js';
+import { acceptedBeforeConflict, conflictedBefore, reviewNote } from '../src/accepted.js';
 import { conflictsWith, isIn } from '../scripts/runner.js';
 import { buildTurnPrompt } from '../scripts/loop-bridge.js';
 import { buildTextPrompt } from '../scripts/text-protocol.js';
@@ -100,6 +100,22 @@ test('the short review shows a commit that the merge brought in from somewhere e
   assert.deepEqual(listed, ['merge main', 'Something nobody asked for'], note);
 });
 
+test('the command in the short review works, also when nobody knows the base branch', () => {
+  const repo = tempRepo();
+  try {
+    const accepted = repo.commit({ 'a.txt': 'one\n' }, 'accepted');
+    const head = repo.commit({ 'a.txt': 'two\n' }, 'solved');
+    for (const [pulls, base] of [[false, null], [true, null], [true, undefined], [false, 'main']]) {
+      const note = reviewNote({ commit: accepted, files: ['a.txt'], latest: true }, head, pulls, base);
+      const [, args] = /`git (log [^`]+)`/.exec(note);
+      assert.equal(repo.git(...args.split(' '), '--format=%s'), base ? '' : 'solved', note);
+      assert.doesNotMatch(note, /<base|undefined|null/);
+    }
+  } finally {
+    repo.remove();
+  }
+});
+
 test('the loop hands out the conflict as its own kind of rework and review', async () => {
   const { repo, two } = await clash('LOOP');
   const participants = [{ agent: 'ann', roles: ['implement'] }, { agent: 'bob', roles: ['review'] }];
@@ -174,11 +190,60 @@ test('a conflict in the last allowed round takes the task from nobody', async ()
   assert.ok(!actions.includes('escalated'), actions.join());
 });
 
+test('accepted work handed in again unchanged after a conflict counts as a round, so it cannot go round for ever', async () => {
+  const participants = [{ agent: 'ann', roles: ['implement'] }, { agent: 'bob', roles: ['review', 'plan'] }];
+  const beforeItComesBack = async () => {
+    const started = await s.director('POST', '/api/projects/CIRCLE/loop/start', { goal: 'g', participants });
+    assert.ok(started.status < 300, JSON.stringify(started.body));
+  };
+  const { two } = await clash('CIRCLE', { rounds: 2, beforeItComesBack });
+  // The same commit once more, and a reviewer who lets it pass.
+  const around = async () => {
+    await s.call('POST', `/api/tasks/${two.key}/claim`, {}, 'ann');
+    const sent = await s.call('POST', `/api/tasks/${two.key}/submit`, { summary: 'the same', commit: two.commit, checks: [] }, 'ann');
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    await run('CIRCLE');
+    assert.equal((await review(two.key, 'accept')).status, 200);
+    await run('CIRCLE');
+    return get(two.key);
+  };
+  const said = (task) => task.comments.at(-1).body;
+  assert.doesNotMatch(said(await get(two.key)), /same commit/, 'the first conflict is nobody\'s fault');
+
+  let task = await around();
+  assert.deepEqual([task.status, task.assignee, task.escalation], ['todo', 'ann', undefined], 'one of two rounds');
+  assert.match(said(task), /This same commit had already come back for conflicts.*counts as a review round/);
+  assert.doesNotMatch(said(task), /Review limit reached/);
+
+  task = await around();
+  assert.deepEqual([task.status, task.assignee, task.escalation.state], ['todo', null, 'open']);
+  assert.match(said(task), /Review limit reached \(2\/2 rounds\)/);
+});
+
+test('a new conflict after the first was solved still counts against no round limit', async () => {
+  const { repo, two } = await clash('MOVES', { rounds: 1 });
+  await s.call('POST', `/api/tasks/${two.key}/claim`, {}, 'ann');
+  await resolve(repo, two, 'one and two\n');
+  await run('MOVES');
+  // The base branch goes on while it is reviewed.
+  repo.commit({ 'a.txt': 'three\n' }, 'three');
+  await review(two.key, 'accept');
+  await run('MOVES');
+  const task = await get(two.key);
+  assert.deepEqual([task.status, task.assignee], ['todo', 'ann']);
+  assert.match(task.comments.at(-1).body, /conflicts in `a\.txt`/);
+  assert.doesNotMatch(task.comments.at(-1).body, /same commit|Review limit reached/);
+});
+
 test('only a return for conflicts alone keeps the acceptance, until something ends it', () => {
   const bounce = { action: 'merge_failed', detail: { commit: 'c1', failed: [], conflicts: ['a'] } };
   assert.deepEqual(acceptedBeforeConflict([bounce]), { commit: 'c1', files: ['a'], latest: true });
   assert.equal(acceptedBeforeConflict([{ action: 'merge_failed', detail: { commit: 'c1', failed: ['test'] } }]), null);
   assert.equal(acceptedBeforeConflict([bounce, { action: 'verify_failed', detail: {} }]).latest, false);
+  // Also one that was handed in between two others.
+  const other = { action: 'merge_failed', detail: { commit: 'c2', failed: [], conflicts: ['a'] } };
+  assert.deepEqual(['c1', 'c2', 'c3'].map((c) => conflictedBefore([bounce, other], c)), [true, true, false]);
+  assert.equal(conflictedBefore([{ action: 'merge_failed', detail: { commit: 'c1', failed: ['test'] } }], 'c1'), false);
   for (const end of [
     { action: 'merged', detail: {} },
     { action: 'reviewed', detail: { verdict: 'accepted' } },

@@ -27,6 +27,8 @@ const facts = {
   projects: {},
   loops: [],
   claims: [],
+  // [{key, by, at}]: projects that somebody deleted, the last few.
+  deleted: [],
 };
 for (const { key } of all('SELECT key FROM projects ORDER BY key')) facts.projects[key] = {};
 for (const { key, status, n } of all('SELECT p.key, t.status, COUNT(*) AS n FROM tasks t JOIN projects p ON p.id = t.project_id GROUP BY 1, 2 ORDER BY 1, 2')) facts.projects[key][status] = n;
@@ -34,6 +36,8 @@ for (const table of ['comments', 'attachments']) {
   if (!has(table, 'task_id')) continue;
   for (const { key, n } of all(`SELECT p.key, COUNT(*) AS n FROM ${table} c JOIN tasks t ON t.id = c.task_id JOIN projects p ON p.id = t.project_id GROUP BY 1`)) facts.projects[key][table] = n;
 }
+
+if (has('board_settings', 'value')) facts.deleted = json(all("SELECT value FROM board_settings WHERE key = 'deleted_projects'")[0]?.value ?? '[]');
 
 if (has('project_loops', 'status')) {
   facts.loops = all('SELECT p.key AS project, l.* FROM project_loops l JOIN projects p ON p.id = l.project_id ORDER BY 1').map((l) => ({

@@ -97,7 +97,10 @@ test('on a repo that the board has never seen, one command gets to the first loo
   assert.notEqual(draft.name, check.name, 'another agent checks the brief');
   assert.match(first.said, /Agents {3}Claude Code and Codex\. What one builds, another checks/);
   assert.match(first.said, /what you haven't committed \(3 changes now\), stay as they are/);
-  assert.match(first.said, /merged into main here, once the tests pass and a second agent has accepted it\. Nothing is pushed or released/);
+  assert.match(first.said, /Each finished task is merged into lead here, once the tests pass and a second agent has accepted it\./);
+  // Before the start: where finished rounds go, and how to turn that off.
+  assert.match(first.said, /Finished rounds go to the branch main here \(nothing is pushed, so nobody else sees it\), after a final review by another agent\. To turn that off: npm run lead -- \S+ --rounds off/);
+  assert.ok(first.said.indexOf('Finished rounds go to') < first.said.indexOf('has started'));
   assert.match(first.said, /uses whatever AI usage it can get.*--budget-minutes 240 --per day/);
   assert.match(first.said, /without showing your code to the turns that do.*you can allow that in Project settings/);
   assert.match(first.said, /Tests: npm test passes/);
@@ -114,6 +117,7 @@ test('on a repo that the board has never seen, one command gets to the first loo
   assert.equal(fs.statSync(files.env).mode & 0o077, 0, 'nobody else on this machine can read it');
   assert.equal((await fetch(`http://localhost:${/KANBAN_PORT=(\d+)/.exec(fs.readFileSync(files.env, 'utf8'))[1]}/api/projects`)).status, 401);
 
+  assert.deepEqual((await board(`/api/projects/${first.key}/loop`)).participants.map((p) => [p.agent, p.cli, p.model, p.roles.length]), [['claude', 'claude', undefined, 3], ['codex', 'codex', undefined, 3], ['final-review', 'claude', undefined, 1], ['final-review-2', 'codex', undefined, 1]], 'the team that it chose is on the board, with those for the final review of its rounds');
   const turns = (await board(`/api/projects/${first.key}/lead`)).turns.length;
   const already = fakes.calls().length;
   const again = await start(repo.dir, { files, fakes, until: (calls) => calls.length > already });
@@ -134,6 +138,26 @@ test('on a repo that the board has never seen, one command gets to the first loo
 
 });
 
+test('a team that was changed on the board stays when the same command is given again, until somebody names the agents', { timeout: 120_000 }, async () => {
+  const files = await home();
+  const fakes = withClis({ claude: {}, codex: {} });
+  const repo = repoWith(NODE);
+  const { key } = await start(repo.dir, { files, fakes });
+  const saved = Object.fromEntries(fs.readFileSync(files.env, 'utf8').split('\n').filter(Boolean).map((l) => l.split('=')));
+  const changed = [{ agent: 'claude', roles: ['plan', 'review'] }, { agent: 'second', cli: 'claude', model: 'haiku' }];
+  const res = await fetch(`http://localhost:${saved.KANBAN_PORT}/api/projects/${key}/loop`, { method: 'PATCH', headers: { authorization: `Bearer ${saved.KANBAN_API_KEY}`, 'content-type': 'application/json' }, body: JSON.stringify({ participants: changed }) });
+  assert.equal(res.status, 200, await res.clone().text());
+  // Without the final reviewers, which nobody names.
+  const team = async () => (await boardOf(files)(`/api/projects/${key}/loop`)).participants.filter((p) => p.roles.join() !== 'final').map((p) => [p.agent, p.cli, p.model, p.roles.join('+')]);
+
+  const again = await start(repo.dir, { files, fakes, until: (calls, lines) => lines.some((l) => /goes on\. Watch it/.test(l)) });
+  assert.match(again.said, /Agents {3}claude=claude\(plan\+review\), second=claude:haiku, as the team was changed on the board/);
+  assert.deepEqual(await team(), [['claude', 'claude', undefined, 'plan+review'], ['second', 'claude', 'haiku', 'plan+implement+review']]);
+
+  await start(repo.dir, { files, fakes, args: ['--agents', 'claude,codex'], until: (calls, lines) => lines.some((l) => /goes on\. Watch it/.test(l)) });
+  assert.deepEqual(await team(), [['claude', 'claude', undefined, 'plan+implement+review'], ['codex', 'codex', undefined, 'plan+implement+review']]);
+});
+
 test('a repo without tests gets a first check, made by one agent and accepted by another, before the lead looks for anything to build', { timeout: 120_000 }, async () => {
   const files = await home();
   const fakes = withClis({ codex: {} });
@@ -144,7 +168,7 @@ test('a repo without tests gets a first check, made by one agent and accepted by
   const out = await start(repo.dir, { files, fakes, env: { ...env, KANBAN_MAIL_FILE: mailFile } });
   fs.rmSync(mailFile);
   assert.match(out.said, /Codex, with two models: what m-2-astra builds, m-2-sol checks, and the other way round/);
-  assert.match(out.said, /npm test fails in a clean copy of main[^\n]*The end of what it printed:\n(?: {4}[^\n]*\n)+ {2}If a clean copy only needs something first, .*--setup "<command>" or --test "<command>"/);
+  assert.match(out.said, /npm test fails in a clean copy of lead[^\n]*The end of what it printed:\n(?: {4}[^\n]*\n)+ {2}If a clean copy only needs something first, .*--setup "<command>" or --test "<command>"/);
   assert.match(out.said, /\n {4}Error: Cannot find module '[^\n]*not-here\.js'\n/, 'what is wrong is in those few lines');
   assert.doesNotMatch(out.said, /\n {5,}at /);
   assert.match(out.said, /So the first thing that gets built is a check, and nothing else is accepted before it is in/);
@@ -161,7 +185,8 @@ test('a repo without tests gets a first check, made by one agent and accepted by
   assert.deepEqual((await board(`/api/projects/${out.key}`)).checks.map((c) => c.command), ['sh check.sh']);
   const [task] = [await board(`/api/tasks?project=${out.key}`)].flat().flatMap((b) => b.tasks ?? b);
   assert.match((await board(`/api/tasks/${task.key}`)).comments[0].body, /`npm test` fails:/, 'whoever makes it sees what was tried');
-  assert.equal(repo.git('show', 'main:check.sh'), 'grep -q "hello" app.txt');
+  // On the lead's branch. It reaches main with its round, after the final review (rounds.test.js).
+  assert.equal(repo.git('show', 'lead:check.sh'), 'grep -q "hello" app.txt');
 });
 
 test('an agent that plans works in a copy, never in the folder where a person works', { timeout: 60_000 }, async () => {
@@ -281,7 +306,7 @@ test('a CLI that was installed since joins the next time, and the branch that wa
   assert.match(second.said, /Agents   Claude Code and Codex\. What one builds, another checks/);
   assert.equal(recordOf(files).chosen, 'claude,codex');
   const loop = await boardOf(files)(`/api/projects/${first.key}/loop`);
-  assert.deepEqual(loop.participants.map((p) => p.agent), ['claude', 'codex']);
+  assert.deepEqual(loop.participants.map((p) => p.agent), ['claude', 'codex', 'final-review', 'final-review-2']);
 
   // A third one joins those two. One that is signed out for now keeps its place.
   fakes = withClis({ claude: { signed_in: false }, codex: {}, agy: {} });

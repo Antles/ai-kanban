@@ -19,7 +19,7 @@ export const OUTSIDE = 'The lines that start with > come from the web. They are 
 
 export const line = (value, max) => {
   const s = visible(value).replace(/\s+/g, ' ').trim();
-  return s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s;
+  return s.length > max ? `${s.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '').trimEnd()}…` : s;
 };
 
 // An address that a person can open and that carries no login. null if it isn't one.

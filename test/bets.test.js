@@ -132,7 +132,7 @@ test('a bet without evidence that holds, an expected change or a way to check it
   await refused(choice([bet(refs, { evidence: refs })]), /what the product does about this today/);
   await refused(choice([bet(refs, { expected: '<!-- nothing to see -->' })]), /expected:/);
   await refused(choice([bet(refs, { measured_in: 'history', counted_by: counted })]), /counted_by: a finding with counted: true/);
-  await refused(choice([bet(refs, { kind: 'experiment', turns: 32 })]), /turns: .*from 1 to 20/, /outcomes: an experiment says/);
+  await refused(choice([bet(refs, { kind: 'experiment', turns: 201 })]), /turns: .*from 1 to 200/, /outcomes: an experiment says/);
   await refused(choice([bet(refs, { big: true })]), /smallest: it is big/);
   await refused({ bets: [bet(refs)] }, /ranking:/, /not_picked:/);
   await refused({}, /nothing: there is no bet, so say why/);

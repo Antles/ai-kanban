@@ -76,3 +76,22 @@ test('what tasks were told about a lesson before the upgrade stays, and proves n
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a lesson that a person wrote before the upgrade still counts as theirs, and one of the board or an agent doesn\'t', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kanban-upgrade-'));
+  const file = path.join(dir, 'kanban.db');
+  const old = openDb(file, { migrations: MIGRATIONS.slice(0, MIGRATIONS.findIndex((sql) => sql.includes('ALTER TABLE lessons ADD COLUMN by_person'))) });
+  const ts = '2026-12-20T10:00:00.000Z';
+  old.prepare("INSERT INTO projects (id, key, name, next_number, created_at, updated_at, team_id) VALUES (1, 'OLD', 'Old', 1, ?, ?, (SELECT MIN(id) FROM teams))").run(ts, ts);
+  old.prepare("INSERT INTO users (id, username, display_name, created_at, updated_at) VALUES (1, 'Mia', 'Mia', ?, ?)").run(ts, ts);
+  const lesson = old.prepare("INSERT INTO lessons (project_id, number, text, status, created_by, created_at, updated_at) VALUES (1, ?, ?, 'active', ?, ?, ?)");
+  ['runner', 'human', 'bob', 'mia'].forEach((by, i) => lesson.run(i + 1, `Rule ${i}`, by, ts, ts));
+  old.close();
+  const db = openDb(file);
+  try {
+    assert.deepEqual(db.prepare('SELECT by_person FROM lessons ORDER BY number').all().map((l) => l.by_person), [null, 'human', null, 'mia']);
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
