@@ -121,7 +121,7 @@ async function machine({ url } = {}) {
   repo.git('config', 'user.name', 't');
   repo.git('config', 'user.email', 't@t');
   repo.commit({ 'package.json': JSON.stringify({ name: 'app', scripts: { test: 'node --test' } }), 'app.test.js': "import('node:test').then(({ test }) => test('works', () => {}));\n" }, 'Start');
-  const env = { HOME: home, TMPDIR: os.tmpdir(), USER: 'x', PATH: `${bin}:${fakes.bin}`, ANTHROPIC_API_KEY: 'sk-not-real' };
+  const env = { HOME: home, TMPDIR: os.tmpdir(), USER: 'x', PATH: `${bin}:${fakes.bin}`, ANTHROPIC_API_KEY: 'sk-not-real', KANBAN_MAIL_FILE: path.join(home, 'mail.json') };
   const lead = (...args) =>
     new Promise((resolve) => {
       execFile(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(kanban, 'scripts', 'lead.js'), ...args], { cwd: home, env, timeout: 90_000 }, (err, stdout, stderr) => resolve({ code: err?.code ?? 0, out: `${stdout}\n${stderr}` }));
@@ -178,6 +178,7 @@ test('it goes on without a window, after a crash and after a restart, and one co
   assert.match(started.out, /ANTHROPIC_API_KEY is set in this window, and not written down for the background/);
   const job = readJob(m.plist());
   assert.doesNotMatch(fs.readFileSync(m.plist(), 'utf8'), /sk-not-real/);
+  assert.equal(job.env.KANBAN_MAIL_FILE, path.join(m.home, 'mail.json'), 'it looks for the email account in the same place');
   assert.equal(fs.statSync(m.plist()).mode & 0o077, 0);
   assert.ok(job.args.includes('--background'));
   assert.deepEqual(job.args.slice(job.args.indexOf('--wait')), ['--wait', '1', '--poll', '1']);

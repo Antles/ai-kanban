@@ -140,9 +140,11 @@ test('a repo without tests gets a first check, made by one agent and accepted by
   const files = await home();
   const fakes = withClis({ codex: {} });
   const repo = repoWith({ 'app.txt': 'hello\n', 'package.json': JSON.stringify({ scripts: { test: 'grep -q "good bye" app.txt || node not-here.js' } }) });
-  // An email account is set up on this machine, for another board so far.
-  saveMail(path.join(files.data, 'mail.json'), { boards: [], to: 'ann@example.org', from: 'ann@example.com', password: 'x', host: '127.0.0.1', port: 465, at: '23:59' });
-  const out = await start(repo.dir, { files, fakes });
+  // An email account is set up on this machine, for another board so far, and kept where the person wants it.
+  const mailFile = path.join(path.dirname(repo.dir), `${path.basename(repo.dir)}-mail.json`);
+  saveMail(mailFile, { boards: [], to: 'ann@example.org', from: 'ann@example.com', password: 'x', host: '127.0.0.1', port: 465, at: '23:59' });
+  const out = await start(repo.dir, { files, fakes, env: { ...env, KANBAN_MAIL_FILE: mailFile } });
+  fs.rmSync(mailFile);
   assert.match(out.said, /Codex, with two models: what m-2-astra builds, m-2-sol checks, and the other way round/);
   assert.match(out.said, /npm test fails in a clean copy of main[^\n]*The end of what it printed:\n(?: {4}[^\n]*\n)+ {2}If a clean copy only needs something first, .*--setup "<command>" or --test "<command>"/);
   assert.match(out.said, /\n {4}Error: Cannot find module '[^\n]*not-here\.js'\n/, 'what is wrong is in those few lines');

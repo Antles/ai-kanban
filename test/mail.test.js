@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { leadHtml } from '../public/lead.js';
+import { agentEnv, apartEnv } from '../scripts/agents.js';
 import { childEnv, parseRunnerArgs, runnerClient } from '../scripts/runner.js';
 import { addBoard, lastTime, readMail, saveMail, sendUpdates, serverOf, setUpMail, timeOf } from '../scripts/mailer.js';
 import { MailError, headerText, isAddress, messageOf, sendMail } from '../scripts/smtp.js';
@@ -568,6 +569,8 @@ test('an email that nobody confirmed is not sent again when the board forgets it
 test('an answer that the board refuses for good holds up nothing', async () => {
   const out = await against((i) => ({ mails: i === 1 ? [letter('APP', day(2))] : [] }), { send: async () => {}, report: async () => { throw Object.assign(new Error('No email of yours has that id'), { status: 404 }); } });
   assert.deepEqual([out.told.length, out.asked], [1, 7]);
+  const never = await against((i) => ({ mails: i === 1 ? [letter('APP', day(2))] : [] }), { send: async () => {}, report: async () => { throw Object.assign(new Error('problem is too long'), { status: 400 }); } });
+  assert.deepEqual([never.told.length, never.asked], [1, 7]);
   for (const status of [undefined, 401, 403, 429, 500, 502]) {
     const away = await against((i) => ({ mails: i === 1 ? [letter('APP', day(2))] : [] }), { send: async () => {}, report: async (id, r, times) => { if (times < 4) throw Object.assign(new Error('Not now'), { status }); } });
     assert.deepEqual([away.told.length, away.told.every(([id]) => id === `APP-${day(2)}`)], [4, true], `${status} can pass`);
@@ -641,6 +644,10 @@ test('the setup keeps the account where the runner looks for it', async () => {
   await set({});
   await set({ KANBAN_MAIL_FILE: own });
   assert.deepEqual([listed, own, path.join(data, 'mail.json')].map((f) => fs.existsSync(f)), [true, true, false]);
+  const status = [];
+  saveMail(own, { ...readMail(own), to: 'own@example.org' });
+  for (const env of [{}, { KANBAN_MAIL_FILE: own }]) await leadStatus({ say: (l) => status.push(l), files, env });
+  assert.deepEqual(status.filter((l) => /goes to/.test(l)).map((l) => /goes to (\S+)/.exec(l)[1]), ['ann@gmail.com', 'own@example.org']);
   await email('off', { say: () => {}, files, env: {} });
   assert.deepEqual([listed, own].map((f) => fs.existsSync(f)), [false, true]);
 });
@@ -654,7 +661,7 @@ test('a file that others can read is closed to them, and code that agents wrote 
   fs.chmodSync(file, 0o644);
   assert.equal(readMail(file).at, '08:00');
   assert.equal(fs.statSync(file).mode & 0o077, 0);
-  assert.equal(childEnv({ KANBAN_MAIL_FILE: file, PATH: 'x' }).KANBAN_MAIL_FILE, undefined);
+  for (const of of [childEnv, (env) => agentEnv({}, env), (env) => apartEnv({}, env)]) assert.equal('KANBAN_MAIL_FILE' in of({ KANBAN_MAIL_FILE: file, PATH: 'x' }), false);
   // The runner and the setup look in the same place.
   assert.equal(parseRunnerArgs([], {}, { KANBAN_MAIL_FILE: file }).mailFile, file);
   assert.deepEqual(['8:00', '23:59', '24:00', '8', '8:60'].map((t) => timeOf(t) ?? null), ['08:00', '23:59', null, null, null]);

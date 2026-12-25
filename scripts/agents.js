@@ -348,8 +348,8 @@ export const tokenVar = (agent) => `KANBAN_TOKEN_${String(agent).toUpperCase().r
 export const keyFor = (agent, apiKey = '', env = process.env) => env[tokenVar(agent)] || apiKey || '';
 
 // What a program we start may see of our environment: never another agent's token, or it could act as that agent, nor what proves
-// that a result is the runner's, nor the runner's login on a git host.
-export const agentEnv = (env = {}, from = process.env) => ({ ...Object.fromEntries(Object.entries(from).filter(([name]) => !/^KANBAN_(TOKEN_|RUNNER_KEY$|RUNNER_TOKEN$|GIT(HUB|LAB)_TOKEN$)/.test(name))), ...env });
+// that a result is the runner's, nor the runner's login on a git host, nor where the login for the daily email is.
+export const agentEnv = (env = {}, from = process.env) => ({ ...Object.fromEntries(Object.entries(from).filter(([name]) => !/^KANBAN_(TOKEN_|RUNNER_KEY$|RUNNER_TOKEN$|GIT(HUB|LAB)_TOKEN$|MAIL_FILE$)/.test(name))), ...env });
 
 // The board's MCP server for CLIs that take it on the command line. The key stays in the environment.
 export const mcpConfig = ({ board, agent, apiKey }) =>
