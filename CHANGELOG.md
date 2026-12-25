@@ -8,7 +8,7 @@ Each version says what changed and whether you need to do anything when you upgr
 ### New
 
 - **A merge conflict costs less.** Accepted work that only conflicts with the base branch goes back with the accepted commit and the
-  files: the agent solves the conflict and nothing else, and the next reviewer checks what changed since that commit. It counts toward no
+  files: the agent solves the conflict and nothing that wasn't asked for since, and the next reviewer checks what changed since that commit. It counts toward no
   review round limit and is no finding about work sent back. The check before a pull request reads `.gitattributes` from the base branch
   (git 2.41 or newer), so that `merge=union` and the like hold there too. Update the runner with the board.
 - A merge no longer runs the checks again when the merged files are exactly the ones that passed when the work was submitted: same checks, same

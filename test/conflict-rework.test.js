@@ -21,13 +21,14 @@ after(async () => {
 });
 
 // Two tasks that change the same line: the first lands, the second comes back.
-async function clash(key) {
-  const repo = await project(key, { merge_queue: true, max_review_rounds: 2 });
+async function clash(key, { rounds = 2, beforeItComesBack } = {}) {
+  const repo = await project(key, { merge_queue: true, max_review_rounds: rounds });
   const one = await work(repo, key, { 'a.txt': 'one\n' });
   const two = await work(repo, key, { 'a.txt': 'two\n' });
   await run(key);
   await review(one.key, 'accept');
   await review(two.key, 'accept');
+  await beforeItComesBack?.();
   await run(key);
   assert.equal((await get(two.key)).status, 'todo');
   return { repo, two };
@@ -71,6 +72,8 @@ test('a conflict-only return tells the builder to solve just that, and the revie
   assert.equal(commit, two.commit);
   assert.match(note, new RegExp(`git log --first-parent ${accepted}\\.\\.${head.slice(0, 10)}`));
   assert.match(note, /Don't review everything again.*which should be the conflict resolution/);
+  assert.match(note, /comments made since it came back ask for is done/);
+  assert.match(note, new RegExp(`Ask for changes if nothing changed since ${accepted} or the base branch isn't merged in`));
 
   // Accepted again and landed: nothing of it is left to say.
   await review(two.key, 'accept');
@@ -116,6 +119,22 @@ test('a conflict counts against no round limit', async () => {
   assert.equal(again.accepted_work, undefined);
 });
 
+test('a conflict in the last allowed round takes the task from nobody', async () => {
+  // Only a running loop takes a task away at the limit.
+  const participants = [{ agent: 'ann', roles: ['implement'] }, { agent: 'bob', roles: ['review'] }];
+  const beforeItComesBack = async () => {
+    const started = await s.director('POST', '/api/projects/LAST/loop/start', { goal: 'g', participants });
+    assert.ok(started.status < 300, JSON.stringify(started.body));
+  };
+  const { two } = await clash('LAST', { rounds: 1, beforeItComesBack });
+  const task = await get(two.key);
+  assert.equal(task.assignee, 'ann');
+  assert.ok(!task.comments.some((c) => /Review limit reached/.test(c.body)));
+  const actions = (await s.call('GET', `/api/activity?task=${two.key}`)).body.map((a) => a.action);
+  assert.ok(actions.includes('merge_failed'));
+  assert.ok(!actions.includes('escalated'), actions.join());
+});
+
 test('only a return for conflicts alone keeps the acceptance, until something ends it', () => {
   const bounce = { action: 'merge_failed', detail: { commit: 'c1', failed: [], conflicts: ['a'] } };
   assert.deepEqual(acceptedBeforeConflict([bounce]), { commit: 'c1', files: ['a'], latest: true });
@@ -148,4 +167,10 @@ test('the pull request check goes by the .gitattributes of the base commit, also
   if (major === 2 && minor < 41) return t.skip('git before 2.41 reads attributes from the checkout only');
   assert.deepEqual(await conflictsWith(repo.dir, base, commit), []);
   assert.equal(await isIn(repo.dir, commit, base), false);
+  // Squashed onto the base branch, beside its own line: only a union merge sees that the work is in it.
+  repo.git('checkout', '-q', 'main');
+  repo.commit({ 'log.txt': 'start\nbase\nwork\n' }, 'squashed');
+  const squashed = repo.git('rev-parse', 'HEAD');
+  repo.git('checkout', '-q', 'old');
+  assert.equal(await isIn(repo.dir, commit, squashed), true);
 });

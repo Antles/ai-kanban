@@ -32,7 +32,7 @@ const inFiles = (files) => files.map((f) => `\`${f}\``).join(', ');
 // What the agent that solves it is told. merge: what to merge into its branch.
 export const reworkNote = ({ commit, files }, merge) =>
   `\`${short(commit)}\` was reviewed and accepted. It only came back because of conflicts in ${inFiles(files)}. Only resolve the conflict: ${merge} (merge, don't rebase, so that the accepted commit stays in its history), ` +
-  'keep what both sides meant, run the tests that cover those files, commit, and submit again. Don\'t change anything else.';
+  'keep what both sides meant, run the tests that cover those files, commit, and submit again. Don\'t change anything else, unless a comment made since it came back asks for more: that counts too.';
 
 // What the next reviewer is told. head: the commit that is in review now.
 export function reviewNote({ commit, files, latest }, head) {
@@ -41,7 +41,9 @@ export function reviewNote({ commit, files, latest }, head) {
     `\`${short(commit)}\` was accepted before, and came back only because of conflicts in ${inFiles(files)}. Don't review everything again: check what changed since then, ` +
     `${latest ? 'which should be the conflict resolution' : 'which is the conflict resolution and what was done about what was found after it'}. ` +
     `\`git log --first-parent ${short(commit)}..${to}\` lists the commits, and \`git show --remerge-diff <commit>\` shows each one (of a merge, only what was changed by hand). ` +
-    `See that the result keeps what both sides meant. Review the whole again if ${to} doesn't contain ${short(commit)}, if a merge brought in anything but the base branch, or if more was changed than that needed.`
+    `See that the result keeps what both sides meant, and that what comments made since it came back ask for is done: that counts too. ` +
+    `Ask for changes if nothing changed since ${short(commit)} or the base branch isn't merged in. ` +
+    `Review the whole again if ${to} doesn't contain ${short(commit)}, if a merge brought in anything but the base branch, or if more was changed than the conflict and those comments needed.`
   );
 }
 
