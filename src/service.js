@@ -1132,6 +1132,20 @@ function mergedWork({ pull_requests: host, base_branch: base }) {
   return `Merged work is on ${branch}, as it is on ${gitHost(host).label}: run \`git fetch origin\` if your clone is behind, and judge that, not what happens to be checked out. `;
 }
 
+function reworkNote(task, previousAuthor, why = 'it was busy with other work') {
+  const h = task.handoff ?? {};
+  const branch = h.branch ?? task.workspace?.branch ?? null;
+  const commit = (h.commit_sha ?? h.commit)?.slice(0, 10) ?? null;
+  const review = [...(task.reviews ?? [])].reverse().find((r) => r.event === 'changes_requested');
+  const parts = [`${previousAuthor} built this before (${why}, so you are taking over the rework).`];
+  if (branch) parts.push(`Branch: ${branch}${commit ? ` (${commit})` : ''}.`);
+  else if (commit) parts.push(`Commit: ${commit}.`);
+  if (review) parts.push(`Review round ${review.round} by ${review.by}: see the latest comment (review_round ${review.round}).`);
+  else parts.push('See the latest review comment for why it was sent back.');
+  if (h.summary) parts.push(`Previous handoff by ${h.submitted_by ?? previousAuthor}: read task.handoff.`);
+  return parts.join(' ');
+}
+
 function reviewInstructions(task) {
   const h = task.handoff ?? {};
   const ran = h.proof?.checks?.map((c) => c.name) ?? [];
@@ -5746,6 +5760,79 @@ export class Kanban {
     );
   }
 
+  // Distinct agents that have built on this task (submitted earlier rounds, or hold it as rework author).
+  reworkBuilders(row) {
+    const submitted = this.q("SELECT DISTINCT actor FROM activity WHERE task_id = ? AND action = 'submitted' ORDER BY id").all(row.id).map((r) => r.actor);
+    return [...new Set([...submitted, row.assignee].filter(Boolean))];
+  }
+
+  // When a rework task was last sent back to To Do.
+  reworkSince(row) {
+    const ev = this.q(
+      `SELECT created_at FROM activity WHERE task_id = ? AND action IN ('reviewed', 'verify_failed', 'merge_failed', 'pull_request_changes')
+       ORDER BY id DESC LIMIT 1`,
+    ).get(row.id);
+    return ev?.created_at ?? row.updated_at;
+  }
+
+  // Whether `agent` is currently working on something else in this project (task, review, plan, lead turn or audit).
+  agentBusy(project, loop, agent) {
+    const lower = agent.toLowerCase();
+    if (this.q(`SELECT 1 FROM tasks t WHERE t.project_id = ? AND t.status = 'in_progress' AND LOWER(t.assignee) = ? AND ${NOT_EPIC_SQL} AND NOT ${WAITING_SQL}`).get(project.id, lower)) return true;
+    if (this.q(`SELECT 1 FROM tasks t WHERE t.project_id = ? AND t.status = 'review' AND LOWER(t.review_assignee) = ? AND ${NOT_EPIC_SQL}`).get(project.id, lower)) return true;
+    if (loop?.active_plan_agent && same(loop.active_plan_agent, agent)) return true;
+    if (this.q("SELECT 1 FROM lead_turns WHERE project_id = ? AND status = 'running' AND LOWER(agent) = ?").get(project.id, lower)) return true;
+    const audit = JSON.parse(loop?.completion_proposal ?? 'null')?.audit;
+    if (audit?.agent && same(audit.agent, agent) && this.awake.since(audit.at) < AUDIT_MINUTES * 60_000) return true;
+    return false;
+  }
+
+  // Leave the review of rework someone else took over to an agent that didn't build any round, when one is in the loop.
+  leaveReworkReview(row, name, project, participants) {
+    if (!participants.length) return false;
+    const builders = this.reworkBuilders(row);
+    if (builders.length < 2 || !builders.some((b) => this.oneAgent(b, name))) return false;
+    return this.bets.canBeJudged(project, builders, participants);
+  }
+
+  // Whether `name` may take over a rework task pinned to `row.assignee`.
+  // Fresh-process workers remember nothing between turns, so takeover happens immediately when the author is busy or resting.
+  // Open sessions keep the rework for the author for PREFERENCE_MS of awake time first.
+  checkReworkTakeover(project, loop, row, name, participants, settings) {
+    const author = row.assignee;
+    const inLoop = !participants.length || participants.some((p) => same(p.agent, author) && p.roles.includes('implement'));
+    if (!inLoop) return { ok: false, reason: null };
+    const builders = this.reworkBuilders(row);
+    const canReview = participants.length
+      ? this.bets.canBeJudged(project, [...builders, name], participants)
+      : !this.reviewers.lacking(project.id, name, settings.reviewer_rule);
+    if (!canReview) {
+      return { ok: false, reason: `${taskKey(row)} is kept for ${author} because nobody else would be left to review it.` };
+    }
+    const busy = this.agentBusy(project, loop, author);
+    const resting = !busy && this.rests.outOfUsage(loop).some((o) => same(o.agent, author));
+    if (!busy && !resting) {
+      return { ok: false, reason: `${taskKey(row)} is kept for ${author} while it is free.` };
+    }
+    const freshAuthor = Array.isArray(this.looks.known(project.id, author));
+    if (!freshAuthor) {
+      const elapsed = this.awake.since(this.reworkSince(row));
+      if (elapsed < PREFERENCE_MS) {
+        const left = Math.max(1, Math.ceil((PREFERENCE_MS - elapsed) / 60_000));
+        return {
+          ok: false,
+          reason: `${taskKey(row)} is kept for ${author} for ${left} more minute${left === 1 ? '' : 's'} (up to ${PREFERENCE_MS / 60_000} minutes) because it runs in an open session and still has the context.`,
+        };
+      }
+    }
+    return {
+      ok: true,
+      previousAuthor: author,
+      builders,
+      why: busy ? `${author} was busy with other work` : `${author} was resting (out of usage)`,
+    };
+  }
+
   // Deterministic turn dispatcher for autonomous loops. Supports SSE-backed long-polling via wait_seconds.
   // In order: audit a proposed completion, review, rethink failing tasks, implement, plan, wait.
   async nextLoopTurn(projectKey, agent, options = {}, signal) {
@@ -5856,6 +5943,8 @@ export class Kanban {
         if (leading) {
           const step = leadStep(this.lead.next(project, asked));
           if (step) return step;
+        } else {
+          this.looks.heard(project.id, name, asked.limits);
         }
 
         // 1. Verify pending completion proposal from another agent (once the runner has passed the base branch)
@@ -5882,7 +5971,7 @@ export class Kanban {
             if (r.needs_review || !matchesFilter(r) || !mayDo(r)) return false;
             if (!this.reviewers.may(project.id, this.latestSubmitter(r), name)) return false;
             if (r.review_assignee && !same(r.review_assignee, name)) return false;
-            return this.jobs.reviewable(r, settings) && !this.leaveReview(r, name, project.id, participants, seen);
+            return this.jobs.reviewable(r, settings) && !this.leaveReview(r, name, project.id, participants, seen) && !this.leaveReworkReview(r, name, project, participants);
           });
           if (pick) {
             this.claimReviewRow(pick, name, false, 'agent');
@@ -5929,7 +6018,8 @@ export class Kanban {
           }
         }
 
-        // 4. Implement: resumed answered task -> own rework -> next unblocked todo
+        // 4. Implement: resumed answered task -> own rework -> next unblocked todo -> rework whose author is busy
+        const heldRework = [];
         if (roles.includes('implement')) {
           const freshAnswered = (r) => r.answered_seq !== null && (r.own_seq === null || r.answered_seq > r.own_seq);
           const [answered] = this.heldRows(project.id, name)
@@ -5963,6 +6053,38 @@ export class Kanban {
             this.claimRow(pick, name, false, 'agent');
             const iteration = bump();
             return { _kind: 'implement', projectKey: project.key, taskKey: taskKey(pick), resumed: false, isRework: pick.rework === 1, iteration };
+          }
+          const otherRework = this.q(
+            `${TASK_SELECT}
+             WHERE t.project_id = ? AND t.status = 'todo' AND t.rework = 1 AND t.assignee IS NOT NULL AND LOWER(t.assignee) <> LOWER(?)
+               AND ${NOT_EPIC_SQL} AND NOT ${BLOCKED_SQL} AND NOT ${WAITING_SQL}
+             ORDER BY ${BOARD_ORDER_SQL}`,
+          )
+            .all(project.id, name)
+            .filter((r) => {
+              if (['open', 'planning'].includes(readEscalation(r)?.state) || !mayDo(r) || !matchesFilter(r)) return false;
+              if (this.taskOverBudget(r, config) || this.leaveTask(r, name, participants, seen)) return false;
+              return true;
+            });
+          const takeable = [];
+          for (const r of otherRework) {
+            const check = this.checkReworkTakeover(project, fresh, r, name, participants, settings);
+            if (check.ok) takeable.push({ row: r, ...check });
+            else if (check.reason) heldRework.push(check.reason);
+          }
+          const firstTake = leading ? takeable.filter((x) => !this.results.keepFree(x.row, name)) : takeable;
+          const takeover = (firstTake[0] ?? takeable[0]) ?? null;
+          if (takeover) {
+            const { row: target, previousAuthor, builders, why } = takeover;
+            this.q('UPDATE tasks SET assignee = NULL, updated_at = ? WHERE id = ?').run(ts, target.id);
+            this.log(project.id, target.id, taskKey(target), 'system', 'rework_unpinned', {
+              previous_assignee: previousAuthor,
+              taken_over_by: name,
+              reason: why,
+            });
+            this.claimRow({ ...target, assignee: null }, name, false, 'agent');
+            const iteration = bump();
+            return { _kind: 'implement', projectKey: project.key, taskKey: taskKey(target), resumed: false, isRework: true, previousAuthor, builders, why, iteration };
           }
         }
 
@@ -6010,8 +6132,11 @@ export class Kanban {
             const why = this.jobs.mergeOf(r) ? null : this.reviewers.lacking(project.id, this.latestSubmitter(r), settings.reviewer_rule);
             if (why) reason += ` ${taskKey(r)} ${why}.`;
           }
+          if (heldRework.length) reason += ` ${heldRework.join(' ')}`;
         } else if (summary.in_progress > 0) {
-          reason = `Waiting for ${summary.in_progress} in-progress task(s) to be submitted.`;
+          reason = `Waiting for ${summary.in_progress} in-progress task(s) to be submitted.${heldRework.length ? ` ${heldRework.join(' ')}` : ''}`;
+        } else if (heldRework.length) {
+          reason = heldRework.join(' ');
         } else if (summary.blocked_todo > 0) {
           reason = `${summary.blocked_todo} task(s) in To Do are blocked by dependencies or prerequisites.`;
         } else if (leading && allActiveDrained) {
@@ -6045,14 +6170,32 @@ export class Kanban {
         this.emit(step.resumed ? 'task.updated' : 'task.claimed', step.projectKey, step.taskKey, { actor: name });
         this.emit('loop.turn', step.projectKey, step.taskKey, { action: 'implement', actor: name });
         const task = await this.briefing(step.taskKey);
+        const h = task.handoff ?? {};
+        const branch = h.branch ?? task.workspace?.branch ?? null;
+        const review = [...(task.reviews ?? [])].reverse().find((r) => r.event === 'changes_requested');
+        const reworkFrom = step.previousAuthor
+          ? {
+              author: step.previousAuthor,
+              builders: step.builders,
+              ...(branch && { branch }),
+              ...(h.commit_sha || h.commit ? { commit: h.commit_sha ?? h.commit } : {}),
+              review: review ? { round: review.round, by: review.by, feedback: review.feedback } : null,
+              handoff: task.handoff
+                ? { submitted_by: h.submitted_by, summary: h.summary, ...(h.commit_sha && { commit_sha: h.commit_sha }), ...(h.branch && { branch: h.branch }) }
+                : null,
+            }
+          : null;
+        const takeoverLine = reworkFrom ? `${reworkNote(task, reworkFrom.author, step.why)} ` : '';
         return {
           action: 'implement',
           iteration: step.iteration,
           resumed: step.resumed,
           is_rework: step.isRework,
+          ...(reworkFrom && { rework_from: reworkFrom }),
           task,
           instructions:
             `${step.isRework ? `Address review feedback (latest comment) on ${task.key}` : `Implement ${task.key}`}. ` +
+            takeoverLine +
             'Read the briefing, context files, upstream handoffs, and decisions. ' +
             (task.context_drift ? 'Its context has drifted: do what context_drift says first. ' : '') +
             (task.workspace ? `${task.workspace.rule} ` : '') +
