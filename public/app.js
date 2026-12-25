@@ -1763,6 +1763,7 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
     case 'loop_started':
       return a.detail.mode === 'lead' ? 'started the project lead' : 'started the loop';
     case 'lead_chose':
+      if (a.detail.later && !a.detail.fixes.length) return `left the next choice for later: ${esc(a.detail.later)}`;
       return a.detail.nothing && !a.detail.fixes.length ? `chose to build nothing: ${esc(a.detail.nothing)}` : `chose what to build: ${esc([...a.detail.bets, ...a.detail.fixes].join(', '))}`;
     case 'bet_proposed':
       return `proposed ${a.detail.bet}: ${esc(a.detail.title)}`;
@@ -2163,6 +2164,7 @@ function handoffHtml(t, { skipLead = false } = {}) {
               ${h.commit ? `<dt>Commit</dt><dd>${copyCode(h.commit, h.commit.slice(0, 10))}</dd>` : ''}
               ${t.pull_request ? `<dt>${capital(gitHost(t.pull_request).pull)}</dt><dd>${pullLink(t.pull_request)} <span class="muted">on ${gitHost(t.pull_request).label}</span></dd>` : ''}
               ${h.merged ? `<dt>Merged</dt><dd>${copyCode(h.merged.sha, h.merged.sha.slice(0, 10))} <span class="muted">${mergedBy(h.merged)}</span></dd>` : ''}
+              ${h.merged?.proven_by ? `<dt>Checks</dt><dd>Not run again: the same files passed them in runner job ${h.merged.proven_by.job_id} <span class="muted">on ${esc(h.merged.proven_by.commit.slice(0, 10))}</span></dd>` : ''}
               ${h.first_check ? `<dt>New check</dt><dd>${copyCode(h.first_check.command)}${h.first_check.setup ? ` <span class="muted">after</span> ${copyCode(h.first_check.setup)}` : ''}</dd>` : ''}
               ${h.test_changes?.length ? `<dt>Tests changed</dt><dd>${h.test_changes.map((c) => copyCode(c.file)).join(' ')}${h.test_changes.some((c) => c.deleted || c.removed > c.added) ? ' <span class="warn">fewer tests than before</span>' : ''}</dd>` : ''}
               ${files}

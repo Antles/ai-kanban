@@ -436,7 +436,9 @@ finished goal. The run stops when a *different* agent than the one proposing it 
   A check that fails is run once more, only to tell the agent whether the same commit can also pass.
   The board itself still never runs anything.
 - **One folder per task, one merge at a time.** Every task gets its own branch and git worktree, so agents don't trip over
-  each other. Accepted work is merged onto the current base, tested as merged, and only then lands. If the base branch
+  each other. Accepted work is merged onto the current base, tested as merged, and only then lands. When the merged files are
+  exactly the ones that passed on submission, they aren't tested twice: the task names the run it rests on. That takes the
+  same checks, setup command, runner and machine, or everything runs again. If the base branch
   itself breaks, the runner files an urgent fix and holds the rest until it's in.
 - **Failures change something.** Work that keeps being sent back goes to a planner, who rewrites or splits it, and then to
   an agent that hasn't failed it. After two new plans it's shelved and the loop carries on.
@@ -522,7 +524,7 @@ The board also counts trouble in its own records, without a model: work that is 
 that get stuck, checks that keep failing, long waits, and claims that run out. If other projects on the board use what this one makes,
 name them in the project's settings, and their history counts too.
 
-When there is nothing left to build, the lead **looks for evidence** itself: three turns, each with one question. Two of them search the web
+When an agent has nothing to build, the lead **looks for evidence** itself: three turns, each with one question. Two of them search the web
 for what people like your users complain about, miss or do today. The others use your product, or read its code or the board's history.
 Another agent opens every source and tries to prove the findings wrong. Research needs agents that a command here starts, not a session that
 you opened.
@@ -533,10 +535,19 @@ to that (Antigravity without the web), other CLIs [if you say how](agents.exampl
 be, so it does no research. Research doesn't see your code either, unless you allow it in the project's settings. Do that for public code:
 the lead can then tell what the product does already. Without internet, research is skipped and the rest goes on.
 
-From findings that hold, the lead picks up to three **bets**, or none.
+From findings that hold, the lead picks one or more **bets**, or none.
 A bet says who it helps, what should change, how anyone can see that, and what would make us stop. Another agent then tries to show that
 it is wrong, and measures how things are today. Only a bet that gets through that has tasks. Something big first becomes its smallest
-version. Known bugs can go straight to To Do. You can stop any bet in the Lead view, and you never have to approve one.
+version. Known bugs can go straight to To Do.
+You can stop any bet in the Lead view, and you never have to approve one.
+
+**It doesn't wait for the last work to be finished.** As soon as less is ready than its agents could build, it looks and chooses again, while
+the last tasks are still being tested, reviewed or merged. Whoever chooses sees those tasks with their files, can't pick the same thing again, and is
+told to prefer other files. It still needs new evidence that has been checked, and it waits while a bet hasn't been challenged or planned yet.
+
+**It decides itself how much to take on.** No setting limits how many bets or fixes one choice has. Whoever chooses sees how many agents can
+build now, what is ready for them, and how many tasks wait for a check, a review or a merge, and for how long. The Lead view shows how much it
+took on and why. If too much is waiting already, it can leave the choice for later: then it chooses again once fewer tasks are unfinished.
 
 **It rests when nothing is worth doing:** for 6 hours at first, and up to 48 if that happens again and again. The board says until when and why.
 A finding you add, or a task you put in To Do, is taken up at once. When all agents are out of usage it waits for the first to come back.
