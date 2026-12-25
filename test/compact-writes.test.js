@@ -106,8 +106,8 @@ test('create_epic is compact too', async () => {
 });
 
 // The cap was 80% of the old 46.9 KB (37.5 KB); review_task added 0.9 KB; loop + hands-off tools added ~6.4 KB;
-// the project lead's four tools 2.6 KB.
-test('update_project is gone and tools/list stays under 49 KB (it was 46.9 KB)', async () => {
+// the project lead's four tools 2.6 KB; heartbeat 0.7 KB.
+test('update_project is gone and tools/list stays under 49.8 KB (it was 46.9 KB)', async () => {
   const res = await fetch(`${s.base}/mcp`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-agent': 'mcp-agent' },
@@ -115,5 +115,5 @@ test('update_project is gone and tools/list stays under 49 KB (it was 46.9 KB)',
   });
   const body = await res.text();
   assert.ok(!JSON.parse(body).result.tools.some((t) => t.name === 'update_project'));
-  assert.ok(body.length <= 49 * 1000, `tools/list is ${body.length} bytes`);
+  assert.ok(body.length <= 49.8 * 1000, `tools/list is ${body.length} bytes`);
 });

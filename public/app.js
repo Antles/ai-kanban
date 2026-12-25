@@ -9,7 +9,7 @@ import { fuzzyRank } from './fuzzy.js';
 import { fileChip, imageHtml } from './media.js';
 import { createTeamUi, joinSecret } from './team.js';
 import { createTeamSettings } from './team-settings.js';
-import { createLeadView } from './lead.js';
+import { createLeadView, outHtml } from './lead.js';
 import { hereZone } from './updates.js';
 import { sendKey, tradeSavedKey } from './key.js';
 
@@ -1711,10 +1711,12 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `made <code>${esc(a.detail.command)}</code> a check that all work has to pass${task ? `, from${task}` : ''}`;
     case 'verified':
       return `ran the checks on ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}${task ? ` for${task}` : ''}${on(a.detail)}: all passed`;
-    case 'verify_failed':
+    case 'verify_failed': {
+      const again = (a.detail.failed_checks ?? []).filter((c) => c.rerun?.passed).map((c) => esc(c.name));
       return `sent back${task}: ${a.detail.failed.length ? `${a.detail.failed.map(esc).join(', ')} failed` : esc(a.detail.message ?? 'it could not be checked')}${
-        a.detail.claimed_passed?.length ? ` <span class="warn">(reported as passed)</span>` : ''
-      }${on(a.detail)}`;
+        again.length ? ` (${again.join(', ')} passed when run again)` : ''
+      }${a.detail.claimed_passed?.length ? ` <span class="warn">(reported as passed)</span>` : ''}${on(a.detail)}`;
+    }
     case 'repo_checked':
       return `did the checks${task ? ` on${task}` : ''} that were skipped${a.detail.violations ? `: ${a.detail.violations} rule${a.detail.violations === 1 ? '' : 's'} broken` : ''}`;
     case 'merge_failed':
@@ -1747,9 +1749,9 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
     case 'merge_held':
       return `can't merge${task} yet: ${esc(a.detail.message)}`;
     case 'base_verified':
-      return `checked the base branch${a.detail.commit ? ` at ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}` : ''}: all passed`;
+      return `checked the base branch${a.detail.commit ? ` at ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}` : ''}${on(a.detail)}: all passed`;
     case 'base_failed':
-      return `found the base branch failing ${a.detail.checks.filter((c) => !c.passed).map((c) => esc(c.name)).join(', ') || 'its checks'}; the fix is ${taskLink(a.detail.fix)}`;
+      return `found the base branch failing ${a.detail.checks.filter((c) => !c.passed).map((c) => esc(c.name)).join(', ') || 'its checks'}${on(a.detail)}; the fix is ${taskLink(a.detail.fix)}`;
     case 'escalated':
       return `sent${task} back to planning: it was ${esc(a.detail.reason)}`;
     case 'shelved':
@@ -1825,8 +1827,8 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
     case 'plan_released':
       return `gave its planning turn back${a.detail.interrupted ? `: ${esc({ usage: 'out of usage', signed_out: 'signed out', offline: 'no connection', asleep: 'the machine slept', stopped: 'it was stopped' }[a.detail.interrupted] ?? 'it can’t work for now')}` : ''}`;
     case 'loop_out_of_usage':
-      if (a.detail.why) return `can’t work for now: ${esc({ signed_out: 'signed out', offline: 'no connection', missing: 'its program isn’t there', uncapped: 'it may cost money with each use, and has no limit' }[a.detail.why] ?? a.detail.reason ?? a.detail.why)}${a.detail.fix ? `. To put that right: ${esc(a.detail.fix)}` : ''}`;
-      return `is out of usage until about ${esc(fullDate(a.detail.until))}`;
+      if (a.detail.why) return `can’t work for now: ${esc({ signed_out: 'signed out', offline: 'no connection', missing: 'its program isn’t there', uncapped: 'it may cost money with each use, and has no limit', asking: 'it stopped at a question before it started' }[a.detail.why] ?? a.detail.reason ?? a.detail.why)}${a.detail.fix ? `. To put that right: ${esc(a.detail.fix)}` : ''}`;
+      return `is out of usage until about ${esc(fullDate(a.detail.until))}${a.detail.fix ? `. To go on sooner: ${esc(a.detail.fix)}` : ''}`;
     case 'alternatives_looked_up':
       return `looked up what users could use instead, and found ${a.detail.alternatives}`;
     case 'research_skipped':
@@ -3367,7 +3369,7 @@ function bindTaskModal() {
       saveDescription();
     } else if (action === 'copy') {
       navigator.clipboard?.writeText(state.task.key).then(() => toast(`Copied ${state.task.key}`));
-    } else if (['request-changes', 'cancel-changes', 'accept', 'send-back'].includes(action)) {
+    } else if (['request-changes', 'cancel-changes', 'accept', 'send-back', 'retry-pull'].includes(action)) {
       reviewAction(action, state.task.key, e.target.closest('.review-actions'));
     } else if (action === 'clear-checkpoint') {
       patchTask({ checkpoint: null });
@@ -4267,13 +4269,13 @@ function parseParticipantsInput(raw) {
 function openSessionPrompt(projectKey, agentName) {
   return [
     `Join the autonomous AI Kanban loop for project ${projectKey} as agent "${agentName}".`,
-    `Repeatedly call the kanban MCP tool loop_next_turn with {"project": "${projectKey}", "agent": "${agentName}", "wait_seconds": 25}.`,
+    `Repeatedly call the kanban MCP tool loop_next_turn with {"project": "${projectKey}", "agent": "${agentName}", "wait_seconds": 55}.`,
     'Follow the returned action and instructions each turn:',
     '- "implement": read the full briefing, implement/rework the task, tick criteria with check_criteria + evidence, run checks, commit, and call submit_for_review.',
     '- "review": inspect the handoff, diff, criteria and verify steps, run checks, and call review_task (accept or changes).',
     '- "plan": triage backlog tasks to todo and/or create next tasks toward the project goal; if everything in the goal is genuinely built and verified, call loop_complete (mode: "propose").',
     '- "verify_completion": independently audit the project goal and checks, then call loop_complete (mode: "verify", verdict: "accept" or "reject").',
-    '- "wait": call loop_next_turn again with wait_seconds: 25.',
+    '- "wait": call loop_next_turn again with wait_seconds: 55.',
     '- "stop": summarize the final state and stop.',
   ].join('\n');
 }
@@ -4351,6 +4353,7 @@ function renderLoop() {
           }
         </div>
         ${l.stop_reason ? `<p class="muted small">${esc(l.stop_reason)}</p>` : ''}
+        ${running && l.out_of_usage ? `<div class="loop-banner">${outHtml(l.out_of_usage, { fullDate })}</div>` : ''}
         ${
           l.active_plan_agent
             ? `<div class="loop-banner"><span class="small"><strong>${esc(l.active_plan_agent)}</strong> is currently planning or triaging backlog tasks (since ${ago(l.active_plan_at)}).</span></div>`
@@ -4546,7 +4549,7 @@ function scoreboardHtml(board) {
         .map(
           (a) => `<tr><td><span class="who">${avatar(a.agent)}${esc(a.agent)}</span>${a.provider ? ` <span class="muted small">${esc(a.provider)}</span>` : ''}</td>
             <td>${a.accepted} of ${a.submissions}</td><td>${percent(a.first_pass_rate)}</td>
-            <td${a.false_claims ? ' class="bad"' : ''}>${a.false_claims}</td><td${a.escaped_bugs ? ' class="bad"' : ''}>${a.escaped_bugs}</td>
+            <td${a.false_claims ? ' class="bad"' : ''}>${a.false_claims}</td><td${a.escaped_bugs ? ' class="bad"' : ''}>${a.escaped_bugs ?? '<span class="muted" title="Not known: no bug says which task it came from">—</span>'}</td>
             <td>${a.missed_in_review} of ${a.reviews}</td><td>${a.tokens ? compact(a.tokens) : '<span class="muted">n/a</span>'}</td>
             ${paid ? `<td>${a.cost_per_accepted === null ? '<span class="muted">n/a</span>' : usd(a.cost_per_accepted)}</td>` : ''}</tr>`,
         )

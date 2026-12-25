@@ -21,6 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { GitReader } from '../src/git.js';
+import { withoutKeys } from '../src/keys.js';
 import { ReadRefused, answerRead } from '../src/repo-reads.js';
 import { gitHost } from '../src/pull-request.js';
 import { signedHeaders } from '../src/runner-auth.js';
@@ -127,7 +128,7 @@ export function git(cwd, args, { allowFail = false, env = {}, timeout = 0 } = {}
     execFile(
       'git',
       ['-C', cwd, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args],
-      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', ...env } },
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout, env: { ...withoutKeys(), GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', ...env } },
       (err, stdout, stderr) => {
         const out = { ok: !err, code: err ? err.code : 0, stdout: stdout.trimEnd(), stderr: `${String(stderr).trim()}${err?.killed ? `\nIt took longer than ${timeout / 1000} seconds.` : ''}`.trim() };
         if (err && !allowFail) reject(new GitFailure(`git ${args[0]} failed: ${out.stderr || out.stdout || err.message}`));
@@ -262,24 +263,54 @@ export function runCommand(command, cwd, { timeoutMs, signal } = {}) {
   });
 }
 
-// Runs the setup and every check in a checkout. A broken setup fails every check that needed it.
+const limits = (opts) => ({ timeoutMs: opts.checkTimeoutMinutes * 60_000, signal: opts.signal });
+
+// Runs the setup command in a checkout. Returns how it failed, or null.
+async function setUp(job, dir, opts, log) {
+  if (!job.setup_command) return null;
+  log(`setup: ${job.setup_command}`);
+  const setup = await runCommand(job.setup_command, dir, limits(opts));
+  return setup.passed ? null : setup;
+}
+
+async function runCheck({ name, command }, dir, opts, log) {
+  const result = await runCommand(command, dir, limits(opts));
+  log(`${name}: ${result.passed ? 'passed' : result.timed_out ? 'timed out' : 'FAILED'} (${(result.duration_ms / 1000).toFixed(1)} s)`);
+  return { name, ...result };
+}
+
+// Runs the setup and every check in a checkout. A broken setup fails every check that needed it, with not_run: the check itself never ran.
 async function runChecks(job, dir, opts, log) {
-  const timeoutMs = opts.checkTimeoutMinutes * 60_000;
   const results = [];
   if (!job.checks.length) return results;
-  if (job.setup_command) {
-    log(`setup: ${job.setup_command}`);
-    const setup = await runCommand(job.setup_command, dir, { timeoutMs, signal: opts.signal });
-    if (!setup.passed) {
-      return job.checks.map((c) => ({ ...setup, name: c.name, output_tail: `The setup command failed (${job.setup_command}), so this didn't run.\n${setup.output_tail}` }));
-    }
-  }
-  for (const check of job.checks) {
-    const result = await runCommand(check.command, dir, { timeoutMs, signal: opts.signal });
-    log(`${check.name}: ${result.passed ? 'passed' : result.timed_out ? 'timed out' : 'FAILED'} (${(result.duration_ms / 1000).toFixed(1)} s)`);
-    results.push({ name: check.name, ...result });
-  }
+  const broken = await setUp(job, dir, opts, log);
+  if (broken) return job.checks.map((c) => ({ ...broken, name: c.name, not_run: true, output_tail: `The setup command failed (${job.setup_command}), so this didn't run.\n${broken.output_tail}` }));
+  for (const check of job.checks) results.push(await runCheck(check, dir, opts, log));
   return results;
+}
+
+// Runs the checks that failed on a submitted commit once more, in a new checkout, and notes on each how that went (`rerun`). They stay failed:
+// it only tells the agent and the board whether the same commit can also pass. One that timed out would take as long again. Whatever goes
+// wrong in here says nothing about the work, so the first results stand as they are.
+async function runAgain(job, failed, opts, log) {
+  const again = failed.filter((c) => !c.timed_out && !c.not_run);
+  const stopped = () => Boolean(opts.signal?.aborted);
+  if (!again.length || stopped()) return;
+  log(`running again on the same commit: ${again.map((c) => c.name).join(', ')}`);
+  try {
+    await withCheckout(job.repo_path, job.commit, opts.workDir, 'verify', async (dir) => {
+      if (stopped()) return;
+      if (await setUp(job, dir, opts, log)) throw new Error('the setup command failed this time');
+      for (const result of again) {
+        if (stopped()) return;
+        const { name, output_tail: _, ...rerun } = await runCheck(job.checks.find((c) => c.name === result.name), dir, opts, log);
+        // One that was cut off has no result.
+        if (!stopped()) result.rerun = rerun;
+      }
+    });
+  } catch (err) {
+    if (!stopped()) log(`the checks couldn't be run again: ${err.message}`);
+  }
 }
 
 // Test files the change made smaller or deleted: a common way to make a check "pass".
@@ -315,7 +346,10 @@ async function verify(job, opts, log) {
   const checks = await withCheckout(repo, job.commit, opts.workDir, 'verify', (dir) => runChecks(job, dir, opts, log));
   const failed = checks.filter((c) => !c.passed);
   if (failed.length) {
-    const broken = baseSha ? await brokenOnBase(job, baseSha, failed, opts, log) : [];
+    await runAgain(job, failed, opts, log);
+    // What can pass on this commit doesn't come from a broken base branch.
+    const canPass = failed.every((c) => c.rerun?.passed);
+    const broken = baseSha && !canPass ? await brokenOnBase(job, baseSha, failed, opts, log) : [];
     // Only when every failure is the base's own: one failure of its own is enough to send the work back.
     return { status: 'failed', checks, base_sha: baseSha, ...(broken.length === failed.length && { base_broken: broken }) };
   }
@@ -356,11 +390,15 @@ export async function fromHost(job, refs, opts = {}) {
   await overNetwork(job.repo_path, host)(['fetch', '-q', '--no-tags', '--no-recurse-submodules', 'origin', ...refs]);
 }
 
-// With pull requests, the shared base branch is the git host's. Its copy here is as new as the last fetch; checking the base itself needs
-// a new one.
-async function hostBase(job, opts, log) {
+// With pull requests, the shared base branch is the git host's. Its copy here is as new as the last fetch. Checking the base itself needs a
+// new one: what was fetched last may be long past, so without the git host that check waits.
+async function hostBase(job, opts) {
   const name = job.base_branch.replace(/^origin\//, '');
-  if (job.kind === 'base') await fromHost(job, [`+refs/heads/${name}:refs/remotes/origin/${name}`], opts).catch((err) => log(`checking origin/${name} as it was last fetched: ${err.message}`));
+  if (job.kind === 'base') {
+    await fromHost(job, [`+refs/heads/${name}:refs/remotes/origin/${name}`], opts).catch((err) => {
+      throw Object.assign(new Error(`${name} couldn't be fetched from the git host, so it isn't checked: ${err.message}`), { held: true, fix: err.fix });
+    });
+  }
   return (await revParse(job.repo_path, `origin/${name}`)) ? `origin/${name}` : job.base_branch;
 }
 
@@ -404,6 +442,16 @@ async function homeOf(repo, branch) {
   return null;
 }
 
+// What lies in a place on the disk, a link as itself, or null. Also null where a folder above it is a file now.
+function entryAt(place) {
+  try {
+    return fs.lstatSync(place);
+  } catch (err) {
+    if (['ENOENT', 'ENOTDIR'].includes(err.code)) return null;
+    throw err;
+  }
+}
+
 // Everything in a folder. A repo of its own in there counts as one thing.
 function filesIn(home, folder) {
   const there = fs.readdirSync(path.join(home, folder), { withFileTypes: true });
@@ -414,7 +462,7 @@ function filesIn(home, folder) {
 // What lies where a merge puts a new file, or where one of its folders goes, and doesn't go away with it. known: the files in git that the
 // merge changes. as: how this disk tells names apart.
 function inPlaceOf(home, file, known, as) {
-  const look = (f) => fs.lstatSync(path.join(home, f), { throwIfNoEntry: false });
+  const look = (f) => entryAt(path.join(home, f));
   const parts = file.split('/');
   for (let i = 1; i <= parts.length; i++) {
     const place = parts.slice(0, i).join('/');
@@ -430,6 +478,48 @@ function inPlaceOf(home, file, known, as) {
 }
 
 const above = (file) => file.split('/').slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join('/'));
+const few = (list) => `${list.slice(0, 5).join(', ')}${list.length > 5 ? ` and ${list.length - 5} more` : ''}`;
+const listOf = async (dir, ...args) => (await git(dir, args)).stdout.split('\0').filter(Boolean);
+
+// Files that git was told to look away from, and that aren't as they were committed. "S": skip-worktree. A small letter: assume-unchanged.
+async function hiddenWork(dir, among = () => true) {
+  const hidden = (await listOf(dir, 'ls-files', '-z', '-v')).filter((l) => /^[Sa-z] /.test(l)).map((l) => l.slice(2)).filter((f) => among(f) && fs.existsSync(path.join(dir, f)));
+  const theirs = [];
+  for (const f of hidden) {
+    const [here, known] = await Promise.all([['hash-object', '--', f], ['rev-parse', `HEAD:${f}`]].map((args) => git(dir, args, { allowFail: true })));
+    if (here.stdout !== known.stdout) theirs.push(f);
+  }
+  return theirs;
+}
+
+// What is lost when a submodule's folder is deleted, as [kind, place]. A file that isn't in a commit, ignored or not, but not one that is
+// missing: that is how it looks once somebody has moved their work away. And when its .git folder is in there too, what is staged, and commits
+// that no remote has. After `git submodule add` those are in the .git folder of the repo around it, and stay. git says nothing of all that when
+// it is asked about the repo around it. top: the submodule whose folder goes, with those inside it.
+async function lostWith(home, sub, top = sub) {
+  const dir = path.join(home, sub);
+  if (!entryAt(dir)?.isDirectory()) return [];
+  if (!fs.readdirSync(dir).includes('.git')) return filesIn(home, sub).map((f) => ['file', f]); // not fetched here
+  const onDisk = fs.realpathSync.native; // big and small letters too
+  try {
+    const [store, root] = (await git(dir, ['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'])).stdout.split('\n');
+    if (onDisk(root) !== onDisk(dir)) throw new Error('That was the answer of the repo around it.');
+    const [status, hidden, index] = await Promise.all([
+      listOf(dir, 'status', '--porcelain', '-z', '--no-renames', '--untracked-files=all', '--ignored', '--ignore-submodules=dirty'),
+      hiddenWork(dir),
+      listOf(dir, 'ls-files', '-z', '-s'),
+    ]);
+    const here = status.map((l) => l.slice(3)).filter((f) => entryAt(path.join(dir, f)));
+    const lost = [...new Set([...here, ...hidden])].map((f) => ['file', `${sub}/${f}`]);
+    const goes = onDisk(store).startsWith(onDisk(path.join(home, top)) + path.sep);
+    if (goes && status.some((l) => /^[MTA]/.test(l))) lost.push(['staged', sub]);
+    if (goes && (await git(dir, ['rev-list', '--max-count=1', '--all', '--not', '--remotes'])).stdout) lost.push(['commits', sub]);
+    for (const l of index.filter((l) => l.startsWith('160000 '))) lost.push(...(await lostWith(home, `${sub}/${l.slice(l.indexOf('\t') + 1)}`, top)));
+    return lost;
+  } catch {
+    return [['unread', sub]];
+  }
+}
 
 // Why the merge can't be brought to where the base branch is checked out, as {message, fix}, or null: somebody is in the middle of something
 // there, or has work in a place that it would change. That is what is changed or staged and not committed, also when git was told to look away
@@ -438,13 +528,15 @@ async function inTheWay(job, baseSha, mergedSha) {
   const home = await homeOf(job.repo_path, job.base_branch);
   if (!home) return null;
   if (home.doing) return { message: `Somebody is in the middle of a ${home.doing} of ${job.base_branch} in ${home.path}`, fix: `Finish it, or end it with git ${home.doing} --abort. The merge is tried again by itself.` };
-  const list = async (...args) => (await git(home.path, args)).stdout.split('\0').filter(Boolean);
-  const [changed, added, edited, staged] = await Promise.all([
-    list('diff', '-z', '--name-only', '--no-renames', baseSha, mergedSha),
-    list('diff', '-z', '--name-only', '--no-renames', '--diff-filter=A', baseSha, mergedSha),
+  const list = (...args) => listOf(home.path, ...args);
+  const [raw, edited, staged] = await Promise.all([
+    list('diff', '-z', '--raw', '--no-renames', '--ignore-submodules=none', baseSha, mergedSha),
     list('diff', '-z', '--name-only', '--no-renames', 'HEAD'),
     list('diff', '-z', '--cached', '--name-only', '--no-renames', 'HEAD'),
   ]);
+  // ":100644 120000 <sha> <sha> T", then the file. 000000: there is none, 160000: a submodule.
+  const changes = raw.flatMap((l, i) => (i % 2 ? [] : [{ file: raw[i + 1], was: l.slice(1, 7), is: l.slice(8, 14) }]));
+  const changed = changes.map((c) => c.file);
   // Most Macs take D and d for the same name, and an accent for the same in both of its spellings. git has looked which disk this is.
   const disk = (await git(home.path, ['config', '--type=bool', '--get-regexp', '^core\\.(ignorecase|precomposeunicode)$'], { allowFail: true })).stdout;
   const as = (f) => {
@@ -453,23 +545,41 @@ async function inTheWay(job, baseSha, mergedSha) {
   };
   const touched = new Set(changed.map(as));
   const folders = new Set(changed.flatMap(above).map(as));
-  const theirs = [...edited, ...staged].filter((f) => touched.has(as(f)) || folders.has(as(f)) || above(f).some((d) => touched.has(as(d))));
-  // "S": skip-worktree. A small letter: assume-unchanged.
-  const hidden = (await list('ls-files', '-z', '-v')).filter((l) => /^[Sa-z] /.test(l)).map((l) => l.slice(2)).filter((f) => touched.has(as(f)) && fs.existsSync(path.join(home.path, f)));
-  for (const f of hidden) {
-    const [here, known] = await Promise.all([['hash-object', '--', f], ['rev-parse', `HEAD:${f}`]].map((args) => git(home.path, args, { allowFail: true })));
-    if (here.stdout !== known.stdout) theirs.push(f);
+  // A file or a link in place of a submodule, or of a folder above it. git deletes the submodule's folder then, whatever is in it. When a
+  // submodule is only removed, or another one comes there, git leaves the folder.
+  const put = new Set(changes.filter((c) => !['000000', '160000'].includes(c.is)).map((c) => as(c.file)));
+  const replaced = changes.filter((c) => c.was === '160000' && [c.file, ...above(c.file)].some((f) => put.has(as(f)))).map((c) => c.file);
+  // lostWith looks at the files in those. Of the submodule itself, only that another commit is checked out in it counts here.
+  const apart = replaced.length ? await list('diff', '-z', '--name-only', '--no-renames', '--ignore-submodules=dirty', 'HEAD') : [];
+  const theirs = [...edited.filter((f) => !replaced.includes(f) || apart.includes(f)), ...staged].filter((f) => touched.has(as(f)) || folders.has(as(f)) || above(f).some((d) => touched.has(as(d))));
+  theirs.push(...(await hiddenWork(home.path, (f) => touched.has(as(f)))));
+  const known = changes.filter((c) => c.was !== '000000').map((c) => c.file);
+  for (const c of changes.filter((c) => c.was === '000000')) theirs.push(...inPlaceOf(home.path, c.file, known, as));
+  const subs = [];
+  const lost = [];
+  for (const file of replaced) {
+    const found = await lostWith(home.path, file);
+    if (found.length) subs.push(file);
+    lost.push(...found);
   }
-  const made = new Set(added);
-  const known = changed.filter((f) => !made.has(f));
-  for (const f of added) theirs.push(...inPlaceOf(home.path, f, known, as));
-  const files = [...new Map(theirs.reverse().map((f) => [as(f), f])).values()].sort();
+  const within = new Set(subs.map(as));
+  const files = [...new Map(theirs.reverse().map((f) => [as(f), f])).values()].filter((f) => !above(f).some((d) => within.has(as(d)))).sort();
+  const why = [];
+  const fix = [];
   if (files.length) {
-    return {
-      message: `${job.base_branch} is checked out in ${home.path}, and there is work in ${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''} that isn't committed`,
-      fix: 'Commit it, or move it away. The merge is tried again by itself.',
-    };
+    why.push(`there is work in ${few(files)} that isn't committed`);
+    fix.push('Commit it, or move it away.');
   }
+  if (subs.length) {
+    const of = (kind) => lost.filter(([k]) => k === kind).map(([, place]) => place);
+    const what = [...of('commits').map((f) => `commits in ${f} that no remote has`), ...of('staged').map((f) => `what is staged in ${f}`), ...of('unread').map((f) => `${f}, which git can't read`), ...of('file')];
+    why.push(`the merge would delete the folder of the submodule${subs.length > 1 ? 's' : ''} ${few(subs)} there, with work in it that is nowhere else: ${few(what)}`);
+    // Whoever does all of this isn't held up again by the same work.
+    const steps = [of('file').length && 'move the files away', of('staged').length && 'unstage what is staged', of('commits').length && 'push every commit to a branch, also those of a stash or a tag'].filter(Boolean);
+    const ways = [steps.join(' and '), 'move everything, with its .git, somewhere else and leave the folder empty'];
+    fix.push(`In ${few(subs)}: ${ways.filter(Boolean).join(', or ')}.`);
+  }
+  if (why.length) return { message: [`${job.base_branch} is checked out in ${home.path}`, ...why].join(', and '), fix: [...fix, 'The merge is tried again by itself.'].join(' ') };
   // Whatever else git would refuse, such as a lock that a program left behind. This only asks.
   const asked = await git(home.path, ['read-tree', '-n', '-m', '-u', 'HEAD', mergedSha], { allowFail: true });
   return asked.ok ? null : refused(job, home, asked);
@@ -481,13 +591,15 @@ const refused = (job, home, out) => ({
 
 // Moves the base branch to the tested merge. Where it's checked out the files have to follow, so that goes
 // through a fast-forward, which refuses rather than overwrite anyone's uncommitted work. Returns why it couldn't, or null.
-async function land(job, baseSha, mergedSha) {
+async function land(job, baseSha, mergedSha, opts) {
   const ref = `refs/heads/${job.base_branch}`;
   const moved = { busy: true, message: `${job.base_branch} moved while the merge was being tested.` };
   if ((await revParse(job.repo_path, ref)) !== baseSha) return moved;
   // The checks took a while, and somebody may have begun something since.
   const theirs = await inTheWay(job, baseSha, mergedSha);
   if (theirs) return { held: true, ...theirs };
+  // Another machine may have the job by now: its token was revoked, or it wasn't heard from. Without the board's word it doesn't land.
+  if (opts.confirm && !(await opts.confirm())) return { busy: true, message: "The board didn't say that this merge is still wanted." };
   const home = await homeOf(job.repo_path, job.base_branch);
   if (home) {
     // Without their own settings for merges: with autostash, git would put back what they had staged as if they hadn't.
@@ -552,7 +664,7 @@ async function merge(job, opts, log) {
         return { status: 'failed', checks, base_sha: baseSha, ...(broken.length === failed.length && { base_broken: broken }) };
       }
       if (!already) {
-        const not = await land(job, baseSha, mergedSha);
+        const not = await land(job, baseSha, mergedSha, opts);
         if (not) return { status: 'retry', checks: [], ...not };
         log(`landed on ${job.base_branch} as ${mergedSha.slice(0, 10)}`);
       }
@@ -852,7 +964,7 @@ export async function runJob(job, opts, log = () => {}) {
     if (listed) job = { ...job, repo_path: listed, base_branch: ['pull_request', 'share'].includes(job.kind) ? job.base_branch : await new GitReader(listed).baseRef(job.base_branch) };
     else if (job.repo_source === 'runner') return { status: 'retry', checks: [], message: `This runner has no folder for ${job.project}.` };
     if (!job.repo_path || !fs.existsSync(job.repo_path)) return report({ status: 'retry', checks: [], message: `The runner can't see ${job.repo_path ?? 'a repo_path'}.` });
-    if (job.git_host && !['pull_request', 'share'].includes(job.kind)) job = { ...job, base_branch: await hostBase(job, opts, log) };
+    if (job.git_host && !['pull_request', 'share'].includes(job.kind)) job = { ...job, base_branch: await hostBase(job, opts) };
     const lacks = await lacking(job, opts, log);
     if (lacks) return report(lacks);
     if (job.kind === 'verify') return report(await verify(job, opts, log));
@@ -861,7 +973,7 @@ export async function runJob(job, opts, log = () => {}) {
     if (job.kind === 'share') return report(await share(job, opts, log));
     return report(await checkBase(job, opts, log));
   } catch (err) {
-    return report({ status: 'retry', checks: [], message: err.message.slice(0, 2000), ...(err.fix && { fix: err.fix }), ...(err.wait && { wait_seconds: Math.ceil(err.wait / 1000) }), ...(err.pushed && { pull_request: err.pushed }) });
+    return report({ status: 'retry', checks: [], message: err.message.slice(0, 2000), ...(err.fix && { fix: err.fix }), ...(err.held && { held: true }), ...(err.wait && { wait_seconds: Math.ceil(err.wait / 1000) }), ...(err.pushed && { pull_request: err.pushed }) });
   }
 }
 
@@ -907,6 +1019,8 @@ export function runnerClient(opts, fetchFn = fetch) {
     claimReads: (waitSeconds) => call('POST', '/api/runner/reads/claim', { projects: repos, wait_seconds: waitSeconds }, {}, opts.signal),
     // Not opts.signal, which is why it is leaving. A board that can't be reached finds out by itself.
     leaveReads: () => call('POST', '/api/runner/reads/claim', { projects: repos, leaving: true }, {}, AbortSignal.timeout(3000)).catch(() => {}),
+    // With no kinds, a board from before this gives it no job.
+    leave: () => call('POST', '/api/runner/claim', { kinds: [], projects: opts.projects, repos: [], leaving: true }, {}, AbortSignal.timeout(3000)).catch(() => {}),
     answerRead: (id, answer) => call('POST', `/api/runner/reads/${encodeURIComponent(id)}/answer`, answer),
     claimPulls: async (fresh) => call('POST', '/api/runner/pulls/claim', { projects: opts.projects, repos: (await look()).keys, fresh }, {}, opts.signal),
     reportPulls: (id, seen) => call('POST', `/api/runner/pulls/${encodeURIComponent(id)}/report`, seen),
@@ -1032,15 +1146,20 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
       const stop = new AbortController();
       const onAbort = () => stop.abort();
       opts.signal?.addEventListener('abort', onAbort, { once: true });
-      // The board takes a job back when it's cancelled (the agent resubmitted): stop working on it.
+      // The board takes a job back when it's cancelled (the agent resubmitted) or handed to another machine, and refuses a token that was
+      // revoked: stop working on it. Resolves with whether the board said that the job is still this runner's.
       let dropped = false;
       const confirm = () =>
-        client.heartbeat(job.id, job.lease).catch((err) => {
-          if (err.status === 409) {
-            dropped = true;
-            stop.abort();
-          }
-        });
+        client.heartbeat(job.id, job.lease).then(
+          () => true,
+          (err) => {
+            if ([401, 403, 404, 409].includes(err.status)) {
+              dropped = true;
+              stop.abort();
+            }
+            return false;
+          },
+        );
       const beat = setInterval(confirm, HEARTBEAT_MS);
       let result = await runJob(job, { ...opts, signal: stop.signal, confirm }, say);
       clearInterval(beat);
@@ -1055,7 +1174,7 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
         try {
           const out = await client.finish(job.id, { ...result, lease: job.lease });
           if (!result.held) say(`${result.status}${out.next ? ` (${out.next})` : ''}${['retry', 'not_here'].includes(result.status) ? `: ${result.message}` : ''}`);
-          else if (held.get(label) !== result.message) say(`waits: ${result.message}. ${result.fix}`);
+          else if (held.get(label) !== result.message) say(`waits: ${result.message}${result.fix ? `. ${result.fix}` : ''}`);
           if (result.held) held.set(label, result.message);
           else held.delete(label);
           break;
@@ -1085,7 +1204,8 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
   } finally {
     done.abort();
     await Promise.all([reading, following, mailing]);
-    if (reads) await beside.leaveReads();
+    // Stopped, it says so. One that only ran out of work (once) is expected back, and keeps its place among the machines.
+    await Promise.all([reads && beside.leaveReads(), opts.signal?.aborted && client.leave()]);
   }
 }
 

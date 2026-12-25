@@ -7,6 +7,14 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### New
 
+- Long briefings reach Claude Code agents in the tool's answer, not as a file: `claim_task`, `claim_next_task`, `claim_review` and
+  `loop_next_turn` declare a limit of 100,000 characters (Claude Code's own is 50,000). Nothing for you to do; an agent that is already
+  connected gets it when it reconnects.
+- Submitting work that changed page files, without a picture of your own on the task, now returns a warning that starts "If this changes
+  what people see": look at the page and attach a picture, or say why not. It goes once you attach one, and nothing is blocked. In a
+  loop, the reviewer of such work is asked to judge the look from the submitter's images.
+- The history files that a lead gets say, on each task's last `submitted` line, how many page files its handoff lists (`page_files`) and
+  how many images its submitter attached (`images`). Older tasks have the numbers too.
 - **The project lead, first steps.** A loop can run as a lead: without a goal, from a brief that says who the product is for. An agent
   drafts the brief from the code and docs, another one checks it, and you can change any part in the new Lead view. Agents never
   replace what you wrote. It needs two agents. Loops with a goal work as before.
@@ -55,18 +63,39 @@ Each version says what changed and whether you need to do anything when you upgr
   only, and the login stays on your machine.
 - **The rest of a big bet waits until an update has named it,** so that you can stop it first. Nothing waits for an answer.
 - A handoff has a field for what wasn't tested (`untested`). The reviewer, the run report and the daily update show it.
+- **A check that fails on submitted work runs once more,** on the same commit in a new checkout. The work goes back either way, and its agent reads whether
+  the second run passed: that can be chance, or a fault that only shows sometimes. The activity feed says it too. Not after a check that timed
+  out or a setup command that failed, and not for merges. An older runner works as before, without the second run.
 
 ### Fixed
 
+- A task whose scope names one file, such as `LOG.md`, was warned that it is protected because another file name is, such as `AGENTS.md`
+  or `KICKOFF*.md`. A scope of a whole folder is still warned, since the folder could hold a file of that name.
+- The loop window no longer swaps out an agent that is waiting on the board. Some CLIs fold repeated `loop_next_turn` calls into one
+  line, so the screen barely changes. It now takes a still screen and no such call for `--stall-minutes`.
+- A loop started again right after it was stopped had no runner for up to two minutes, because the board still counted the old one. A
+  runner that is stopped now says so. One that is killed still counts as online for 90 seconds.
 - Text that a git host doesn't show, on the line that opens a block of code, no longer reaches agents with a pull request's comments.
+  Nor do link definitions (`[//]: # (like this)`), which are often used as hidden comments. A link that uses one keeps its text.
+  Nor do footnotes that nothing refers to, cells of a table beyond the width of its header, `<? ?>` and `<! >`, or a comment after what only
+  looks like a block of code. What is in code stays, and so does `<!--` inside a line without an end, since people see it.
 - A merge that would touch a file somebody has uncommitted work in now waits for that person, and the board says so. Before, the work was sent back
   after five tries as if something were wrong with it. A file that git ignores isn't written over any more either.
+- A merge that puts a file or a link in place of a submodule deleted the submodule's folder, with ignored files in it such as an `.env`, and
+  with commits that were never pushed if its `.git` folder was in there. Now it waits, and the board says what is in there and what to do.
 - A merge waits while somebody is in the middle of a merge or rebase of the base branch. One that was cut off, or that finds another runner merging,
   doesn't count as a failed try, and the lock of a runner that was killed holds nobody up any more.
 - With pull requests: when one was merged shortly before the next round of its task was accepted, the board never heard that it was. Now the
   task says so. When it was merged with that round in it already, the task is done, instead of getting an empty pull request.
 - Restarting the board, for one to update it, could take the task from an agent that had worked for longer than `claim_ttl_minutes` without
   writing on the board. Another one then did the same work again.
+- An agent that waited for long tests or a render lost its task after `claim_ttl_minutes`, and heard of it only when it handed the work in. It can
+  now keep its claim with one call: `heartbeat` with `minutes`, up to 240. If a claim ran out anyway, ticking a criterion or submitting claims the
+  task again, as long as nobody took or moved it. Otherwise the error says who has it and since when, or that it was changed.
+- The window of `npm run loop:agent` no longer hangs when an agent asks whether to trust the folder. The launcher says so before the loop starts,
+  with what to do. An agent that would ask is passed over until you have answered, and one that asks anyway loses its seat to one that can work.
+  While nobody can work, because the others are out of usage for instance, the Loop view says why and what would help, and whoever can start first
+  goes first. Codex's question about updates is left out in that window, which hung in the same way.
 - `npm run loop` runs a runner whenever none does, also later on. Started right after another one had stopped, it took that one to be still
   there, and nothing was checked or merged from then on.
 - Stopping `npm run loop` while an agent works no longer counts against the task. Three times used to send it back to be planned again.
@@ -75,6 +104,34 @@ Each version says what changed and whether you need to do anything when you upgr
   whose folder becomes a file, holds the merge up, and the board says so. On a Mac that includes names that differ only in upper and lower case.
 - On a Mac, a merge that only changes the case of a file's name (`Readme.md` to `README.md`) waited forever.
 - One Ctrl-C in `npm run runner` or `npm run loop` counted as two, since npm passes it on as well, and so it stopped at once.
+- With runners on several machines: a merge could go on without one that had landed before it, when that one had been queued first. A runner
+  whose token was revoked, or whose job was given to another machine, could still land its merge.
+- A reviewer that `npm run loop` starts, in a folder with uncommitted files or newer commits, read those instead of the submitted work. It now
+  reviews a copy of the submitted commit.
+- With pull requests, the check before a loop ends looked at the base branch as last fetched when the git host couldn't be reached. It waits now.
+- When the answer to a new task got lost on the way, `npm run loop` made the planned task a second time.
+- The short answers of the MCP tools left out what the runner still has to do. Accepting work that waits to be merged looked as if nothing
+  had happened. `submit_for_review` now says where the checks are (`verification`), and `review_task` where the merge or pull request is (`merge`).
+- With `KANBAN_DIRECTOR_KEY`, `DIRECTOR_KEY` or `RUNNER_KEY` exported in the shell that a loop or the runner was started from, agents could
+  see it, and with the Director key act as you. These keys and `API_KEY` are no longer passed on to agents. An agent gets the board's key in
+  `KANBAN_API_KEY`, as before. If one of them used `API_KEY` for something else, put it in that agent's `env` in `agents.json`.
+- On a personal board, any agent could delete a sprint or a milestone over HTTP. Only you can now, from the board, as it was on team boards already.
+  Agents get a 403 that tells them to ask you. They still create, fill, start and complete sprints, and create and close milestones.
+- The token counts of Antigravity showed no fresh input.
+- The check before a loop ends left out the checks that depend on paths. It now runs those for what the loop's tasks changed.
+- The scoreboard counted any task that came from another as an escaped bug. Only bugs count now, and it shows "—" when no bug says where
+  it came from.
+- "Try again now" did nothing in the task window.
+- After a change from the merge queue to pull requests, work that still waited was merged here. It becomes a pull request now.
+- A job that had moved to another machine was shown on the old one, and the activity feed didn't say which machine checked the base branch.
+- Joining a team with an account you had left an empty page when it failed.
+- A turn of Antigravity that ended with an empty answer, as after a refused command, could pass as done.
+- `npm run loop -- APP --enable` started agents on a project without a required check, so accepted work was merged with nothing run on it. It
+  stops now and changes nothing. Add a check in the project's settings first.
+- A loop that no agent joined stayed "running" for good. It pauses after `stuck_minutes` now and says why.
+- With Docker and no `KANBAN_REPOS`, a correct repo path was refused as one that "does not exist". The message now says to set it.
+- `npm start` with its port taken ended in a stack trace. It says how to choose another port.
+- When git itself failed, a submit was told that its commit or branch doesn't exist. It now says that git couldn't be asked, and why.
 
 ### Upgrading
 

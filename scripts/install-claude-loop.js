@@ -88,6 +88,9 @@ export function renderClaudeLoopCommand({
   const fallbackNote = next
     ? `\n   - The window is supervised: if Gemini runs out of usage (or its CLI crashes or goes silent) while the loop is running, the supervisor swaps ${nextLabel} in by itself. The board replaces participant \`"${agAgent}"\` with \`"${nextAgent}"\`, hands Gemini's unfinished claims back, and \`${next}\` starts in the same window. When ${nextLabel} runs out in turn, Gemini gets the seat back the same way, and so on until the loop is over; if both are out, the window waits for usage to come back. You don't need to do anything: your partner's name simply changes.`
     : '';
+  const trustNote = `\n   - If it says that an agent would stop at a question such as "Trust this folder?", tell the user, with what to do about it. Never answer it yourself: that is saved, and lets the folder's settings run code. ${
+    next ? `If it opened no terminal because of that and names ${nextLabel} as able to start, run it again with the options it gives.` : 'If it opened no terminal because of that, go on alone until the user has answered, then run it again.'
+  }`;
   const waitNote = next
     ? ` If the loop sits waiting on your partner for several turns, peek. A window that says it is waiting for usage to come back is handled: carry on. If it shows a usage-limit error that has sat there for minutes and no swap has happened (\`loop_status\` still lists the same partner), swap it yourself: \`node ${launcherPath} <PROJECT> --cli ${next} --replace ${agAgent} --cwd "$(pwd)"${flagSuffix}\` when \`"${agAgent}"\` is the one out, or \`--cli gemini --replace ${nextAgent}\` when it is \`"${nextAgent}"\`, then carry on.`
     : '';
@@ -124,18 +127,18 @@ Follow these steps in order:
      \`\`\`bash
      node ${launcherPath} <PROJECT> --cwd "$(pwd)"${flagSuffix}
      \`\`\`
-   - This automatically checks/registers the \`kanban\` MCP server in \`agy\`, opens it next to this one (a pane when you're in tmux, else an Apple Terminal window on a Mac, else a new tmux session: the output then says how to attach), starts the runner if the project has its work checked or merged by one, and starts \`agy --mode ${mode} -i "<kickoff prompt>"\` so Gemini immediately begins calling \`loop_next_turn\`.${fallbackNote}
+   - This automatically checks/registers the \`kanban\` MCP server in \`agy\`, opens it next to this one (a pane when you're in tmux, else an Apple Terminal window on a Mac, else a new tmux session: the output then says how to attach), starts the runner if the project has its work checked or merged by one, and starts \`agy --mode ${mode} -i "<kickoff prompt>"\` so Gemini immediately begins calling \`loop_next_turn\`.${fallbackNote}${trustNote}
    - Report in one short line that the loop for \`<PROJECT>\` is running and the Gemini terminal is open side-by-side (include the window ID, or the \`tmux attach\` command, from the launcher output and the board URL \`${url}\`).
 
 4. **Immediately join the loop in this Claude Code terminal**
-   - Repeatedly call \`loop_next_turn\` with \`{"project": "<PROJECT>", "agent": "${claudeAgent}", "wait_seconds": 25}\` until it returns \`action: "stop"\`.
+   - Repeatedly call \`loop_next_turn\` with \`{"project": "<PROJECT>", "agent": "${claudeAgent}", "wait_seconds": 55}\` until it returns \`action: "stop"\`.
    - Always pass \`agent: "${claudeAgent}"\` on every \`kanban\` MCP call so peer review and task ownership remain distinct from your partner (\`"${agAgent}"\`${next ? `, or \`"${nextAgent}"\` after a swap` : ''}).
    - Handle each returned \`action\` thoroughly:
      - \`"plan"\`: triage backlog tasks into \`todo\` and/or create concrete, well-scoped tasks toward the goal (with \`criteria\`, \`context\`, \`scope\`). When the turn names \`failing_tasks\`, rewrite or split those first. Once everything in the goal is genuinely built and verified with zero open tasks remaining, call \`loop_complete\` with \`mode: "propose"\`.
      - \`"implement"\`: read the full briefing (\`agent_brief\`, \`checkpoint\`, \`criteria\`, \`context\`, \`comments\`), implement or rework the task in its \`workspace\` if the turn names one (create the worktree with the command given), tick criteria with \`check_criteria\` + evidence, run required checks, commit your changes, and call \`submit_for_review\` with the commit. If a runner checks the project, what you submit is run on a clean checkout and comes back if it fails.
      - \`"review"\`: inspect the handoff, diff, criteria and verification steps, run checks, and call \`review_task\` (\`verdict: "accept"\` or \`"changes"\`). Feedback that would apply to other tasks too also goes in \`lesson\`, as one general sentence.
      - \`"verify_completion"\`: independently audit all work against the project goal and run checks/tests, then call \`loop_complete\` with \`mode: "verify"\` and \`verdict: "accept"\` or \`"reject"\`.
-     - \`"wait"\`: immediately call \`loop_next_turn\` again with \`wait_seconds: 25\`. If you want to check on Gemini's terminal after several waits, you can run \`node ${launcherPath} <PROJECT> --peek\`.${waitNote}
+     - \`"wait"\`: immediately call \`loop_next_turn\` again with \`wait_seconds: 55\`. If you want to check on Gemini's terminal after several waits, you can run \`node ${launcherPath} <PROJECT> --peek\`.${waitNote}
      - \`"stop"\`: summarize the final outcome and stop.
 `;
 }

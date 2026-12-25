@@ -16,6 +16,13 @@ try {
   process.exit(1);
 }
 
+// A port that somebody else has is no fault of the board's, so it says what to do instead of showing where it failed.
+const taken = (name, wanted) => (err) => {
+  if (err.code !== 'EADDRINUSE') throw err;
+  console.error(`Port ${wanted} is taken, perhaps by a board that is running already (http://localhost:${wanted}). To use another: ${name}=${wanted < 65535 ? wanted + 1 : wanted - 1} npm start`);
+  process.exit(1);
+};
+app.server.once('error', taken('PORT', port));
 app.server.listen(port, host, () => {
   console.log(`AI Kanban listening on http://localhost:${port}`);
   console.log(`  database: ${dbPath}`);
@@ -38,6 +45,7 @@ app.server.listen(port, host, () => {
 // With a certificate, other machines come in here. Plain HTTP stays as it was, for this machine only unless HOST says otherwise.
 if (app.secureServer) {
   const httpsPort = Number(process.env.HTTPS_PORT) || 8443;
+  app.secureServer.once('error', taken('HTTPS_PORT', httpsPort));
   app.secureServer.listen(httpsPort, process.env.HTTPS_HOST || '0.0.0.0', () => console.log(`HTTPS on port ${httpsPort}: ${app.secureServer.certificate()}`));
 }
 

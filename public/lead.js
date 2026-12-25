@@ -26,7 +26,16 @@ function researchHtml({ research, looks }) {
 }
 
 // Why an agent can't work, other than its usage.
-const CANT = { signed_out: 'is signed out', offline: 'has no connection', missing: 'can’t be started', uncapped: 'may cost money with each use, and has no limit' };
+const CANT = { signed_out: 'is signed out', offline: 'has no connection', missing: 'can’t be started', uncapped: 'may cost money with each use, and has no limit', asking: 'stopped at a question before it started' };
+// Which agents can't work, and what a person can do about it. The Loop view shows the same.
+export const outHtml = (out, { fullDate }) =>
+  (out ?? [])
+    .map((o) => {
+      const at = `<time datetime="${esc(o.until)}">${esc(fullDate(o.until))}</time>`;
+      const state = (o.why ?? 'usage') === 'usage' ? `is out of usage until about ${at}` : (CANT[o.why] ?? `can’t work now${o.reason ? ` (${esc(o.reason)})` : ''}`);
+      return `<p class="small"><strong>${esc(o.agent)} ${state}.</strong>${o.fix ? ` To put that right: ${esc(o.fix)}.` : ''}</p>`;
+    })
+    .join('');
 
 // Why nothing is happening, until when, and what the lead has used of its budget.
 function restHtml({ rest, spent, out_of_usage: out, now }, { fullDate }) {

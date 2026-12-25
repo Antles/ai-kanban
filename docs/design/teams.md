@@ -90,8 +90,8 @@ add a team, or make a reset link for anyone. That needs no email, no internet an
 | Tick `[director]` criteria and prerequisites | Member |
 | Answer questions, record decisions | Member |
 | Set *I review it*, add a protected path's unlock label | Member |
-| Force a claim, move any task to any column, delete a task in review or done | Member |
-| *(Open to agents today: force a release, delete a sprint or milestone)* | Member |
+| Force a claim, move any task to any column, delete a task in review or done, delete a sprint or milestone | Member |
+| *(Open to agents today: force a release)* | Member |
 | Start, change or stop a loop in a project that isn't hands-off | Member; hands-off itself is a project setting, so if it's off an admin turns it on first |
 | Change project settings, the agent brief and the glossary | Admin |
 | Delete a project | Admin |
@@ -257,7 +257,9 @@ thing team mode exists to stop.
 - **Questions about the code** go the same way: to a machine of whoever the work belongs to, then to the others for a commit or
   branch it lacks. While the owner's machines are away, "it doesn't exist" from the others isn't believed.
 - **One job, one machine.** Handing out is one transaction, and each time gives the job a new `lease`, which comes back with the result. A
-  result with an old lease is refused, also from the same machine. Revoking or replacing a runner's token frees its jobs at once.
+  result with an old lease is refused, also from the same machine. Revoking or replacing a runner's token frees its jobs at once. A runner
+  asks once more just before it lands a merge, and without a yes it doesn't land (KB-115).
+- **A check of the base branch needs the base branch as it is.** If the git host can't be reached, the check that ends a loop waits.
 - **The shared base branch lives on the git host.** With several machines, a local `main` on one of them isn't shared, and
   copying it around would be a git host of our own. So a project worked on from several machines needs a git host to merge:
   accepted work becomes a pull request (KB-78, KB-79). A project with no git host merges into the local base branch, as
@@ -364,7 +366,7 @@ compares it with this section.
 | `POST /api/projects/:key/milestones` | member | yes | no | |
 | `GET /api/milestones/:id` | viewer | yes | no | |
 | `PATCH /api/milestones/:id` | member | yes | no | |
-| `DELETE /api/milestones/:id` | member | no | no | Open to agents on personal boards today |
+| `DELETE /api/milestones/:id` | member | no | no | |
 | `GET /api/projects/:key/epics` | viewer | yes | no | |
 | `POST /api/projects/:key/epics` | member | yes | no | |
 | `GET /api/projects/:key/plan` | viewer | yes | no | |
@@ -372,7 +374,7 @@ compares it with this section.
 | `POST /api/projects/:key/sprints` | member | yes | no | |
 | `GET /api/sprints/:id` | viewer | yes | no | |
 | `PATCH /api/sprints/:id` | member | yes | no | |
-| `DELETE /api/sprints/:id` | member | no | no | Open to agents on personal boards today |
+| `DELETE /api/sprints/:id` | member | no | no | |
 | `GET /api/tasks` | viewer | yes | no | |
 | `POST /api/tasks` | member | yes | no | |
 | `POST /api/tasks/bulk` | member | yes | no | |
@@ -453,6 +455,7 @@ compares it with this section.
 | `claim_task` | yes | Never `force` |
 | `claim_next_task` | yes | |
 | `release_task` | own | On team boards never `force` |
+| `heartbeat` | own | Keep a claim alive for a long check (optional `minutes`) |
 | `recheck_context` | own | |
 | `check_criteria` | own | Never `[director]` items |
 | `submit_for_review` | own | |

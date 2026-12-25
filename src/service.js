@@ -32,6 +32,7 @@ import { Access } from './access.js';
 import { REVIEWER_RULES, Reviewers } from './reviewers.js';
 import { RunnerReads, RunnerRepo } from './runner-reads.js';
 import { MIME_BY_EXT, RepoUnavailable, findMedia, inTurns } from './repo-reads.js';
+import { isPageFile } from './page-files.js';
 
 export { ApiError };
 
@@ -65,6 +66,8 @@ export const ATTACHMENT_TYPES = [
   'application/json',
 ];
 export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+// Maximum awake minutes a single heartbeat call can hold a claim past claim_ttl_minutes (4 hours).
+export const MAX_HEARTBEAT_MINUTES = 240;
 // Who may tick a criterion. "human" items are the Director's to verify (e.g. "readable on your phone").
 export const CRITERION_OWNERS = ['agent', 'human'];
 // Requests from the board UI are the Director (see resolveRole in server.js). Everything else (agents, MCP) is an agent.
@@ -664,6 +667,11 @@ function normCheckResults(value) {
   });
 }
 
+// Asked of work that changed page files and has no picture from whoever submitted it. Kept word for word, so that it can be taken out
+// of the stored handoff once the picture is there.
+const lookWarning = (key) =>
+  `If this changes what people see, open the page, look at it, and attach a picture of the changed part (POST /api/tasks/${key}/attachments?filename=NAME), or say in a comment why not.`;
+
 // Which configured checks the handoff should have reported, and what it's missing.
 function checkWarnings(checks, results, files) {
   const warnings = [];
@@ -1058,6 +1066,10 @@ const MAX_HANDED_BACK = 3;
 const MAX_IDLE_PLANS = 3;
 // How long work is held for a better-placed agent (a fresh pair of eyes, another provider) before anyone gets it.
 const PREFERENCE_MS = 10 * 60_000;
+// The longest a loop_next_turn call is held, and how often the next step is worked out again meanwhile: a claim that expires and a
+// rest that ends wake nobody, and the agent in the call counts as here (seen) only when its step is worked out.
+const LOOP_WAIT_MAX_S = 240;
+const LOOP_RECHECK_MS = 25_000;
 
 function normParticipants(value) {
   if (value === undefined) return undefined;
@@ -1128,6 +1140,9 @@ function reviewInstructions(task) {
         : 'Inspect the handoff, diff, criteria evidence, verify steps, and run the project checks. ') +
     (h.no_code ? 'It says no files changed, so nothing was checked: make sure that is right for this task. ' : '') +
     (thinner.length ? `It removes more test code than it adds (${thinner.slice(0, 5).join(', ')}): make sure no check was weakened to pass. ` : '') +
+    ((h.files ?? []).some(isPageFile)
+      ? "If this changes what people see, open the submitter's images (get_attachment) and judge the look from them, or say in the feedback that there is none. "
+      : '') +
     (h.protected_changes ? `It changed protected files (${h.protected_changes.flatMap((c) => c.files).join(', ')}). This project allows that: check each change was needed and is right. ` : '') +
     `Then call review_task (task: "${task.key}", verdict: "accept" or "changes", feedback: "..."). ` +
     'If the feedback holds for other tasks too, add it as a one-sentence rule in lesson.'
@@ -1356,6 +1371,7 @@ export class Kanban {
         row.id,
       );
       if (before.pull_requests && !settings.pull_requests) this.jobs.stopPushing(row.id);
+      if (!before.pull_requests && settings.pull_requests) this.jobs.startPushing(row.id);
       if (before.research_sees_code && !settings.research_sees_code) this.lead.hideCode(row.id);
       this.log(row.id, null, null, actor, 'project_updated', {
         name,
@@ -1995,7 +2011,19 @@ export class Kanban {
     };
   }
 
+  // The task that this agent's request made already, when it is sent again because the answer got lost.
+  madeBy(input, actor) {
+    const request = text(input.request_id, 'request_id', { max: 64 });
+    if (!request || !input.project) return null;
+    const made = this.q(
+      "SELECT task_id FROM activity WHERE project_id = ? AND actor = ? AND action = 'created' AND task_id IS NOT NULL AND json_extract(detail, '$.request_id') = ?",
+    ).get(this.projectRow(input.project).id, actor, request);
+    return made ? this.formatTask(this.taskRow(made.task_id)) : null;
+  }
+
   async createTask(input, actor, options) {
+    const made = input?.request_id && this.madeBy(input, actor);
+    if (made) return made;
     return (await this.createTasks([input], actor, options))[0];
   }
 
@@ -2168,7 +2196,7 @@ export class Kanban {
     if (needsReview) this.q('UPDATE tasks SET needs_review = 1 WHERE id = ?').run(id);
     if (input.caused_by) this.q('UPDATE tasks SET caused_by_id = ? WHERE id = ?').run(this.causeRow(input.caused_by, project.id).id, id);
     if (input.depends_on !== undefined) this.setDependencies(id, csv(input.depends_on).map(resolve));
-    this.log(project.id, id, `${project.key}-${project.next_number}`, actor, 'created', { title, status });
+    this.log(project.id, id, `${project.key}-${project.next_number}`, actor, 'created', { title, status, ...(input.request_id && { request_id: text(input.request_id, 'request_id', { max: 64 }) }) });
     return id;
   }
 
@@ -2530,6 +2558,14 @@ export class Kanban {
     const ttlMinutes = this.effectiveClaimTtl(projectId, overrideTtl);
     if (!ttlMinutes || ttlMinutes <= 0) return [];
     const quiet = (at) => this.awake.since(at) >= ttlMinutes * 60_000;
+    const isExpired = (taskId, baseAt) => {
+      const heard = this.beats.hold(taskId);
+      const baseMs = typeof baseAt === 'number' ? baseAt : Date.parse(baseAt);
+      const lastAt = Math.max(baseMs, heard?.at ?? 0);
+      // An explicit heartbeat hold (e.g. for a 60-minute check) keeps the claim until its awake duration elapses.
+      if (heard?.hold_ms && this.awake.since(heard.at) < heard.hold_ms) return false;
+      return this.awake.since(lastAt) >= ttlMinutes * 60_000;
+    };
     const project = this.q('SELECT key FROM projects WHERE id = ?').get(projectId);
     if (!project) return [];
     const released = [];
@@ -2541,8 +2577,7 @@ export class Kanban {
     ).all(projectId);
     for (const row of inProg) {
       if (row.waiting_question !== null) continue;
-      const lastAt = Math.max(Date.parse(row.last_activity_at ?? row.updated_at), this.beats.get(row.id) ?? 0);
-      if (!quiet(lastAt)) continue;
+      if (!isExpired(row.id, row.last_activity_at ?? row.updated_at)) continue;
       const next = this.missingFields(row).length ? 'backlog' : 'todo';
       const note =
         row.checkpoint ??
@@ -2566,8 +2601,7 @@ export class Kanban {
       `${TASK_SELECT} WHERE t.project_id = ? AND t.status = 'review' AND t.review_assignee IS NOT NULL AND ${NOT_EPIC_SQL}`,
     ).all(projectId);
     for (const row of reviews) {
-      const claimedAt = Math.max(Date.parse(row.review_claimed_at ?? row.updated_at), this.beats.get(row.id) ?? 0);
-      if (!quiet(claimedAt)) continue;
+      if (!isExpired(row.id, row.review_claimed_at ?? row.updated_at)) continue;
       this.q('UPDATE tasks SET review_assignee = NULL, review_claimed_at = NULL, updated_at = ? WHERE id = ?').run(ts, row.id);
       this.log(projectId, row.id, taskKey(row), 'system', 'review_claim_expired', {
         previous_reviewer: row.review_assignee,
@@ -2669,7 +2703,11 @@ export class Kanban {
       }
     }
     if (!force && row.review_assignee && row.review_assignee.toLowerCase() !== agent.toLowerCase()) {
-      throw new ApiError(409, `${key} is already being reviewed by ${row.review_assignee}`, { review_assignee: row.review_assignee });
+      const when = row.review_claimed_at ?? row.updated_at ?? null;
+      throw new ApiError(409, `${key} is already being reviewed by ${row.review_assignee}${when ? ` (since ${when})` : ''}`, {
+        review_assignee: row.review_assignee,
+        ...(when && { review_claimed_at: when }),
+      });
     }
     const ts = now();
     this.q('UPDATE tasks SET review_assignee = ?, review_claimed_at = ?, updated_at = ? WHERE id = ?').run(agent, ts, ts, row.id);
@@ -2772,7 +2810,18 @@ export class Kanban {
     if (row.status === 'review') return this.claimReviewRow(row, agent, force, role);
     if (!force) {
       if (row.assignee && row.assignee !== agent) {
-        throw new ApiError(409, `${key} is already claimed by ${row.assignee}`, { assignee: row.assignee });
+        const when = this.claimedAt(row);
+        const expired = this.expiredClaimFor(row, agent);
+        const detail = expired
+          ? ` (your claim expired at ${expired.created_at}; ${row.assignee} took it at ${when})`
+          : when
+            ? ` (since ${when})`
+            : '';
+        throw new ApiError(409, `${key} is already claimed by ${row.assignee}${detail}`, {
+          assignee: row.assignee,
+          ...(when && { claimed_at: when }),
+          ...(expired && { expired_at: expired.created_at }),
+        });
       }
       if (row.status === 'done') throw new ApiError(409, `${key} is already done`);
       const open = this.q(DEPENDENCIES_SQL).all(row.id).filter((d) => d.status !== 'done');
@@ -2946,15 +2995,166 @@ export class Kanban {
     return [...parked, ...todo];
   }
 
+  claimedAt(row) {
+    if (!row.assignee) return null;
+    const last = this.q(
+      "SELECT created_at FROM activity WHERE task_id = ? AND action = 'claimed' AND actor = ? ORDER BY id DESC LIMIT 1",
+    ).get(row.id, row.assignee);
+    return last?.created_at ?? row.started_at ?? row.updated_at ?? null;
+  }
+
+  // Most recent claim_expired event for actor on row if actor never claimed, released or submitted it since.
+  expiredClaimFor(row, actor) {
+    if (!actor) return null;
+    const events = this.q(
+      `SELECT actor, action, detail, created_at FROM activity
+       WHERE task_id = ? AND action IN ('claimed', 'released', 'claim_expired', 'submitted', 'reviewed', 'shelved')
+       ORDER BY id DESC`,
+    ).all(row.id);
+    for (const ev of events) {
+      if (ev.action === 'claim_expired') {
+        if (same(JSON.parse(ev.detail).previous_assignee, actor)) return ev;
+        continue;
+      }
+      if (['claimed', 'released', 'submitted'].includes(ev.action) && same(ev.actor, actor)) return null;
+    }
+    return null;
+  }
+
+  // Non-null when row is unassigned because actor's own claim expired and nobody else took, moved or shelved it since.
+  canReclaimExpired(row, actor) {
+    if (row.assignee || row.shelved || !actor || !['todo', 'backlog'].includes(row.status)) return null;
+    const events = this.q(
+      `SELECT actor, action, detail, created_at FROM activity
+       WHERE task_id = ? AND action IN ('claimed', 'released', 'claim_expired', 'submitted', 'reviewed', 'shelved', 'escalated', 'rework_unpinned', 'merged', 'updated')
+       ORDER BY id DESC`,
+    ).all(row.id);
+    for (const ev of events) {
+      if (ev.action === 'updated') {
+        const changes = (() => {
+          try {
+            return JSON.parse(ev.detail)?.changes;
+          } catch {
+            return null;
+          }
+        })();
+        // Ordinary edits (title, description, labels, etc.) may follow an expiry; status, assignee or shelved changes must not be undone.
+        if (changes && (Object.hasOwn(changes, 'status') || Object.hasOwn(changes, 'assignee') || Object.hasOwn(changes, 'shelved'))) {
+          return null;
+        }
+        continue;
+      }
+      if (ev.action !== 'claim_expired') return null;
+      return same(JSON.parse(ev.detail).previous_assignee, actor) ? ev : null;
+    }
+    return null;
+  }
+
+  reclaimExpiredIfOurs(row, actor, role = 'agent') {
+    if (role === 'director') return null;
+    const expired = this.canReclaimExpired(row, actor);
+    if (!expired) return null;
+    this.claimRow(row, actor, false, role);
+    const cp = row.checkpoint ? (() => { try { return JSON.parse(row.checkpoint); } catch { return null; } })() : null;
+    if (cp?.by === 'system' && /^Claim by .+ expired after /.test(cp.body ?? '')) {
+      this.q('UPDATE tasks SET checkpoint = NULL WHERE id = ?').run(row.id);
+    }
+    return {
+      expired_at: expired.created_at,
+      note: `Your claim on ${taskKey(row)} expired at ${expired.created_at}, so it was claimed again for you.`,
+    };
+  }
+
+  assertTaskHolder(row, actor, role = 'agent') {
+    if (role === 'director' || !row.assignee || row.assignee === actor) return;
+    const key = taskKey(row);
+    const when = this.claimedAt(row);
+    const expired = this.expiredClaimFor(row, actor);
+    const extra = expired
+      ? ` (Your claim expired at ${expired.created_at}; ${row.assignee} took it at ${when}.)`
+      : when
+        ? ` (Claimed at ${when}.)`
+        : '';
+    throw new ApiError(
+      403,
+      `${key} is held by ${row.assignee}. Pass agent: "${row.assignee}" if that's you, or claim it first.${extra}`,
+      { assignee: row.assignee, ...(when && { claimed_at: when }), ...(expired && { expired_at: expired.created_at }) },
+    );
+  }
+
   // force releases another agent's claim (say, one it abandoned); anyone may.
   // Keeps a claim (work or review) from expiring while its agent is busy. The bridge sends one a minute.
-  heartbeat(ref, agent) {
+  // Optional minutes (1-240) holds the claim past claim_ttl_minutes during long checks; sleep still does not count.
+  heartbeat(ref, agent, { minutes } = {}) {
     const name = requireAgent(agent);
     const row = this.taskRow(ref);
+    const key = taskKey(row);
     const holder = row.status === 'review' ? row.review_assignee : row.status === 'in_progress' ? row.assignee : null;
-    if (!same(holder, name)) throw new ApiError(409, `${taskKey(row)} isn't claimed by ${name}`, { assignee: holder });
-    this.beats.set(row.id, Date.now());
-    return { key: taskKey(row), claimed_by: holder };
+    if (!same(holder, name)) {
+      if (holder) {
+        const when = row.status === 'review' ? (row.review_claimed_at ?? row.updated_at ?? null) : this.claimedAt(row);
+        const expired = row.status === 'in_progress' ? this.expiredClaimFor(row, name) : null;
+        const why = expired
+          ? `: your claim expired at ${expired.created_at}; ${holder} took it at ${when}.`
+          : when
+            ? `: ${holder} claimed it at ${when}.`
+            : '';
+        throw new ApiError(409, `${key} isn't claimed by ${name}${why}`, {
+          assignee: holder,
+          ...(when && { claimed_at: when }),
+          ...(expired && { expired_at: expired.created_at }),
+        });
+      }
+      const expired = this.expiredClaimFor(row, name);
+      if (expired) {
+        throw new ApiError(409, `${key} isn't claimed by ${name}: your claim expired at ${expired.created_at}. Claim it again (claim_task ${key}).`, {
+          assignee: null,
+          expired_at: expired.created_at,
+        });
+      }
+      throw new ApiError(409, `${key} isn't claimed by ${name}`, { assignee: holder });
+    }
+    const ttlMinutes = this.effectiveClaimTtl(row.project_id);
+    const ttlMs = ttlMinutes * 60_000;
+    const at = this.awake.look();
+    let holdMs = null;
+    if (minutes !== undefined && minutes !== null) {
+      const n = Number(minutes);
+      if (!Number.isFinite(n) || n < 1 || n > MAX_HEARTBEAT_MINUTES) {
+        throw new ApiError(400, `minutes must be a number between 1 and ${MAX_HEARTBEAT_MINUTES}`);
+      }
+      holdMs = Math.round(n * 60_000);
+      this.beats.set(row.id, at, holdMs);
+      const effectiveMs = Math.max(holdMs, ttlMs);
+      return {
+        key,
+        claimed_by: holder,
+        minutes: Math.round(effectiveMs / 60_000),
+        held_until: new Date(at + effectiveMs).toISOString(),
+      };
+    }
+    const prev = this.beats.hold(row.id);
+    if (prev?.hold_ms) {
+      const remaining = prev.hold_ms - this.awake.since(prev.at);
+      if (remaining > ttlMs) {
+        return {
+          key,
+          claimed_by: holder,
+          minutes: Math.round(remaining / 60_000),
+          held_until: new Date(at + remaining).toISOString(),
+        };
+      }
+    }
+    this.beats.set(row.id, at, null);
+    if (ttlMs > 0) {
+      return {
+        key,
+        claimed_by: holder,
+        minutes: ttlMinutes,
+        held_until: new Date(at + ttlMs).toISOString(),
+      };
+    }
+    return { key, claimed_by: holder };
   }
 
   releaseTask(ref, agent, { status, force = false, checkpoint, interrupted = null, role = 'agent' } = {}) {
@@ -3022,8 +3222,20 @@ export class Kanban {
     const task = this.tx(() => {
       const row = this.taskRow(ref);
       const key = taskKey(row);
-      assertHolder(row, actor, role);
-      const criteria = readCriteria(row.criteria);
+      const reclaimed = !row.assignee ? this.reclaimExpiredIfOurs(row, actor, role) : null;
+      const current = reclaimed ? this.taskRow(row.id) : row;
+      if (!current.assignee && role !== 'director') {
+        const expired = this.expiredClaimFor(current, actor);
+        if (expired) {
+          throw new ApiError(
+            409,
+            `${key} isn't claimed by ${actor}: your claim expired at ${expired.created_at}, and the task changed since. Claim it again (claim_task ${key}) if it should still be worked on.`,
+            { assignee: null, expired_at: expired.created_at },
+          );
+        }
+      }
+      this.assertTaskHolder(current, actor, role);
+      const criteria = readCriteria(current.criteria);
       if (!criteria.length) throw new ApiError(400, `${key} has no acceptance criteria`);
       const refs = items === undefined || items === null ? [] : Array.isArray(items) ? items : [items];
       if (!refs.length) throw new ApiError(400, 'items is required: criterion indexes (0-based) or exact texts');
@@ -3050,15 +3262,19 @@ export class Kanban {
         else delete c.evidence;
         changed.push(i);
       }
-      if (!changed.length) return this.formatTask(row);
-      this.q('UPDATE tasks SET criteria = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(criteria), now(), row.id);
-      this.log(row.project_id, row.id, key, actor, 'criteria_checked', {
+      if (!changed.length) {
+        const out = this.formatTask(current);
+        return reclaimed ? { ...out, reclaimed: true, note: reclaimed.note } : out;
+      }
+      this.q('UPDATE tasks SET criteria = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(criteria), now(), current.id);
+      this.log(current.project_id, current.id, key, actor, 'criteria_checked', {
         done: value,
         items: changed.map((i) => criteria[i].text),
         ...(changed.some((i) => criteria[i].evidence) && { evidence: changed.map((i) => criteria[i].evidence ?? null) }),
         progress: criteriaSummary(criteria),
       });
-      return this.formatTask(this.taskRow(row.id));
+      const out = this.formatTask(this.taskRow(current.id));
+      return reclaimed ? { ...out, reclaimed: true, note: reclaimed.note } : out;
     });
     this.emit('task.updated', task.project, task.key);
     return task;
@@ -3123,18 +3339,27 @@ export class Kanban {
 
   // An agent hands finished work to the human: what changed, where, and how to check it.
   async submitForReview(ref, input, actor, { role = 'agent' } = {}) {
-    const submittable = (row) => {
+    const submittable = (row, { allowExpired = false } = {}) => {
       const key = taskKey(row);
       if (row.type === 'epic') throw new ApiError(400, `${key} is an epic; submit its tasks instead`);
       if (row.status === 'done') throw new ApiError(409, `${key} is already done`);
       if (role !== 'director' && !row.assignee) {
+        if (allowExpired && this.canReclaimExpired(row, actor)) return key;
+        const expired = this.expiredClaimFor(row, actor);
+        if (expired) {
+          throw new ApiError(
+            409,
+            `${key} isn't claimed by ${actor}: your claim expired at ${expired.created_at}, and the task changed since. Claim it again (claim_task ${key}) if it should still be worked on.`,
+            { assignee: null, expired_at: expired.created_at },
+          );
+        }
         throw new ApiError(409, `${key} isn't claimed. Claim it first (claim_task ${key}), then submit.`);
       }
-      assertHolder(row, actor, role);
+      this.assertTaskHolder(row, actor, role);
       return key;
     };
     const before = this.taskRow(ref);
-    submittable(before);
+    submittable(before, { allowExpired: true });
     const handoff = normHandoff(input, actor);
     if (input.no_code === true || input.no_code === 'true') {
       if (handoff.commit || handoff.branch) throw new ApiError(400, 'no_code is for work that changed no files; leave it out when you pass a commit or branch');
@@ -3147,8 +3372,13 @@ export class Kanban {
     const { files: repoMedia, warnings: mediaWarnings } = await this.readRepoMedia(before, handoff.media);
     // Git runs before the transaction (it's asynchronous); the task is re-checked inside it.
     const repoWarnings = [...mediaWarnings, ...(await this.checkHandoff(before, handoff))];
+    let reclaimed = null;
     const task = this.tx(() => {
-      const row = this.taskRow(before.id);
+      let row = this.taskRow(before.id);
+      if (role !== 'director' && !row.assignee) {
+        reclaimed = this.reclaimExpiredIfOurs(row, actor, role);
+        if (reclaimed) row = this.taskRow(before.id);
+      }
       const key = submittable(row);
       this.bets.assertMayMove(row, 'review');
       // Files attached by repo path become attachments; the handoff keeps their URLs in place.
@@ -3160,6 +3390,8 @@ export class Kanban {
       const wording = this.glossaryFindings(row.project_id, { handoff }).map(glossaryWarning);
       // With a runner on the job, what the agent reported about the checks doesn't matter.
       const warnings = [...repoWarnings, ...(verification ? [] : checkWarnings(checks, results, handoff.files)), ...wording];
+      // After the repo: media are attached, so that they count.
+      if (handoff.files.some(isPageFile) && !this.hasImageFrom(row.id, handoff.submitted_by)) warnings.push(lookWarning(key));
       if (warnings.length) handoff.warnings = warnings;
       const stamps = statusTimestamps(row, 'review', handoff.submitted_at);
       this.q(
@@ -3182,6 +3414,7 @@ export class Kanban {
     const forDirector = task.criteria.filter((c) => !c.done && c.owner === 'human').map((c) => c.text);
     return {
       ...task,
+      ...(reclaimed && { reclaimed: true, note: reclaimed.note }),
       ...(unchecked.length && { unchecked_criteria: unchecked }),
       ...(forDirector.length && { awaiting_director: forDirector }),
       ...((task.handoff.warnings || task.handoff.violations || task.no_reviewer) && {
@@ -3255,14 +3488,20 @@ export class Kanban {
     const learned = {};
     let unlisted = [];
     let head = null;
+    // git can fail for reasons of its own, and the work is not to blame for that.
+    const unasked = (ref, what) => {
+      const why = git.troubleWith?.(ref);
+      return why && { missing: `The board couldn't ask git about ${what} in the project repo (${why}). That says nothing about your work: submit again, and if this goes on, the repo needs looking at.`, details: {} };
+    };
     if (handoff.commit) {
       head = await git.resolve(handoff.commit);
+      if (!head && unasked(handoff.commit, `commit ${handoff.commit}`)) return unasked(handoff.commit, `commit ${handoff.commit}`);
       if (!head) return { missing: `Commit ${handoff.commit} doesn't exist in the project repo. Commit your work, or fix the SHA.`, details: { commit: handoff.commit } };
     }
     if (handoff.branch) {
       if (await git.hasBranch(handoff.branch)) head ??= await git.resolve(handoff.branch);
       else if (!head) {
-        return {
+        return unasked(handoff.branch, `branch "${handoff.branch}"`) || {
           missing: `Branch "${handoff.branch}" doesn't exist in the project repo. Push or create it where ${settings.repo_source === 'runner' ? "the runner's clone is" : 'repo_path points'}, or pass the commit.`,
           details: { branch: handoff.branch },
         };
@@ -3741,7 +3980,23 @@ export class Kanban {
     ).run(row.id, name, type, data.length, data, actor, ts);
     this.q('UPDATE tasks SET updated_at = ? WHERE id = ?').run(ts, row.id);
     this.log(row.project_id, row.id, taskKey(row), actor, 'attached', { filename: name, mime: type, size: data.length });
+    if (type.startsWith('image/')) this.dropLookWarning(row.id);
     return this.attachmentsFor(row.id).find((a) => a.id === Number(lastInsertRowid));
+  }
+
+  hasImageFrom(taskId, name) {
+    return Boolean(this.q("SELECT 1 FROM attachments WHERE task_id = ? AND mime LIKE 'image/%' AND created_by = ? COLLATE NOCASE").get(taskId, name));
+  }
+
+  // The stored handoff stops asking for a picture once its submitter has attached one. In a tx.
+  dropLookWarning(taskId) {
+    const row = this.taskRow(taskId);
+    const handoff = row.handoff ? JSON.parse(row.handoff) : null;
+    const asked = lookWarning(taskKey(row));
+    if (!handoff?.warnings?.includes(asked) || !this.hasImageFrom(row.id, handoff.submitted_by)) return;
+    handoff.warnings = handoff.warnings.filter((w) => w !== asked);
+    if (!handoff.warnings.length) delete handoff.warnings;
+    this.q('UPDATE tasks SET handoff = ? WHERE id = ?').run(JSON.stringify(handoff), row.id);
   }
 
   // Reads the handoff's "repo:<path>" media from the project's checkout (read-only), confined to it:
@@ -4426,8 +4681,10 @@ export class Kanban {
     return milestone;
   }
 
-  deleteMilestone(ref, actor) {
+  // Agents fill and close sprints and milestones, but the plan is the Director's, so only they delete one.
+  deleteMilestone(ref, actor, { role = 'agent' } = {}) {
     const row = this.milestoneRow(ref);
+    if (role !== 'director') throw directorOnly('delete a milestone');
     const project = this.q('SELECT key FROM projects WHERE id = ?').get(row.project_id).key;
     this.tx(() => {
       this.q('DELETE FROM milestones WHERE id = ?').run(row.id);
@@ -4777,8 +5034,10 @@ export class Kanban {
     return result;
   }
 
-  deleteSprint(ref, actor) {
+  // The Director's, like deleting a milestone.
+  deleteSprint(ref, actor, { role = 'agent' } = {}) {
     const row = this.sprintRow(ref);
+    if (role !== 'director') throw directorOnly('delete a sprint');
     const project = this.q('SELECT key FROM projects WHERE id = ?').get(row.project_id).key;
     this.tx(() => {
       this.q('DELETE FROM sprints WHERE id = ?').run(row.id);
@@ -4824,6 +5083,7 @@ export class Kanban {
 
   formatLoop(project, row) {
     const settings = readSettings(project);
+    const out = this.rests.outOfUsage(row);
     const config = normLoopConfig({}, row ? JSON.parse(row.config || '{}') : {});
     return {
       project: project.key,
@@ -4844,6 +5104,7 @@ export class Kanban {
       run_id: row?.run_id ?? null,
       spent: row?.started_at ? this.scores.spentOnLoop(project.id, row.started_at) : { tokens: 0, cached_tokens: 0, cost_usd: 0, turns: 0 },
       seen: row ? JSON.parse(row.seen) : {},
+      ...(out.length && { out_of_usage: out }),
       ...((settings.verification || landsLater(settings)) && { runner: { online: Boolean(this.jobs.online(project.key)), pending: this.jobs.pending(project.id) } }),
       board_summary: this.boardSummary(project.id),
     };
@@ -5285,6 +5546,33 @@ export class Kanban {
     return out;
   }
 
+  // nextLoopTurn decides whether a loop is stuck, so one that no agent ever asks would stay "running" for good. The board looks
+  // for those itself, once a minute. A loop that was joined waits for its agents, however long, and so does a lead.
+  pauseUnjoined() {
+    const paused = this.tx(() =>
+      this.q("SELECT * FROM project_loops WHERE status = 'running'")
+        .all()
+        .flatMap((row) => {
+          const config = normLoopConfig({}, JSON.parse(row.config || '{}'));
+          if (config.mode === 'lead' || !(config.stuck_minutes > 0) || row.active_plan_agent) return [];
+          const since = Math.max(Date.parse(row.started_at ?? 0), Date.parse(row.resumed_at ?? 0));
+          if (Object.values(JSON.parse(row.seen)).some((at) => Date.parse(at) >= since)) return [];
+          // Somebody who works on the board without asking the loop for turns is still somebody at work.
+          const last = Math.max(since, Date.parse(this.lastProgress(row.project_id)?.created_at ?? 0));
+          if (this.awake.since(last) < config.stuck_minutes * 60_000) return [];
+          if (this.q("SELECT 1 FROM tasks WHERE project_id = ? AND status = 'in_progress'").get(row.project_id)) return [];
+          const project = this.q('SELECT * FROM projects WHERE id = ?').get(row.project_id);
+          this.pauseLoop(
+            project,
+            `Stuck for ${config.stuck_minutes} minutes. No agent has joined: none has asked for a turn since the loop was ${row.resumed_at > row.started_at ? 'resumed' : 'started'}. ` +
+              `Start its agents (npm run loop -- ${project.key} --agents claude,codex), or have an open session call loop_next_turn, then resume.`,
+          );
+          return [project.key];
+        }),
+    );
+    for (const key of paused) this.emit('loop.updated', key, null, { loop_status: 'paused', actor: 'system' });
+  }
+
   // Pauses the loop with the reason on record. In a tx.
   pauseLoop(project, reason) {
     this.q("UPDATE project_loops SET status = 'paused', stop_reason = ?, updated_at = ? WHERE project_id = ?").run(reason, now(), project.id);
@@ -5422,14 +5710,14 @@ export class Kanban {
   // In order: audit a proposed completion, review, rethink failing tasks, implement, plan, wait.
   async nextLoopTurn(projectKey, agent, options = {}, signal) {
     const name = requireAgent(agent);
-    const waitSeconds = Math.min(60, Math.max(0, Number(options.wait_seconds) || 0));
+    const waitSeconds = Math.min(LOOP_WAIT_MAX_S, Math.max(0, Number(options.wait_seconds) || 0));
     const deadline = Date.now() + waitSeconds * 1000;
     const wantLabels = csv(options.labels);
     const wantTypes = csv(options.types).map((t) => oneOf(t, TYPES, 'type'));
 
     while (true) {
-      if (signal?.aborted) return { action: 'wait', reason: 'The request was cancelled.', retry_after_seconds: 2 };
       await this.results.lookForTags(projectKey);
+      if (signal?.aborted) return { action: 'wait', reason: 'The request was cancelled.', retry_after_seconds: 2 };
       let autoPaused = false;
       const nextStep = () => {
         const project = this.projectRow(projectKey);
@@ -5771,7 +6059,7 @@ export class Kanban {
       // _kind === 'wait'
       const remainingMs = deadline - Date.now();
       if (remainingMs > 0) {
-        await this.waitForChange(step.projectKey, remainingMs, signal);
+        await this.waitForChange(step.projectKey, Math.min(remainingMs, LOOP_RECHECK_MS), signal);
         continue;
       }
       return {

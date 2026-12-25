@@ -441,7 +441,18 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
   const repos = opts.repos ?? (await loadRepos({ file: env.reposFile, log: (line) => log('bridge', line) }));
   const mine = Object.hasOwn(repos, opts.project) ? { [opts.project]: repos[opts.project] } : {};
   const runnerOpts = { ...env, repos: mine, url: opts.url, apiKey: opts.apiKey || env.apiKey, projects: [opts.project], name: `runner-${opts.project.toLowerCase()}`, ...opts.runner };
-  if (opts.enable) log('bridge', enabledMessage(await runnerClient(runnerOpts).enable(opts.project, { hands_off: true })));
+  if (opts.enable) {
+    // Agents that run unattended need something that fails bad work. A lead makes its first check itself, before anything else.
+    const [before, loop] = await Promise.all([board('GET', at), board('GET', `${at}/loop`)]);
+    const lead = opts.lead || (!opts.start && loop.config?.mode === 'lead' && ['running', 'paused'].includes(loop.status));
+    if (!lead && !before.checks.some((c) => c.required || c.required_when_paths?.length)) {
+      throw new Error(
+        `${opts.project} has no required check, so work that another agent accepts would be merged with nothing run on it. ` +
+          `Add one that runs your tests (${opts.url}, Project settings, Checks, marked required), then run this again. Nothing was changed.`,
+      );
+    }
+    log('bridge', enabledMessage(await runnerClient(runnerOpts).enable(opts.project, { hands_off: true })));
+  }
   const project = await board('GET', at);
   if (project.repo_source === 'runner' && !mine[opts.project]) {
     throw new Error(`${opts.project}'s code isn't on the board: say where it is on this machine, in repos.json (see repos.example.json).`);
@@ -494,7 +505,7 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
   const stop = new AbortController();
   if (signal?.aborted) stop.abort();
   signal?.addEventListener('abort', () => stop.abort(), { once: true });
-  // Runs one where none does, and looks again while agents work: one that was stopped a moment ago still seems to be there for a while,
+  // Runs one where none does, and looks again while agents work: one that was killed a moment ago still seems to be there for a while,
   // and one that somebody runs apart can end at any time. Without it, nothing would be checked or merged any more.
   const lacksRunner = async (p) =>
     Boolean(p.verification || p.merge_queue || p.pull_requests || p.repo_source === 'runner') && !(await hasRunnerHere(await board('GET', `${at}/runner`), runnerOpts));
@@ -534,7 +545,7 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
   // What the agents of this program share, since they work next to each other on one machine.
   const shared = newShared();
   const workers = specs.map((spec) =>
-    createWorker(opts, spec, { signIn, noCap, signal, shared, ...deps, log: (msg) => log(spec.agent, msg), buildMcpPrompt: (turn, dir) => `${buildTurnPrompt(opts.project, spec.agent, opts.aside && !turn.task ? { ...turn, repo_path: dir } : turn, opts.url)}${turn.task?.workspace ? `\n\nYou are already in the task's workspace (${dir}).` : opts.aside ? `\n\nYou are in a clean copy of the base branch (${dir}). It is thrown away afterwards, so change nothing. Stay out of the repo's own folder: somebody may have work in it that isn't committed.` : ''}\n\nDo only this turn: don't call loop_next_turn. You're started again for the next one.` }),
+    createWorker(opts, spec, { signIn, noCap, signal, shared, ...deps, log: (msg) => log(spec.agent, msg), buildMcpPrompt: (turn, dir) => `${buildTurnPrompt(opts.project, spec.agent, opts.aside && !turn.task ? { ...turn, repo_path: dir } : turn, opts.url)}${turn.copy ? `\n\nYou are in a clean copy of the submitted commit (${dir}). Review it here: the task's workspace folder has other work in it. The copy is thrown away afterwards.${turn.task.workspace.setup ? ` Set it up first: ${turn.task.workspace.setup}` : ''}` : turn.task?.workspace ? `\n\nYou are already in the task's workspace (${dir}).` : opts.aside ? `\n\nYou are in a clean copy of the base branch (${dir}). It is thrown away afterwards, so change nothing. Stay out of the repo's own folder: somebody may have work in it that isn't committed.` : ''}\n\nDo only this turn: don't call loop_next_turn. You're started again for the next one.` }),
   );
   const ended = await Promise.all(
     workers.map(async (w) => {

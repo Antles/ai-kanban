@@ -421,7 +421,8 @@ npm run loop -- APP --agents claude,codex --goal "Search works across all docume
 ```
 
 `--enable` turns on hands-off mode, proof and merging for the project, which needs a `repo_path` and at least one required
-**check** (Project settings), such as `npm test`. Each agent gets one turn at a time: plan, build, review, or audit the
+**check** (Project settings), such as `npm test`. Without one it stops and changes nothing, since accepted work would be merged
+with nothing run on it. Each agent gets one turn at a time: plan, build, review, or audit the
 finished goal. The run stops when a *different* agent than the one proposing it agrees that the goal is met.
 
 > Agents started this way run commands and edit files without asking you. Use a machine, a user account or a container
@@ -432,6 +433,7 @@ finished goal. The run stops when a *different* agent than the one proposing it 
 
 - **Proof, not claims.** The runner checks out the exact commit an agent submitted into a clean folder, runs the required
   checks there, and sends failing work straight back with the output. Work can't be reviewed or finished without a pass.
+  A check that fails is run once more, only to tell the agent whether the same commit can also pass.
   The board itself still never runs anything.
 - **One folder per task, one merge at a time.** Every task gets its own branch and git worktree, so agents don't trip over
   each other. Accepted work is merged onto the current base, tested as merged, and only then lands. If the base branch
@@ -439,7 +441,7 @@ finished goal. The run stops when a *different* agent than the one proposing it 
 - **Failures change something.** Work that keeps being sent back goes to a planner, who rewrites or splits it, and then to
   an agent that hasn't failed it. After two new plans it's shelved and the loop carries on.
 - **Limits.** `--max-cost`, `--max-tokens` and `--max-minutes` pause the run; `--task-max-cost` and `--task-max-tokens`
-  send one expensive task back to planning. A run where nothing moves for 30 minutes pauses and says why. Costs and tokens
+  send one expensive task back to planning. A run where nothing moves for 30 minutes pauses and says why, and so does one that no agent has joined by then. Costs and tokens
   are what the agent CLIs report, so a CLI that reports none isn't counted.
 - **Work goes to whoever does it best.** The Loop view scores each agent from the board's own history: how much was
   accepted, how much the first time, checks it claimed that failed, bugs that got past its reviews. After five
@@ -587,6 +589,11 @@ If you run one of the last three, please report how it went. For anything else, 
 [`agents.example.json`](agents.example.json) to `agents.json`: any command that takes a prompt and edits files can join.
 Two of the same kind need their own names: `--agents ann=claude,bob=claude`, or with a model each: `ann=claude:opus,bob=claude:sonnet`.
 
+In the implement and review turns of a headless Claude started with `--agents`, `BASH_DEFAULT_TIMEOUT_MS` is set to
+`1800000` (30 minutes) unless your environment or the agent's `env` in `agents.json` already sets it, so that long
+background commands aren't stopped after 10 minutes. This also raises the default timeout of foreground commands. A turn
+still ends at its limit of 90 minutes (`--turn-timeout`).
+
 ### Watch and steer from Claude Code
 
 Run `npm run install:claude-loop` once, then type `/kanban-loop APP <goal>` in Claude Code. Claude starts the loop, opens a
@@ -601,6 +608,12 @@ npm run loop:agent -- APP --peek                            # what it shows righ
 It opens beside you when you're in tmux, in Apple Terminal on a Mac, and otherwise in a new tmux session
 (`--terminal tmux|apple` to choose). An agent out of usage rests 30 minutes before its turn comes back
 (`--retry-minutes`), and longer each time it's still out. To swap one by hand: `--cli codex --replace antigravity`.
+
+Codex, Claude Code and Antigravity ask **"Trust this folder?"** the first time they open in one. Nobody may be there when an agent takes over, so
+the launcher looks first. It doesn't open an agent that would ask, and the window passes over one until you have answered: run it in that folder
+once. The answer is yours, because it is saved and lets the folder's settings run code. If an agent stops at such a question anyway, another one
+takes its place. While nobody can work, the Loop view says why, until when, and what to do to go on sooner. Once you have answered, that agent takes
+over by itself. `--skip-trust-check` leaves the look out.
 
 You can also paste the prompts from the Loop view into sessions you already have open. They call `loop_next_turn`, which
 waits for work and hands out the next turn.

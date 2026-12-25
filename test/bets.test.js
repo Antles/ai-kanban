@@ -384,6 +384,45 @@ test('up to three known bugs go to To Do as fixes, a fourth is refused, and what
   assert.equal((await taskOf(bugs[2])).status, 'backlog');
 });
 
+test('the choosing turn is told beforehand what the board refuses as a fix', async () => {
+  const { key, refs } = await lead({ kinds: ['research', 'code', 'use'] });
+  const feature = (await post('/api/tasks', { project: key, title: 'A feature' }, 'ann')).body.key;
+  const waiting = (await post('/api/tasks', { project: key, title: 'A bug that waits', type: 'bug' }, 'ann')).body.key;
+  await s.director('PATCH', `/api/projects/${key}/findings/${refs[2]}`, { state: 'wrong', reason: 'Looked again' });
+  const turn = await next(key, 'ann');
+  // Made after the turn was handed out: with work in To Do, there is nothing to choose yet.
+  const started = (await post('/api/tasks', { project: key, title: 'A bug in hand', type: 'bug', status: 'todo' }, 'ann')).body.key;
+  assert.match(turn.guidance, /"fixes" out/, 'it may be left out');
+  const fixed = { title: 'It works again', criteria: ['It does'], caused_by: 'unknown' };
+  const refused = async (fixes) => (await answer(turn, 'ann', { nothing: 'Only fixes this time', fixes })).body.error;
+  for (const [fixes, error, said] of [
+    [[{ finding: refs[0], ...fixed }], /comes from research/, /finding from research can't be a fix/],
+    [[{ finding: refs[2], ...fixed }], /doesn't hold/, /finding that holds/],
+    [[{ task: feature, ...fixed }], /not a bug/, /a bug that waits in the backlog/],
+    [[{ task: started, ...fixed }], /is in todo already/, /a bug that waits in the backlog/],
+    [[{ task: waiting, ...fixed }, { task: waiting, ...fixed }], /there twice/, /each once/],
+    [Array(4).fill({ task: waiting, ...fixed }), /at most 3/, /up to 3 as fixes/],
+    [[{}], /name a task or a finding/, /When there is no such bug, leave "fixes" out/],
+  ]) {
+    assert.match(await refused(fixes), error);
+    assert.match(turn.guidance, said, `said before ${error}`);
+  }
+  assert.equal((await answer(turn, 'ann', { nothing: 'Nothing to fix' })).status, 200, 'without fixes');
+});
+
+test('a bug that the choosing turn sees itself becomes a finding, and one that is not written down does not send the choice back', async () => {
+  const { key, refs } = await lead();
+  const turn = await next(key, 'ann');
+  assert.match(turn.guidance, /put it under "bugs_seen"/);
+  const seen = { title: 'The list shows the oldest first', claim: 'The README promises newest first', affects: 'Everybody who reads the list', file: 'src/list.js', quote: 'items.sort((a, b) => a.at - b.at)' };
+  const res = await answer(turn, 'ann', choice([bet(refs)], { bugs_seen: [seen, { title: 'Half a thought' }] }));
+  assert.equal(res.status, 200, res.body.error);
+  assert.equal(res.body.bugs_seen.length, 1);
+  const made = (await s.call('GET', `/api/projects/${key}/findings/${res.body.bugs_seen[0]}`)).body;
+  assert.deepEqual([made?.kind, made?.state, made?.title], ['code', 'new', seen.title]);
+  assert.match(JSON.stringify((await leadOf(key))), /not written down as a finding: Half a thought/);
+});
+
 test('a big bet gets three tasks and no more until its smallest version has been checked', async () => {
   const { key, epic } = await accepted({}, { big: true, smallest: 'One line in the report' });
   assert.equal((await betOf(key, 'B-001')).stage, 'smallest');

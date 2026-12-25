@@ -25,6 +25,7 @@ const AWAKE_MS = 2 * MINUTE;
 const RESTS = { signed_out: [30 * MINUTE, MAX_REST_MS], offline: [MINUTE, 15 * MINUTE], missing: [10 * MINUTE, MAX_REST_MS], uncapped: [30 * MINUTE, MAX_REST_MS], broken: [30 * MINUTE, MAX_REST_MS] };
 const SIGN_IN_MS = 5 * MINUTE;
 const FIXABLE = ['signed_out', 'missing', 'uncapped'];
+const SILENT = 'it ended with an empty answer, as happens when a command is refused';
 const CUT_OFF = {
   usage: 'it ran out of usage',
   signed_out: 'its CLI is signed out',
@@ -177,6 +178,12 @@ export async function putAt(dir, branch, commit, log = () => {}) {
   if ((await within(commit, at)) || (await dirty(dir))) return;
   if (!(await within(at, commit))) log(`${branch} was at ${at.slice(0, 10)} here, and is now at the submitted ${commit.slice(0, 10)}`);
   await git(dir, ['checkout', '-q', '-B', branch, commit]);
+}
+
+// Whether a folder has exactly this commit's files: nothing newer, older or not committed.
+async function isAt(dir, commit) {
+  const [head, wanted] = (await git(dir, ['rev-parse', 'HEAD', `${commit}^{commit}`])).stdout.split('\n');
+  return head === wanted && !(await dirty(dir));
 }
 
 // Commits whatever an agent left behind in its worktree, and returns the head.
@@ -343,6 +350,10 @@ export function createWorker(opts, spec, deps = {}) {
     const command = apart
       ? limitedCommand(spec, limits, { prompt, dir, local, closed: [repo] })
       : agentCommand(spec, 'headless', { prompt, repo, project: opts.project, board: opts.url, apiKey: opts.apiKey });
+    // Headless Claude Code stops a background command after 10 minutes unless it asks for longer. A default that was set by hand stands.
+    if (!apart && !turn.lead_turn && spec.output === 'claude-json' && ['implement', 'review'].includes(turn.action) && process.env.BASH_DEFAULT_TIMEOUT_MS === undefined && spec.env?.BASH_DEFAULT_TIMEOUT_MS === undefined) {
+      command.env.BASH_DEFAULT_TIMEOUT_MS = '1800000';
+    }
     if (opts.dryRun) {
       log(`Dry run: ${command.bin} ${JSON.stringify(command.args).slice(0, 600)} (in ${dir})`);
       return {};
@@ -409,6 +420,8 @@ export function createWorker(opts, spec, deps = {}) {
     const own = failed ? `${told}\n${out.stderr}`.trim().slice(-4000) : '';
     const limit = failed && !out.timedOut ? findUsageLimit(own, limitPatterns(spec)) : null;
     const cut = limit ? 'usage' : out.stopped ? 'stopped' : !failed || out.timedOut ? null : (cutOffBy(own) ?? (online() ? (out.slept > 0 ? 'asleep' : null) : 'offline'));
+    // Antigravity can end as a success with nothing to say when a command was refused.
+    const silent = !failed && !out.timedOut && spec.output === 'agy-json' && !parsed.text.trim();
     let why = cut ? CUT_OFF[cut] : out.timedOut ? `it ran longer than ${opts.turnTimeoutMinutes} minutes` : failed ? `its CLI failed (${out.signal ?? `status ${out.code}`})${spec.output === 'text' ? lastWords(out.stderr, told) : lastWords(told, out.stderr)}` : null;
     if (text && !cut && !out.timedOut) {
       const reply = parseReply(parsed.text, prompt);
@@ -431,7 +444,9 @@ export function createWorker(opts, spec, deps = {}) {
       await git(dir, ['reset', '--hard', '--quiet']);
       await git(dir, ['clean', '-fdq']);
     }
-    const left = await settle(turn, { reason: why ?? 'its session ended', dir, cut, tail: cut ? '' : tail });
+    const left = await settle(turn, { reason: why ?? (silent ? SILENT : 'its session ended'), dir, cut, tail: cut ? '' : tail });
+    // A task or a review that was handed in got done, whatever was said at the end.
+    if (silent && !why && !turn.answered && (left || !['implement', 'review'].includes(turn.action))) why = SILENT;
     return { cut, limit, reset: limit && resetAt(own, limitPatterns(spec), now()), why: why ?? (left ? 'its session ended without finishing' : null) };
   }
 
@@ -442,6 +457,11 @@ export function createWorker(opts, spec, deps = {}) {
       const commit = await catchUp(repo, turn, opts, log);
       const dir = await ensureWorkspace(repo, task.repo.base_branch, task.workspace);
       if (commit) await putAt(dir, task.workspace.branch, commit, log);
+      // What putAt leaves as it is would be reviewed in place of the submitted work. That is read in a copy of its own.
+      if (turn.action === 'review' && commit && !(await isAt(dir, commit))) {
+        log(`${task.workspace.branch} here has other work than the submitted ${commit.slice(0, 10)}, which is reviewed in a copy`);
+        return withCheckout(repo, commit, READ_DIR, 'review', (copy) => turnIn({ ...turn, copy: true }, copy, opts.aside ? copy : repo));
+      }
       return turnIn(turn, dir, repo);
     }
     const plain = !task && !opts.dryRun;

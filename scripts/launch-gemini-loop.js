@@ -23,8 +23,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { agentCommand, agentEnv, agentSpec, ensureMcp, keyFor, loadAgents, otherBoard, runnerEnv, tokenVar } from './agents.js';
+import { CODEX_NO_UPDATE, agentCommand, agentEnv, agentSpec, ensureMcp, keyFor, loadAgents, otherBoard, runnerEnv, tokenVar } from './agents.js';
 import { boardFetch } from './board-fetch.js';
+import { trustQuestion } from './folder-trust.js';
 import { loadRepos } from './repos.js';
 import { hasRunnerHere, parseRunnerArgs } from './runner.js';
 
@@ -35,7 +36,7 @@ const JOB_RUNNER_PATH = path.join(HERE, 'runner.js');
 
 // The agent CLIs the side terminal has options of its own for; any other comes from the registry
 // (scripts/agents.js). `flags` are the CLI's own flags for a launch; `promptArgs`
-// is how it takes an opening prompt and stays interactive.
+// is how it takes an opening prompt and stays interactive; `trust` is as in the registry.
 export const AGENT_KINDS = {
   gemini: {
     label: 'Gemini',
@@ -43,13 +44,15 @@ export const AGENT_KINDS = {
     bin: (opts) => opts.agyBin,
     flags: (opts) => buildAgyArgs(opts),
     promptArgs: (prompt) => ['-i', prompt],
+    trust: 'agy',
   },
   codex: {
     label: 'Codex',
     agent: (opts) => opts.codexAgent,
     bin: (opts) => opts.codexBin,
     flags: (opts) => buildCodexArgs(opts),
-    promptArgs: (prompt) => [prompt],
+    promptArgs: (prompt) => [...CODEX_NO_UPDATE, prompt],
+    trust: 'codex',
   },
 };
 const KIND_ALIASES = { gemini: 'gemini', agy: 'gemini', antigravity: 'gemini', codex: 'codex' };
@@ -86,7 +89,7 @@ export function parseLaunchArgs(argv = process.argv.slice(2), env = process.env)
     codexAgent: 'codex',
     codexBin: env.CODEX_BIN || 'codex',
     replace: '', // board agent this launch takes over from (swaps the loop participant first)
-    stallMinutes: 15, // silent this long while the loop runs = swapped out; 0 turns it off
+    stallMinutes: 15, // silent this long, on screen and to the board, while the loop runs = swapped out; 0 turns it off
     quietSeconds: 90, // how long a usage-limit message must sit on a still screen before the swap
     retryMinutes: 30, // how long an agent that ran out of usage rests before its turn comes back
     mode: 'auto', // auto | accept-edits | plan | default
@@ -95,6 +98,7 @@ export function parseLaunchArgs(argv = process.argv.slice(2), env = process.env)
     effort: '',
     layout: 'side-by-side', // side-by-side | window
     skipMcpSetup: false,
+    skipTrustCheck: false,
     reconfigureMcp: false,
     maxIterations: 0,
     maxReviewRounds: -1,
@@ -121,6 +125,7 @@ export function parseLaunchArgs(argv = process.argv.slice(2), env = process.env)
     else if (arg === '--no-runner') opts.noRunner = true;
     else if (arg === '--start') opts.start = true;
     else if (arg === '--skip-mcp-setup') opts.skipMcpSetup = true;
+    else if (arg === '--skip-trust-check') opts.skipTrustCheck = true;
     else if (arg === '--reconfigure-mcp') opts.reconfigureMcp = true;
     else if (arg === '--skip-permissions' || arg === '--dangerously-skip-permissions') opts.skipPermissions = true;
     else if (arg === '--peek') opts.peek = true;
@@ -169,14 +174,14 @@ export function buildKickoffPrompt(projectKey, agentName = 'antigravity', { boar
     replaced
       ? `You are taking over from agent "${replaced.agent}", which left mid-loop${replaced.reason ? ` (${replaced.reason})` : ''}. Its unfinished work went back to the board, so a task you get may be half done: read its checkpoint and comments, and check git status and existing branches before redoing anything.`
       : '',
-    `Repeatedly call the kanban MCP tool loop_next_turn with {"project": "${projectKey}", "agent": "${agentName}", "wait_seconds": 25}.`,
+    `Repeatedly call the kanban MCP tool loop_next_turn with {"project": "${projectKey}", "agent": "${agentName}", "wait_seconds": 55}.`,
     `Always pass agent: "${agentName}" on every kanban MCP call so peer review and ownership stay attributed to you.`,
     'Follow the returned action and instructions each turn:',
     '- "implement": read the full briefing (agent_brief, checkpoint, criteria, context, comments), implement or rework the task, tick criteria with check_criteria + evidence, run checks, commit, and call submit_for_review.',
     '- "review": inspect the handoff, diff, criteria and verify steps, run checks, and call review_task (verdict: "accept" or "changes").',
     '- "plan": triage backlog tasks to todo and/or create next tasks toward the project goal; once everything in the goal is genuinely built and verified with zero open tasks left, call loop_complete (mode: "propose").',
     '- "verify_completion": independently audit the project goal and run checks/tests, then call loop_complete (mode: "verify", verdict: "accept" or "reject").',
-    '- "wait": immediately call loop_next_turn again with wait_seconds: 25.',
+    '- "wait": immediately call loop_next_turn again with wait_seconds: 55.',
     '- "stop": summarize the final state and stop.',
     'Begin now by calling loop_next_turn.',
   ];
@@ -222,6 +227,7 @@ export function agentChain(opts) {
       agent: spec.agent(opts),
       bin: spec.bin(opts),
       args: spec.flags(i === 0 ? opts : { ...opts, model: '', effort: '' }),
+      trust: spec.trust,
     };
   });
 }
@@ -234,7 +240,7 @@ function registryEntry(spec, opts) {
   if (spec.protocol === 'mcp' && spec.interactive) {
     const { bin, args, env } = agentCommand(spec, 'interactive', { prompt: '{prompt}', model: opts.model, repo: opts.cwd, project: opts.project, board: opts.url, apiKey: opts.apiKey });
     delete env.KANBAN_API_KEY;
-    return { kind, label, agent, bin, args: [], interactive: args, ...(Object.keys(env).length && { env }), ...(spec.usage_limit && { usageLimit: spec.usage_limit }) };
+    return { kind, label, agent, bin, args: [], interactive: args, ...(Object.keys(env).length && { env }), ...(spec.usage_limit && { usageLimit: spec.usage_limit }), ...(spec.trust && { trust: spec.trust }) };
   }
   return {
     kind,
@@ -581,6 +587,39 @@ export async function launchGeminiLoop(opts, { exec = execChild, fetchApi = apiJ
   let projectInfo = null;
   let swap = null;
 
+  try {
+    projectInfo = await fetchApi(opts, 'GET', `/api/projects/${encodeURIComponent(opts.project)}`);
+  } catch {
+    projectInfo = null;
+  }
+
+  // Resolve working directory: explicit --cwd > this machine's folder for it (repos.json) > project's repo_path (if exists locally) > process.cwd().
+  let cwd = opts.cwd || process.cwd();
+  if (!opts.cwdExplicit) {
+    const listed = (await loadRepos({ file: process.env.KANBAN_REPOS_FILE, log: console.error }))[opts.project];
+    if (listed) cwd = listed;
+    else if (projectInfo?.repo_path && fs.existsSync(projectInfo.repo_path)) cwd = projectInfo.repo_path;
+  }
+  cwd = path.resolve(cwd);
+
+  // Who would stop at "Trust this folder?" there, with nobody to answer: known before anything changes on the board. The window passes over
+  // the others until somebody has answered, but the first one has to be able to start.
+  const questions = [];
+  for (const c of opts.skipTrustCheck ? [] : chain) {
+    const asked = c.unwatched ? null : await trustQuestion(c, cwd, { env });
+    if (asked) questions.push({ agent: c.agent, ...asked });
+  }
+  const askedOf = (c) => questions.find((q) => q.agent === c.agent);
+  if (askedOf(first) && !opts.dryRun) {
+    const other = fallbacks.find((c) => !askedOf(c));
+    const instead = other && `--cli ${other.kind} --fallback ${first.kind}${opts.start ? '' : ` --replace ${opts.replace || first.agent}`}`;
+    throw new Error(
+      `${first.label} would stop at a question before it starts: "${askedOf(first).question}". Nothing was started or changed. To put that right: ${askedOf(first).fix}, then launch again. ` +
+        "Trusting a folder is saved, and lets that folder's settings run code, so it is up to you." +
+        `${other ? ` ${other.label} can start now: ${instead}.` : ''} If it doesn't ask any more, leave this check out: --skip-trust-check`,
+    );
+  }
+
   // 1. Start or inspect loop on the board.
   if (opts.start) {
     const payload = {
@@ -609,21 +648,6 @@ export async function launchGeminiLoop(opts, { exec = execChild, fetchApi = apiJ
     loop = swap.loop;
   }
 
-  try {
-    projectInfo = await fetchApi(opts, 'GET', `/api/projects/${encodeURIComponent(opts.project)}`);
-  } catch {
-    projectInfo = null;
-  }
-
-  // Resolve working directory: explicit --cwd > this machine's folder for it (repos.json) > project's repo_path (if exists locally) > process.cwd().
-  let cwd = opts.cwd || process.cwd();
-  if (!opts.cwdExplicit) {
-    const listed = (await loadRepos({ file: process.env.KANBAN_REPOS_FILE, log: console.error }))[opts.project];
-    if (listed) cwd = listed;
-    else if (projectInfo?.repo_path && fs.existsSync(projectInfo.repo_path)) cwd = projectInfo.repo_path;
-  }
-  cwd = path.resolve(cwd);
-
   const effectiveGoal = opts.goal || loop?.goal || '';
   const title = loopWindowTitle(opts.project, first);
   const replaced = opts.replace ? { agent: opts.replace, reason: '' } : null;
@@ -647,6 +671,7 @@ export async function launchGeminiLoop(opts, { exec = execChild, fetchApi = apiJ
     stallMinutes: opts.stallMinutes,
     quietSeconds: opts.quietSeconds,
     retryMinutes: opts.retryMinutes,
+    trustCheck: !opts.skipTrustCheck,
   };
   const runnerScript = buildRunnerScript({
     scriptPath,
@@ -670,6 +695,7 @@ export async function launchGeminiLoop(opts, { exec = execChild, fetchApi = apiJ
       layout: opts.layout,
       loopStatus: loop?.status ?? null,
       ...(opts.replace && { wouldReplace: { from: opts.replace, to: first.agent } }),
+      questions,
       scriptPath,
       prompt,
       terminal: terminalKind,
@@ -688,7 +714,7 @@ export async function launchGeminiLoop(opts, { exec = execChild, fetchApi = apiJ
   const fallbackMcp = [];
   for (const entry of fallbacks) {
     const status = await ensureKanbanMcp(entry.kind, opts, exec).catch((err) => ({ status: 'warning', message: err.message }));
-    fallbackMcp.push({ agent: entry.agent, label: entry.label, ...status });
+    fallbackMcp.push({ agent: entry.agent, label: entry.label, ...status, ...(askedOf(entry) && { asks: askedOf(entry) }) });
   }
 
   const runner = await ensureJobRunner(opts, projectInfo, { fetchApi, startRunner }).catch((err) => ({ status: 'warning', message: err.message }));
@@ -764,12 +790,14 @@ Options:
   --codex-bin <path>         Path to codex binary (default: $CODEX_BIN or codex)
   --replace <agent>          Take over this agent's seat in the loop before launching, e.g.
                              --cli codex --replace antigravity
-  --stall-minutes <n>        Also swap an agent whose window shows no activity for n minutes while the loop runs
+  --stall-minutes <n>        Also swap an agent whose window shows no activity for n minutes while the loop runs,
+                             and that hasn't called loop_next_turn in that time
                              (default: 15; 0 turns it off)
   --quiet-seconds <n>        How long a usage-limit message must sit on a still screen before the swap (default: 90)
   --retry-minutes <n>        How long an agent that ran out of usage rests before its turn comes back; if it is still
                              out then, it rests twice as long next time, up to 4 hours (default: 30)
   --skip-mcp-setup           Skip checking/adding the kanban MCP server in agy
+  --skip-trust-check         Don't look first whether an agent would stop at "Trust this folder?" when it starts
   --reconfigure-mcp          Force-update the kanban MCP server URL/headers in agy
   --peek                     Read the last lines of the partner's live window or pane
   --lines <n>                Number of lines for --peek (default: 40)
@@ -808,6 +836,7 @@ async function main() {
     console.log(`Took over from "${result.swapped.from}" in the loop (${result.released.length} claim(s) handed back to the board).`);
   }
   for (const f of result.fallback) {
+    if (f.asks) console.log(`${f.label} can't take over yet: it would stop at a question before it starts, "${f.asks.question}". To put that right: ${f.asks.fix}. Until then its turn is passed over.`);
     console.log(
       `Rotation: ${f.label} takes over as "${f.agent}" when ${result.label} runs out of usage, and hands back when it runs out too (mcp: ${f.status}${f.message ? ` — ${f.message}` : ''}).`,
     );

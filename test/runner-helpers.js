@@ -30,7 +30,7 @@ export function runnerKit(getServer) {
   const get = async (key, server = getServer()) => (await server.call('GET', `/api/tasks/${key}`)).body;
   const comments = async (key) => (await get(key)).comments.map((c) => c.body).join('\n---\n');
 
-  // Claims a task and commits files for it on its own branch, without touching the main checkout.
+  // Claims a task and commits files for it on its own branch, without touching the main checkout. A file is its text, null (gone) or {link}.
   async function work(repo, project, files, { agent = 'ann', title = 'Work', server = getServer(), ...extra } = {}) {
     const made = (await server.call('POST', '/api/tasks', { project, title, status: 'todo', criteria: [] }, agent)).body;
     const { key } = made;
@@ -46,8 +46,11 @@ export function runnerKit(getServer) {
     repo.git('worktree', 'add', '-q', ...(exists ? [dir, branch] : ['-b', branch, dir, from]));
     for (const file of Object.keys(files).filter((f) => files[f] === null)) repo.git('-C', dir, 'rm', '-q', '--', file); // with its folder, if that is empty then
     for (const [file, content] of Object.entries(files).filter(([, c]) => c !== null)) {
-      fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
-      fs.writeFileSync(path.join(dir, file), content);
+      const place = path.join(dir, file);
+      fs.mkdirSync(path.dirname(place), { recursive: true });
+      fs.rmSync(place, { recursive: true, force: true }); // a link, or the empty folder of a submodule
+      if (typeof content.link === 'string') fs.symlinkSync(content.link, place);
+      else fs.writeFileSync(place, content);
     }
     repo.git('-C', dir, 'add', '-A');
     repo.git('-C', dir, 'commit', '-q', '-m', 'work');

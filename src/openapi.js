@@ -517,7 +517,11 @@ export function buildOpenApi(baseUrl) {
         TaskCreate: {
           type: 'object',
           required: ['project', 'title'],
-          properties: { project: { type: 'string' }, ...taskInputProps },
+          properties: {
+            project: { type: 'string' },
+            ...taskInputProps,
+            request_id: { type: 'string', maxLength: 64, description: 'Made up by the caller, one for each task it wants. Sent again by the same agent, the task made the first time is returned (POST /api/tasks only)' },
+          },
         },
         TaskPatch: { type: 'object', properties: { ...taskInputProps, ...actingAgent } },
         Question: {
@@ -880,7 +884,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/loop': {
         parameters: [projectKey],
-        get: { summary: 'Get project autonomous loop state and board summary', responses: { 200: json({ type: 'object' }), ...errors } },
+        get: { summary: "Get project autonomous loop state and board summary. out_of_usage is there when a participant can't work now: [{agent, until, why, reason, fix}]", responses: { 200: json({ type: 'object' }), ...errors } },
         patch: { summary: 'Update, pause, resume, or stop a project loop. wake: true ends the rest of a lead that found nothing worth doing', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/loop/start': {
@@ -889,7 +893,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/loop/next': {
         parameters: [projectKey],
-        post: { summary: 'Claim next loop turn (implement, review, plan, verify_completion, wait, or stop; in lead mode also a lead turn, with lead_turn: {id, kind, limits, folder}); supports wait_seconds long-poll. A worker that holds its agent to the limits of a turn says to which: isolated: ["web", "read", "run"] (or true for all). Turns that read the web only go to those. While a lead rests, the answer is wait, with rest: {why, note, since, until}', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Claim next loop turn (implement, review, plan, verify_completion, wait, or stop; in lead mode also a lead turn, with lead_turn: {id, kind, limits, folder}); supports wait_seconds long-poll: use 55 (the server takes 0-240, but no real client has been shown to hold a call that long). A worker that holds its agent to the limits of a turn says to which: isolated: ["web", "read", "run"] (or true for all). Turns that read the web only go to those. While a lead rests, the answer is wait, with rest: {why, note, since, until}', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/loop/release': {
         parameters: [projectKey],
@@ -1106,7 +1110,7 @@ export function buildOpenApi(baseUrl) {
         get: { summary: 'Whether a runner is connected, the machines that have this project (machines: [{name, owner, online, last_seen_at}]), the queue, and recent results with the machine and owner they came from', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/runner/claim': {
-        post: { summary: 'Runner only: take the next job: a check, a merge or a pull request; supports wait_seconds. kinds lists the ones it can do (without it, no pull requests). repos lists every project it has: it is offered nothing else. The job has a lease, to send back with heartbeats and the result. On a team board it takes a runner token (Authorization: Bearer kbr_...). On a personal board with RUNNER_KEY set, requests must be signed (src/runner-auth.js), else 403', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Runner only: take the next job: a check, a merge or a pull request; supports wait_seconds. kinds lists the ones it can do (without it, no pull requests). repos lists every project it has: it is offered nothing else. The job has a lease, to send back with heartbeats and the result. On a team board it takes a runner token (Authorization: Bearer kbr_...). On a personal board with RUNNER_KEY set, requests must be signed (src/runner-auth.js), else 403. leaving: true says you are stopping: you no longer count as online, and get {job: null}', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/runner/reads/claim': {
         post: {
@@ -1162,11 +1166,23 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/runner/jobs/{id}/finish': {
         parameters: [runId],
-        post: { summary: 'Runner only: report a job\'s result: {status: passed|failed|retry|not_here, lease, message?, checks?}. not_here with lacks: commit|base means that this machine lacks it, and the job goes to another. 409 when the job was handed to someone else since. For a pull request also {pull_request: {number, url, head_sha, created}}, and with retry a fix that a person can follow, and wait_seconds when the git host wants to be left alone. For a merge that somebody\'s uncommitted work is in the way of: retry with held: true, message and fix. It is tried again every minute (or after wait_seconds, if that is longer), uses up no tries and never sends the work back. retry with busy: true uses up none either: something of the runner\'s own came in between, such as another merge', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: { summary: 'Runner only: report a job\'s result: {status: passed|failed|retry|not_here, lease, message?, checks?}. not_here with lacks: commit|base means that this machine lacks it, and the job goes to another. checks: [{name, passed, exit_code?, timed_out?, duration_ms, output_tail, rerun?}]. rerun: {passed, exit_code?, timed_out?, duration_ms} is how a check that failed on a submitted commit did when it ran once more on the same commit; the check stays failed. 409 when the job was handed to someone else since. For a pull request also {pull_request: {number, url, head_sha, created}}, and with retry a fix that a person can follow, and wait_seconds when the git host wants to be left alone. For a merge that somebody\'s uncommitted work is in the way of: retry with held: true, message and fix. It is tried again every minute (or after wait_seconds, if that is longer), uses up no tries and never sends the work back. retry with busy: true uses up none either: something of the runner\'s own came in between, such as another merge', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/tasks/{ref}/heartbeat': {
         parameters: [taskRef],
-        post: { summary: 'Keep a claim alive during a long turn, without touching the task', responses: { 200: json({ type: 'object' }), ...errors } },
+        post: {
+          summary: 'Keep a claim alive during a long turn or check, without touching the task',
+          description:
+            'Pass minutes (1-240) to hold the claim past the default claim_ttl_minutes while waiting for long checks, tests or renders; sleep still does not count. Returns {key, claimed_by, minutes?, held_until?}. 409 if not claimed by you (names who took it and when, or when your claim expired).',
+          requestBody: body({
+            type: 'object',
+            properties: {
+              agent: { type: 'string' },
+              minutes: { type: 'number', minimum: 1, maximum: 240, description: 'Awake minutes from now to hold the claim (1-240)' },
+            },
+          }),
+          responses: { 200: json({ type: 'object' }), ...errors },
+        },
       },
       '/api/projects/{key}/claim-review': {
         parameters: [projectKey],
@@ -1307,7 +1323,7 @@ export function buildOpenApi(baseUrl) {
           }),
           responses: { 200: json(ref('Sprint')), ...errors },
         },
-        delete: { summary: 'Delete sprint (its tasks become unscheduled)', responses: { 200: json({ type: 'object' }), ...errors } },
+        delete: { summary: 'Delete sprint (Director only: agents get 403). Its tasks become unscheduled', responses: { 200: json({ type: 'object' }), ...errors, 403: json(ref('Error'), 'Not the Director') } },
       },
       '/api/projects/{key}/milestones': {
         parameters: [projectKey],
@@ -1335,7 +1351,7 @@ export function buildOpenApi(baseUrl) {
           requestBody: body({ allOf: [ref('MilestoneInput'), { type: 'object', properties: { add_tasks: { type: 'array', items: { type: 'string' } } } }] }),
           responses: { 200: json(ref('Milestone')), ...errors },
         },
-        delete: { summary: 'Delete milestone (tasks are detached, not deleted)', responses: { 200: json({ type: 'object' }), ...errors } },
+        delete: { summary: 'Delete milestone (Director only: agents get 403). Its tasks are detached, not deleted', responses: { 200: json({ type: 'object' }), ...errors, 403: json(ref('Error'), 'Not the Director') } },
       },
       '/api/tasks': {
         get: {
@@ -1504,7 +1520,8 @@ export function buildOpenApi(baseUrl) {
           summary: 'Submit for review with a handoff (moves to review)',
           description:
             'The response includes unchecked_criteria (agent items not ticked), awaiting_director (Director items for the human to check) ' +
-            'and warnings. Warnings never fail the submit. With repo_path: a commit the repo lacks (or, with no commit, a missing branch) is a 409 and nothing is saved; files are taken from ' +
+            'and warnings. Warnings never fail the submit. One starts "If this changes what people see": the handoff lists page files and the submitter has attached no image. ' +
+            'It is taken out of the stored handoff once they attach one. With repo_path: a commit the repo lacks (or, with no commit, a missing branch) is a 409 and nothing is saved; files are taken from ' +
             'the diff against the merge base when omitted (files_derived) or compared when given. Protected paths and task scope are ' +
             'checked against the files and stored as handoff.violations. Only the holder may submit: 409 on an unclaimed task, 403 on another agent\'s.',
           parameters: [{ $ref: '#/components/parameters/agent' }],
@@ -1515,7 +1532,7 @@ export function buildOpenApi(baseUrl) {
       '/api/tasks/{ref}/review': {
         parameters: [taskRef],
         post: {
-          summary: 'Review verdict: accept (→ done) or changes (→ todo, back to its agent as rework). The Director, or in a hands-off project another agent',
+          summary: 'Review verdict: accept (→ done, with merge_queue or pull_requests once it is merged) or changes (→ todo, back to its agent as rework). The Director, or in a hands-off project another agent',
           description:
             'Without the project\'s hands_off, agents get 403: "Only the Director can accept or send back work (from the board). Tell the human it\'s ready." ' +
             'With it, any agent that never submitted the task may give the verdict; a task marked needs_review stays 403. Accepting a handoff that flagged a problem ' +

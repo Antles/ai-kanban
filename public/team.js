@@ -109,7 +109,17 @@ export function createTeamUi({ $, api, esc, toast, attempt, openModal, modalRoot
       `${intro}${NEW_ACCOUNT}<div class="actions"><button type="button" class="btn btn-ghost left" data-have-account>I have an account</button><button class="btn btn-primary">Create account and join</button></div>`,
       accept,
     );
-    $('[data-have-account]', form).addEventListener('click', () => signIn({ title: `Sign in to join ${link.team}`, then: () => accept() }));
+    // The sign-in page is gone by the time joining fails, so what went wrong needs a page of its own.
+    const join = ({ username }) =>
+      accept().catch((err) => {
+        const again = showGate(
+          `${intro}<p>You’re signed in as <b>${esc(username)}</b>.</p><p class="gate-error" role="alert">${esc(err.message)}</p>
+           <div class="actions"><button type="button" class="btn btn-ghost left" data-to-board>Go to the board</button><button class="btn btn-primary">Try again</button></div>`,
+          () => accept(),
+        );
+        $('[data-to-board]', again).addEventListener('click', () => location.reload());
+      });
+    $('[data-have-account]', form).addEventListener('click', () => signIn({ title: `Sign in to join ${link.team}`, then: join }));
     return form;
   }
 

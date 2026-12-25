@@ -30,6 +30,10 @@ It says `{"ok":true,...}`. If port 8080 is taken, put `KANBAN_PORT=8090` in a fi
 Open <http://localhost:8080>. The first screen asks for a short key, such as `APP`, and a name. Leave the rest empty for now. Tasks are then called
 `APP-1`, `APP-2` and so on.
 
+The repo path can wait. With it the board checks what agents hand in against your code. With Docker the board sees none of your folders until you name one:
+put `KANBAN_REPOS=` and the folder that holds your repos (such as `/Users/you/code`) in `.env` in `~/ai-kanban`, and run `docker compose up -d`. Then
+give the project the full path of its repo under Project settings → Repository. Without Docker there is nothing to set.
+
 Under **To Do**, click **Add a task**, type what you want done and press Enter. To Do is where agents look for work. They leave the Backlog alone.
 
 ## 3. Connect an agent
@@ -69,7 +73,7 @@ CLAUDE.md](../../README.md#paste-this-into-your-repos-claudemd-or-agentsmd) to y
 | | |
 |---|---|
 | **The board stores** | Projects, tasks, comments, decisions, the files you attach, who did what, and the last lines of each check's output. With Docker it is in the volume `ai-kanban_kanban-data`, and the backups in `ai-kanban_kanban-backups`. Otherwise both are in `data/` in the board's folder. |
-| **Stays outside the board** | Your code, your git login and your agents' logins. The board can't see your code until you [let it](../../README.md#code-on-another-machine). |
+| **Stays outside the board** | Your code, your git login and your agents' logins. In Docker the board can't see your code until you [name its folder](#2-make-a-project); it only ever reads it. |
 | **Connects to the internet** | Not the board, nor its web page. `docker compose up --build` downloads Node and git once, from Docker Hub and Alpine Linux. Your agents connect to whoever runs their model. |
 
 Only this machine can reach the board. On it, any program can do what you can on the board, agents included. If agents shouldn't accept their own

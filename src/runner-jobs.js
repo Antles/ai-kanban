@@ -61,19 +61,39 @@ const inBrief = (said) => {
 const readJson = (value, fallback) => (value ? JSON.parse(value) : fallback);
 const named = (names) => names.map((n) => `"${n}"`).join(', ');
 
+// How one run of a check went.
+function normRun(r, field) {
+  if (typeof r.passed !== 'boolean') throw new ApiError(400, `${field}.passed must be true or false`);
+  return {
+    passed: r.passed,
+    ...(Number.isInteger(r.exit_code) && { exit_code: r.exit_code }),
+    ...(r.timed_out === true && { timed_out: true }),
+    duration_ms: Math.round(num(r.duration_ms, `${field}.duration_ms`, { fallback: 0 })),
+  };
+}
+
+// rerun: how a check that failed did when it ran once more on the same commit. Older runners don't, and it isn't always possible.
 function normResults(value) {
   return list(value, 'checks', 60).map((raw, i) => {
-    const r = obj(raw, `checks[${i}]`);
-    if (typeof r.passed !== 'boolean') throw new ApiError(400, `checks[${i}].passed must be true or false`);
+    const field = `checks[${i}]`;
+    const r = obj(raw, field);
     return {
-      name: text(r.name, `checks[${i}].name`, { max: 100, required: true }),
-      passed: r.passed,
-      ...(Number.isInteger(r.exit_code) && { exit_code: r.exit_code }),
-      ...(r.timed_out === true && { timed_out: true }),
-      duration_ms: Math.round(num(r.duration_ms, `checks[${i}].duration_ms`, { fallback: 0 })),
+      name: text(r.name, `${field}.name`, { max: 100, required: true }),
+      ...normRun(r, field),
+      ...(r.rerun && { rerun: normRun(obj(r.rerun, `${field}.rerun`), `${field}.rerun`) }),
       output_tail: String(r.output_tail ?? '').slice(-OUTPUT_TAIL),
     };
   });
+}
+
+// For the events: the failed checks with how long the first run took, and how the second one went.
+const failedChecks = (checks) => checks.filter((c) => !c.passed).map(({ name, duration_ms, timed_out, rerun }) => ({ name, duration_ms, ...(timed_out && { timed_out }), ...(rerun && { rerun }) }));
+
+// What an agent reads above the output of a check that failed. where: what it ran on.
+function failedLine({ name, timed_out: late, rerun }, where) {
+  if (!rerun) return `\`${name}\` failed on ${where}${late ? ' (timed out)' : ''}:`;
+  if (rerun.passed) return `\`${name}\` failed on ${where}, then passed when it was run again on the same commit. That can be chance, but the product can still be at fault, for example when two things race:`;
+  return `\`${name}\` failed on ${where} both times it was run${rerun.timed_out ? ' (the second time it timed out)' : ''}:`;
 }
 
 // What the runner says about the branch it pushed and its pull request.
@@ -90,6 +110,7 @@ function normPull(value) {
 export class RunnerJobs {
   constructor(kanban) {
     this.kanban = kanban;
+    this.stops = new Map(); // runner → how often it has said that it is stopping
   }
 
   q(sql) {
@@ -168,7 +189,21 @@ export class RunnerJobs {
       now(),
       projectId,
     );
-    return this.insert(projectId, null, 'base', { checks: this.checksFor(this.kanban.settingsFor(projectId)), by });
+    // Checks that depend on paths go by what was finished since the loop started: no single submission stands for the base branch.
+    const since = this.kanban.loopRow(projectId)?.started_at ?? '';
+    const files = this.q("SELECT handoff FROM tasks WHERE project_id = ? AND status = 'done' AND completed_at >= ?")
+      .all(projectId, since)
+      .flatMap((t) => readJson(t.handoff, {}).files ?? []);
+    return this.insert(projectId, null, 'base', { checks: this.checksFor(this.kanban.settingsFor(projectId), files), by });
+  }
+
+  // Someone switched from the merge queue to pull requests: what was still to be merged here becomes a pull request. In a tx.
+  startPushing(projectId) {
+    const waiting = this.q("SELECT * FROM runner_jobs WHERE project_id = ? AND kind = 'merge' AND status IN ('queued', 'running') ORDER BY id").all(projectId);
+    for (const job of waiting) {
+      const row = this.kanban.taskRow(job.task_id);
+      this.requestLanding(row, JSON.parse(row.handoff), job.requested_by);
+    }
   }
 
   // Someone switched pull requests off: nothing more is pushed. Work that waited for it comes up for review again. In a tx.
@@ -371,10 +406,27 @@ export class RunnerJobs {
     return !this.runnersOf(this.projectOf(job)).some((r) => r.owner && same(r.owner, owner) && isOnline(r) && !lately(passed[keyOfRunner(r)]));
   }
 
+  // A runner that is stopped says so, and isn't online from then on: what starts right after it brings its own. Its row stays, as last heard
+  // from too long ago. One that is killed says nothing, and counts until ONLINE_MS is over.
+  gone(runner, token = null) {
+    const key = keyOfRunner({ name: runner, token_id: token });
+    this.stops.set(key, (this.stops.get(key) ?? 0) + 1);
+    const { changes } = this.q('UPDATE runners SET last_seen_at = ? WHERE name = ? AND COALESCE(token_id, 0) = ?').run(
+      new Date(Date.now() - ONLINE_MS - 1000).toISOString(),
+      runner,
+      token ?? 0,
+    );
+    if (changes && token) this.kanban.teams.changed(this.kanban.tokens.row(token).team_id);
+  }
+
   // Hands the next job to a runner, waiting up to wait_seconds for one. Merges go first (they free
   // dependent tasks) and one at a time per project, so each is tested on top of the one before.
   async claim(runnerName, input = {}, { signed = false, signal, token = null } = {}) {
     const runner = requireAgent(runnerName);
+    if (input.leaving === true) {
+      this.gone(runner, token);
+      return null;
+    }
     const me = this.identity(runner, token);
     // The projects whose code it has: it is offered nothing else. One from before version 1 doesn't say, and gets what is on the board's disk.
     const lists = input.repos !== undefined;
@@ -384,8 +436,10 @@ export class RunnerJobs {
     const none = lists && !projects.length;
     const kinds = input.kinds === undefined ? OLD_KINDS : csv(input.kinds).filter((k) => JOB_KINDS.includes(k));
     const deadline = Date.now() + num(input.wait_seconds, 'wait_seconds', { max: 60, fallback: 0 }) * 1000;
+    // A request that was open when the runner stopped may not be seen to have closed yet. It must not mark the runner online again.
+    const stops = this.stops.get(me.key);
     while (true) {
-      if (signal?.aborted) return null;
+      if (signal?.aborted || this.stops.get(me.key) !== stops) return null;
       const moved = [];
       const id = this.kanban.tx(() => {
         this.touch(runner, projects, signed, token, lists);
@@ -469,8 +523,9 @@ export class RunnerJobs {
     return { host: settings.pull_requests, branch: taskBranch(task.key), ...(job.kind === 'pull_request' && pullRequestText(task)), ours: [...new Set([...(pushed ? [pushed] : []), ...tried])], ...(number && host === settings.pull_requests && state !== 'merged' && { follows: number }), settled: this.kanban.pulls.settled(row.id, settings.pull_requests), since: row.created_at };
   }
 
+  // The last to land, which isn't always the last to be queued: a merge that waits lets later ones go first.
   landedElsewhere(job) {
-    const last = this.q("SELECT token_id, result FROM runner_jobs WHERE project_id = ? AND kind = 'merge' AND status = 'passed' ORDER BY id DESC LIMIT 1").get(job.project_id);
+    const last = this.q("SELECT token_id, result FROM runner_jobs WHERE project_id = ? AND kind = 'merge' AND status = 'passed' ORDER BY finished_at DESC, id DESC LIMIT 1").get(job.project_id);
     return last && last.token_id !== job.token_id ? JSON.parse(last.result).merged_sha : null;
   }
 
@@ -638,7 +693,7 @@ export class RunnerJobs {
         this.kanban.log(job.project_id, job.task_id, this.keyOf(job), 'runner', 'merge_held', { message: result.message, ...(result.fix && { fix: result.fix }) });
       }
       this.requeue(job, { notBefore, result: JSON.stringify(result), ...((result.held || result.busy) && { attempts: job.attempts - 1 }) });
-      return { status: 'queued', next: `retry after ${notBefore}`, ...((pulls || result.held) && { task: this.keyOf(job) }) };
+      return { status: 'queued', next: `retry after ${notBefore}`, ...((pulls || result.held) && job.task_id && { task: this.keyOf(job) }) };
     }
     const status = outcome === 'passed' ? 'passed' : 'failed';
     const close = (as) =>
@@ -707,7 +762,7 @@ export class RunnerJobs {
     if (result.base_broken?.length && this.baseWasGood(job.project_id) && !String(row.external_id ?? '').startsWith(FIX_PREFIX)) {
       const fix = this.baseFixTask(row.project_id, result);
       this.insert(row.project_id, row.id, job.kind, { commit: job.commit_sha, checks: JSON.parse(job.checks), by: job.requested_by, waitsFor: fix.id });
-      this.kanban.log(row.project_id, row.id, key, 'runner', 'waiting_on_base', { fix: fix.key, checks: result.base_broken });
+      this.kanban.log(row.project_id, row.id, key, 'runner', 'waiting_on_base', { fix: fix.key, checks: result.base_broken, failed_checks: failedChecks(result.checks) });
       return { status, task: key, next: `waits for ${fix.key}` };
     }
     this.bounce(job, row, key, handoff, result);
@@ -735,7 +790,7 @@ export class RunnerJobs {
     }
     for (const c of failed) {
       lines.push(
-        `\`${c.name}\` failed on ${job.kind === 'merge' ? 'the merge with the base branch' : `\`${short(job.commit_sha)}\``}${c.timed_out ? ' (timed out)' : ''}:`,
+        failedLine(c, job.kind === 'merge' ? 'the merge with the base branch' : `\`${short(job.commit_sha)}\``),
         `\`\`\`\n${c.output_tail.slice(-2500).replaceAll('```', "'''") || '(no output)'}\n\`\`\``,
       );
     }
@@ -752,6 +807,7 @@ export class RunnerJobs {
     this.kanban.log(row.project_id, row.id, key, 'runner', job.kind === 'verify' ? 'verify_failed' : 'merge_failed', {
       commit: job.commit_sha,
       failed: failed.map((c) => c.name),
+      ...(job.kind === 'verify' && { failed_checks: failedChecks(failed) }),
       ...(claimed.length && { claimed_passed: claimed }),
       ...(result.conflicts?.length && { conflicts: result.conflicts }),
       ...(result.message && { message: notPushed ? inBrief(result.message) : result.message.slice(0, 300) }),
@@ -866,7 +922,8 @@ export class RunnerJobs {
         requested_by: j.requested_by,
         created_at: j.created_at,
         finished_at: j.finished_at,
-        ...from({ machine: j.runner, owner: j.owner, ...(result?.machine && from(result)) }),
+        // A job that is queued or running again may be with another machine than the one its last result came from.
+        ...from({ machine: j.runner, owner: j.owner, ...(!['queued', 'running'].includes(j.status) && result?.machine && from(result)) }),
         ...this.waiting(j),
         ...(result && { checks: result.checks.map(({ name, passed, duration_ms }) => ({ name, passed, duration_ms })), message: result.message, merged_sha: result.merged_sha, ...(result.fix && { fix: result.fix }), ...(result.pull_request && { pull_request: result.pull_request }) }),
       };

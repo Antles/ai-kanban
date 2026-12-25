@@ -141,6 +141,9 @@ test('output is read as each CLI really prints it, with cached tokens kept apart
   assert.deepEqual(codex, { text: 'OK', error: false, usage: { input_tokens: 8243, output_tokens: 5, cached_tokens: 9472 } });
   const agy = read('gemini', '{"status":"SUCCESS","response":"OK\\n","usage":{"input_tokens":12375,"output_tokens":23,"thinking_tokens":21,"cache_read_tokens":0}}');
   assert.deepEqual(agy, { text: 'OK\n', error: false, usage: { input_tokens: 12375, output_tokens: 23, cached_tokens: 0 } });
+  // What it counts as input leaves the cache reads out already, so nothing is taken off.
+  const cached = read('gemini', '{"status":"SUCCESS","response":"OK","usage":{"input_tokens":900,"output_tokens":5,"cache_read_tokens":40000}}');
+  assert.deepEqual(cached.usage, { input_tokens: 900, output_tokens: 5, cached_tokens: 40000 });
   // Anything that isn't what we expect is still text, never a crash.
   for (const name of Object.keys(builtin)) assert.equal(read(name, 'Segmentation fault').text.includes('Segmentation fault'), true, name);
 });
@@ -248,6 +251,41 @@ test('unfinished work is committed on its branch and handed back with a note', a
   assert.equal(repo.git('show', `kanban/${key.toLowerCase()}:half.txt`), 'half');
   assert.equal(repo.git('status', '--porcelain'), '', 'the main checkout is untouched');
   assert.equal(fs.existsSync(path.join(repo.dir, 'half.txt')), false);
+});
+
+test('a reviewer reads the submitted commit, whatever lies in the task’s folder', async () => {
+  const seen = path.join(dir, 'seen');
+  const { worker, repo, log } = await setup('OLD', { ann: '', bob: `fs.writeFileSync(${JSON.stringify(seen)}, fs.readFileSync('a.txt', 'utf8')); console.log('VERDICT: accept\\nFEEDBACK: fine');` }, { verification: false });
+  const { key } = await kit.work(repo, 'OLD', { 'a.txt': 'round 2\n' });
+  const folder = path.join(repo.dir, '.kanban', 'worktrees', key);
+  // The reviewer's folder is still at the round before, with a file that was never committed.
+  repo.git('worktree', 'add', '-q', '--detach', folder, 'main');
+  fs.writeFileSync(path.join(folder, 'a.txt'), 'round 1, not committed\n');
+  await worker('bob', { opts: { once: true } }).work();
+  assert.equal((await kit.get(key)).reviews.at(-1).event, 'accepted', log.join('\n'));
+  assert.equal(fs.readFileSync(seen, 'utf8'), 'round 2\n');
+  assert.equal(fs.readFileSync(path.join(folder, 'a.txt'), 'utf8'), 'round 1, not committed\n', 'and the folder is left as it was');
+});
+
+test('a planned task whose answer got lost is not made twice', async () => {
+  const plan = JSON.stringify({ tasks: [{ title: 'Only once', criteria: ['C'] }, { title: 'And this', criteria: ['C'] }] });
+  const { worker, repo, opts, log } = await setup('TWICE', { ann: `console.log('\\u0060\\u0060\\u0060json\\n' + ${JSON.stringify(plan)} + '\\n\\u0060\\u0060\\u0060');`, bob: '' });
+  const real = boardApi(opts, 'ann');
+  const lost = new Set();
+  const api = async (method, at, body) => {
+    if (at.endsWith('/loop/next')) return { action: 'plan', instructions: 'Plan', goal: 'g' };
+    const out = await real(method, at, body);
+    // The board has saved it, and the answer doesn't arrive.
+    if (method === 'POST' && at === '/api/tasks' && !lost.has(body.title)) {
+      lost.add(body.title);
+      throw new TypeError('fetch failed');
+    }
+    return out;
+  };
+  await worker('ann', { opts: { once: true, repo: repo.dir }, api }).work();
+  const titles = (await s.call('GET', '/api/tasks?project=TWICE')).body.map((t) => t.title).sort();
+  assert.deepEqual(titles, ['And this', 'Only once'], log.join('\n'));
+  assert.equal(lost.size, 2);
 });
 
 test('a turn that ends while the board is away is handed in when it is back, not done again', async () => {
@@ -471,6 +509,69 @@ test('usage is reported per turn, against the task', async () => {
   await worker('ann', { opts: { once: true } }).work();
   assert.equal((await s.call('GET', '/api/projects/SPEND/loop')).body.spent.cost_usd, 0.25);
   assert.equal(s.app.kanban.scores.spentOnTask(s.app.kanban.taskRow(key).id).tokens, 15);
+});
+
+test('headless Claude implement and review turns get a 30 minute command timeout, unless one is set by hand', async (t) => {
+  const name = 'BASH_DEFAULT_TIMEOUT_MS';
+  const before = process.env[name];
+  t.after(() => (before === undefined ? delete process.env[name] : (process.env[name] = before)));
+  delete process.env[name];
+  const repo = tempRepo();
+  t.after(() => repo.remove());
+  repo.commit({ 'a.txt': 'a\n' });
+
+  // The command a turn would start, and what a program started with it finds in its environment.
+  const started = async (spec, action) => {
+    let command;
+    let seen;
+    const run = async (cmd, o) => {
+      command = cmd;
+      const out = await runCli({ ...cmd, bin: process.execPath, args: ['-e', `console.log(process.env.${name} ?? '')`] }, o);
+      seen = out.stdout.trim();
+      return out;
+    };
+    const api = async (method, at) => {
+      if (at.endsWith('/loop/next')) return { action, instructions: 'Do it', goal: 'g', task: { key: 'T-1', title: 'T' } };
+      return { status: 'done' };
+    };
+    const opts = { ...parseBridgeArgs(['T', '--once'], {}), url: 'http://b', apiKey: '', repo: repo.dir };
+    await createWorker(opts, spec, { run, api, log: () => {}, sleep: async () => {}, buildMcpPrompt: () => 'p' }).work();
+    return { set: command.env[name], seen: seen || undefined };
+  };
+  const claude = agentSpec('claude', builtin);
+  const custom = loadAgents({ file: agentsFile({ agents: { slow: { extends: 'claude' } } }) }).slow;
+  const given = { ...claude, env: { [name]: '5000' } };
+
+  for (const action of ['implement', 'review']) {
+    assert.deepEqual(await started(claude, action), { set: '1800000', seen: '1800000' }, action);
+    assert.deepEqual(await started(custom, action), { set: '1800000', seen: '1800000' }, `extends claude, ${action}`);
+    assert.deepEqual(await started(given, action), { set: '5000', seen: '5000' }, `agents.json, ${action}`);
+  }
+  assert.deepEqual(given.env, { [name]: '5000' });
+  assert.equal(claude.env?.[name], undefined, 'the spec is left as it was');
+  assert.equal(BUILTIN_AGENTS.claude.env?.[name], undefined);
+  assert.deepEqual(await started(claude, 'plan'), { set: undefined, seen: undefined });
+  assert.deepEqual(await started({ ...agentSpec('codex', builtin), protocol: 'mcp' }, 'implement'), { set: undefined, seen: undefined });
+
+  process.env[name] = '7000';
+  assert.deepEqual(await started(claude, 'implement'), { set: undefined, seen: '7000' });
+  assert.deepEqual(await started(given, 'review'), { set: '5000', seen: '5000' }, 'agents.json still comes first');
+});
+
+test('a lead turn does not get the command timeout of implement and review turns', async (t) => {
+  const name = 'BASH_DEFAULT_TIMEOUT_MS';
+  const before = process.env[name];
+  t.after(() => before !== undefined && (process.env[name] = before));
+  delete process.env[name];
+  const { opts, log } = await setup('LEADT', { ann: '', bob: '' });
+  await s.director('POST', '/api/projects/LEADT/loop/start', { mode: 'lead', goal: 'g' });
+  const commands = [];
+  const run = async (command) => (commands.push(command), { code: 0, stdout: '{}', stderr: '' });
+  // Claude's own limited command line, around a program that is surely installed.
+  const spec = { ...agentSpec('claude', builtin), agent: 'ann', bin: process.execPath };
+  await createWorker({ ...opts, once: true }, spec, { run, log: (m) => log.push(m), sleep: async () => {} }).work();
+  assert.ok(commands.length, log.join('\n'));
+  for (const command of commands) assert.deepEqual([command.apart, command.env[name]], [true, undefined]);
 });
 
 test('text agents need the merge queue, and the bridge says how to get it', async () => {

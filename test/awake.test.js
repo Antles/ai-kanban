@@ -726,19 +726,20 @@ test('an agent whose task went to somebody else is ended before the other one wo
 
 test('an agent that hears that its task is somebody else\'s is ended, and one whose word came at a bad moment is not', async () => {
   const make = await together({ beatMs: 30 });
-  const during = async (change) => {
+  // The CLI stands in until it is ended, or `atMost` ms. A heartbeat on a busy machine can be late, so only the case that stays is timed short.
+  const during = async (change, atMost) => {
     let ended;
     await make('ann', async (command, { signal, cwd }) => {
       s.app.kanban.q(change).run(s.app.kanban.taskRow(path.basename(cwd)).id);
-      await new Promise((r) => setTimeout(r, 400));
+      for (const until = Date.now() + atMost; !signal.aborted && Date.now() < until; ) await new Promise((r) => setTimeout(r, 20));
       ended = signal.aborted;
       return { ...nothing, code: ended ? null : 0 };
     }).work({});
     return ended;
   };
-  assert.equal(await during("UPDATE tasks SET status = 'review', assignee = 'ann' WHERE id = ?"), false, 'handed in: it may finish what it says');
+  assert.equal(await during("UPDATE tasks SET status = 'review', assignee = 'ann' WHERE id = ?", 400), false, 'handed in: it may finish what it says');
   s.app.kanban.q("UPDATE tasks SET status = 'todo', assignee = NULL WHERE status = 'review'").run();
-  assert.equal(await during("UPDATE tasks SET assignee = 'bob' WHERE id = ?"), true);
+  assert.equal(await during("UPDATE tasks SET assignee = 'bob' WHERE id = ?", 20_000), true);
 });
 
 test('an agent that is done with a task may finish its last words while another one reviews it', async () => {

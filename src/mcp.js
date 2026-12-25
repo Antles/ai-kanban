@@ -13,6 +13,8 @@ const SUPPORTED_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const CONTENT = Symbol('mcp content');
 // Larger images are too big to inline for the model; the tool points at the URL instead.
 const MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
+// For the tools that hand out briefings: Claude Code saves a longer answer than 50,000 characters to a file unless the tool says so.
+const BRIEFING = { 'anthropic/maxResultSizeChars': 100_000 };
 
 const str = (description) => ({ type: 'string', description });
 const strList = (description) => ({ type: 'array', items: { type: 'string' }, description });
@@ -179,19 +181,28 @@ const verbose = { type: 'boolean', description: 'Return the full task' };
 const TRACKED = [
   'title', 'description', 'status', 'priority', 'type', 'assignee', 'labels', 'parent', 'milestone', 'epic', 'sprint',
   'estimate', 'criteria', 'context', 'scope', 'external_id', 'prerequisites', 'depends_on', 'checkpoint', 'handoff', 'needs_review',
+  'verification', 'merge',
 ];
+// What an agent can use of where the runner is with a task in review: its checks of the commit (verification), and landing
+// accepted work (merge). The commit, the job and each check's result are in get_task.
+const RUNNER_STATE = ['state', 'via', 'host', 'url', 'waits_for', 'waits_for_runner', 'waits_for_machines', 'problem', 'fix', 'retry_at'];
 function compact(task, before = null, { submit = false } = {}) {
   const warnings = submit ? task.handoff?.warnings : task.warnings;
   const violations = submit ? task.handoff?.violations?.map((v) => v.message) : undefined;
   const done = task.criteria?.filter((c) => c.done).length;
+  const { verification, merge } = task.status === 'review' ? task : {};
   return {
     key: task.key,
     status: task.status,
     ...(before ? { changed: TRACKED.filter((f) => JSON.stringify(before[f]) !== JSON.stringify(task[f])) } : { title: task.title }),
     ...(task.criteria?.length && { criteria: `${done}/${task.criteria.length} done` }),
+    ...(verification && { verification: pick(verification, RUNNER_STATE) }),
+    ...(merge && { merge: pick(merge, RUNNER_STATE) }),
     ...(warnings?.length && { warnings }),
     ...(violations?.length && { violations }),
     ...(task.unchecked_criteria && { unchecked_criteria: task.unchecked_criteria }),
+    ...(task.reclaimed && { reclaimed: true }),
+    ...(task.note && { note: task.note }),
     ...(task.awaiting_director && { awaiting_director: task.awaiting_director }),
     ...(task.missing_fields && { missing_fields: task.missing_fields }),
     ...(task.stale_context && { stale_context: task.stale_context.map((c) => c.path) }),
@@ -380,6 +391,7 @@ const TOOLS = [
   },
   {
     name: 'claim_task',
+    _meta: BRIEFING,
     description:
       'Claim a specific task: assigns it to you and moves it to in_progress. Fails (409) if claimed by someone else, done, blocked by unfinished dependencies or unticked prerequisites (the human\'s setup steps, named in the error), or waiting on the Director. A backlog task lacking required_fields is a 400. Returns the full briefing (see claim_next_task).',
     inputSchema: schema({ task, agent, force: { type: 'boolean', description: 'Director only (agents get 403). Ask the Director instead of forcing.' } }, ['task']),
@@ -387,6 +399,7 @@ const TOOLS = [
   },
   {
     name: 'claim_next_task',
+    _meta: BRIEFING,
     description:
       'Claim the most important available task, atomically. Order: a task you hold whose question was answered since you last acted (resumed: true; not with new_only), then your rework, ' +
       'then the top unblocked To Do card (priority, then board order) that isn\'t waiting on the Director and is unassigned or pre-assigned to you. ' +
@@ -429,6 +442,20 @@ const TOOLS = [
     run: write((k, a, actor) => k.releaseTask(a.task, a.agent ?? actor, { status: a.status, checkpoint: a.checkpoint, force: a.force })),
   },
   {
+    name: 'heartbeat',
+    description:
+      'Keep a claim (work or review) alive during long checks without touching the task. Pass minutes (1-240, e.g. 60) to hold past claim_ttl_minutes; sleep does not count. Returns {key, claimed_by, minutes?, held_until?}.',
+    inputSchema: schema(
+      {
+        task,
+        agent,
+        minutes: { type: 'number', minimum: 1, maximum: 240, description: 'Awake minutes from now to hold the claim (1-240).' },
+      },
+      ['task'],
+    ),
+    run: (k, a, actor) => k.heartbeat(a.task, a.agent ?? actor, { minutes: a.minutes }),
+  },
+  {
     name: 'recheck_context',
     description:
       'Acknowledge context drift (flagged in the briefing, or found yourself) after reading what changed, and correct the task in the same call. ' +
@@ -454,7 +481,7 @@ const TOOLS = [
     description:
       'Tick off acceptance criteria as you meet them (or untick with done: false), with evidence of how you verified each: ' +
       'a test name, a command and its output, or file:line. Director items (owner: human) can only be ticked by the human (403). ' +
-      'Only the task\'s holder may tick: another agent\'s task gets 403 naming the holder.',
+      'Holder only (403 names holder and when; reclaims if your own claim expired).',
     inputSchema: schema(
       {
         task,
@@ -488,8 +515,10 @@ const TOOLS = [
     name: 'submit_for_review',
     description:
       'Moves it to review, with a handoff. Only when move_task to done is refused or a criterion can\'t be met. Tick criteria with check_criteria (with evidence) first. ' +
-      'The result lists unchecked_criteria (yours), awaiting_director (the human\'s) and warnings: a required check missing or failed, files that don\'t match the diff, a protected path touched, a file outside the scope; each says what to do. ' +
-      'Only the holder may submit (409 unclaimed, 403 another agent\'s). With repo_path, a commit the repo lacks (or, with no commit, a missing branch) is a 409 and nothing is saved.',
+      'The result lists unchecked_criteria (yours), awaiting_director (the human\'s) and warnings: a required check missing or failed, files that don\'t match the diff, page files and no picture from you, a protected path touched, a file outside the scope; each says what to do. ' +
+      'With verification, verification.state says where the runner\'s checks are. ' +
+      'Only the holder may submit (409 unclaimed, 403 names holder and when; reclaims if your own claim expired). ' +
+      'With repo_path, a commit (or, without one, a branch) the repo lacks is a 409 and nothing is saved.',
     inputSchema: schema(
       {
         task,
@@ -497,7 +526,7 @@ const TOOLS = [
         summary: str('Markdown: what you changed and why, and what the reviewer should know'),
         untested: str("What you didn't test"),
         branch: str('Git branch with the work'),
-        commit: str('Commit SHA. With repo_path it must exist in that repo (409 otherwise); working in a clone the board can\'t see, leave it out.'),
+        commit: str('Commit SHA. Working in a clone the board can\'t see, leave it out.'),
         files: strList('Files you changed. With repo_path and a commit/branch, leave it out to take it from the git diff; if you list them, the diff is compared.'),
         verify: str('Markdown: exact steps to see it working (page, command, what to look for)'),
         media: strList(
@@ -510,9 +539,9 @@ const TOOLS = [
           items: {
             type: 'object',
             properties: {
-              name: { type: 'string', description: 'The check name from your briefing\'s "checks"' },
+              name: { type: 'string', description: 'As in your briefing' },
               passed: { type: 'boolean' },
-              output_tail: { type: 'string', description: 'The last lines of its output (kept to 4,000 characters)' },
+              output_tail: { type: 'string', description: 'Its last lines (kept to 4,000 characters)' },
             },
             required: ['name', 'passed'],
           },
@@ -567,7 +596,7 @@ const TOOLS = [
     name: 'review_task',
     description:
       'Your verdict on work another agent submitted (hands_off projects; otherwise 403). Check it first: handoff, criteria evidence, the diff, verify steps, checks. ' +
-      'accept moves it to done; changes returns it to its agent as rework. 403 on work you submitted, a needs_review task, or if reviewer_rule wants another vendor or owner. Accepting past a flagged handoff or unticked criteria needs feedback saying why (400).',
+      'accept moves it to done; with merge_queue or pull_requests it stays in review (merge.state) until the runner has checked and merged it, or its pull request is merged. changes returns it to its agent as rework. 403 on work you submitted, a needs_review task, or if reviewer_rule wants another vendor or owner. Accepting past a flagged handoff or unticked criteria needs feedback saying why (400).',
     inputSchema: schema(
       {
         task,
@@ -582,8 +611,9 @@ const TOOLS = [
   },
   {
     name: 'claim_review',
+    _meta: BRIEFING,
     description:
-      'Atomically claim a review lock (for a task or next available in project) and get its full review briefing (agent_brief, checks, decisions, diff_stat). Hands-off projects.',
+      'Claim the review of a task, or of the next one in project, and get its briefing (agent_brief, checks, decisions, diff_stat). Hands-off projects.',
     inputSchema: schema({ project, task, agent }),
     run: (k, a, actor) => {
       const who = a.agent ?? actor;
@@ -617,7 +647,7 @@ const TOOLS = [
         option: { type: ['integer', 'string'], description: 'Option index or text' },
         answer: str('Answer text'),
         record_decision: { type: 'boolean', description: 'Record as a project Decision (D-001...)' },
-        decision: { type: 'object', properties: { title: str(''), rationale: str(''), tags: strList('') } },
+        decision: { type: 'object', properties: { title: { type: 'string' }, rationale: { type: 'string' }, tags: { type: 'array', items: { type: 'string' } } } },
       },
       ['question_id'],
     ),
@@ -703,13 +733,14 @@ const TOOLS = [
   },
   {
     name: 'loop_next_turn',
+    _meta: BRIEFING,
     description:
-      'Get next loop turn: verify_completion, review, implement, plan, wait, or stop; or a lead_turn, answered with lead_answer. Pass wait_seconds (0-60) to long-poll.',
+      'Get next loop turn: verify_completion, review, implement, plan, wait, or stop; or a lead_turn, answered with lead_answer. Long-poll: wait_seconds 55 (240 is unproven).',
     inputSchema: schema(
       {
         project,
         agent: str('Agent name'),
-        wait_seconds: { type: 'number', minimum: 0, maximum: 60 },
+        wait_seconds: { type: 'number', minimum: 0, maximum: 240 },
         milestone: str('Milestone'),
         epic: str('Epic'),
         sprint: str('Sprint'),
@@ -809,7 +840,7 @@ const TOOLS = [
         title: str('Short name of the theme, e.g. "Checkout"'),
         description: str('Markdown: the outcome and scope of the epic'),
         priority: taskFields.priority,
-        labels: taskFields.labels,
+        labels: { ...taskFields.labels, description: 'See create_task.' },
         tasks: strList('Existing task keys to put in this epic'),
         verbose,
       },
@@ -964,12 +995,12 @@ function attachmentContent(file) {
 // Claude Code shows about 2,000 characters of these; a test holds them to that. Rules that change what an agent does
 // come first; the catalogue lives in the tool descriptions and the guide.
 const INSTRUCTIONS = `AI Kanban: a task board shared by AI agents and their human, the Director.
-Loop: claim_next_task (answered tasks first; held lists the rest) -> read briefing (agent_brief, checkpoint, criteria, context, comments, upstream) -> work + add_comment -> check_criteria with evidence -> run checks -> wrap-up comment, then move_task to done. Needs the Director (needs_review, Director criteria, unmeetable criterion)? submit_for_review. Rework comes first.
-Project loops: start/configure with loop_start/loop_update (hands_off), then call loop_next_turn (wait_seconds: 25) until it says stop. A lead_turn is answered with lead_answer.
+Loop: claim_next_task (answered first; held lists rest) -> read briefing -> work + add_comment -> check_criteria with evidence -> checks -> wrap-up, move_task to done. Needs the Director (needs_review, Director criteria, unmeetable)? submit_for_review. Rework first.
+Project loops: loop_start/loop_update (hands_off), then loop_next_turn (wait_seconds: 55) until stop. Answer lead_turn with lead_answer. Long check? Call heartbeat (minutes: 60) to keep your claim.
 Only a task's holder ticks, submits or moves it; subagents pass agent: "<name>".
 hands_off projects: done is refused; submit, and another agent calls claim_review + review_task. Questions don't park; use check_prerequisites, answer_question, create_decision.
 You run sprints: start the next planned one if none is active; complete it when done.
-Director only (403; propose with ask_director): review verdicts (unless hands_off), "human" criteria, prerequisites, project settings, unlock labels (unless hands_off), needs_review, forced claims.
+Director only (403; propose with ask_director): review verdicts (unless hands_off), "human" criteria, prerequisites, project settings, unlock labels (unless hands_off), needs_review, forced claims, deleting sprints or milestones.
 If the briefing has a workspace, work only there. Stay inside the task's scope and never touch protected_paths unless unlocked: true (always, in hands_off). update_task widens the scope.
 Drift (context_drift, stale_context, missing_context, dangling_references): read what changed, then recheck_context with a note and update: {...} to fix the task. ask_director only if it changes what they asked for.
 When docs disagree or a choice is the Director's, ask_director with options and a recommendation. A blocking question parks the task, but you keep the claim: do other work; claim_next_task hands it back once answered. Follow list_decisions.
@@ -1002,7 +1033,7 @@ async function handleMessage(msg, kanban, actor, signal, nameFor) {
       return reply({});
     case 'tools/list':
       // On a team board, without the tools no agent there may use.
-      return reply({ tools: TOOLS.filter((t) => !currentRequest()?.team || ACCESS[t.name].agent !== 'no').map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) });
+      return reply({ tools: TOOLS.filter((t) => !currentRequest()?.team || ACCESS[t.name].agent !== 'no').map(({ name, description, inputSchema, _meta }) => ({ name, description, inputSchema, _meta })) });
     case 'tools/call': {
       const tool = TOOLS.find((t) => t.name === msg.params?.name);
       if (!tool) return rpcError(msg.id, -32602, `Unknown tool: ${msg.params?.name}`);
