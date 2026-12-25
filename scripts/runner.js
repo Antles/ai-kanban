@@ -15,7 +15,8 @@
 // accepted work, to the task's own branch on "origin", never with force and never to the base branch.
 //
 // Zero dependencies: Node >= 22 built-ins only.
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -116,6 +117,39 @@ export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env,
   }
   opts.url = opts.url.replace(/\/+$/, '');
   return opts;
+}
+
+// ------------------------------------------------------------------- identity
+
+// The operating system's own id of this machine, or null. A host name isn't one: two machines can have the same.
+function machineId() {
+  try {
+    if (process.platform === 'darwin') {
+      const out = execFileSync('/usr/sbin/ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice'], { encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] });
+      return /"IOPlatformUUID" = "([^"]+)"/.exec(out)?.[1] ?? null;
+    }
+    return ['/etc/machine-id', '/var/lib/dbus/machine-id'].map((file) => readText(file).trim()).find(Boolean) ?? null;
+  } catch {
+    return null;
+  }
+}
+let thisMachine;
+
+// What the board compares to know that a run of the checks was on this machine, by this runner: {machine, runner}, or null when one of the two
+// can't be said, and then every check runs. runner: made up once and kept in the work folder, so it lasts over a restart. machine: a hash, so
+// that the id itself doesn't leave here. opts.machineId: instead of the system's, for tests.
+export function identityOf(opts) {
+  const id = opts.machineId === undefined ? (thisMachine ??= machineId()) : opts.machineId;
+  if (!id) return null;
+  const file = path.join(opts.workDir, 'runner-id');
+  try {
+    fs.mkdirSync(opts.workDir, { recursive: true });
+    if (!fs.existsSync(file)) fs.writeFileSync(file, randomUUID(), { flag: 'wx' });
+  } catch {
+    // Another one that started at the same time made it, or the folder can't be written.
+  }
+  const runner = readText(file).trim();
+  return runner ? { machine: createHash('sha256').update(`ai-kanban:${id}`).digest('hex'), runner } : null;
 }
 
 // ------------------------------------------------------------------- git
@@ -677,7 +711,10 @@ async function merge(job, opts, log) {
         const theirs = await inTheWay(job, baseSha, mergedSha);
         if (theirs) return { status: 'retry', held: true, checks: [], ...theirs };
       }
-      const checks = await runChecks(job, dir, opts, log);
+      // Files that are exactly the ones these checks passed on, when the work was submitted, don't have to pass them again.
+      const proven = job.proven && (await treeOf(dir, mergedSha)) === (await treeOf(dir, job.proven.commit)) ? job.proven : null;
+      if (proven) log(`the same files passed the checks already (job ${proven.job_id}, ${proven.commit.slice(0, 10)}): not run again`);
+      const checks = proven ? [] : await runChecks(job, dir, opts, log);
       const failed = checks.filter((c) => !c.passed);
       if (failed.length) {
         const broken = await brokenOnBase(job, baseSha, failed, opts, log);
@@ -689,7 +726,7 @@ async function merge(job, opts, log) {
         log(`landed on ${job.base_branch} as ${mergedSha.slice(0, 10)}`);
       }
       await tidy(job, mergedSha);
-      return { status: 'passed', checks, base_sha: baseSha, merged_sha: mergedSha };
+      return { status: 'passed', checks, base_sha: baseSha, merged_sha: mergedSha, ...(proven && { proven_by: proven.job_id }) };
     });
   });
 }
@@ -1019,6 +1056,7 @@ export function runnerClient(opts, fetchFn = fetch) {
     return data;
   };
   const repos = Object.keys(opts.repos ?? {});
+  const identity = opts.workDir ? identityOf(opts) : null;
   // The projects this machine has the code of: those on its list, or without one, those whose folder on the board's disk is here too. A list is
   // what its owner agreed to: of the others only what they name (npm run runner -- APP) is added.
   let here = { at: 0, keys: repos, elsewhere: {} };
@@ -1034,8 +1072,9 @@ export function runnerClient(opts, fetchFn = fetch) {
   return {
     call,
     look,
+    identity,
     claim: async (waitSeconds) =>
-      (await call('POST', '/api/runner/claim', { kinds: Object.keys(DOING), projects: opts.projects, repos: (await look()).keys, wait_seconds: waitSeconds }, {}, opts.signal)).job,
+      (await call('POST', '/api/runner/claim', { kinds: Object.keys(DOING), projects: opts.projects, repos: (await look()).keys, identity, wait_seconds: waitSeconds }, {}, opts.signal)).job,
     claimReads: (waitSeconds) => call('POST', '/api/runner/reads/claim', { projects: repos, wait_seconds: waitSeconds }, {}, opts.signal),
     // Not opts.signal, which is why it is leaving. A board that can't be reached finds out by itself.
     leaveReads: () => call('POST', '/api/runner/reads/claim', { projects: repos, leaving: true }, {}, AbortSignal.timeout(3000)).catch(() => {}),
@@ -1190,9 +1229,11 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
       }
       // A run cut short by a shutdown says nothing about the work, unless it had already landed.
       if (opts.signal?.aborted && !result.merged_sha && !result.pull_request) result = { status: 'retry', busy: true, checks: [], message: 'The runner was stopped.' };
+      // What this run of the checks was, so that a merge later knows whether it can rest on it.
+      const ran = ['verify', 'merge'].includes(job.kind) ? { identity: client.identity, setup_command: job.setup_command } : {};
       for (let attempt = 1; ; attempt++) {
         try {
-          const out = await client.finish(job.id, { ...result, lease: job.lease });
+          const out = await client.finish(job.id, { ...result, ...ran, lease: job.lease });
           if (!result.held) say(`${result.status}${out.next ? ` (${out.next})` : ''}${['retry', 'not_here'].includes(result.status) ? `: ${result.message}` : ''}`);
           else if (held.get(label) !== result.message) say(`waits: ${result.message}${result.fix ? `. ${result.fix}` : ''}`);
           if (result.held) held.set(label, result.message);
