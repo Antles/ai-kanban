@@ -260,6 +260,11 @@ async function blocked(key) {
   const first = await ok(s.director('POST', '/api/tasks', { project: key, title: 'First', status: 'backlog' }));
   await ok(s.director('POST', '/api/tasks', { project: key, title: 'Then', status: 'todo', depends_on: [first.key] }));
 }
+// Something to choose from.
+async function known(key) {
+  const { finding } = await report(key);
+  await ok(s.director('PATCH', `/api/projects/${key}/findings/${finding.ref}`, { state: 'holds', reason: 'Looked' }));
+}
 const goesOut = (key, agent, hrs) => ok(s.call('POST', `/api/projects/${key}/loop/resting`, { agent, until: new Date(Date.now() + hrs * HOUR).toISOString(), reason: 'usage limit reached' }, agent));
 
 test('the lead isn\'t stuck while the agent that could clear the way is out of usage or at work', async () => {
@@ -317,6 +322,61 @@ test('what no agent could clear stops the lead, also when one of them is out of 
   await goesOut(other, 'cy', 3);
   timeGoesBy(other, 0.6);
   assert.match((await ask(other, 'bob')).reason, /^Stuck for 30 minutes\. .* is blocked by/);
+});
+
+test('while an agent is busy with one of its turns the lead isn\'t stuck, although every task waits for the Director', async () => {
+  const key = await lead({ config: { look_turns: 0, stuck_minutes: 30 } });
+  const { key: waits } = await ok(s.director('POST', '/api/tasks', { project: key, title: 'A new name', status: 'todo', needs_review: true }));
+  assert.equal((await ask(key, 'ann')).task.key, waits);
+  await ok(s.call('POST', `/api/tasks/${waits}/submit`, { summary: 'Done' }, 'ann'));
+  await known(key);
+  const choose = await ask(key, 'ann');
+  assert.equal(choose.action, 'choose');
+  // timeGoesBy leaves the turn as it is: as if its agent had been heard from just now.
+  timeGoesBy(key, 1);
+  const during = await ask(key, 'bob');
+  assert.equal(during.action, 'wait', during.reason);
+  assert.equal(during.reason, `Nothing can move: ${waits} is waiting for the Director to review it. ann is choosing what to build next.`);
+
+  // What it chose is challenged and planned, however long that takes.
+  await act(key, 'ann', choose, s);
+  timeGoesBy(key, 1);
+  assert.equal((await ask(key, 'ann')).action, 'wait', 'the choice came in just now');
+  const challenge = await ask(key, 'bob');
+  assert.equal(challenge.action, 'challenge');
+  timeGoesBy(key, 1);
+  assert.match((await ask(key, 'ann')).reason, /^Nothing can move: .* bob is challenging a bet\.$/);
+  await act(key, 'bob', challenge, s);
+  assert.deepEqual([(await ask(key, 'ann')).action, (await leadOf(key)).status], ['plan', 'running']);
+});
+
+test('a turn that came to nothing doesn\'t pause the lead at once, but only after stuck_minutes', async () => {
+  const key = await lead({ config: { look_turns: 0, stuck_minutes: 30 } });
+  const { key: waits } = await ok(s.director('POST', '/api/tasks', { project: key, title: 'A new name', status: 'todo', needs_review: true }));
+  await ask(key, 'ann');
+  await ok(s.call('POST', `/api/tasks/${waits}/submit`, { summary: 'Done' }, 'ann'));
+  await known(key);
+  const choose = await ask(key, 'ann');
+  timeGoesBy(key, 1);
+  await ok(s.call('POST', `/api/lead/turns/${choose.lead_turn.id}/answer`, { failed: 'It gave no JSON block' }, 'ann'));
+  assert.equal((await ask(key, 'bob')).action, 'wait', 'ann can try again');
+  s.app.kanban.q('UPDATE lead_turns SET ended_at = ? WHERE id = ?').run(new Date(Date.now() - 0.6 * HOUR).toISOString(), choose.lead_turn.id);
+  assert.match((await ask(key, 'bob')).reason, /^Stuck for 30 minutes\. Nothing can move: .* is waiting for the Director to review it\.$/);
+});
+
+test('plans that change nothing don\'t pause the lead either while another agent is busy with one of its turns', async () => {
+  const key = await lead({ config: { look_turns: 0 } });
+  await known(key);
+  await act(key, 'ann', await ask(key, 'ann'), s);
+  const challenge = await ask(key, 'bob');
+  assert.equal(challenge.action, 'challenge');
+  await blocked(key);
+  for (let i = 0; i < 3; i++) assert.equal((await ask(key, 'ann')).why, 'unblock');
+  const { action, reason } = await ask(key, 'ann');
+  assert.equal(action, 'wait', reason);
+  assert.match(reason, /^Planned 3 times in a row without changing the board\. Stuck: .* is blocked by .* bob is challenging a bet\.$/);
+  await ok(s.call('POST', `/api/lead/turns/${challenge.lead_turn.id}/answer`, { failed: 'It gave no JSON block' }, 'bob'));
+  assert.match((await ask(key, 'ann')).reason, /^Planned 3 times in a row without changing the board, so more turns would only cost money\. Stuck: /);
 });
 
 // ------------------------------------------------------------------- resting

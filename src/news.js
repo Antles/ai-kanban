@@ -1,5 +1,6 @@
 // What others changed on a task while its holder works on it (KB-159). An agent reads its task once, at the start, and nobody can speak to it
 // after that. So the board keeps what the holder has read, and its own next call on the task says what is different now: once, and in a few words.
+import { baseName } from './tokens.js';
 import { ApiError, same } from './validate.js';
 
 const FIELDS = ['criteria', 'description', 'scope'];
@@ -94,8 +95,14 @@ export class TaskNews {
     return last ? ` [by ${last.actor}]` : '';
   }
 
+  // Whether the holder said it itself. On a team board that includes what was sent under its token's name, without the subagent's own
+  // (token/name). On a personal board no name says whose subagent an agent is, so there only its own counts.
+  itsOwn(author, holder) {
+    return same(author, holder) || (this.kanban.teams.mode() === 'team' && same(author, baseName(holder)));
+  }
+
   commentNews(row, after) {
-    const fresh = this.q('SELECT author, body, outside FROM comments WHERE task_id = ? AND id > ? ORDER BY id').all(row.id, after).filter((c) => !same(c.author, row.assignee));
+    const fresh = this.q('SELECT author, body, outside FROM comments WHERE task_id = ? AND id > ? ORDER BY id').all(row.id, after).filter((c) => !this.itsOwn(c.author, row.assignee));
     const left = fresh.length - MOST_COMMENTS;
     return [
       ...(left > 0 ? [`${times(left, 'more new comment')}, from before the ones below: read ${left === 1 ? 'it' : 'them'} with get_task.`] : []),
