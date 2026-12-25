@@ -708,6 +708,118 @@ test('with 500 tasks in the backlog, what a choosing turn sends stays under 40,0
   assert.ok(prompt.length < 40_000, `${prompt.length} characters`);
 });
 
+// A lead with `count` checked findings of about 850 characters, and by default a dozen built bets, 30 open tasks and a long brief.
+async function crowded(count = 12, { built = 12, open = 30, part = 1500 } = {}) {
+  const { key } = await lead({ kinds: [] });
+  const words = (word, size) => `${word} `.repeat(size).slice(0, size).trim();
+  for (const name of ['users', 'value', 'different', 'alternatives']) await s.director('PATCH', `/api/projects/${key}/brief`, { [name]: words('builders', part) });
+  const refs = [];
+  for (let i = 0; i < count; i++) refs.push(await finding(key, { title: `Seen ${n++} ${words(`zebra${i}`, 80)}`, claim: words(`apple${i}`, 450), affects: words('users', 190) }));
+  const id = s.app.kanban.projectRow(key).id;
+  const at = new Date(Date.now() - 3_600_000).toISOString();
+  const terms = JSON.stringify({ helps: 'h', expected: words('return', 250), measure: words('count', 300), measured_in: 'history', check_after_days: 30, gives_up_when: 'g', turns: 5 });
+  for (let i = 1; i <= built; i++) sql("INSERT INTO bets (project_id, number, kind, title, terms, state, authors, created_at, updated_at, accepted_at, built_at) VALUES (?, ?, 'change', ?, ?, 'built', '[\"ann\"]', ?, ?, ?, ?)", id, i, `Bet ${i} ${words('better', 100)}`, terms, at, at, at, at);
+  for (let i = 0; i < open; i++) {
+    s.app.kanban.insertTask({ project: key, title: `Task ${i} ${words('build', 100)}`, status: 'todo', scope: Array.from({ length: 6 }, (_, j) => `src/some/folder/of/the/product/file-${i}-${j}.js`) }, 'ann');
+  }
+  sql("UPDATE tasks SET status = 'in_progress' WHERE project_id = ?", id);
+  return { key, refs };
+}
+
+test('with much under way, a choosing turn still gets findings in full and stays within its limit', async () => {
+  const { key } = await crowded();
+  const turn = await next(key, 'ann');
+  assert.equal(turn.action, 'choose');
+  assert.ok(turn.findings.length >= 8, `${turn.findings.length} findings`);
+  assert.ok(turn.findings.every((f) => f.claim.length >= 440 && f.affects.length >= 185 && !f.claim.endsWith('…')), 'not clipped');
+  assert.equal(turn.left_out?.findings ?? 0, 12 - turn.findings.length);
+  assert.ok(turn.under_way.bets.length + (turn.under_way.more_bets ?? 0) === 12);
+  assert.ok((turn.under_way.tasks?.length ?? 0) + (turn.under_way.more_tasks ?? 0) === 30);
+  const size = JSON.stringify(turn).length;
+  assert.ok(size <= 36_000, `${size} characters`);
+  assert.doesNotMatch(buildTextPrompt(turn, { project: key, agent: 'ann' }), /undefined/);
+});
+
+test("a finding that was left out of a choosing turn isn't seen, and is offered before the lead rests", async () => {
+  const { key, refs } = await crowded(30);
+  const offered = new Set();
+  for (let round = 0; offered.size < refs.length; round++) {
+    assert.ok(round < 6, `${offered.size} of ${refs.length} after ${round} turns`);
+    const turn = await next(key, 'ann');
+    assert.equal(turn.action, 'choose', `after ${offered.size} findings: ${turn.action} ${turn.reason}`);
+    assert.ok(JSON.stringify(turn).length <= 36_000);
+    const fresh = turn.findings.filter((f) => !offered.has(f.ref));
+    assert.equal(fresh.length, Math.min(turn.findings.length, refs.length - offered.size), 'those not seen come first');
+    for (const f of turn.findings) offered.add(f.ref);
+    const res = await answer(turn, 'ann', { nothing: 'The evidence is thin' });
+    assert.equal(res.status, 200, res.body.error);
+  }
+  assert.ok(offered.size === 30);
+  assert.notEqual((await next(key, 'ann')).action, 'choose', 'all of it is seen now');
+});
+
+// Much under way, but little enough that the lead still says "later" to it, and more findings than one turn takes.
+const BUSY = { built: 6, open: 10, part: 300 };
+const LATER = { later: { why: 'Worth a bet, but 10 tasks are under way', at_most_unfinished: 5 } };
+const finishAll = (key) => sql("UPDATE tasks SET status = 'done' WHERE project_id = ?", s.app.kanban.projectRow(key).id);
+// Answers "nothing" to every choice until none comes, and returns the findings that were shown.
+async function chooseOut(key) {
+  const offered = new Set();
+  for (let round = 0; ; round++) {
+    const turn = await next(key, 'ann');
+    if (turn.action !== 'choose') return offered;
+    assert.ok(round < 6, 'it goes on choosing');
+    for (const f of turn.findings) offered.add(f.ref);
+    assert.equal((await answer(turn, 'ann', { nothing: 'The evidence is thin' })).status, 200);
+  }
+}
+
+test('findings that were left out wait with a "later", and all of them are offered when there is room', async () => {
+  const { key, refs } = await crowded(30, BUSY);
+  const turn = await next(key, 'ann');
+  assert.ok(turn.left_out.findings > 0);
+  assert.equal((await answer(turn, 'ann', LATER)).status, 200);
+  const held = await next(key, 'ann');
+  assert.equal(held.action, 'wait', 'or it would be asked again at once');
+  finishAll(key);
+  const again = await next(key, 'ann');
+  assert.equal(again.action, 'choose');
+  assert.ok(again.findings.some((f) => f.ref === refs.at(-1)), 'what was put off is back');
+  assert.equal((await answer(again, 'ann', { nothing: 'Not worth it after all' })).status, 200);
+  const offered = new Set([...again.findings.map((f) => f.ref), ...(await chooseOut(key))]);
+  assert.equal(offered.size, refs.length);
+});
+
+test('what a "later" was shown is offered again, also when another choice comes in between', async () => {
+  const { key } = await crowded(30, BUSY);
+  const turn = await next(key, 'ann');
+  assert.equal((await answer(turn, 'ann', LATER)).status, 200);
+  const more = [];
+  for (let i = 0; i < 5; i++) more.push(await finding(key));
+  const between = await next(key, 'ann');
+  assert.equal(between.action, 'choose', 'a newly checked finding still brings a choice');
+  const inBetween = new Set(between.findings.map((f) => f.ref));
+  assert.ok(more.every((ref) => inBetween.has(ref)));
+  const notYet = turn.findings.map((f) => f.ref).filter((ref) => !inBetween.has(ref));
+  assert.ok(notYet.length > 0, 'not all that was put off fits beside it');
+  assert.equal((await answer(between, 'ann', { nothing: 'The evidence is thin' })).status, 200);
+  const offered = await chooseOut(key);
+  assert.deepEqual(notYet.filter((ref) => !offered.has(ref)), []);
+});
+
+test("a finding that a task is about wasn't left out for length, and brings no choice when that task is done", async () => {
+  const { key, refs } = await lead({ kinds: ['use', 'use'] });
+  const only = await task(key);
+  assert.equal((await s.director('PATCH', `/api/projects/${key}/findings/${refs[1]}`, { same_as: only.key })).status, 200);
+  assert.equal((await post(`/api/tasks/${only.key}/claim`, {}, 'bob')).status, 200);
+  const turn = await next(key, 'ann');
+  assert.equal(turn.action, 'choose', turn.reason);
+  assert.deepEqual(turn.findings.map((f) => f.ref), [refs[0]]);
+  assert.equal((await answer(turn, 'ann', { nothing: 'The evidence is thin' })).status, 200);
+  finishAll(key);
+  assert.notEqual((await next(key, 'ann')).action, 'choose');
+});
+
 test('the lead hears which other running loops use the same agents', async () => {
   const { key } = await lead();
   const { key: other } = await lead();
