@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { readJson, writeJson } from './files.js';
-import { isStill, newProcess, thisProcess } from './processes.js';
+import { endGroup, isStill, newProcess, thisProcess } from './processes.js';
 
 export class TurnNote {
   constructor({ url, project, agent, dir = path.join(os.homedir(), '.cache', 'ai-kanban', 'turns') }) {
@@ -50,11 +50,8 @@ export class TurnNote {
     const note = readJson(this.file);
     if (!note) return null;
     if (note.worker?.pid !== process.pid && (await isStill(note.worker))) return null; // Another terminal's.
-    if (note.cli?.started && (await isStill(note.cli))) {
-      try {
-        process.kill(-note.cli.pid, 'SIGKILL');
-      } catch {}
-    }
+    const left = note.cli?.started && (await isStill(note.cli)) ? await endGroup(note.cli.pid) : null;
+    if (left) console.error(left);
     this.note = note;
     return note;
   }

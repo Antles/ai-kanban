@@ -30,7 +30,7 @@ import { boardFetch, boardIsAway, rest } from './board-fetch.js';
 import { readJson, readText } from './files.js';
 import { CERT_FIX, HOSTS, HostTrouble } from './git-hosts.js';
 import { sendUpdates } from './mailer.js';
-import { isStill, newProcess, onStop, outliveReader, thisProcess } from './processes.js';
+import { endGroup, isStill, newProcess, onStop, outliveReader, thisProcess } from './processes.js';
 import { loadRepos, parseRepo } from './repos.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -201,19 +201,14 @@ export async function sweepCheckouts(workDir) {
     const dir = path.join(workDir, name);
     if (!pid || inUse.has(dir) || (await isStill({ pid }))) continue;
     const runs = readJson(notesOf(dir));
-    if (runs?.started && (await isStill(runs))) endGroup(runs.pid);
+    const left = runs?.started && (await isStill(runs)) ? await endGroup(runs.pid) : null;
+    if (left) console.error(left);
     // "gitdir: <repo>/.git/worktrees/<name>"
     const repo = /^gitdir: (.*)[/\\]worktrees[/\\][^/\\]+$/m.exec(readText(path.join(dir, '.git')))?.[1];
     if (repo && fs.existsSync(repo)) await removeCheckout(repo, dir);
     else for (const gone of [dir, notesOf(dir)]) fs.rmSync(gone, { recursive: true, force: true });
   }
 }
-
-const endGroup = (pid) => {
-  try {
-    process.kill(-pid, 'SIGKILL');
-  } catch {}
-};
 
 // ---------------------------------------------------------------- checks
 
@@ -226,6 +221,8 @@ export function childEnv(env = process.env) {
   return out;
 }
 
+// Runs a command to its end, or ends it at the timeout or when `signal` says so. Either way it is over only once all that it had started is
+// gone. If that can't be done, the last line of the output says what is left.
 export function runCommand(command, cwd, { timeoutMs, signal } = {}) {
   return new Promise((resolve) => {
     const started = Date.now();
@@ -234,27 +231,34 @@ export function runCommand(command, cwd, { timeoutMs, signal } = {}) {
     // Its own process group, so a timeout also ends what the command started.
     const child = spawn('/bin/sh', ['-c', command], { cwd, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     if (child.pid && inUse.has(cwd)) fs.writeFileSync(notesOf(cwd), JSON.stringify(newProcess(child.pid)));
-    const kill = () => child.pid && endGroup(child.pid);
+    let ending = null;
+    const end = () => (ending ??= child.pid ? endGroup(child.pid) : Promise.resolve(null));
+    // What can't be ended may never exit, and nobody waits for that.
+    const cutOff = () => end().then((left) => left && done(null));
     const limit = afterAwake(timeoutMs, () => {
       timedOut = true;
-      kill();
+      cutOff();
     });
-    signal?.addEventListener('abort', kill, { once: true });
+    signal?.addEventListener('abort', cutOff, { once: true });
     const keep = (chunk) => {
       output = (output + chunk).slice(-OUTPUT_KEEP);
     };
     child.stdout.on('data', keep);
     child.stderr.on('data', keep);
-    const done = (code, error) => {
+    let over = false;
+    const done = async (code, error) => {
+      if (over) return;
+      over = true;
+      const duration = Date.now() - started;
       limit.clear();
-      signal?.removeEventListener('abort', kill);
-      kill();
+      signal?.removeEventListener('abort', cutOff);
+      const left = await end();
       resolve({
         passed: code === 0 && !timedOut,
         ...(Number.isInteger(code) && { exit_code: code }),
         ...(timedOut && { timed_out: true }),
-        duration_ms: Date.now() - started,
-        output_tail: error ? `${output}\n${error.message}` : output,
+        duration_ms: duration,
+        output_tail: [output, error?.message, left].filter((text, i) => !i || text).join('\n'),
       });
     };
     child.on('error', (error) => done(null, error));
