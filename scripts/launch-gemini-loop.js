@@ -23,7 +23,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { agentCommand, agentEnv, agentSpec, ensureMcp, keyFor, loadAgents, otherBoard, tokenVar } from './agents.js';
+import { agentCommand, agentEnv, agentSpec, ensureMcp, keyFor, loadAgents, otherBoard, runnerEnv, tokenVar } from './agents.js';
 import { boardFetch } from './board-fetch.js';
 import { loadRepos } from './repos.js';
 import { hasRunnerHere, parseRunnerArgs } from './runner.js';
@@ -455,7 +455,7 @@ export function startJobRunner({ project, url, apiKey }) {
   const child = spawn(process.execPath, [JOB_RUNNER_PATH, project, '--url', url, '--name', `runner-${project.toLowerCase()}`, '--until-loop-ends'], {
     detached: true,
     stdio: ['ignore', out, out],
-    env: { ...agentEnv(apiKey && { KANBAN_API_KEY: apiKey }), ...Object.fromEntries(['KANBAN_RUNNER_KEY', 'KANBAN_RUNNER_TOKEN', 'KANBAN_GITHUB_TOKEN', 'KANBAN_GITLAB_TOKEN'].filter((n) => process.env[n]).map((n) => [n, process.env[n]])) },
+    env: runnerEnv(apiKey && { KANBAN_API_KEY: apiKey }),
   });
   child.on('error', () => {});
   child.unref();

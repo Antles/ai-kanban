@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { leadHtml } from '../public/lead.js';
-import { agentEnv, apartEnv } from '../scripts/agents.js';
+import { agentEnv, apartEnv, runnerEnv } from '../scripts/agents.js';
+import { startJobRunner } from '../scripts/launch-gemini-loop.js';
 import { childEnv, parseRunnerArgs, runnerClient } from '../scripts/runner.js';
 import { addBoard, lastTime, readMail, saveMail, sendUpdates, serverOf, setUpMail, timeOf } from '../scripts/mailer.js';
 import { MailError, headerText, isAddress, messageOf, sendMail } from '../scripts/smtp.js';
@@ -566,7 +567,32 @@ test('an email that nobody confirmed is not sent again when the board forgets it
   assert.deepEqual(sent, ['APP: 1 change']);
 });
 
-test('an answer that the board refuses for good holds up nothing', async () => {
+test('a runner that is started next to an agent finds the account, though the agents are not told where it is', { skip: noOpenssl, timeout: 60_000 }, async () => {
+  const key = await lead();
+  since(key, day(2));
+  over(key, day(2));
+  const server = await smtp();
+  const file = path.join(dir, `${key}-elsewhere.json`);
+  saveMail(file, { boards: [s.base], id: ME, to: 'ann@example.org', ...ACCOUNT, port: server.port, at: '08:00', ca: cert.ca });
+  process.env.KANBAN_MAIL_FILE = file;
+  const { pid, log } = startJobRunner({ project: key, url: s.base });
+  delete process.env.KANBAN_MAIL_FILE;
+  try {
+    const until = Date.now() + 20_000;
+    while (Date.now() < until && !(server.mails.length && (await mailState(key)).sent)) await new Promise((r) => setTimeout(r, 20));
+  } finally {
+    process.kill(pid);
+    fs.rmSync(log, { force: true });
+  }
+  assert.equal(server.mails.length, 1, 'the runner sent it');
+
+  const secret = { KANBAN_RUNNER_KEY: 'k', KANBAN_RUNNER_TOKEN: 't', KANBAN_GITHUB_TOKEN: 'h', KANBAN_GITLAB_TOKEN: 'l', KANBAN_MAIL_FILE: file };
+  const from = { ...secret, KANBAN_TOKEN_ANN: 'a', PATH: 'p' };
+  assert.deepEqual(agentEnv({ KANBAN_API_KEY: 'b' }, from), { PATH: 'p', KANBAN_API_KEY: 'b' });
+  assert.deepEqual(runnerEnv({ KANBAN_API_KEY: 'b' }, from), { ...secret, PATH: 'p', KANBAN_API_KEY: 'b' }, 'and no token of an agent');
+});
+
+test('an answer that the board refuses for good holds up nothing', { timeout: 30_000 }, async () => {
   const out = await against((i) => ({ mails: i === 1 ? [letter('APP', day(2))] : [] }), { send: async () => {}, report: async () => { throw Object.assign(new Error('No email of yours has that id'), { status: 404 }); } });
   assert.deepEqual([out.told.length, out.asked], [1, 7]);
   const never = await against((i) => ({ mails: i === 1 ? [letter('APP', day(2))] : [] }), { send: async () => {}, report: async () => { throw Object.assign(new Error('problem is too long'), { status: 400 }); } });

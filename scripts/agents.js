@@ -347,9 +347,12 @@ export function parseAgentList(value, agents) {
 export const tokenVar = (agent) => `KANBAN_TOKEN_${String(agent).toUpperCase().replace(/[^A-Z0-9]+/g, '_')}`;
 export const keyFor = (agent, apiKey = '', env = process.env) => env[tokenVar(agent)] || apiKey || '';
 
-// What a program we start may see of our environment: never another agent's token, or it could act as that agent, nor what proves
-// that a result is the runner's, nor the runner's login on a git host, nor where the login for the daily email is.
-export const agentEnv = (env = {}, from = process.env) => ({ ...Object.fromEntries(Object.entries(from).filter(([name]) => !/^KANBAN_(TOKEN_|RUNNER_KEY$|RUNNER_TOKEN$|GIT(HUB|LAB)_TOKEN$|MAIL_FILE$)/.test(name))), ...env });
+// What is only for the runner: what proves that a result is its own, its login on a git host, and where the login for the daily email is.
+const FOR_RUNNER = ['KANBAN_RUNNER_KEY', 'KANBAN_RUNNER_TOKEN', 'KANBAN_GITHUB_TOKEN', 'KANBAN_GITLAB_TOKEN', 'KANBAN_MAIL_FILE'];
+// What a program we start may see of our environment: none of that, and never another agent's token, or it could act as that agent.
+export const agentEnv = (env = {}, from = process.env) => ({ ...Object.fromEntries(Object.entries(from).filter(([name]) => !name.startsWith('KANBAN_TOKEN_') && !FOR_RUNNER.includes(name))), ...env });
+// And what a runner may see that we start.
+export const runnerEnv = (env = {}, from = process.env) => ({ ...agentEnv({}, from), ...Object.fromEntries(FOR_RUNNER.filter((name) => from[name]).map((name) => [name, from[name]])), ...env });
 
 // The board's MCP server for CLIs that take it on the command line. The key stays in the environment.
 export const mcpConfig = ({ board, agent, apiKey }) =>
