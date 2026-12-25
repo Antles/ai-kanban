@@ -731,6 +731,18 @@ export const MIGRATIONS = [
     DELETE FROM heard WHERE task_id = NEW.id;
   END;`,
 
+  // KB-154: how many checks a runner runs at once, whether it picks that itself, and why it last changed.
+  `CREATE TABLE runner_scale (
+    name       TEXT NOT NULL,
+    token_id   INTEGER NOT NULL DEFAULT 0,
+    at_once    INTEGER NOT NULL,
+    auto       INTEGER NOT NULL DEFAULT 1,
+    max        INTEGER NOT NULL,
+    reason     TEXT,
+    changed_at TEXT NOT NULL,
+    PRIMARY KEY (name, token_id)
+  );`,
+
   // KB-159: what the agent that holds a task has read of it, as JSON {criteria, description, scope, comment: the last one's id}, to tell it what
   // others changed since. It outlasts a claim that ran out, since the agent's next tick takes that up again.
   `CREATE TABLE holder_reads (
