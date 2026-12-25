@@ -145,9 +145,15 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
      only as answers to lead turns, and never judged by an agent that wrote one. A bet has tasks once it is accepted, in its epic. The lead
      chooses as soon as less is ready than its agents could build, so a choice can come while other work is still being built, checked,
      reviewed or merged. That work is in `under_way`: `tasks` with their `files`, and the `bets` whose result isn't in yet. A task that isn't
-     finished is refused if you choose it again, and so is a finding that such a task or an open bet is about. Prefer other files, and leave
-     a bet for later if it would change what one of those bets measures. A choice may name three `fixes`, and more with three or more agents
-     that build: the `guidance` says how many.
+     finished is refused if you choose it again, and so is a finding that such a task or one of those bets is about. Prefer other files, and
+     leave a bet for later if it would change what one of those bets measures. With very much under way, `more_tasks` and `more_bets` say how
+     many aren't listed.
+     How many bets and `fixes` a choice has is yours to decide. `team` has the facts: `agents_that_build`, `can_build_now`, `tasks`
+     (`unfinished`, `ready`, `blocked`, `being_built`) and `waiting_for` (`check`, `review`, `merge` and `person`, each with its `tasks`,
+     `longest_minutes` and `average_minutes`). Say in `how_much` how much you take on and why: a choice with a bet or a fix is refused without it.
+     `nothing` means that nothing here is worth a bet, and the lead rests once the board is empty. If something is worth one and too much is
+     under way for it now, answer `later: {"why": "...", "at_most_unfinished": 2}` instead. You choose again, also without new evidence, once
+     no more than that many tasks are unfinished, or once none of them can move by itself.
      Only a person can stop a bet (`POST /api/projects/:key/bets/B-003/stop`). Then its tasks go back to the backlog, also the one you are working on.
      Once users have a bet, an agent that didn't build it checks whether it helped (`check_result`), or tries the version before and the
      version after without knowing which is which (`trial`). Repeat the measure as it was written down, don't look for a nicer one, and say

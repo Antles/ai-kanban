@@ -341,6 +341,26 @@ export class RunnerJobs {
     return !proof || !['queued', 'running'].includes(proof.state);
   }
 
+  // What unfinished work waits for, and since when: [{for: "check"|"review"|"merge"|"person", since, status}]. What somebody builds or could begin
+  // isn't in it. A person: a question, a review that only a person may do, or something in the way that only a person can clear.
+  waitingWork(projectId) {
+    const settings = this.kanban.settingsFor(projectId);
+    const rows = this.q(
+      `SELECT t.*, (SELECT MIN(asked_at) FROM questions WHERE task_id = t.id AND answered_at IS NULL AND blocking = 1) AS asked_at
+       FROM tasks t WHERE t.project_id = ? AND t.type <> 'epic' AND t.status IN ('in_progress', 'review') ORDER BY t.id`,
+    ).all(projectId);
+    return rows.flatMap((row) => {
+      if (row.asked_at) return [{ for: 'person', since: row.asked_at, status: row.status }];
+      if (row.status !== 'review') return [];
+      const { submitted_at: handedIn = row.updated_at } = readJson(row.handoff, {});
+      const merge = this.mergeOf(row);
+      const wait = (what, since = handedIn) => [{ for: what, since, status: row.status }];
+      if (merge) return wait(merge.problem ? 'person' : 'merge', merge.at ?? this.q('SELECT created_at FROM runner_jobs WHERE id = ?').get(merge.job_id)?.created_at);
+      if (!this.reviewable(row, settings)) return wait(this.sharingOf(row)?.problem ? 'person' : 'check');
+      return wait(row.needs_review ? 'person' : 'review', this.proofOf(row, settings)?.at);
+    });
+  }
+
   // ------------------------------------------------------------ runner side
 
   // Who a runner is: its token on a team board, which also says whose it is, else its name.

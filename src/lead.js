@@ -340,7 +340,7 @@ export class Lead {
     this.kanban.rests.afterFruitless(project, asked.ts);
     const look = this.hand(project, this.kanban.looks.lookFor(project, asked), asked);
     if (look || this.kanban.looks.waiting(project, participants, looks)) return look;
-    const choose = this.kanban.bets.chooseStep(project.id);
+    const choose = this.kanban.bets.chooseStep(project.id, { idle });
     if (choose) return this.hand(project, choose, asked);
     if (idle) this.kanban.rests.forWantOfIdeas(project, looks, asked.ts);
     return null;
@@ -609,7 +609,7 @@ export class Lead {
     const { look_turns: looks } = this.kanban.loopConfig(loop);
     const looking = this.kanban.looks.waiting(project, participants, looks);
     if (looking) return looking;
-    if (next) return 'There is checked evidence that no choice has seen yet. It waits for an agent that may plan, to choose what to build.';
+    if (next) return `${this.kanban.bets.putOff(projectId) ? 'The last choice left something for later, and now there is room for it.' : 'There is checked evidence that no choice has seen yet.'} It waits for an agent that may plan, to choose what to build.`;
     const rest = this.kanban.rests.active(projectId, 'nothing');
     if (rest && Date.parse(rest.until) <= Date.now()) return `Its rest is over. The next round starts when an agent asks for its next turn (npm run loop -- ${project.key}).`;
     if (rest) return null;
@@ -669,9 +669,11 @@ export class Lead {
     return this.waiting(projectId);
   }
 
-  // Who prepares the next work while the last is still under way, in words, or ''.
+  // Who prepares the next work while the last is still under way, or why nobody does yet, in words, or ''.
   meanwhile(projectId) {
     const turns = this.q("SELECT kind, agent, about FROM lead_turns WHERE project_id = ? AND status = 'running' AND kind IN ('look', 'choose', 'challenge') ORDER BY id").all(projectId);
-    return turns.map((t) => ` ${t.agent} is ${KINDS[t.kind].doing(JSON.parse(t.about))}.`).join('');
+    if (turns.length) return turns.map((t) => ` ${t.agent} is ${KINDS[t.kind].doing(JSON.parse(t.about))}.`).join('');
+    const later = this.kanban.bets.sayPutOff(projectId);
+    return later && ` ${later}`;
   }
 }

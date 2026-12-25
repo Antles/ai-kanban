@@ -87,7 +87,7 @@ const ANSWERS = {
   check_brief: (turn) => ({ parts: Object.fromEntries(Object.keys(turn.answer_format.parts).map((p) => [p, { verdict: 'holds' }])), alternatives: [{ name: 'Other', url: 'https://example.com', note: 'Does it too' }] }),
   look: looked,
   check_findings: (turn) => ({ checks: turn.findings.map((f) => ({ finding: f.ref, verdict: 'holds', found: 'I opened it and it says so' })) }),
-  choose: (turn) => ({ ranking: 'Trust first', bets: [aBet(turn)], not_picked: ['Speed: nobody asked'], ...(turn.findings[0].kind !== 'research' && { no_research: 'Nobody looked on the web' }) }),
+  choose: (turn) => ({ ranking: 'Trust first', how_much: 'One at a time', bets: [aBet(turn)], not_picked: ['Speed: nobody asked'], ...(turn.findings[0].kind !== 'research' && { no_research: 'Nobody looked on the web' }) }),
   challenge: () => ({ verdict: 'accept', reason: 'It holds', questions: GOOD, starting_point: { is: '2 of 10', how: 'npm run report', printed: '2 of 10' } }),
 };
 async function act(key, name, turn, on, answers = ANSWERS) {
@@ -241,7 +241,7 @@ test('a choice is fruitless only once its fixes are given up on, not while they 
   await ok(s.director('PATCH', `/api/projects/${key}/findings/${ref}`, { state: 'holds', reason: 'Seen' }));
   const turn = await ask(key, 'ann');
   assert.equal(turn.action, 'choose');
-  await ok(s.call('POST', `/api/lead/turns/${turn.lead_turn.id}/answer`, { answer: { nothing: 'Only a fix', fixes: [{ task: bug.key, caused_by: 'unknown' }] } }, 'ann'));
+  await ok(s.call('POST', `/api/lead/turns/${turn.lead_turn.id}/answer`, { answer: { nothing: 'Only a fix', how_much: 'One', fixes: [{ task: bug.key, caused_by: 'unknown' }] } }, 'ann'));
   // As if a bet of that choice had been dropped, so that only the fix is left of it.
   s.app.kanban.q("UPDATE lead_turns SET answer = json_remove(answer, '$.nothing') WHERE id = ?").run(turn.lead_turn.id);
   await act(key, 'ann', await ask(key, 'ann'), s);

@@ -533,17 +533,19 @@ to that (Antigravity without the web), other CLIs [if you say how](agents.exampl
 be, so it does no research. Research doesn't see your code either, unless you allow it in the project's settings. Do that for public code:
 the lead can then tell what the product does already. Without internet, research is skipped and the rest goes on.
 
-From findings that hold, the lead picks up to three **bets**, or none.
+From findings that hold, the lead picks one or more **bets**, or none.
 A bet says who it helps, what should change, how anyone can see that, and what would make us stop. Another agent then tries to show that
 it is wrong, and measures how things are today. Only a bet that gets through that has tasks. Something big first becomes its smallest
-version. Known bugs can go straight to To Do: up to three with one or two agents that build, five with three and six with four.
+version. Known bugs can go straight to To Do.
 You can stop any bet in the Lead view, and you never have to approve one.
 
 **It doesn't wait for the last work to be finished.** As soon as less is ready than its agents could build, it looks and chooses again, while
 the last tasks are still being tested, reviewed or merged. Whoever chooses sees those tasks with their files, can't pick the same thing again, and is
-told to prefer other files. It still needs new evidence that has been checked, at most three bets are open at a time, and it waits while a bet
-hasn't been challenged or planned yet. It also waits while six finished tasks (or three for each agent that builds, if that is more) are waiting
-for their tests, review or merge, since more would only make that queue longer.
+told to prefer other files. It still needs new evidence that has been checked, and it waits while a bet hasn't been challenged or planned yet.
+
+**It decides itself how much to take on.** No setting limits how many bets or fixes one choice has. Whoever chooses sees how many agents can
+build now, what is ready for them, and how many tasks wait for a check, a review or a merge, and for how long. The Lead view shows how much it
+took on and why. If too much is waiting already, it can leave the choice for later: then it chooses again once fewer tasks are unfinished.
 
 **It rests when nothing is worth doing:** for 6 hours at first, and up to 48 if that happens again and again. The board says until when and why.
 A finding you add, or a task you put in To Do, is taken up at once. When all agents are out of usage it waits for the first to come back.

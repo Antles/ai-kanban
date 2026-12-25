@@ -16,15 +16,10 @@ const NOT_PAST = CAN_STOP;
 const HOLDS = ['holds', 'partly'];
 const UNDER_WAY = "'todo', 'in_progress', 'review'";
 const NO_LONGER = { new: 'nobody has checked it', wrong: 'it was wrong', dismissed: 'it was put away' };
-// It doesn't grow with the agents, unlike the fixes: each bet is measured by itself, and many at once blur each other's results.
-const MAX_OPEN = 3;
-const LEAST_FIXES = 3;
-const FIXES_EACH = 1.5;
-// While more finished work than this waits for a check, a review or its merge, choosing more would only make that queue longer.
-const LEAST_QUEUE = 6;
-const QUEUE_EACH = 3;
-// What is under way, as a choosing turn gets it. It isn't cut to make room, so it is short.
-const MAX_UNDER_WAY = { tasks: 40, files: 6, bets: 8, size: 12_000 };
+// How much one choice takes on is for the agent that chooses. This only keeps a broken answer from filling the board.
+const MOST_AT_ONCE = 50;
+// What is under way, as a choosing turn gets it. It isn't cut to make room, so it is short, and says how much it leaves out.
+const MAX_UNDER_WAY = { tasks: 40, files: 6, tasks_size: 12_000, bets: 20, bets_size: 7_000 };
 const MAX_BUGS_SEEN = 3;
 // What a big bet may build before its smallest version has helped, and what one follow-up may take.
 const MAX_FIRST_TASKS = 3;
@@ -47,7 +42,6 @@ export const isBet = (ref) => /^B-?\d+$/i.test(String(ref ?? '').trim());
 const array = (value) => (Array.isArray(value) ? value : value === undefined || value === null ? [] : [value]);
 const object = (value) => (value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {});
 const plural = (n, one) => `${n} ${n === 1 ? one : `${one}s`}`;
-const thatBuild = (participants) => participants.filter((p) => p.roles.includes('implement'));
 
 const QUESTIONS = {
   carried: { good: 'yes', ask: 'Does the evidence carry this bet, as the findings are worded now?' },
@@ -84,7 +78,8 @@ export const BET_TURNS = {
     needs: () => 'read',
     folder: () => ['code'],
     question: ({ revise, ref }) => (revise ? `Another agent sent ${ref} back. Rework it, or withdraw it.` : 'What is worth building next for the people in the brief?'),
-    guidance: ({ revise, room, fixes = LEAST_FIXES, builders }) =>
+    // can_wait: how many unfinished tasks there are to wait for, if any of them can get done by itself.
+    guidance: ({ revise, can_wait: canWait }) =>
       revise
         ? 'You get the bet, its findings and what the challenge said. Answer each reason: change the bet, or withdraw it if the reason is right and nothing smaller is left. A second time it is dropped. ' +
           'If you get "under_way", its findings are being dealt with, so the bet can\'t newly rest on one of them. ' +
@@ -96,15 +91,19 @@ export const BET_TURNS = {
           'A bet rests on findings. One that holds only partly counts in its narrower wording. For each finding with compare: true, look in the code and write under "here" what the product does about it today: if it is there already, don\'t bet on it. ' +
           'That a competitor has something is no evidence by itself. ' +
           'Learn from "earlier_bets" and "results_by_evidence": what helped, what didn\'t, and what an experiment said would follow. Where it says that there are too few results, conclude nothing from them. ' +
-          'If you get "under_way", that is the work that is still being built, checked or merged, with its files, and the bets whose result isn\'t in yet. Don\'t choose any of it again: a task that isn\'t finished is refused, and so is a finding that such a task or an open bet is about. ' +
+          'If you get "under_way", that is the work that is still being built, checked or merged, with its files, and the bets whose result isn\'t in yet. Don\'t choose any of it again: a task that isn\'t finished is refused, and so is a finding that such a task or one of those bets is about. ' +
           'Prefer what changes other files, since two changes to the same ones cost a conflict or another round. If a bet would change what a bet in there measures, neither result would say anything, so leave it for later and say so in "not_picked". Two bets of yours mustn\'t do that to each other either. ' +
-          `Known bugs are not bets: ${builders ? `${plural(builders, 'agent')} ${builders === 1 ? 'builds' : 'build'} here, so ` : ''}name up to ${fixes} as fixes, each once, by their task (a bug that waits in the backlog) or by a finding that holds and has no task yet, and they go to To Do. ` +
+          'Known bugs are not bets: name them as fixes, each once, by their task (a bug that waits in the backlog) or by a finding that holds and has no task yet, and they go to To Do. ' +
           'Name in "context" the files that each is about. ' +
           'A finding from research can\'t be a fix: what it points to needs a bet. When there is no such bug, leave "fixes" out. ' +
           'A bug that you see in the code yourself, and that no finding or task names, can\'t be a fix yet: put it under "bugs_seen". It becomes a finding, which another agent checks. ' +
-          `There is room for ${plural(room, 'bet')}, and one good bet is better than three. No bet is a good answer when the evidence is thin: say why in "nothing". ` +
-          `If other loops use the same agents, keep it small. ${SHORT} Another agent challenges each bet before anything is built. You change no files and run no commands.`,
-    format: ({ revise }) =>
+          'How many bets and fixes you take on is yours to decide. "team" has the facts for that: how many agents build and can work now, what is ready for them already, and how many tasks wait for a check, a review or a merge, and how long they have waited. ' +
+          'Take on what can be built now without getting in each other\'s way. More than that only waits, and when work waits long for its check already, it makes that queue longer. If other loops use the same agents, weigh that too. ' +
+          'One good bet is better than three thin ones. Say in "how_much" how much you take on and why. ' +
+          'No bet is a good answer when the evidence is thin: say why in "nothing". ' +
+          (canWait ? 'If something here is worth a bet, but too much is under way for it now, say so in "later" and leave "nothing" out. Then you choose again, also without new evidence, once no more tasks are unfinished than "at_most_unfinished" says. ' : '') +
+          `${SHORT} Another agent challenges each bet before anything is built. You change no files and run no commands.`,
+    format: ({ revise, can_wait: canWait }) =>
       revise
         ? { bet: BET_FORMAT, no_research: 'Only if no bet of this choice rests on a research finding after your change: why', withdraw: null }
         : {
@@ -112,7 +111,9 @@ export const BET_TURNS = {
             bets: [BET_FORMAT],
             not_picked: ['What else you considered: why not'],
             no_research: 'Only if no bet rests on a research finding: why',
-            nothing: 'Only if there is no bet: why',
+            how_much: 'With any bet or fix: how much you take on now, and why not more or less',
+            nothing: 'Only if there is no bet, as nothing here is worth one: why',
+            ...(canWait && { later: { why: 'Only if there is no bet, as too much is under way for it now: what is worth one, and what it waits for', at_most_unfinished: `Choose again once no more tasks than this are unfinished. Now it is ${canWait}` } }),
             fixes: [
               { task: 'APP-12', caused_by: 'The finished task that brought the bug in, or unknown. Leave it out if caused_by is given already', context: ['src/report.js', 'test/report.test.js'] },
               { finding: 'F-003', caused_by: 'unknown', title: '…', description: '…', criteria: ['A checkable statement of done'], context: ['src/list.js'] },
@@ -257,14 +258,14 @@ export class Bets {
   overview(projectId) {
     const past = this.q(`SELECT * FROM bets WHERE project_id = ? AND state NOT IN (${NOT_PAST.map(() => '?')}) ORDER BY updated_at DESC, id DESC LIMIT 10`).all(projectId, ...NOT_PAST);
     const built = this.q("SELECT * FROM bets WHERE project_id = ? AND state = 'built' ORDER BY number").all(projectId);
-    return { counts: this.counts(projectId), results_by_evidence: this.kanban.results.track(projectId), most_open: MAX_OPEN, open: this.open(projectId).map((r) => this.format(r)), built: built.map((r) => this.format(r)), past: past.map((r) => this.format(r)), last_choice: this.lastChoice(projectId) };
+    return { counts: this.counts(projectId), results_by_evidence: this.kanban.results.track(projectId), open: this.open(projectId).map((r) => this.format(r)), built: built.map((r) => this.format(r)), past: past.map((r) => this.format(r)), last_choice: this.lastChoice(projectId) };
   }
 
   lastChoice(projectId) {
     const row = this.lastTurn(projectId, 'done');
     if (!row) return null;
-    const { ranking, not_picked: notPicked, no_research: noResearch, nothing, result } = JSON.parse(row.answer);
-    return { by: row.agent, at: row.ended_at, ...(ranking && { ranking }), ...(nothing && { nothing }), ...(noResearch && { no_research: noResearch }), not_picked: notPicked ?? [], bets: result?.bets ?? [], fixes: result?.fixes ?? [] };
+    const { ranking, how_much: howMuch, not_picked: notPicked, no_research: noResearch, nothing, later, result } = JSON.parse(row.answer);
+    return { by: row.agent, at: row.ended_at, ...(ranking && { ranking }), ...(howMuch && { how_much: howMuch }), ...(nothing && { nothing }), ...(later && { later }), ...(noResearch && { no_research: noResearch }), not_picked: notPicked ?? [], bets: result?.bets ?? [], fixes: result?.fixes ?? [] };
   }
 
   lastTurn(projectId, status) {
@@ -360,12 +361,17 @@ export class Bets {
     return participants.some((p) => p.roles.includes('review') && this.mayJudge(project, authors, p.agent));
   }
 
+  // How many of the agents here build, and how many of those can work now.
+  builders(projectId, participants) {
+    const out = this.kanban.rests.outOfUsage(this.kanban.loopRow(projectId));
+    const all = participants.filter((p) => p.roles.includes('implement'));
+    return { all: all.length, able: all.filter((p) => !out.some((o) => same(o.agent, p.agent))).length };
+  }
+
   // Whether the agents here could do with more, although there is work on the board: less of it is ready than they could begin. What waits
   // for a check, a review, a merge, a person or another task isn't ready, or the slowest of those would hold up everybody.
-  wantsMore(projectId, { claimable, review }, participants) {
-    const out = this.kanban.rests.outOfUsage(this.kanban.loopRow(projectId));
-    const able = thatBuild(participants).filter((p) => !out.some((o) => same(o.agent, p.agent))).length;
-    return claimable < able && review < Math.max(LEAST_QUEUE, able * QUEUE_EACH);
+  wantsMore(projectId, { claimable }, participants) {
+    return claimable < this.builders(projectId, participants).able;
   }
 
   // The open bets that still have to be challenged or planned. Until that is done nobody knows how much there is to build, so nothing more is
@@ -374,8 +380,8 @@ export class Bets {
     return this.busy(projectId).filter((b) => b.state === 'proposed' || !this.tasksOf(b).moving);
   }
 
-  // The findings that are being dealt with, and by what: an open bet that rests on it, or a task about it that isn't finished. They aren't
-  // chosen again. own: the bet that is being reworked, which keeps its findings, and may share them with the others of its choice.
+  // The findings that are being dealt with, and by what: a bet that rests on it and whose result isn't in yet, or a task about it that isn't
+  // finished. They aren't chosen again. own: the bet that is being reworked, which keeps its findings, and may share them with the others of its choice.
   taken(projectId, own = null) {
     const out = new Map();
     const id = (f) => this.kanban.findings.standing(f).id;
@@ -384,33 +390,60 @@ export class Bets {
        WHERE f.project_id = ? AND t.type <> 'epic' AND t.status IN (${UNDER_WAY})`,
     ).all(projectId);
     for (const f of tasks) out.set(id(f), `${f.key}-${f.task_number} is about it, and isn't finished`);
-    for (const b of this.open(projectId)) {
-      if (!own || b.turn_id !== own.turn_id) for (const f of this.evidenceOf(b)) out.set(id(f), `${betRef(b.number)} rests on it`);
+    for (const b of this.q(`SELECT * FROM bets WHERE project_id = ? AND state IN (${NOT_PAST.map(() => '?')}) ORDER BY number`).all(projectId, ...NOT_PAST)) {
+      if (!own || b.turn_id !== own.turn_id) for (const f of this.evidenceOf(b)) out.set(id(f), `${betRef(b.number)} rests on it${b.state === 'built' ? ", and its result isn't in yet" : ''}`);
     }
     if (own) for (const f of this.evidenceOf(own)) out.delete(id(f));
     return out;
   }
 
-  // Whether to choose now: {kind, about}, {wait} or null. There has to be checked evidence that the last choice didn't see.
-  chooseStep(projectId) {
+  // Whether there is a finding to choose from: checked since then, or back after it was put away, and not being dealt with already. One that
+  // was only seen once more is nothing new.
+  choosable(projectId, since = '') {
+    const found = this.q(
+      "SELECT id FROM findings WHERE project_id = ? AND state IN ('holds', 'partly') AND same_as IS NULL AND (json_extract(checked, '$.at') > ? OR json_extract(dismissed, '$.back_at') > ?)",
+    ).all(projectId, since, since);
+    const taken = found.length ? this.taken(projectId) : null;
+    return found.some((f) => !taken.has(f.id));
+  }
+
+  unfinished(projectId) {
+    return this.q(`SELECT COUNT(*) AS n FROM tasks WHERE project_id = ? AND type <> 'epic' AND status IN (${UNDER_WAY})`).get(projectId).n;
+  }
+
+  // What the last choice left for later, as too much was under way: {why, at_most_unfinished, by}, while there is still something to choose from.
+  // Nobody looks for more evidence meanwhile, since what there is waits too.
+  putOff(projectId) {
+    const last = this.lastTurn(projectId, 'done');
+    const { later } = last ? JSON.parse(last.answer) : {};
+    return later && this.choosable(projectId) ? { ...later, by: last.agent } : null;
+  }
+
+  // The same in words, while it still waits, or ''.
+  sayPutOff(projectId) {
+    const later = this.putOff(projectId);
+    if (!later || this.unfinished(projectId) <= later.at_most_unfinished) return '';
+    return `${later.by} chooses again once ${later.at_most_unfinished ? `at most ${plural(later.at_most_unfinished, 'task')} ${later.at_most_unfinished === 1 ? 'is' : 'are'} unfinished` : 'every task is finished'}: ${line(later.why, 300).replace(/([^.!?…])$/, '$1.')}`;
+  }
+
+  // Whether to choose now: {kind, about}, {wait} or null. There has to be checked evidence that the last choice didn't see, or that it left for
+  // later. idle: nothing on the board can move by itself, so waiting for that to get less would be waiting for good.
+  chooseStep(projectId, { idle = false } = {}) {
     const running = this.running(projectId);
     if (running) return { wait: `Waiting for ${running.agent}, who is choosing what to build next.` };
-    const room = MAX_OPEN - this.open(projectId).length;
-    if (this.unsettled(projectId).length || room < 1) return { wait: `${this.open(projectId).map((b) => `${betRef(b.number)}: ${this.nowOf(b, JSON.parse(b.authors), this.tasksOf(b))}`).join(' ')}` };
+    const unsettled = this.unsettled(projectId);
+    if (unsettled.length) return { wait: unsettled.map((b) => `${betRef(b.number)}: ${this.nowOf(b, JSON.parse(b.authors), this.tasksOf(b))}`).join(' ') };
     const last = this.lastTurn(projectId, 'done');
     const failed = this.q("SELECT * FROM lead_turns WHERE project_id = ? AND kind = 'choose' AND status = 'failed' AND json_extract(about, '$.bet') IS NULL AND id > ? ORDER BY id").all(projectId, last?.id ?? 0);
     const until = failed.length >= MAX_FAILURES && Date.parse(failed.at(-1).ended_at) + AGAIN_MS;
     if (until > Date.now()) return { wait: `Choosing came to nothing ${failed.length} times (${failed.at(-1).note}). It is tried again at ${clock(until)}.` };
-    // Seen once more is nothing new to choose from. Checked, or back after it was put away, is.
     const since = last?.started_at ?? '';
-    const fresh = this.q(
-      "SELECT id FROM findings WHERE project_id = ? AND state IN ('holds', 'partly') AND same_as IS NULL AND (json_extract(checked, '$.at') > ? OR json_extract(dismissed, '$.back_at') > ?)",
-    ).all(projectId, since, since);
-    // What is being dealt with already can't be chosen, so it is no reason to choose.
-    const taken = fresh.length ? this.taken(projectId) : null;
-    if (!fresh.some((f) => !taken.has(f.id)) && !this.kanban.results.news(projectId, since)) return null;
-    const builders = thatBuild(JSON.parse(this.kanban.loopRow(projectId)?.participants ?? '[]')).length;
-    return { kind: 'choose', about: { room, builders, fixes: Math.max(LEAST_FIXES, Math.ceil(builders * FIXES_EACH)) } };
+    if (!this.choosable(projectId, since) && !this.kanban.results.news(projectId, since)) {
+      if (!this.putOff(projectId)) return null;
+      const waits = !idle && this.sayPutOff(projectId);
+      if (waits) return { wait: waits };
+    }
+    return { kind: 'choose', about: { can_wait: idle ? 0 : this.unfinished(projectId) } };
   }
 
   // ------------------------------------------------------------- what the turns get
@@ -444,8 +477,26 @@ export class Bets {
     return finding.kind === 'research' && !JSON.parse(finding.checked ?? '{}')?.compared;
   }
 
-  // What is being built, checked or merged now, with its files, and the bets whose result isn't in yet: {tasks, more_tasks, bets}, or null when
-  // there is nothing. Whoever chooses has to see it, or the same thing is chosen twice. but: a bet to leave out, as the turn is about it.
+  // The facts for how much to take on: who can build, what is ready for them, and what waits, for what and how many minutes already.
+  team(projectId) {
+    const { all, able } = this.builders(projectId, JSON.parse(this.kanban.loopRow(projectId)?.participants ?? '[]'));
+    const { claimable, blocked_todo: blocked, in_progress: begun } = this.kanban.boardSummary(projectId);
+    const work = this.kanban.jobs.waitingWork(projectId);
+    const waiting = Object.groupBy(work, (w) => w.for);
+    const said = (list = []) => {
+      const minutes = list.map((w) => Math.max(0, Math.round(this.kanban.awake.since(w.since) / 60_000)));
+      return { tasks: list.length, ...(list.length && { longest_minutes: Math.max(...minutes), average_minutes: Math.round(minutes.reduce((a, b) => a + b, 0) / list.length) }) };
+    };
+    return {
+      agents_that_build: all,
+      can_build_now: able,
+      tasks: { unfinished: this.unfinished(projectId), ready: claimable, blocked, being_built: begun - work.filter((w) => w.status === 'in_progress').length },
+      waiting_for: { check: said(waiting.check), review: said(waiting.review), merge: said(waiting.merge), ...(waiting.person && { person: said(waiting.person) }) },
+    };
+  }
+
+  // What is being built, checked or merged now, with its files, and the bets whose result isn't in yet: {tasks, more_tasks, bets, more_bets}, or
+  // null when there is nothing. Whoever chooses has to see it, or the same thing is chosen twice. but: a bet to leave out, as the turn is about it.
   underWay(projectId, but = null) {
     const rows = this.q(
       `SELECT t.*, p.key AS project_key, b.number AS bet FROM tasks t JOIN projects p ON p.id = t.project_id LEFT JOIN bets b ON b.epic_id = t.epic_id
@@ -465,15 +516,20 @@ export class Bets {
         ...(files.length > MAX_UNDER_WAY.files && { more_files: files.length - MAX_UNDER_WAY.files }),
       };
     });
-    while (JSON.stringify(tasks).length > MAX_UNDER_WAY.size) tasks.pop();
-    const bets = this.q("SELECT * FROM bets WHERE project_id = ? AND state IN ('proposed', 'accepted', 'built') AND id <> ? ORDER BY state = 'built', number DESC LIMIT ?")
-      .all(projectId, but?.id ?? 0, MAX_UNDER_WAY.bets)
-      .map((b) => {
-        const { expected, measure } = JSON.parse(b.terms);
-        return { ref: betRef(b.number), state: b.state, title: b.title, expected: line(expected, 200), measure: line(measure, 240), rests_on: this.evidenceOf(b).map((f) => findingRef(this.kanban.findings.standing(f).number)) };
-      });
-    if (!tasks.length && !bets.length) return null;
-    return { ...(tasks.length && { tasks }), ...(rows.length > tasks.length && { more_tasks: rows.length - tasks.length }), ...(bets.length && { bets }) };
+    while (JSON.stringify(tasks).length > MAX_UNDER_WAY.tasks_size) tasks.pop();
+    const all = this.q("SELECT * FROM bets WHERE project_id = ? AND state IN ('proposed', 'accepted', 'built') AND id <> ? ORDER BY state = 'built', number DESC").all(projectId, but?.id ?? 0);
+    const bets = all.slice(0, MAX_UNDER_WAY.bets).map((b) => {
+      const { expected, measure } = JSON.parse(b.terms);
+      return { ref: betRef(b.number), state: b.state, title: b.title, expected: line(expected, 200), measure: line(measure, 240), rests_on: this.evidenceOf(b).map((f) => findingRef(this.kanban.findings.standing(f).number)) };
+    });
+    while (JSON.stringify(bets).length > MAX_UNDER_WAY.bets_size) bets.pop();
+    if (!rows.length && !all.length) return null;
+    return {
+      ...(tasks.length && { tasks }),
+      ...(rows.length > tasks.length && { more_tasks: rows.length - tasks.length }),
+      ...(bets.length && { bets }),
+      ...(all.length > bets.length && { more_bets: all.length - bets.length }),
+    };
   }
 
   // The open tasks that nobody has begun and that have most to do with these findings, bugs and urgent ones a little earlier.
@@ -544,7 +600,7 @@ export class Bets {
       decisions: decisions.slice(0, MOST.decisions).map((d) => ({ id: d.id, title: line(d.title, 160), decision: line(d.decision, 240) })),
     };
     const track = this.kanban.results.track(id);
-    const rest = { ...(goal && { goal: goal.length > 2000 ? `${goal.slice(0, 1999)}…` : goal }), ...(underWay && { under_way: underWay }), ...(track.length && { results_by_evidence: track }), ...shares };
+    const rest = { ...(goal && { goal: goal.length > 2000 ? `${goal.slice(0, 1999)}…` : goal }), team: this.team(id), ...(underWay && { under_way: underWay }), ...(track.length && { results_by_evidence: track }), ...shares };
     const size = (x) => JSON.stringify(x).length;
     const sizes = Object.fromEntries(Object.entries(lists).map(([k, v]) => [k, size(v)]));
     let total = used + size(rest) + Object.values(sizes).reduce((a, b) => a + b, 0);
@@ -716,28 +772,29 @@ export class Bets {
   choose(row, about, answer, problems, ts) {
     const project = this.kanban.projectRow(row.project_key);
     if (about.bet) return this.revise(project, row, about, answer, problems, ts);
-    const open = this.open(project.id);
-    const room = MAX_OPEN - open.length;
-    const given = array(answer.bets);
-    if (given.length > room) {
-      problems.push(`bets: there is room for ${plural(Math.max(room, 0), 'bet')}, not ${given.length}. ${open.length ? `Open are ${open.map((b) => betRef(b.number)).join(', ')}, and at most ${MAX_OPEN} may be. A new one waits until one of them is finished or dropped` : `At most ${MAX_OPEN} may be open`}`);
+    const [given, wanted] = [array(answer.bets), array(answer.fixes)];
+    for (const [name, list] of Object.entries({ bets: given, fixes: wanted })) {
+      if (list.length > MOST_AT_ONCE) problems.push(`${name}: ${list.length} in one answer looks like a mistake (at most ${MOST_AT_ONCE})`);
     }
-    const bets = given.slice(0, MAX_OPEN).map((b, i) => this.read(project, b, `bets[${i}].`, problems));
+    if (problems.length) return {};
+    const bets = given.map((b, i) => this.read(project, b, `bets[${i}].`, problems));
     const counts = bets.map((b) => b.terms.counted_by).filter(Boolean);
     if (new Set(counts).size < counts.length) problems.push('bets: two of them have the same counted_by, so neither result would show which of the two it was. Leave one for later');
-    const wanted = array(answer.fixes);
-    const { fixes: most = LEAST_FIXES } = about;
-    if (wanted.length > most) problems.push(`fixes: at most ${most}, the ones that hurt users most. The others stay where they are`);
-    const fixes = wanted.slice(0, most).map((f, i) => this.readFix(project, f, `fixes[${i}]`, problems));
+    const fixes = wanted.map((f, i) => this.readFix(project, f, `fixes[${i}]`, problems));
     const targets = fixes.map((f) => (f.row ? `t${f.row.id}` : f.found && `f${f.found.id}`)).filter(Boolean);
     if (new Set(targets).size < targets.length) problems.push('fixes: one of them is there twice');
     const notPicked = array(answer.not_picked).slice(0, 10).map((s) => line(s, 400)).filter(Boolean);
     const clean = { not_picked: notPicked };
+    if (bets.length || fixes.length) clean.how_much = this.say(problems, answer.how_much, 'how_much', 1500, 'how much you take on now, and why not more or less');
     if (bets.length) {
       clean.ranking = this.say(problems, answer.ranking, 'ranking', 3000, 'what would help these users most, best first, before any thought about effort');
       if (!notPicked.length) problems.push('not_picked: what else you considered and why not, in a line each');
       if (!bets.some((b) => b.evidence.some((e) => e.row.kind === 'research'))) clean.no_research = this.say(problems, answer.no_research, 'no_research', 1000, 'no bet rests on a research finding, so say why');
-    } else clean.nothing = this.say(problems, answer.nothing, 'nothing', 2000, 'there is no bet, so say why nothing here is worth one');
+    } else {
+      const later = this.readLater(project, about, answer.later, fixes.length, problems);
+      if (later) clean.later = later;
+      else clean.nothing = this.say(problems, answer.nothing, 'nothing', 2000, 'there is no bet, so say why nothing here is worth one');
+    }
     if (problems.length) return {};
 
     const seen = this.bugsSeen(project, row.agent, answer.bugs_seen, ts);
@@ -745,8 +802,24 @@ export class Bets {
     const refs = bets.map((b) => this.insert(project, row, b, { ts, notPicked: clean.not_picked }));
     const events = [];
     const fixed = fixes.map((f) => this.fix(project, row.agent, f, events, ts));
-    this.kanban.log(project.id, null, null, row.agent, 'lead_chose', { bets: refs, fixes: fixed, ...(seen.findings.length && { bugs_seen: seen.findings }), ...(clean.nothing && { nothing: clean.nothing.slice(0, 300) }) });
+    this.kanban.log(project.id, null, null, row.agent, 'lead_chose', { bets: refs, fixes: fixed, ...(seen.findings.length && { bugs_seen: seen.findings }), ...(clean.nothing && { nothing: clean.nothing.slice(0, 300) }), ...(clean.later && { later: clean.later.why.slice(0, 300) }) });
     return { bets: refs, fixes: fixed, ...(seen.findings.length && { bugs_seen: seen.findings }), events, keep: { ...clean, result: { bets: refs, fixes: fixed } } };
+  }
+
+  // "Not now": something is worth a bet, but too much is under way for it. {why, at_most_unfinished}, or null when the answer doesn't say so. The
+  // number has to be lower than what is unfinished after this answer, or the same question would come back at once, at full price.
+  readLater(project, about, given, fixes, problems) {
+    const { why, at_most_unfinished: until } = typeof given === 'string' ? { why: given } : object(given);
+    if (typeof why !== 'string' || !why.trim()) return null;
+    const most = (about.can_wait ? Math.max(about.can_wait, this.unfinished(project.id)) : 0) + fixes - 1;
+    if (most < 0) {
+      problems.push('later: nothing is under way that gets done by itself, so waiting changes nothing. Choose now, or say in nothing why not');
+      return null;
+    }
+    return {
+      why: this.say(problems, why, 'later.why', 2000),
+      at_most_unfinished: until === undefined || until === null || until === '' ? most : this.whole(problems, until, 'later.at_most_unfinished', 0, most, 'how many tasks may still be unfinished when you choose again'),
+    };
   }
 
   insert(project, turn, bet, { ts, notPicked }) {

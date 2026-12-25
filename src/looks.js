@@ -237,6 +237,8 @@ export class Looks {
     const round = this.round(project.id);
     // Nothing was worth building at the last look, so a rest comes before the next one.
     if (!looks || round.done.length >= looks || this.kanban.rests.active(project.id, 'nothing') || (!round.rested && round.choice && JSON.parse(round.choice.answer).nothing)) return null;
+    // There is something to choose from, and it only waits for less to be under way.
+    if (this.kanban.bets.putOff(project.id)) return null;
     const researched = round.done.filter((t) => t.about.look === 'research').length;
     const research = this.research(project, participants, round).ok ? Math.ceil((looks * 2) / 3) : researched;
     if (researched < research && Looks.may(limits, 'web') && this.checkers(project, participants, name, 'research').length) return { kind: 'look', about: this.about(project, 'research') };

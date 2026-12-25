@@ -24,14 +24,17 @@ Each version says what changed and whether you need to do anything when you upgr
 - **Findings from the board's own history,** by fixed rules and without a model: tasks sent back again and again, bugs in accepted work,
   stuck runs, checks that keep failing, long waits and claims that run out. The setting `user_projects` names projects whose agents use
   what this one makes, so that their history counts too. It is empty by default.
-- **Bets:** from checked findings the lead picks up to three things to build, or nothing. Each says who it helps, what should change and
+- **Bets:** from checked findings the lead picks what to build, or nothing. Each says who it helps, what should change and
   how anyone can see that. Another agent challenges it and measures how things are today before any task exists. Known bugs can go straight
   to To Do. You can stop a bet at any time.
 
 - **The lead doesn't wait for the last work to be finished.** It used to choose only with To Do, In Progress and Review empty, so one slow test
   run kept every agent waiting. Now it looks and chooses again as soon as less is ready than its agents could build. It sees what is still
-  being built, checked or merged, with the files, and can't choose that again. With three or more agents that build, it may also pick more
-  than three known bugs at once. Nothing for you to do, but it uses more of your AI plans in the same time: set a budget if you don't want that.
+  being built, checked or merged, with the files, and can't choose that again. Nothing for you to do, but it uses more of your AI plans in the
+  same time: set a budget if you don't want that.
+- **The lead decides how much it takes on.** There is no fixed number of bets or known bugs any more. It sees how many agents can build and how
+  long work has waited for a check, a review or a merge, and says how much it takes on and why. The Lead view shows that. When too much is
+  waiting, it can leave a choice for later, and chooses again once fewer tasks are unfinished.
 - **The lead looks for evidence:** on the web, by using the product, in its code and in the board's history. Another agent checks every finding
   before the lead chooses. These turns run in a copy that is thrown away, without the board, its keys or a way to push. One that reads the
   web can't run commands, and one that runs commands has no internet. Research needs agents that the bridge starts (`npm run loop`). The

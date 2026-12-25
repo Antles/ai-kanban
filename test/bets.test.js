@@ -59,7 +59,7 @@ const bet = (evidence, extra = {}) => ({
   turns: 6,
   ...extra,
 });
-const choice = (bets, extra = {}) => ({ ranking: 'Trust first, then speed', bets, not_picked: ['Faster builds: nobody asked'], ...extra });
+const choice = (bets, extra = {}) => ({ ranking: 'Trust first, then speed', how_much: 'One, as one agent builds', bets, not_picked: ['Faster builds: nobody asked'], ...extra });
 const GOOD = { carried: { answer: 'yes', why: 'F-001 says so' }, smaller: { answer: 'no', why: 'It is one line' }, exists: { answer: 'no', why: 'Not in src/report.js' }, only_copies: { answer: 'no', why: 'Users say it' } };
 const verdict = (v, extra = {}) => ({ verdict: v, reason: 'Because of what I ran', questions: GOOD, starting_point: { is: '2 of 10', how: 'npm run report', printed: '2 of 10 name it' }, ...extra });
 
@@ -325,22 +325,6 @@ test('work that is ready comes before reworking a bet, and the author can withdr
   assert.match((await betOf(key, 'B-001')).ended.why, /Withdrawn: The reason is right/);
 });
 
-test('at most three bets are open: a new one waits until one is finished or dropped', async () => {
-  const { key, refs } = await lead();
-  const turn = await next(key, 'ann');
-  const four = await answer(turn, 'ann', choice([1, 2, 3, 4].map((i) => bet(refs, { title: `Bet ${i}` }))));
-  assert.equal(four.status, 400);
-  assert.match(four.body.error, /there is room for 3 bets, not 4/);
-  // Two bets that came in meanwhile leave room for one.
-  for (const number of [1, 2]) sql("INSERT INTO bets (project_id, number, kind, title, terms, state, awaits, authors, created_at, updated_at) SELECT id, ?, 'change', 'Open', '{}', 'proposed', 'challenge', '[\"cat\"]', '2026', '2026' FROM projects WHERE key = ?", number, key);
-  const two = await answer(turn, 'ann', choice([bet(refs), bet(refs)]));
-  assert.match(two.body.error, /there is room for 1 bet, not 2\. Open are B-001, B-002, and at most 3 may be/);
-  sql("UPDATE bets SET state = 'dropped' WHERE number = 1 AND project_id = (SELECT id FROM projects WHERE key = ?)", key);
-  assert.equal((await answer(turn, 'ann', choice([bet(refs), bet(refs, { title: 'Another' })]))).status, 200);
-  // Built bets wait for their result and take no room.
-  assert.equal((await leadOf(key)).bets.open.length, 3);
-});
-
 test('choosing nothing is an answer: it is recorded, is no idle planning, and is not asked again until something new is seen', async () => {
   const { key } = await lead();
   const loop = async () => (await s.call('GET', `/api/projects/${key}/loop`)).body;
@@ -359,16 +343,15 @@ test('choosing nothing is an answer: it is recorded, is no idle planning, and is
   assert.ok((await activity(key)).some((a) => a.action === 'lead_chose' && a.detail.nothing === 'Thin evidence, round 4'));
 });
 
-test('up to three known bugs go to To Do as fixes, a fourth is refused, and what is no bug needs a bet', async () => {
+test('known bugs go to To Do as fixes, and what is no bug needs a bet', async () => {
   const { key, refs } = await lead({ kinds: ['research', 'code'] });
   const bugs = [];
   for (let i = 0; i < 4; i++) bugs.push((await post('/api/tasks', { project: key, title: `Bug ${i}`, type: 'bug' }, 'ann')).body.key);
   const feature = (await post('/api/tasks', { project: key, title: 'A feature' }, 'ann')).body.key;
   const turn = await next(key, 'ann');
-  const nothing = { nothing: 'Only fixes this time' };
+  const nothing = { nothing: 'Only fixes this time', how_much: 'What one agent can build now' };
   const cause = (await post('/api/tasks', { project: key, title: 'The report' }, 'ann')).body.key;
   await finish(cause);
-  assert.match((await answer(turn, 'ann', { ...nothing, fixes: bugs.map((b) => ({ task: b, caused_by: 'unknown' })) })).body.error, /fixes: at most 3/);
   assert.match((await answer(turn, 'ann', { ...nothing, fixes: [{ task: feature }] })).body.error, /is a task, not a bug/);
   assert.match((await answer(turn, 'ann', { ...nothing, fixes: [{ task: bugs[0] }, { task: bugs[0] }] })).body.error, /there twice/);
   assert.match((await answer(turn, 'ann', { ...nothing, fixes: [{ finding: refs[0], title: 'X', criteria: ['Y'] }] })).body.error, /comes from research/);
@@ -404,7 +387,6 @@ test('the choosing turn is told beforehand what the board refuses as a fix', asy
     [[{ task: feature, ...fixed }], /not a bug/, /a bug that waits in the backlog/],
     [[{ task: started, ...fixed }], /is in todo already/, /a bug that waits in the backlog/],
     [[{ task: waiting, ...fixed }, { task: waiting, ...fixed }], /there twice/, /each once/],
-    [Array(4).fill({ task: waiting, ...fixed }), /at most 3/, /up to 3 as fixes/],
     [[{}], /name a task or a finding/, /When there is no such bug, leave "fixes" out/],
   ]) {
     assert.match(await refused(fixes), error);
@@ -882,24 +864,17 @@ test('an agent that only plans chooses more while less is ready than the others 
   assert.equal((await next(key, 'ann')).action, 'choose');
 });
 
-test('nothing more is chosen while a bet waits for its challenge or its tasks, or while a long queue waits to be checked', async () => {
+test('nothing more is chosen while a bet waits for its challenge or its tasks', async () => {
   const { key } = await proposed();
   await finding(key);
   const other = await task(key);
   await handIn(other.key, 'ann');
-  const waits = await next(key, 'ann');
-  assert.equal(waits.action, 'wait', 'nobody knows yet how much the bet brings');
-  const turns = [await next(key, 'bob'), await next(key, 'bob')];
-  assert.deepEqual(turns.map((t) => t.action), ['review', 'review'], 'reviews come first');
+  assert.equal((await next(key, 'ann')).action, 'wait', 'nobody knows yet how much the bet brings');
+  assert.equal((await next(key, 'bob')).action, 'review', 'reviews come first');
   await post(`/api/tasks/${other.key}/review`, { verdict: 'accept', comment: 'Tried it' }, 'bob');
   await answer(await next(key, 'bob'), 'bob', verdict('accept'));
   assert.equal((await next(key, 'ann')).why, 'bet', 'its tasks are planned before more is chosen');
-  const queue = [];
-  for (let i = 0; i < 6; i++) queue.push((await task(key, 'B-001')).key);
-  for (const ref of queue) await handIn(ref, 'ann');
-  assert.match((await next(key, 'ann')).reason, /review 6 task/);
-  assert.equal((await next(key, 'bob')).task.key, queue[0]);
-  assert.equal((await post(`/api/tasks/${queue[0]}/review`, { verdict: 'accept', comment: 'Tried it' }, 'bob')).status, 200);
+  await handIn((await task(key, 'B-001')).key, 'ann');
   assert.equal((await next(key, 'ann')).action, 'choose');
 });
 
@@ -950,7 +925,7 @@ test('the choosing turn sees what is under way with its files, and none of it ca
     assert.equal(res.status, 400);
     assert.match(res.body.error, reason);
   };
-  const only = { nothing: 'Only fixes' };
+  const only = { nothing: 'Only fixes', how_much: 'Two, in files that nobody changes now' };
   const how = { title: 'It works', criteria: ['It does'], caused_by: 'unknown' };
   await refused(choice([bet(refs[0])]), new RegExp(`evidence: ${refs[0]} is under way already: B-001 rests on it`));
   await refused(choice([bet(fixed)]), new RegExp(`evidence: ${fixed} is under way already: ${named.key} is about it, and isn't finished`));
@@ -1011,19 +986,252 @@ test('two bets are not measured by the same count while one of the results is st
   assert.deepEqual(problems, []);
 });
 
-test('the number of fixes in one choice follows the number of agents that build', async () => {
-  const builders = (count) => Array.from({ length: count }, (_, i) => ({ agent: `b${i}`, roles: ['implement'] }));
-  for (const [count, most] of [[1, 3], [2, 3], [3, 5], [4, 6], [6, 9]]) {
-    const { key } = await lead({ participants: [{ agent: 'ann', roles: ['plan'] }, { agent: 'bob', roles: ['review'] }, ...builders(count)] });
-    const bugs = [];
-    for (let i = 0; i <= most; i++) bugs.push({ task: (await post('/api/tasks', { project: key, title: `Bug ${i}`, type: 'bug' }, 'ann')).body.key, caused_by: 'unknown' });
-    const turn = await next(key, 'ann');
-    assert.match(turn.guidance, new RegExp(`${count} agents? builds? here, so name up to ${most} as fixes`));
-    assert.match((await answer(turn, 'ann', { nothing: 'Only fixes', fixes: bugs })).body.error, new RegExp(`fixes: at most ${most},`));
-    const res = await answer(turn, 'ann', { nothing: 'Only fixes', fixes: bugs.slice(0, most) });
-    assert.equal(res.status, 200, res.body.error);
-    assert.equal(res.body.fixes.length, most);
+// ------------------------------------------------------------------- how much to take on (KB-153)
+
+const builders = (count) => [{ agent: 'ann', roles: ['plan'] }, { agent: 'bob', roles: ['review'] }, ...Array.from({ length: count }, (_, i) => ({ agent: `b${i}`, roles: ['implement'] }))];
+const view = { participants: '', editing: null, draft: '', ago: () => 'now', fullDate: () => '', onPick: () => {}, taskLink: (k) => k, bets: { open: new Set(), stopping: null, reason: '' } };
+const text = (html) => html.replace(/<[^>]+>/g, ' ').replaceAll('&#39;', "'").replace(/\s+/g, ' ');
+
+test('whoever chooses decides how many bets and fixes to take on, and says why, which people see', async () => {
+  const { key, refs } = await lead({ kinds: ['use', 'use', 'use', 'use', 'use'], participants: builders(1) });
+  const bugs = [];
+  for (let i = 0; i < 12; i++) bugs.push({ task: (await post('/api/tasks', { project: key, title: `Bug ${i}`, type: 'bug' }, 'ann')).body.key, caused_by: 'unknown' });
+  const turn = await next(key, 'ann');
+  assert.match(turn.guidance, /How many bets and fixes you take on is yours to decide/);
+  assert.doesNotMatch(turn.guidance, /at most \d+ (bets|fixes)|room for|up to \d+ as fixes/);
+  assert.match(turn.answer_format.how_much, /why not more or less/);
+  const all = { bets: refs.map((ref, i) => bet(ref, { title: `Bet ${i}` })), fixes: bugs, ranking: 'Trust', not_picked: ['Speed: nobody asked'], no_research: 'Nobody could look' };
+  assert.match((await answer(turn, 'ann', all)).body.error, /how_much: how much you take on now, and why not more or less/);
+  assert.match((await answer(turn, 'ann', { nothing: 'Only fixes', fixes: bugs.slice(0, 1) })).body.error, /how_much:/, 'also with fixes alone');
+  const why = 'All of it: every one is in a file of its own <img src=x>';
+  const res = await answer(turn, 'ann', { ...all, how_much: why });
+  assert.equal(res.status, 200, res.body.error);
+  assert.deepEqual([res.body.bets.length, res.body.fixes.length], [5, 12], 'one agent builds, and that sets no limit');
+  const now = await leadOf(key);
+  assert.equal(now.bets.open.length, 5);
+  assert.equal(now.bets.last_choice.how_much, why);
+  const html = leadHtml(now, view);
+  assert.doesNotMatch(html, /<img/);
+  assert.match(text(html), /How much, and why: All of it: every one is in a file of its own/);
+  assert.match(text(html), /The lead decides how many it takes on at once/);
+  assert.doesNotMatch(text(html), /are open at a time|undefined/);
+});
+
+test('an answer that is broken does not fill the board', async () => {
+  const { key, refs } = await lead();
+  const turn = await next(key, 'ann');
+  const { error } = (await answer(turn, 'ann', choice(Array(51).fill(bet(refs)), { fixes: Array(60).fill({}) }))).body;
+  assert.match(error, /bets: 51 in one answer looks like a mistake \(at most 50\); fixes: 60 in one answer/);
+  assert.ok(error.length < 400, 'and it is not told what is wrong with each');
+  assert.equal((await leadOf(key)).bets.open.length, 0);
+});
+
+test('open bets do not keep the lead from choosing, however many there are', async () => {
+  const { key, refs } = await lead({ kinds: ['use', 'use', 'use', 'use'], participants: [{ agent: 'ann', roles: ['plan'] }, ...builders(6).slice(1)] });
+  await answer(await next(key, 'ann'), 'ann', choice(refs.map((ref, i) => bet(ref, { title: `Bet ${i}` })), { no_research: 'Nobody could look' }));
+  for (const _ of refs) await answer(await next(key, 'bob'), 'bob', verdict('accept'));
+  for (const [i] of refs.entries()) await handIn((await task(key, `B-00${i + 1}`)).key, `b${i}`);
+  assert.deepEqual((await leadOf(key)).bets.open.map((b) => b.state), Array(4).fill('accepted'));
+  const fresh = await finding(key);
+  const turn = await next(key, 'ann');
+  assert.equal(turn.action, 'choose', JSON.stringify(turn).slice(0, 300));
+  assert.deepEqual(turn.findings.map((f) => f.ref), [fresh]);
+  assert.equal((await answer(turn, 'ann', choice([bet(fresh)], { no_research: 'Nobody could look' }))).body.bets[0], 'B-005');
+});
+
+test('the choosing turn has the facts for how much to take on: who can build, what is ready, and what waits how long for what', async () => {
+  const key = 'BETEAM';
+  const repo = await kit.project(key, { merge_queue: true });
+  await s.director('PATCH', `/api/projects/${key}/brief`, BRIEF);
+  const team = [{ agent: 'ann', roles: ['plan', 'implement'] }, { agent: 'cat', roles: ['implement'] }, { agent: 'dan', roles: ['implement'] }, { agent: 'bob', roles: ['review'] }];
+  assert.equal((await s.director('POST', `/api/projects/${key}/loop/start`, { mode: 'lead', participants: team, config: { look_turns: 0 } })).status, 200);
+  const minutesAgo = (m) => new Date(Date.now() - m * 60_000).toISOString();
+  const id = s.app.kanban.projectRow(key).id;
+  const numberOf = (ref) => Number(ref.split('-')[1]);
+  const handedIn = (ref, m) => sql("UPDATE tasks SET handoff = json_set(handoff, '$.submitted_at', ?) WHERE project_id = ? AND number = ?", minutesAgo(m), id, numberOf(ref));
+  // One is accepted and waits for its merge, one was checked and waits for its review, and two wait for their check.
+  const merging = (await kit.work(repo, key, { 'a.txt': 'one\n' })).key;
+  const reviewing = (await kit.work(repo, key, { 'b.txt': 'two\n' })).key;
+  await kit.run(key);
+  await kit.review(merging, 'accept');
+  const checking = [(await kit.work(repo, key, { 'c.txt': 'three\n' })).key, (await kit.work(repo, key, { 'd.txt': 'four\n' })).key];
+  const doing = await task(key);
+  await post(`/api/tasks/${doing.key}/claim`, {}, 'cat');
+  await task(key, undefined, { depends_on: [doing.key] });
+  sql("UPDATE runner_jobs SET created_at = ? WHERE project_id = ? AND kind = 'merge'", minutesAgo(5), id);
+  handedIn(reviewing, 90);
+  sql("UPDATE tasks SET handoff = json_set(handoff, '$.proof.at', ?) WHERE project_id = ? AND number = ?", minutesAgo(20), id, numberOf(reviewing));
+  handedIn(checking[0], 50);
+  handedIn(checking[1], 10);
+  const parked = await task(key);
+  await post(`/api/tasks/${parked.key}/claim`, {}, 'dan');
+  sql("INSERT INTO questions (task_id, question, asked_by, asked_at) VALUES ((SELECT id FROM tasks WHERE project_id = ? AND number = ?), 'Which one?', 'dan', ?)", id, numberOf(parked.key), minutesAgo(120));
+  await post(`/api/projects/${key}/loop/resting`, { agent: 'dan', until: new Date(Date.now() + 3_600_000).toISOString(), reason: 'usage limit' }, 'dan');
+  await finding(key);
+  const turn = await next(key, 'ann');
+  assert.equal(turn.action, 'choose', JSON.stringify(turn).slice(0, 300));
+  assert.deepEqual(turn.team, {
+    agents_that_build: 3,
+    can_build_now: 2,
+    tasks: { unfinished: 7, ready: 0, blocked: 1, being_built: 1 },
+    waiting_for: {
+      check: { tasks: 2, longest_minutes: 50, average_minutes: 30 },
+      review: { tasks: 1, longest_minutes: 20, average_minutes: 20 },
+      merge: { tasks: 1, longest_minutes: 5, average_minutes: 5 },
+      person: { tasks: 1, longest_minutes: 120, average_minutes: 120 },
+    },
+  });
+  assert.match(turn.guidance, /"team" has the facts for that/);
+  const prompt = buildTextPrompt(turn, { project: key, agent: 'ann' });
+  assert.match(prompt, /## The team, and what waits\n- Agents that build: 3, of which 2 can work now\n- Unfinished tasks: 7\. Ready to build: 0\. Blocked: 1\. Being built: 1\n- Waiting for a check: 2 \(the longest for 50 minutes, on average 30\)\n/);
+  assert.doesNotMatch(prompt, /undefined|\[object|NaN/);
+});
+
+test('a long queue is for the lead to weigh: the board lets it choose, and it can say "later"', async () => {
+  const { key } = await lead({ kinds: ['use'] });
+  const queue = [];
+  for (let i = 0; i < 8; i++) queue.push((await task(key)).key);
+  for (const ref of queue) await handIn(ref, 'ann');
+  const turn = await next(key, 'ann');
+  assert.equal(turn.action, 'choose');
+  assert.equal(turn.team.waiting_for.review.tasks, 8);
+  assert.match(turn.guidance, /say so in "later"/);
+  assert.match(turn.answer_format.later.at_most_unfinished, /Now it is 8/);
+  const later = (at_most_unfinished, why = 'The report needs a bet, but 8 tasks wait for bob <img src=x>') => ({ ranking: 'Trust', not_picked: ['Speed: nobody asked'], later: { why, at_most_unfinished } });
+  for (const no of [8, -1, 2.5, 'soon']) assert.match((await answer(turn, 'ann', later(no))).body.error, /later\.at_most_unfinished: .* a whole number from 0 to 7/);
+  assert.equal((await answer(turn, 'ann', later(6))).status, 200);
+
+  const said = /ann chooses again once at most 6 tasks are unfinished: The report needs a bet, but 8 tasks wait for bob/;
+  const accept = async () => {
+    const { task: t } = await next(key, 'bob');
+    assert.equal((await post(`/api/tasks/${t.key}/review`, { verdict: 'accept', comment: 'Tried it' }, 'bob')).status, 200);
+  };
+  for (const left of [8, 7]) {
+    assert.equal((await next(key, 'ann')).action, 'wait', `${left} are unfinished`);
+    const now = await leadOf(key);
+    assert.match(now.now, said);
+    assert.equal(now.rest, null);
+    assert.deepEqual([now.bets.last_choice.later.at_most_unfinished, now.bets.last_choice.nothing], [6, undefined]);
+    assert.doesNotMatch(leadHtml(now, view), /<img/);
+    assert.match(text(leadHtml(now, view)), /The last choice: left for later .*Why not now: The report needs a bet, but 8 tasks wait for bob .*It chooses again once at most 6 tasks are unfinished\./);
+    await accept();
   }
+  const again = await next(key, 'ann');
+  assert.equal(again.action, 'choose', 'without new evidence, since the last choice left this for later');
+  assert.deepEqual(again.findings.map((f) => f.ref), ['F-001']);
+  assert.ok((await activity(key)).some((a) => a.action === 'lead_chose' && /8 tasks wait/.test(a.detail.later)));
+  // Put off once more, in words alone: then it is one task fewer than now.
+  assert.equal((await answer(again, 'ann', { later: 'Still too much' })).status, 200);
+  assert.equal((await leadOf(key)).bets.last_choice.later.at_most_unfinished, 5);
+  assert.equal((await next(key, 'ann')).action, 'wait');
+  // New evidence is a reason of its own, as always.
+  await finding(key);
+  assert.equal((await next(key, 'ann')).action, 'choose');
+});
+
+test('"later" leads to a new choice when the last task is done, and not to a rest', async () => {
+  // It would look for evidence, if it had to.
+  const { key } = await lead({ kinds: ['use'], participants: TWO });
+  await s.director('PATCH', `/api/projects/${key}/loop`, { config: { look_turns: 3 } });
+  const only = await task(key);
+  await handIn(only.key, 'ann');
+  const id = s.app.kanban.projectRow(key).id;
+  const look = await next(key, 'ann');
+  assert.equal(look.action, 'look');
+  sql("UPDATE lead_turns SET status = 'done', answer = '{}', ended_at = started_at WHERE id = ?", look.lead_turn.id);
+  let turn = await next(key, 'ann');
+  while (turn.action === 'look') {
+    sql("UPDATE lead_turns SET status = 'done', answer = '{}', ended_at = started_at WHERE id = ?", turn.lead_turn.id);
+    turn = await next(key, 'ann');
+  }
+  assert.equal(turn.action, 'choose');
+  assert.equal((await answer(turn, 'ann', { later: { why: 'Too much waits for its check already', at_most_unfinished: 0 } })).status, 200);
+  assert.equal((await next(key, 'ann')).action, 'wait', 'and it takes no look meanwhile, since there is something to choose from');
+  await next(key, 'bob');
+  assert.equal((await post(`/api/tasks/${only.key}/review`, { verdict: 'accept', comment: 'Tried it' }, 'bob')).status, 200);
+  assert.match((await leadOf(key)).now, /The last choice left something for later, and now there is room for it\./);
+  turn = await next(key, 'ann');
+  assert.equal(turn.action, 'choose');
+  assert.equal(s.app.kanban.rests.active(id, 'nothing'), null);
+  // With nothing left to wait for, "later" would only bring the same question back.
+  assert.equal(turn.answer_format.later, undefined);
+  assert.doesNotMatch(turn.guidance, /"later"/);
+  assert.match((await answer(turn, 'ann', { later: 'Not now' })).body.error, /later: nothing is under way that gets done by itself/);
+  assert.equal((await answer(turn, 'ann', { nothing: 'Not worth it after all' })).status, 200);
+  await next(key, 'ann');
+  assert.equal(s.app.kanban.rests.active(id, 'nothing').note, 'Nothing was worth building: Not worth it after all');
+});
+
+test('"later" does not wait for good for work that only a person can move, nor for findings that are gone', async () => {
+  const stuck = await lead({ kinds: ['use'] });
+  const [moves, held] = [await task(stuck.key), await task(stuck.key)];
+  for (const { key: ref } of [moves, held]) await handIn(ref, 'ann');
+  await answer(await next(stuck.key, 'ann'), 'ann', { later: { why: 'Both first', at_most_unfinished: 0 } });
+  await next(stuck.key, 'bob');
+  await post(`/api/tasks/${moves.key}/review`, { verdict: 'accept', comment: 'Tried it' }, 'bob');
+  assert.equal((await next(stuck.key, 'ann')).action, 'wait');
+  await s.director('PATCH', `/api/tasks/${held.key}`, { needs_review: true });
+  const turn = await next(stuck.key, 'ann');
+  assert.equal(turn.action, 'choose', JSON.stringify(turn).slice(0, 300));
+  assert.equal(turn.team.waiting_for.person.tasks, 1);
+  assert.equal(turn.answer_format.later, undefined, 'or it would be asked again at once');
+  assert.match((await answer(turn, 'ann', { later: 'Not now' })).body.error, /gets done by itself/);
+
+  const gone = await lead({ kinds: ['use'] });
+  await handIn((await task(gone.key)).key, 'ann');
+  await answer(await next(gone.key, 'ann'), 'ann', { later: 'First this' });
+  assert.match((await leadOf(gone.key)).now, /ann chooses again once every task is finished: First this/);
+  await s.director('PATCH', `/api/projects/${gone.key}/findings/F-001`, { state: 'wrong', reason: 'Looked again' });
+  assert.doesNotMatch((await leadOf(gone.key)).now, /chooses again/);
+  await s.director('PATCH', `/api/projects/${gone.key}/loop`, { config: { look_turns: 1 } });
+  assert.equal((await next(gone.key, 'ann')).action, 'look', 'so it looks for something else');
+});
+
+test('fixes can go ahead while the bet is left for later', async () => {
+  const { key } = await lead({ kinds: ['use'] });
+  await handIn((await task(key)).key, 'ann');
+  const bug = (await post('/api/tasks', { project: key, title: 'A bug', type: 'bug' }, 'ann')).body.key;
+  const turn = await next(key, 'ann');
+  const body = { fixes: [{ task: bug, caused_by: 'unknown' }], how_much: 'One fix in another file', later: { why: 'The report is being changed', at_most_unfinished: 2 } };
+  assert.match((await answer(turn, 'ann', body)).body.error, /from 0 to 1/, 'with the fix there are two');
+  assert.equal((await answer(turn, 'ann', { ...body, later: { ...body.later, at_most_unfinished: 1 } })).status, 200);
+  assert.equal((await next(key, 'ann')).task.key, bug);
+  await post(`/api/tasks/${bug}/submit`, { summary: 'Ready' }, 'ann');
+  assert.equal((await next(key, 'ann')).action, 'wait');
+  const { task: t } = await next(key, 'bob');
+  await post(`/api/tasks/${t.key}/review`, { verdict: 'accept', comment: 'Tried it' }, 'bob');
+  assert.equal((await next(key, 'ann')).action, 'choose');
+});
+
+test('a finding is not chosen again while the bet on it waits for its result', async () => {
+  const { key, refs, epic } = await accepted({ kinds: ['use'] }, { measured_in: 'history', check_after_days: 7 }, { no_research: 'Nobody could look' });
+  await finish((await task(key, epic)).key);
+  await next(key, 'ann');
+  assert.equal((await betOf(key, 'B-001')).state, 'built');
+  assert.equal((await next(key, 'ann')).action, 'wait');
+  const fresh = await finding(key);
+  const turn = await next(key, 'ann');
+  assert.deepEqual([turn.findings.map((f) => f.ref), turn.under_way.bets.map((b) => [b.ref, b.state])], [[fresh], [['B-001', 'built']]]);
+  const why = new RegExp(`${refs[0]} is under way already: B-001 rests on it, and its result isn't in yet`);
+  assert.match((await answer(turn, 'ann', choice([bet(refs[0])], { no_research: 'None' }))).body.error, why);
+  assert.match((await answer(turn, 'ann', { nothing: 'A fix', how_much: 'One', fixes: [{ finding: refs[0], title: 'It works', criteria: ['It does'], caused_by: 'unknown' }] })).body.error, why);
+  sql("UPDATE bets SET state = 'no_help' WHERE project_id = (SELECT id FROM projects WHERE key = ?)", key);
+  const res = await answer(turn, 'ann', choice([bet(refs[0])], { no_research: 'None' }));
+  assert.equal(res.status, 200, res.body.error);
+});
+
+test('with very many bets under way, the choosing turn says how many it leaves out', async () => {
+  const { key } = await accepted();
+  await handIn((await task(key, 'B-001')).key, 'ann');
+  const terms = JSON.stringify({ helps: 'x', expected: 'What people should get from it. '.repeat(20), measure: 'Count it in the reports. '.repeat(20) });
+  for (let i = 2; i <= 40; i++) sql("INSERT INTO bets (project_id, number, kind, title, terms, state, authors, created_at, updated_at) SELECT id, ?, 'change', ?, ?, 'built', '[\"cat\"]', '2026', '2026' FROM projects WHERE key = ?", i, `Bet ${i}`, terms, key);
+  await finding(key);
+  const { under_way: underWay, ...turn } = await next(key, 'ann');
+  assert.equal(turn.action, 'choose');
+  assert.equal(underWay.bets[0].ref, 'B-001', 'what is being built comes first');
+  assert.ok(underWay.bets.length >= 8 && JSON.stringify(underWay.bets).length <= 7000, `${underWay.bets.length} bets`);
+  assert.equal(underWay.bets.length + underWay.more_bets, 40);
+  assert.match(buildTextPrompt({ ...turn, under_way: underWay }, { project: key, agent: 'ann' }), new RegExp(`\\n- and ${underWay.more_bets} more bets\\n`));
 });
 
 test('whoever challenges a bet or plans its tasks sees what else is under way', async () => {

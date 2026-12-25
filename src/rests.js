@@ -150,8 +150,8 @@ export class Rests {
     if (!choice || this.active(project.id, 'nothing')) return;
     const last = this.last(project.id, 'nothing');
     if (last && last.started_at >= choice.ended_at) return;
-    const { nothing, result } = JSON.parse(choice.answer);
-    if (nothing) return;
+    const { nothing, later, result } = JSON.parse(choice.answer);
+    if (nothing || later) return;
     const bets = (result?.bets ?? []).map((ref) => ({ ref, state: this.kanban.bets.row(project.id, ref).state }));
     // One that is still being built or checked can still come through.
     const fixes = (result?.fixes ?? []).map((key) => {

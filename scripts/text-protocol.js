@@ -66,11 +66,19 @@ const resultsText = (k) =>
   `${k.from}: ${k.helped} helped, ${k.not_enough} not enough, ${k.no_help} didn't help, ${k.cant_tell} can't tell${k.trials ? ` (${k.trials} of them trials by an agent)` : ''}. ${k.says}.${k.checked_by_builder.results ? ` Apart from that ${k.checked_by_builder.results} checked by an agent that built part of it, of which ${k.checked_by_builder.helped} helped.` : ''}`;
 
 // What is still being built, checked or merged, so that nobody chooses or plans it again.
-const underWayText = ({ tasks = [], more_tasks: more, bets = [] }) =>
+const underWayText = ({ tasks = [], more_tasks: more, bets = [], more_bets: moreBets }) =>
   bullets([
     ...tasks.map((t) => `${t.key} (${[t.status, t.bet, ...(t.findings ?? [])].filter(Boolean).join(', ')}): ${t.title}. ${has(t.files) ? `Files: ${t.files.join(', ')}${t.more_files ? ` and ${t.more_files} more` : ''}` : 'Its files are not known yet'}`),
-    ...(more ? [`and ${more} more tasks`] : []),
+    ...(more ? [`and ${more} more task${more === 1 ? '' : 's'}`] : []),
     ...bets.map((b) => `${b.ref} (${b.state}, rests on ${b.rests_on.join(', ') || 'nothing any more'}): ${b.title}. Should change: ${b.expected}. Measured by: ${b.measure}`),
+    ...(moreBets ? [`and ${moreBets} more bet${moreBets === 1 ? '' : 's'}`] : []),
+  ]);
+// Who can build, and what the unfinished work waits for: the facts for how much to take on.
+const teamText = ({ agents_that_build: all, can_build_now: able, tasks, waiting_for: waiting }) =>
+  bullets([
+    `Agents that build: ${all}, of which ${able} can work now`,
+    `Unfinished tasks: ${tasks.unfinished}. Ready to build: ${tasks.ready}. Blocked: ${tasks.blocked}. Being built: ${tasks.being_built}`,
+    ...Object.entries(waiting).map(([what, w]) => `Waiting for a ${what}: ${w.tasks}${w.tasks ? ` (the longest for ${w.longest_minutes} minutes, on average ${w.average_minutes})` : ''}`),
   ]);
 
 // The material of the turns about bets (src/bets.js).
@@ -82,6 +90,7 @@ function betSections(turn) {
     section('Finished in between, and not part of it', has(turn.also_changed) ? bullets(turn.also_changed) : ''),
     section('The two periods', turn.periods ? bullets(Object.entries(turn.periods).map(([name, p]) => `${name}: from ${p.from} to ${p.to}`)) : ''),
     section('What the board counted', !turn.counted ? '' : turn.counted.before ? bullets(['before', 'after'].map((name) => `${name}: ${turn.counted[name].count} in ${turn.counted[name].days} days, in which ${turn.counted[name].submitted} pieces of work were submitted`)) : `${turn.counted.count} in the last ${turn.counted.days} days. ${turn.counted.claim ?? ''}`),
+    section('The team, and what waits', turn.team ? teamText(turn.team) : ''),
     section('Under way', turn.under_way ? underWayText(turn.under_way) : ''),
     section('Open work', boardText(turn.open_work)),
     section('On the board already, perhaps', boardText(turn.on_the_board)),
