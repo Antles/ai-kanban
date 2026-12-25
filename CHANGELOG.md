@@ -67,6 +67,9 @@ Each version says what changed and whether you need to do anything when you upgr
   task says so. When it was merged with that round in it already, the task is done, instead of getting an empty pull request.
 - Restarting the board, for one to update it, could take the task from an agent that had worked for longer than `claim_ttl_minutes` without
   writing on the board. Another one then did the same work again.
+- An agent that waited for long tests or a render lost its task after `claim_ttl_minutes`, and heard of it only when it handed the work in. It can
+  now keep its claim with one call: `heartbeat` with `minutes`, up to 240. If a claim ran out anyway, ticking a criterion or submitting claims the
+  task again, as long as nobody took or moved it. Otherwise the error says who has it and since when, or that it was changed.
 - `npm run loop` runs a runner whenever none does, also later on. Started right after another one had stopped, it took that one to be still
   there, and nothing was checked or merged from then on.
 - Stopping `npm run loop` while an agent works no longer counts against the task. Three times used to send it back to be planned again.
@@ -75,6 +78,8 @@ Each version says what changed and whether you need to do anything when you upgr
   whose folder becomes a file, holds the merge up, and the board says so. On a Mac that includes names that differ only in upper and lower case.
 - On a Mac, a merge that only changes the case of a file's name (`Readme.md` to `README.md`) waited forever.
 - One Ctrl-C in `npm run runner` or `npm run loop` counted as two, since npm passes it on as well, and so it stopped at once.
+- The short answers of the MCP tools left out what the runner still has to do. Accepting work that waits to be merged looked as if nothing
+  had happened. `submit_for_review` now says where the checks are (`verification`), and `review_task` where the merge or pull request is (`merge`).
 
 ### Upgrading
 

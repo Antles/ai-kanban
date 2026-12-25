@@ -70,7 +70,8 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    to atomically lock `review_assignee` and get a full review briefing (`agent_brief`, `checks`, `decisions`, `diff_stat`).
    You can also inspect `GET /api/tasks/:key/diff`. Judge the work, don't rubber-stamp it: read the handoff,
    the criteria and their evidence, look at the commit's diff, follow the `verify` steps and run the project's
-   `checks`. Then `POST /api/tasks/:key/review` (MCP `review_task`): `accept` moves it to `done`; `changes` sends it
+   `checks`. Then `POST /api/tasks/:key/review` (MCP `review_task`): `accept` moves it to `done` (with `merge_queue` or
+   `pull_requests` it stays in `review`, with `merge.state`, until it is merged: rule 13); `changes` sends it
    back to its agent as rework, with `feedback` naming every point to fix and what done looks like. Say in `feedback`
    what you verified when you accept. You never review your own latest submission (403), nor one marked
    `needs_review` (the Director asked for it). A handoff that flagged a problem, criteria left unticked and Director
@@ -98,7 +99,7 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    reason, and it doesn't count as a failed try.
    Waiting on a long check, test suite or render? Call `heartbeat` (`POST /api/tasks/:key/heartbeat`) with `minutes` (e.g. `60`, up to `240`)
    to keep your claim past the loop's `claim_ttl_minutes`; sleep still does not count, and the response tells you `held_until`.
-   If your claim does expire and nobody else took the task, `check_criteria` and `submit_for_review` claim it again for you (`reclaimed: true`, `note`);
+   If your claim does expire and nobody took or moved the task, `check_criteria` and `submit_for_review` claim it again for you (`reclaimed: true`, `note`);
    if someone else took it meanwhile, the error names who and when.
    If the loop keeps waiting on a participant that has run out of usage or gone silent, replace it with
    `loop_swap_agent` (`from`, `to`, `reason`; `POST /api/projects/:key/loop/swap`): the newcomer takes its seat and
@@ -490,9 +491,10 @@ Tools: `list_projects`, `create_project`, `get_board`, `list_tasks`, `get_task`,
 
 MCP is for agents, so the Director-only actions (project settings, the glossary import, backups) aren't tools there, and
 `review_task` works only in hands-off projects. Write tools (`create_task(s)`, `update_task`, `check_criteria`, `submit_for_review`, `review_task`, `recheck_context`,
-`release_task`, `create_epic`) answer compactly: `{key, status, changed, warnings?, violations?, unchecked_criteria?,
-awaiting_director?, missing_fields?}` (a new task gives its `title` instead of `changed`). Pass `verbose: true` for the
-full task. Reads are lean too: `list_tasks` returns summaries (key, title, status, type, priority, and when set labels,
+`release_task`, `create_epic`) answer compactly: `{key, status, changed, verification?, merge?, warnings?, violations?,
+unchecked_criteria?, awaiting_director?, missing_fields?}` (a new task gives its `title` instead of `changed`).
+`verification` and `merge` say, for a task in review, where the runner is with its checks and with landing it once it is
+accepted: `state`, and what it waits for or what went wrong. Pass `verbose: true` for the full task. Reads are lean too: `list_tasks` returns summaries (key, title, status, type, priority, and when set labels,
 epic, sprint, estimate, assignee, blocked, waiting_on_director, missing_fields, attachment ids; `full: true` for whole
 tasks), `get_task` leaves out the activity log unless you pass `activity: true`, and `list_projects` gives key, name,
 description and counts (settings are in `get_board`'s project and in briefings). HTTP responses are unchanged.

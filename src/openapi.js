@@ -1527,7 +1527,7 @@ export function buildOpenApi(baseUrl) {
       '/api/tasks/{ref}/review': {
         parameters: [taskRef],
         post: {
-          summary: 'Review verdict: accept (→ done) or changes (→ todo, back to its agent as rework). The Director, or in a hands-off project another agent',
+          summary: 'Review verdict: accept (→ done, with merge_queue or pull_requests once it is merged) or changes (→ todo, back to its agent as rework). The Director, or in a hands-off project another agent',
           description:
             'Without the project\'s hands_off, agents get 403: "Only the Director can accept or send back work (from the board). Tell the human it\'s ready." ' +
             'With it, any agent that never submitted the task may give the verdict; a task marked needs_review stays 403. Accepting a handoff that flagged a problem ' +
