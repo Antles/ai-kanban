@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { tempRepo } from './helpers.js';
+import { commitOnBranch, tempRepo } from './helpers.js';
 import { runRunner } from '../scripts/runner.js';
 
 export const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kanban-runner-'));
@@ -14,9 +14,7 @@ export const CHECK = { name: 'test', command: 'cat ok.txt && grep -qx ok ok.txt'
 
 export function runnerKit(getServer) {
   async function project(key, settings = {}, server = getServer()) {
-    const repo = tempRepo();
-    repo.git('config', 'user.name', 't');
-    repo.git('config', 'user.email', 't@t');
+    const repo = tempRepo({ named: true });
     repo.commit({ 'ok.txt': 'ok\n', 'a.txt': 'a\n' }, 'start');
     const res = await server.director('POST', '/api/projects', { key, name: key, repo_path: repo.dir, hands_off: true, checks: [CHECK], verification: true, ...settings });
     assert.equal(res.status, 201, JSON.stringify(res.body));
@@ -41,22 +39,19 @@ export function runnerKit(getServer) {
     return { key, commit, task: res.body };
   }
   function commitOn(repo, branch, files, from = 'main') {
-    const dir = path.join(repo.dir, '..', `${path.basename(repo.dir)}-${branch.replaceAll('/', '-')}`);
-    const exists = repo.git('branch', '--list', branch);
-    repo.git('worktree', 'add', '-q', ...(exists ? [dir, branch] : ['-b', branch, dir, from]));
-    for (const file of Object.keys(files).filter((f) => files[f] === null)) repo.git('-C', dir, 'rm', '-q', '--', file); // with its folder, if that is empty then
-    for (const [file, content] of Object.entries(files).filter(([, c]) => c !== null)) {
-      const place = path.join(dir, file);
-      fs.mkdirSync(path.dirname(place), { recursive: true });
-      fs.rmSync(place, { recursive: true, force: true }); // a link, or the empty folder of a submodule
-      if (typeof content.link === 'string') fs.symlinkSync(content.link, place);
-      else fs.writeFileSync(place, content);
-    }
+    if (files['.gitattributes']) return commitInFolder(repo, branch, files, from);
+    const there = fs.existsSync(path.join(repo.dir, '.git', 'refs', 'heads', branch));
+    return commitOnBranch(repo.dir, branch, files, there ? `refs/heads/${branch}` : from);
+  }
+  // As an agent does it. Git's filters, such as Git LFS, only see files that are in a folder.
+  function commitInFolder(repo, branch, files, from) {
+    const dir = `${repo.dir}-work`;
+    repo.git('worktree', 'add', '-q', '-b', branch, dir, from);
+    for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, file), text);
     repo.git('-C', dir, 'add', '-A');
     repo.git('-C', dir, 'commit', '-q', '-m', 'work');
-    const sha = repo.git('-C', dir, 'rev-parse', 'HEAD');
     repo.git('worktree', 'remove', '--force', dir);
-    return sha;
+    return repo.git('rev-parse', branch);
   }
   const review = (key, verdict, agent = 'bob', body = {}) => getServer().call('POST', `/api/tasks/${key}/review`, { verdict, feedback: 'looked at it', ...body }, agent);
   return { project, run, get, comments, work, commitOn, review };

@@ -10,10 +10,11 @@ import { fileURLToPath } from 'node:url';
 import { MIGRATIONS, openDb } from '../src/db.js';
 import { agentEnv } from '../scripts/agents.js';
 import { parseRunnerArgs, runRunner } from '../scripts/runner.js';
-import { startServer } from './helpers.js';
+import { cheapPasswords, startServer } from './helpers.js';
 import { CHECK, runnerKit, workDir } from './runner-helpers.js';
 
 const PASSWORD = 'correct horse battery';
+cheapPasswords();
 const tempDir = (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kanban-machines-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

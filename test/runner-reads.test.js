@@ -36,10 +36,8 @@ const until = async (what, check, ms = 10_000) => {
 };
 
 function newRepo(files = { 'ok.txt': 'ok\n' }) {
-  const repo = tempRepo();
+  const repo = tempRepo({ named: true });
   repo.dir = fs.realpathSync(repo.dir);
-  repo.git('config', 'user.name', 't');
-  repo.git('config', 'user.email', 't@t');
   repo.commit(files, 'start');
   cleanups.push(repo.remove);
   return repo;

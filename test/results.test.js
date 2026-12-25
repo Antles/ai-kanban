@@ -725,9 +725,7 @@ test('which of the two is newer changes from trial to trial, and a trial does no
 const kit = runnerKit(() => s);
 // A bet in a project with a merge queue, and what lands for it through the real runner: lands(files, again) → {key, sha}.
 async function queued(bet = {}) {
-  const repo = tempRepo();
-  repo.git('config', 'user.name', 't');
-  repo.git('config', 'user.email', 't@t');
+  const repo = tempRepo({ named: true });
   const base = repo.commit({ 'app.js': 'old\n' });
   const it = await accepted({ settings: { repo_path: repo.dir, merge_queue: true, verification: true }, bet, commit: base });
   const reopen = async (task) => {

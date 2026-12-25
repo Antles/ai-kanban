@@ -4,17 +4,16 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { Accounts, hashPassword } from '../src/accounts.js';
+import { Accounts } from '../src/accounts.js';
 import { boardFetch } from '../scripts/board-fetch.js';
 import { boardApi } from '../scripts/loop-worker.js';
 import { runnerClient } from '../scripts/runner.js';
 import { PAUSE_MS, RULES, RequestLimit, WrongTries, addressGroup, clientAddress, inTurn, inWords, parseProxies, waitAfter } from '../src/limits.js';
-import { startServer } from './helpers.js';
+import { cheapPasswords, startServer } from './helpers.js';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PASSWORD = 'correct horse battery';
-// Checking a real one takes a tenth of a second, and these tests check hundreds.
-const CHEAP = await hashPassword(PASSWORD, { N: 1024, r: 8, p: 1 });
+cheapPasswords();
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
 
@@ -52,13 +51,10 @@ async function teamBoard(t, opts) {
   const ann = b.from('10.0.0.1');
   assert.equal((await ann.call('POST', '/api/links/accept', { secret: new Accounts(b.s.app.kanban).setupLink().secret, username: 'ann', password: PASSWORD })).status, 201);
   assert.equal((await ann.call('POST', '/api/projects', { key: 'APP', hands_off: true })).status, 201);
-  const cheap = () => b.s.app.kanban.q('UPDATE users SET password_hash = ?').run(CHEAP);
-  cheap();
   const member = async (username, address) => {
     const { secret } = (await ann.call('POST', '/api/teams/1/invites', { role: 'member' })).body;
     const who = b.from(address);
     assert.equal((await who.call('POST', '/api/links/accept', { secret, username, password: PASSWORD })).status, 201);
-    cheap();
     return who;
   };
   return { ...b, ann, member };

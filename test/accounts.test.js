@@ -8,11 +8,14 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { listBackups, restoreBackup } from '../src/backups.js';
-import { hashPassword, passwordMatches } from '../src/accounts.js';
-import { startServer } from './helpers.js';
+import { PASSWORD_COST, hashPassword, passwordMatches } from '../src/accounts.js';
+import { cheapPasswords, startServer } from './helpers.js';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PASSWORD = 'correct horse battery';
+// What a password costs on a real board. Only the test about how they are stored needs it.
+const REAL = { ...PASSWORD_COST };
+cheapPasswords();
 
 const server = async (t, opts) => {
   const s = await startServer(opts);
@@ -143,6 +146,8 @@ test('an invite works once, can be cancelled, and expires', async (t) => {
 });
 
 test('passwords and secrets are stored only as hashes, each password with its own salt', async (t) => {
+  Object.assign(PASSWORD_COST, REAL);
+  t.after(cheapPasswords);
   const { s, ann } = await teamBoard(t);
   const bob = await join(s, ann, 'bob');
   const { db } = s.app.kanban;

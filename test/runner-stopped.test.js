@@ -109,9 +109,7 @@ test('a runner that is stopped ends its check, clears up, and hands the merge ba
 });
 
 test('what a runner that was killed left behind is cleared up, and nothing of anybody else\'s', async () => {
-  const repo = tempRepo();
-  repo.git('config', 'user.name', 't');
-  repo.git('config', 'user.email', 't@t');
+  const repo = tempRepo({ named: true });
   repo.commit({ 'a.txt': 'a\n' }, 'Start');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kanban-swept-'));
   // The person's own worktree, on a drive that isn't connected now.

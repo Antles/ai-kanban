@@ -7,9 +7,10 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { restoreBackup } from '../src/backups.js';
 import { actingAs } from '../src/tokens.js';
-import { startServer } from './helpers.js';
+import { cheapPasswords, startServer } from './helpers.js';
 
 const PASSWORD = 'correct horse battery';
+cheapPasswords();
 
 // A signed-in person. call() sends their cookie.
 function person(s) {

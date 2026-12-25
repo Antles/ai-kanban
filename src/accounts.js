@@ -7,8 +7,9 @@ import { ApiError, now, oneOf, text } from './validate.js';
 import { TEAM_ROLES } from './teams.js';
 
 const scrypt = promisify(crypto.scrypt);
-// Stored with each hash, so raising them later doesn't lock anyone out.
-const COST = { N: 32768, r: 8, p: 3 };
+// Stored with each hash, so raising them later doesn't lock anyone out. An object only so that tests about other things can lower it: no
+// setting does.
+export const PASSWORD_COST = { N: 32768, r: 8, p: 3 };
 const MAX_MEMORY = 128 * 1024 * 1024;
 const MIN_PASSWORD = 10;
 
@@ -30,7 +31,7 @@ export const sameSecret = (a, b) => crypto.timingSafeEqual(Buffer.from(hashSecre
 const inFuture = (ms) => new Date(Date.now() + ms).toISOString();
 const clean = (password) => password.normalize('NFKC');
 
-export async function hashPassword(password, cost = COST) {
+export async function hashPassword(password, cost = PASSWORD_COST) {
   const salt = crypto.randomBytes(16);
   const key = await inTurn(() => scrypt(clean(password), salt, 32, { ...cost, maxmem: MAX_MEMORY }));
   return ['scrypt', cost.N, cost.r, cost.p, salt.toString('base64url'), key.toString('base64url')].join('$');
