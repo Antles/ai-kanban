@@ -204,7 +204,9 @@ export class RunnerJobs {
 
   // The run of the checks on submitted work that a merge can rest on, if the merged files turn out to be the ones it ran on: it passed the
   // same checks on this commit, after the same setup command, with the same time limit, runner and machine, and no verify or merge on record
-  // failed a check on this commit, whatever the project's checks were then and whether or not others ran beside it. The run's own record says so, not the settings of today. null when any of that differs or isn't known.
+  // failed a check on this commit, whatever the project's checks were then and whether or not others ran beside it. Nothing ran beside it when it
+  // passed: a check can also pass on what another job has started. The run's own record says so, not the settings of today. null when any of that
+  // differs or isn't known.
   // job: the merge, as handed out. now: {setup, identity, timeoutMs, signed} of it.
   provingRun(job, { setup, identity, timeoutMs = null, signed }) {
     if (job.kind !== 'merge' || job.checks === '[]' || !identity || timeoutMs === null) return null;
@@ -215,6 +217,7 @@ export class RunnerJobs {
     ).all(job.task_id, job.commit_sha);
     if (ran.some((j) => readJson(j.result, {}).checks?.some((c) => !c.passed || c.beside_others))) return null;
     const was = readJson(run.result, {});
+    if (was.most_at_once !== 1) return null;
     const sameRunner = run.token_id === job.token_id && (job.token_id !== null || run.runner === job.runner);
     const sameMachine = was.identity?.machine === identity.machine && was.identity?.runner === identity.runner;
     return sameRunner && sameMachine && was.setup_command === setup && was.timeout_ms === timeoutMs && (was.signed === true || !signed) ? run : null;
@@ -682,6 +685,8 @@ export class RunnerJobs {
   heartbeat(id, runnerName, input, { signed = false, token = null } = {}) {
     const runner = requireAgent(runnerName);
     const scale = normScale(input?.scale);
+    // Before the transaction, so that it stays when the runner is refused. It asks this right before it lands something, too.
+    this.sweep();
     let shown = [];
     const out = this.kanban.tx(() => {
       const job = this.runningJob(id, runner, token, input?.lease);
@@ -804,6 +809,8 @@ export class RunnerJobs {
       // What the run was, for a later merge to compare with (provingRun). A runner from before this says none of them.
       ...(identity && { identity }),
       ...(timeoutMs !== null && { timeout_ms: timeoutMs }),
+      // How many jobs the runner had at once while these checks ran, this one included.
+      ...(input.most_at_once !== undefined && { most_at_once: num(input.most_at_once, 'most_at_once', { min: 1, max: 1000, integer: true }) }),
       ...(input.setup_command !== undefined && { setup_command: text(input.setup_command, 'setup_command', { max: 2000 }) || null }),
     };
     const pull = normPull(input.pull_request);
@@ -1052,9 +1059,13 @@ export class RunnerJobs {
     return this.runnersOf(project).find(isOnline);
   }
 
-  // Queued work whose task has left review (sent back, moved by hand) isn't work any more.
+  // Queued work whose task has left review (sent back, moved by hand) isn't work any more. Neither is what a runner is on, unless somebody has
+  // closed the task meanwhile: that doesn't say that its work isn't wanted.
   sweep() {
-    this.q("UPDATE runner_jobs SET status = 'cancelled', finished_at = ? WHERE status = 'queued' AND task_id IN (SELECT id FROM tasks WHERE status <> 'review')").run(now());
+    this.q(
+      `UPDATE runner_jobs SET status = 'cancelled', finished_at = ? WHERE (status = 'queued' AND task_id IN (SELECT id FROM tasks WHERE status <> 'review'))
+         OR (status = 'running' AND task_id IN (SELECT id FROM tasks WHERE status NOT IN ('review', 'done')))`,
+    ).run(now());
   }
 
   // Jobs a runner is on or could pick up now.
