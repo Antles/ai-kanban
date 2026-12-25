@@ -1,5 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { buildKickoffPrompt } from '../scripts/launch-gemini-loop.js';
+import { renderClaudeLoopCommand } from '../scripts/install-claude-loop.js';
 import { startServer } from './helpers.js';
 
 // A board with a running loop of ann and bob. Nothing here sleeps: a held call's waits are recorded, and the clock is moved past them.
@@ -126,4 +129,26 @@ test('a held call that is cancelled claims nothing', { timeout: 10_000 }, async 
   const key = await task();
   assert.equal((await answer).reason, 'The request was cancelled.');
   assert.equal((await get(key)).assignee, null);
+});
+
+test('every text for an agent in an open session says to wait 55 s', async (t) => {
+  const s = await startServer();
+  t.after(() => s.close());
+  const file = (name) => fs.readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
+  const app = file('public/app.js');
+  const from = app.indexOf('function openSessionPrompt(');
+  assert.notEqual(from, -1, 'public/app.js has openSessionPrompt');
+  const texts = {
+    'MCP instructions': [(await s.mcp('initialize', { protocolVersion: '2025-06-18' })).instructions, 1],
+    'loop_next_turn description': [(await s.mcp('tools/list')).tools.find((tool) => tool.name === 'loop_next_turn').description, 1],
+    'agent guide': [(await s.call('GET', '/api/guide')).body, 1],
+    'prompt in the Loop view': [app.slice(from, app.indexOf('\n}', from)), 2],
+    'prompt for the second window': [buildKickoffPrompt('APP', 'codex'), 2],
+    'installed /kanban-loop': [renderClaudeLoopCommand({}), 2],
+    "this repo's /kanban-loop": [file('.claude/commands/kanban-loop.md'), 2],
+  };
+  for (const [name, [text, times]] of Object.entries(texts)) {
+    const said = [...text.matchAll(/wait_seconds\W*(\d+)/g)].map((m) => Number(m[1]));
+    assert.deepEqual(said, Array(times).fill(55), name);
+  }
 });
