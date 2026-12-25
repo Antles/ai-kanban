@@ -7,6 +7,10 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### New
 
+- **Several checks at once.** The runner, also the one that `npm run lead` and `npm run loop` start, finds out by itself how many checks to
+  run side by side: more when work waits and the computer has room, fewer when the load gets high, checks get slow, or one fails and passes
+  when run again. The log, the Loop view and the activity say how many and why. Merges into one branch still go one at a time. Nothing for
+  you to do. To fix the number, use `--checks <n>`, or `--concurrency <n>` with `npm run runner`, which did one at a time until now.
 - Long briefings reach Claude Code agents in the tool's answer, not as a file: `claim_task`, `claim_next_task`, `claim_review` and
   `loop_next_turn` declare a limit of 100,000 characters (Claude Code's own is 50,000). Nothing for you to do; an agent that is already
   connected gets it when it reconnects.

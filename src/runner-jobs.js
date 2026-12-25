@@ -377,9 +377,11 @@ export class RunnerJobs {
     return { key: keyOfRunner({ name: runner, token_id: token }), name: runner, token, owner };
   }
 
-  // token: the id of the runner's token on a team board. lists: projects are all it has, so none means none.
+  // token: the id of the runner's token on a team board. lists: projects are all it has, so none means none. Returns the ids of the projects
+  // whose page shows another number of checks at once now, for rescaled.
   touch(runner, projects, signed, token = null, lists = false, scale = null, logProjectIds = null) {
     const before = token && this.presence(token);
+    let shown = [];
     const prevRow = scale ? this.q('SELECT projects FROM runners WHERE name = ? AND COALESCE(token_id, 0) = ?').get(runner, token ?? 0) : null;
     const prevScale = scale ? this.q('SELECT at_once FROM runner_scale WHERE name = ? AND token_id = ?').get(runner, token ?? 0) : null;
     this.q(
@@ -395,13 +397,13 @@ export class RunnerJobs {
         const ids = logProjectIds ?? (projects ?? readJson(prevRow?.projects, [])).map((k) => this.kanban.hasProject(k) && this.kanban.projectRow(k).id).filter(Boolean);
         const me = this.identity(runner, token);
         const detail = { from: prevScale.at_once, to: scale.at_once, auto: scale.auto, max: scale.max, ...(scale.reason && { reason: scale.reason }), ...from({ machine: me.name, owner: me.owner }) };
-        for (const projectId of ids) {
-          this.kanban.log(projectId, null, null, runner, 'runner_scale', detail);
-        }
+        for (const projectId of ids) this.kanban.log(projectId, null, null, runner, 'runner_scale', detail);
+        shown = ids;
       }
     }
     // The page that shows the team's machines.
     if (before && (!before.connected || (projects && before.projects.join() !== projects.join()))) this.kanban.teams.changed(this.kanban.tokens.row(token).team_id);
+    return shown;
   }
 
   // A runner that can be asked about code: the board knows it, and which projects it has, also before it asks for work.
@@ -465,6 +467,11 @@ export class RunnerJobs {
     if (changes && token) this.kanban.teams.changed(this.kanban.tokens.row(token).team_id);
   }
 
+  // Has open pages show the new number. After the tx.
+  rescaled(ids, runner) {
+    for (const id of ids) this.kanban.emit('runner.scale', this.q('SELECT key FROM projects WHERE id = ?').get(id).key, null, { actor: runner });
+  }
+
   // Hands the next job to a runner, waiting up to wait_seconds for one. Merges go first (they free
   // dependent tasks) and one at a time per project, so each is tested on top of the one before.
   async claim(runnerName, input = {}, opts = {}) {
@@ -478,7 +485,7 @@ export class RunnerJobs {
       return { job: null, waiting: 0 };
     }
     const me = this.identity(runner, token);
-    const scale = normScale(input.scale);
+    let scale = normScale(input.scale);
     // The projects whose code it has: it is offered nothing else. One from before version 1 doesn't say, and gets what is on the board's disk.
     const lists = input.repos !== undefined;
     const repos = csv(input.repos).map((p) => p.toUpperCase()).filter((p) => this.kanban.hasProject(p));
@@ -492,10 +499,11 @@ export class RunnerJobs {
     while (true) {
       if (signal?.aborted || this.stops.get(me.key) !== stops) return { job: null, waiting: 0 };
       const moved = [];
+      const shown = [];
       let waiting = 0;
       const id = this.kanban.tx(() => {
         const ids = projects.map((p) => this.kanban.projectRow(p).id);
-        this.touch(runner, projects, signed, token, lists, scale, ids.length ? ids : null);
+        shown.push(...this.touch(runner, projects, signed, token, lists, scale, ids.length ? ids : null));
         moved.push(...detached(() => this.reapExpired())); // Of every team, so not as this runner.
         this.sweep();
         const available = none ? [] : this.q(
@@ -524,6 +532,9 @@ export class RunnerJobs {
         );
         return job.id;
       });
+      // True when it asked. By the next look, a heartbeat may have told of another.
+      scale = null;
+      this.rescaled(shown, runner);
       for (const m of moved) this.kanban.emit('task.moved', m.project, m.key);
       if (id !== null) {
         const job = await this.payload(id);
@@ -605,9 +616,10 @@ export class RunnerJobs {
   heartbeat(id, runnerName, input, { signed = false, token = null } = {}) {
     const runner = requireAgent(runnerName);
     const scale = normScale(input?.scale);
-    return this.kanban.tx(() => {
+    let shown = [];
+    const out = this.kanban.tx(() => {
       const job = this.runningJob(id, runner, token, input?.lease);
-      this.touch(runner, null, signed, token, false, scale, [job.project_id]);
+      shown = this.touch(runner, null, signed, token, false, scale, [job.project_id]);
       this.q('UPDATE runner_jobs SET heartbeat_at = ? WHERE id = ?').run(now(), job.id);
       const waiting = this.q(
         `SELECT COUNT(*) AS n FROM runner_jobs j LEFT JOIN tasks w ON w.id = j.waits_for_id
@@ -618,6 +630,8 @@ export class RunnerJobs {
       ).get(job.project_id, now()).n;
       return { id: job.id, status: job.status, waiting };
     });
+    this.rescaled(shown, runner);
+    return out;
   }
 
   // A runner's token ended or was replaced: what it was doing is there for another at once, as if it had never been taken. In a tx; returns

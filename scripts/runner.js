@@ -1194,20 +1194,20 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
   const onStopMain = () => wake();
   opts.signal?.addEventListener('abort', onStopMain, { once: true });
 
-  const runOne = async (job, { scout = false } = {}) => {
+  const runOne = async (job, waiting) => {
     const label = job.kind === 'base' ? job.project : job.task.key;
     const say = (line) => log(`${label}: ${line}`);
-    if (scout) {
-      const overloaded = scaler.checkLoad();
-      if (overloaded) {
-        logScale(overloaded);
-        await finishJob(job, { status: 'retry', busy: true, checks: [], message: `The computer is busy (${overloaded.reason}).` }, label, say);
-        return;
-      }
-      logScale(scaler.onScoutClaimed());
+    const askForPlace = () => {
+      const place = scaler.admit();
+      logScale(place.change);
+      return place;
+    };
+    // The claim may have waited for long, and there was room when it began.
+    let place = askForPlace();
+    if (!place.ok && !opts.once) {
+      await finishJob(job, { status: 'retry', busy: true, checks: [], message: `No room for another check beside those that run (${place.why}).` }, label, say);
+      return;
     }
-    const token = scaler.onStart(job);
-    if (!held.has(label)) say(`${DOING[job.kind]} ${job.commit?.slice(0, 10) ?? `the base branch${job.base_branch ? `, ${job.base_branch}` : ''}`}`);
     const stop = new AbortController();
     const onAbort = () => stop.abort();
     opts.signal?.addEventListener('abort', onAbort, { once: true });
@@ -1232,6 +1232,14 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
       );
     };
     const beat = setInterval(confirm, HEARTBEAT_MS);
+    // With once, nobody comes back for a job that was handed back: it keeps it until there is a place.
+    while (!place.ok && !stop.signal.aborted) {
+      await rest(250, stop.signal);
+      place = askForPlace();
+    }
+    const token = scaler.onStart(job);
+    logScale(scaler.onQueue(waiting));
+    if (!held.has(label)) say(`${DOING[job.kind]} ${job.commit?.slice(0, 10) ?? `the base branch${job.base_branch ? `, ${job.base_branch}` : ''}`}`);
     let result = await runJob(job, { ...opts, signal: stop.signal, confirm }, say);
     clearInterval(beat);
     opts.signal?.removeEventListener('abort', onAbort);
@@ -1287,9 +1295,8 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
       }
       exhausted = false;
       sawLoop = true;
-      if (typeof waiting === 'number') logScale(scaler.onQueue(waiting, running.size + 1));
       let work;
-      work = runOne(job, { scout }).finally(() => {
+      work = runOne(job, waiting).finally(() => {
         running.delete(work);
         // A job that finished may unblock a queued merge (once mode) or open capacity.
         if (opts.once) exhausted = false;

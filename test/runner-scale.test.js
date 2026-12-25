@@ -10,8 +10,10 @@ import { runnerKit, workDir } from './runner-helpers.js';
 import { loadAgents } from '../scripts/agents.js';
 import { parseLeadArgs } from '../scripts/lead.js';
 import { parseBridgeArgs, runAgents } from '../scripts/loop-bridge.js';
-import { parseRunnerArgs, runRunner } from '../scripts/runner.js';
+import { parseRunnerArgs, runRunner, runnerClient } from '../scripts/runner.js';
 import { createScaler, DOWN_LOAD_PER_CPU, UP_LOAD_PER_CPU } from '../scripts/runner-scale.js';
+import { runnerDoes } from '../public/activity.js';
+import { esc } from '../public/markdown.js';
 
 let s;
 const { project, run, get, work, review } = runnerKit(() => s);
@@ -49,14 +51,13 @@ test('scaler grows when jobs wait and load has room, and shrinks on load, slowdo
   // Room + waiting -> scales up
   const up1 = sc.onQueue(2);
   assert.deepEqual([up1.from, up1.to], [1, 2]);
-  assert.match(up1.reason, /2 waiting/);
-  assert.match(up1.reason, /load 10\.0 on 10 CPUs/);
+  assert.equal(up1.reason, 'raised when 2 were waiting and the load was 10.0 on 10 CPUs');
 
   // Load above DOWN_LOAD_PER_CPU -> scales down and cools down
   load = (DOWN_LOAD_PER_CPU + 0.5) * 10;
   const down1 = sc.checkLoad();
   assert.deepEqual([down1.from, down1.to], [2, 1]);
-  assert.match(down1.reason, /load 50\.0 on 10 CPUs/);
+  assert.equal(down1.reason, 'lowered when the load was 50.0 on 10 CPUs');
 
   // Even after load recovers, cooldown prevents immediate oscillation
   load = 5;
@@ -74,7 +75,7 @@ test('scaler grows when jobs wait and load has room, and shrinks on load, slowdo
   const t2 = sc.onStart(soloJob); // overlaps t1 -> both get peakActive === 2
   const slow = sc.onFinish(t1, { status: 'passed', checks: [{ name: 'test', passed: true, duration_ms: 2100 }] });
   assert.deepEqual([slow.from, slow.to], [2, 1]);
-  assert.match(slow.reason, /test slowed down 2\.1x side by side/);
+  assert.equal(slow.reason, 'lowered when test took 2.1 times as long side by side as alone');
   sc.onFinish(t2, { status: 'passed', checks: [{ name: 'test', passed: true, duration_ms: 2100 }] });
 
   // Recover after cooldown, then side-by-side failure that passes on rerun -> scales down immediately
@@ -116,9 +117,278 @@ test('scaler blocks scaling up above UP_LOAD_PER_CPU and supports scouting when 
   assert.equal(sc.canScout(0), false, 'no scout when load has no room');
   load = (UP_LOAD_PER_CPU - 0.5) * 10;
   assert.equal(sc.canScout(0), true, 'scout allowed when load has room');
-  const up = sc.onScoutClaimed();
-  assert.deepEqual([up.from, up.to], [1, 2]);
+  const place = sc.admit();
+  assert.equal(place.ok, true);
+  assert.deepEqual([place.change.from, place.change.to], [1, 2]);
   sc.onFinish(t1, { status: 'passed', checks: [] });
+});
+
+// What a check took, as the runner hands it to the scaler.
+const took = (ms, more = {}) => ({ status: more.passed === false ? 'failed' : 'passed', checks: [{ name: 'test', passed: true, duration_ms: ms, ...more }] });
+// One round of checks that all run at the same time, each with its result. Returns what each end changed.
+function round(sc, results, kind = 'verify') {
+  const tokens = results.map(() => sc.onStart({ kind, project: 'APP' }));
+  return tokens.map((t, i) => sc.onFinish(t, results[i]));
+}
+
+test('only a check that passed says how long it takes, also one of a merge, and a slow round is not held against later ones', () => {
+  let now = 1_000;
+  const at2 = () => {
+    const sc = createScaler({ cpus: 10, max: 3, loadavg: () => 10, now: () => now });
+    return { sc, up: () => ((now += 61_000), sc.limit === 1 && assert.equal(sc.onQueue(2)?.to, 2)) };
+  };
+
+  // Failed after 3 s, or was cut off: no baseline, so checks that take their usual time side by side aren't slow.
+  for (const cut of [{ passed: false }, { passed: false, timed_out: true }]) {
+    const { sc, up } = at2();
+    round(sc, [took(3_000, cut)]);
+    for (let i = 0; i < 4; i++) {
+      up();
+      assert.deepEqual(round(sc, [took(210_000), took(210_000)]), [null, null]);
+    }
+    assert.equal(sc.limit, 2);
+  }
+  // Nor is one that failed late slow.
+  const late = at2();
+  round(late.sc, [took(210_000)]);
+  late.up();
+  assert.deepEqual(round(late.sc, [took(900_000, { passed: false }), took(210_000)]), [null, null]);
+
+  // Two really slow rounds lower it each time, and two at normal speed after them don't.
+  const { sc, up } = at2();
+  round(sc, [took(210_000)]);
+  for (let i = 0; i < 2; i++) {
+    up();
+    const [first, second] = round(sc, [took(420_000), took(420_000)]);
+    assert.deepEqual([first.from, first.to, second], [2, 1, null]);
+    assert.equal(sc.onQueue(2), null, 'not up again within the cooldown');
+  }
+  for (let i = 0; i < 2; i++) {
+    up();
+    assert.deepEqual(round(sc, [took(210_000), took(210_000)]), [null, null]);
+  }
+
+  // The checks of a merge are the same commands: they count alone and side by side.
+  const merges = at2();
+  round(merges.sc, [took(210_000)], 'merge');
+  merges.up();
+  assert.match(round(merges.sc, [took(420_000), took(210_000)], 'merge')[0].reason, /test took 2\.0 times as long/);
+});
+
+test('the next step up waits until the load can show the checks that run', () => {
+  let now = 1_000;
+  let load = 25;
+  const sc = createScaler({ cpus: 10, max: 4, loadavg: () => load, now: () => now });
+  const job = { kind: 'verify', project: 'APP' };
+  const start = (waiting) => {
+    assert.equal(sc.admit().ok, true);
+    sc.onStart(job);
+    return sc.onQueue(waiting);
+  };
+
+  // Four jobs come in together.
+  assert.equal(start(3).to, 2);
+  now += 100;
+  assert.equal(start(2), null, 'the load is from before the first check');
+  now += 59_000;
+  assert.equal(sc.onQueue(2), null);
+  assert.equal(sc.canScout(), false);
+  assert.equal(sc.admit().ok, false, 'nor for a job that comes just then');
+  now += 1_000;
+  assert.equal(sc.canScout(), true);
+  assert.equal(sc.onQueue(2).to, 3, 'a minute with two, and there is still room');
+  now += 100;
+  assert.equal(start(1), null);
+
+  // The load of three is too much: down, and not up again.
+  load = 62;
+  now += 60_000;
+  assert.equal(sc.onQueue(1).to, 2);
+
+  // A limit from earlier: two that begin after a quiet hour say nothing yet either.
+  now = 0;
+  load = 25;
+  const quiet = createScaler({ cpus: 10, max: 4, loadavg: () => load, now: () => now });
+  const token = quiet.onStart(job);
+  assert.equal(quiet.onQueue(1).to, 2);
+  const other = quiet.onStart(job);
+  now += 50_000;
+  // One check ends and the next takes its place: that is no break.
+  quiet.onFinish(other, took(50_000));
+  now += 1_000;
+  const third = quiet.onStart(job);
+  now += 9_000;
+  assert.equal(quiet.canScout(), true);
+  quiet.onFinish(token, took(60_000));
+  quiet.onFinish(third, took(9_000));
+  now += 3_600_000;
+  quiet.onStart(job);
+  assert.equal(quiet.onQueue(3), null);
+  quiet.onStart(job);
+  assert.equal(quiet.onQueue(2), null);
+  now += 60_000;
+  assert.equal(quiet.onQueue(2).to, 3);
+});
+
+test('a job that a waiting claim brings gets its place by how things are then', () => {
+  let now = 1_000;
+  let load = 10;
+  const sc = createScaler({ cpus: 10, max: 3, loadavg: () => load, now: () => now });
+  const job = { kind: 'verify', project: 'APP' };
+  assert.equal(sc.admit().ok, true, 'alone, it always starts');
+  const first = sc.onStart(job);
+
+  // Limit 1, and too much load, or only not enough room.
+  for (const high of [60, 35]) {
+    load = high;
+    assert.deepEqual(sc.admit(), { ok: false, change: null, why: `the load was ${high}.0 on 10 CPUs` });
+    assert.equal(sc.limit, 1);
+  }
+
+  // Down for a check that passed when run again: a second later there is room by the load, but not yet by the clock.
+  load = 10;
+  now += 61_000;
+  assert.equal(sc.admit().change.to, 2);
+  const second = sc.onStart(job);
+  assert.equal(sc.onFinish(second, took(900, { passed: false, rerun: { passed: true } })).to, 1);
+  now += 1_000;
+  const refused = sc.admit();
+  assert.deepEqual([refused.ok, sc.limit], [false, 1]);
+  assert.match(refused.why, /1 at a time, lowered when a check failed side by side/);
+  now += 60_000;
+  assert.equal(sc.admit().ok, true);
+
+  // Limit 2 with one running, and too much load.
+  assert.equal(sc.limit, 2);
+  load = 60;
+  const down = sc.admit();
+  assert.deepEqual([down.ok, down.change.to], [false, 1]);
+  assert.equal(sc.canStartMore(), false);
+  load = 99;
+  sc.onFinish(first, took(900));
+  assert.equal(sc.admit().ok, true, 'alone, whatever the load');
+
+  // Whoever fixes the number gets it.
+  const fixed = createScaler({ fixed: 2, cpus: 10, loadavg: () => 99 });
+  fixed.onStart(job);
+  assert.deepEqual([fixed.canStartMore(), fixed.admit().ok], [true, true]);
+});
+
+// A runner that keeps going, like the one of npm run lead, so its claims wait for work. Each check runs until it is let go.
+async function keepsGoing(key, scaler) {
+  const dir = fs.mkdtempSync(path.join(workDir, 'going-'));
+  const events = path.join(dir, 'events.log');
+  fs.writeFileSync(events, '');
+  const script = path.join(dir, 'check.mjs');
+  fs.writeFileSync(
+    script,
+    `import fs from 'node:fs';
+const id = fs.readFileSync('id.txt', 'utf8').trim();
+const say = (what) => fs.appendFileSync(${JSON.stringify(events)}, what + ' ' + id + '\\n');
+say('start');
+while (!fs.existsSync(${JSON.stringify(dir)} + '/go-' + id)) await new Promise((r) => setTimeout(r, 20));
+say('end');`,
+  );
+  const repo = await project(key, { checks: [{ name: 'test', command: `node ${script}`, required: true }] });
+  const stop = new AbortController();
+  const opts = { url: s.base, projects: [key], name: 'runner', workDir, checkTimeoutMinutes: 1, waitSeconds: 25, signal: stop.signal, scaler };
+  const client = runnerClient(opts);
+  // How many claims the board has open: those wait for a job.
+  let open = 0;
+  const claim = client.claim;
+  client.claim = (...args) => {
+    open++;
+    return claim(...args).finally(() => open--);
+  };
+  const log = [];
+  const over = runRunner(opts, { client, log: (line) => log.push(line) });
+  const said = () => fs.readFileSync(events, 'utf8').trim().split('\n');
+  const until = async (what, holds) => {
+    for (let i = 0; i < 800; i++) {
+      if (await holds()) return;
+      await sleep(25);
+    }
+    assert.fail(`${what} didn't happen:\n${said().join('\n')}\n${log.join('\n')}`);
+  };
+  return {
+    log,
+    said,
+    until,
+    submit: (id) => work(repo, key, { 'id.txt': `${id}\n` }),
+    letGo: (id) => fs.writeFileSync(path.join(dir, `go-${id}`), ''),
+    waits: () => until('a waiting claim', async () => open === 1 && (await sleep(100), open === 1)),
+    started: (id) => until(`the start of ${id}`, () => said().includes(`start ${id}`)),
+    // The job came: it was started or handed back.
+    answered: (task, id) => until(`an answer to ${id}`, () => said().includes(`start ${id}`) || log.some((l) => l.startsWith(`${task}: retry`))),
+    // What was handed back is offered again after a few seconds. Not to wait for that here.
+    offerNow: () => s.app.kanban.q("UPDATE runner_jobs SET not_before = NULL WHERE status = 'queued'").run(),
+    end: async () => {
+      for (const id of ['a', 'b', 'c']) fs.writeFileSync(path.join(dir, `go-${id}`), '');
+      stop.abort();
+      await over;
+    },
+  };
+}
+
+test('at limit 1, a job that comes after the load rose does not start beside the one that runs', async () => {
+  let load = 5;
+  const r = await keepsGoing('WAIT1', createScaler({ cpus: 10, max: 3, loadavg: () => load }));
+  try {
+    await r.submit('a');
+    await r.started('a');
+    await r.waits();
+    load = 60;
+    const { key } = await r.submit('b');
+    await r.answered(key, 'b');
+    await sleep(200);
+    assert.deepEqual(r.said(), ['start a'], r.log.join('\n'));
+    assert.match(r.log.join('\n'), /retry .*No room for another check beside those that run \(the load was 60\.0 on 10 CPUs\)/);
+    assert.doesNotMatch(r.log.join('\n'), /checks at once: 1 -> 2/);
+    assert.notEqual((await get(key)).verification.state, 'failed');
+
+    // It isn't lost: it runs when the first is done.
+    r.offerNow();
+    r.letGo('a');
+    r.letGo('b');
+    await r.until('the pass of b', async () => (await get(key)).verification.state === 'passed');
+    assert.deepEqual(r.said(), ['start a', 'end a', 'start b', 'end b']);
+  } finally {
+    await r.end();
+  }
+});
+
+test('at limit 2, a claim that waits already does not bring a second check once the limit is 1', async () => {
+  let load = 5;
+  const scaler = createScaler({ cpus: 10, max: 2, loadavg: () => load });
+  const r = await keepsGoing('WAIT2', scaler);
+  try {
+    await r.submit('a');
+    await r.started('a');
+    await r.waits();
+    const b = await r.submit('b');
+    await r.started('b');
+    assert.equal(scaler.limit, 2);
+    r.letGo('b');
+    await r.until('the pass of b', async () => (await get(b.key)).verification.state === 'passed');
+    await r.waits();
+
+    // As a heartbeat does it.
+    load = 60;
+    assert.equal(scaler.checkLoad().to, 1);
+    const c = await r.submit('c');
+    await r.answered(c.key, 'c');
+    await sleep(200);
+    assert.deepEqual(r.said(), ['start a', 'start b', 'end b'], r.log.join('\n'));
+    assert.match(r.log.join('\n'), new RegExp(`${c.key}: retry .*No room for another check`));
+
+    r.offerNow();
+    r.letGo('a');
+    r.letGo('c');
+    await r.until('the pass of c', async () => (await get(c.key)).verification.state === 'passed');
+    assert.deepEqual(r.said().slice(3), ['end a', 'start c', 'end c']);
+  } finally {
+    await r.end();
+  }
 });
 
 test('without any option, runRunner runs checks in parallel when jobs wait and room exists, and stays at 1 when loaded', async () => {
@@ -138,14 +408,14 @@ test('without any option, runRunner runs checks in parallel when jobs wait and r
   assert.equal(linesUp.filter((l) => l.startsWith('start ')).length, 2);
   // Overlap: both starts happen before either end.
   assert.ok(linesUp.findIndex((l) => l.startsWith('end ')) >= 2, `expected overlap, got:\n${linesUp.join('\n')}`);
-  assert.match(logUp.join('\n'), /checks at once: 1 -> 2 \(1 waiting, load 5\.0 on 10 CPUs\)/);
+  assert.match(logUp.join('\n'), /checks at once: 1 -> 2 \(raised when 1 was waiting and the load was 5\.0 on 10 CPUs\)/);
   assert.equal((await get(a.key)).verification.state, 'passed');
   assert.equal((await get(b.key)).verification.state, 'passed');
 
   const statusUp = (await s.call('GET', '/api/projects/AUTOUP/runner')).body;
   assert.equal(statusUp.runner.at_once, 2);
   assert.equal(statusUp.runner.auto, true);
-  assert.match(statusUp.runner.reason, /1 waiting/);
+  assert.match(statusUp.runner.reason, /1 was waiting/);
   const activity = (await s.call('GET', '/api/activity?project=AUTOUP')).body;
   const scaleEvent = (activity.activity ?? activity).find((e) => e.action === 'runner_scale');
   assert.ok(scaleEvent, 'runner_scale event logged');
@@ -183,10 +453,10 @@ test('without any option, runRunner runs checks in parallel when jobs wait and r
     clearInterval(timer);
   }
   assert.match(logSwing.join('\n'), /checks at once: 1 -> 2/);
-  assert.match(logSwing.join('\n'), /checks at once: 2 -> 1 \(load 55\.0 on 10 CPUs\)/);
+  assert.match(logSwing.join('\n'), /checks at once: 2 -> 1 \(lowered when the load was 55\.0 on 10 CPUs\)/);
   const statusSwing = (await s.call('GET', '/api/projects/AUTOSWING/runner')).body;
   assert.equal(statusSwing.runner.at_once, 1);
-  assert.match(statusSwing.runner.reason, /load 55\.0 on 10 CPUs/);
+  assert.match(statusSwing.runner.reason, /the load was 55\.0 on 10 CPUs/);
   const linesSwing = fs.readFileSync(eventsSwing, 'utf8').trim().split('\n');
   assert.equal(linesSwing.length, 6, linesSwing.join('\n'));
   assert.ok(linesSwing.slice(0, 3).filter((l) => l.startsWith('start ')).length >= 2, `first two should overlap:\n${linesSwing.join('\n')}`);
@@ -286,11 +556,73 @@ test('merges into one branch still land one at a time even when multiple checks 
   assert.ok(lines[2].includes('both'), 'second merge runs on top of the first');
 });
 
-test('the board UI shows how many checks run at once and why, and lists all running jobs', () => {
-  const app = fs.readFileSync(path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'public', 'app.js'), 'utf8');
-  const html = app.slice(app.indexOf('function runnerHtml('), app.indexOf('const percent ='));
-  assert.match(html, /runner\.queue\.filter\(\(j\) => j\.status === 'running'\)/, 'lists all running jobs, not just the first');
-  assert.match(html, /r\.at_once/, 'shows how many checks run at once');
-  assert.match(html, /r\.reason/, 'shows why it changed');
-  assert.match(app, /case 'runner_scale':/, 'formats runner_scale activity events');
+test('the board shows a lower limit at once, and a claim that waits since before does not bring the old one back', async () => {
+  const repo = await project('SHOWN');
+  await work(repo, 'SHOWN', { 'b.txt': 'b\n' });
+  const client = runnerClient({ url: s.base, projects: ['SHOWN'], name: 'runner' });
+  const scale = (at_once) => ({ at_once, auto: true, max: 3, reason: `for ${at_once}`, changed_at: new Date().toISOString() });
+  const shown = async () => (await s.call('GET', '/api/projects/SHOWN/runner')).body.runner.at_once;
+  const heard = [];
+  const stop = new AbortController();
+  const page = await fetch(`${s.base}/api/events?project=SHOWN`, { signal: stop.signal });
+  const reading = (async () => {
+    for await (const chunk of page.body) heard.push(Buffer.from(chunk).toString());
+  })().catch(() => {});
+
+  const job = await client.claim(0, scale(2));
+  const waits = client.claim(2, scale(2));
+  await sleep(200);
+  await client.heartbeat(job.id, job.lease, scale(1));
+  assert.equal(await shown(), 1);
+  // Any change on the board has the waiting claim look again.
+  await s.call('POST', '/api/tasks', { project: 'SHOWN', title: 'Anything' });
+  await sleep(200);
+  assert.equal(await shown(), 1);
+  assert.equal(await waits, null);
+  assert.equal(await shown(), 1);
+  stop.abort();
+  await reading;
+  assert.equal(heard.join('').match(/"type":"runner\.scale"/g)?.length, 1, 'an open page hears of it once');
+  const changes = (await s.call('GET', '/api/activity?project=SHOWN')).body.filter((a) => a.action === 'runner_scale');
+  assert.deepEqual(changes.map((a) => [a.detail.from, a.detail.to]), [[2, 1]]);
+});
+
+// A function of the page, with what it uses from the rest of it.
+function fromPage(name, uses) {
+  const app = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  const from = app.indexOf(`function ${name}(`);
+  return new Function(...Object.keys(uses), `${app.slice(from, app.indexOf('\n}\n', from) + 2)}; return ${name};`)(...Object.values(uses));
+}
+const asText = (html) => html.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+
+test('the board shows all that runs, how many at once and why, and says it as past', () => {
+  const uses = { state: {}, location: { origin: 'http://x' }, gitHost: () => ({ label: 'GitHub', pull: 'pull request' }), taskLink: (key) => `<a>${key}</a>`, copyCode: (v) => v, ago: () => '5m ago', runnerDoes, esc };
+  const show = (runner) => fromPage('runnerHtml', uses)({ project: 'APP', status: 'running' }, { needed: true, online: true, machines: [], queue: [], ...runner });
+  const job = (kind, task, more) => ({ kind, task, status: 'running', ...more });
+  const scale = { at_once: 3, auto: true, max: 3, reason: 'raised when 2 were waiting and the load was 25.0 on 10 CPUs' };
+
+  assert.equal(
+    asText(show({ runner: { name: 'runner-app', ...scale }, queue: [job('verify', 'APP-1'), job('merge', 'APP-2'), job('verify', 'APP-3', { status: 'queued' })] })),
+    'Runner runner-app is connected: checking APP-1, merging APP-2 · 3 checks at a time (raised when 2 were waiting and the load was 25.0 on 10 CPUs) · 1 waiting',
+  );
+  assert.equal(asText(show({ runner: { name: 'r', at_once: 1, reason: 'starting at 1' } })), 'Runner r is connected: idle · 1 check at a time (starting at 1)');
+  assert.equal(asText(show({ runner: { name: 'old' } })), 'Runner old is connected: idle', 'a runner from before says nothing of it');
+  assert.ok(show({ runner: { name: 'r', at_once: 1, reason: 'lowered when <b>x</b> took long' } }).includes('lowered when &lt;b&gt;x&lt;/b&gt; took long'));
+
+  // A team's machines have a line each.
+  const machines = [
+    { name: 'mac', owner: 'ann', online: true, ...scale },
+    { name: 'pc', owner: 'bob', online: false, last_seen_at: 'x', at_once: 2, reason: 'set to 2' },
+  ];
+  const lines = show({ runner: { name: 'mac' }, machines, queue: [job('verify', 'APP-1', { machine: 'mac' }), job('base', null, { machine: 'mac' })] }).match(/<li>.*?<\/li>/gs).map(asText);
+  assert.deepEqual(lines, [
+    'mac (ann) checking APP-1, checking the base branch · 3 checks at a time (raised when 2 were waiting and the load was 25.0 on 10 CPUs)',
+    'pc (bob) last seen 5m ago',
+  ]);
+
+  const describe = fromPage('describeActivity', { BRIEF_NAMES: {}, esc, taskLink: (key) => key, machineOf: (d) => d.machine });
+  assert.equal(
+    describe({ action: 'runner_scale', detail: { from: 2, to: 1, reason: 'lowered when the load was 55.0 on 10 CPUs' } }),
+    'changed checks at once from 2 to 1 (lowered when the load was 55.0 on 10 CPUs)',
+  );
 });
