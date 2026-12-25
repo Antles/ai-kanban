@@ -342,5 +342,41 @@ test('with three, the seat goes past the one that would ask, and a loop that end
   await s.director('PATCH', '/api/projects/ENDS/loop', { status: 'stopped' });
   await ends.done;
   assert.deepEqual(ends.ran, ['limited']);
-  assert.match(ends.shows, /The ENDS loop is over: nobody else is started/);
+  assert.match(ends.shows, /The ENDS loop is over: LIMITED won't be started/);
+});
+
+test('when the other one is still out of usage, the board says why nobody works, and an answer ends the wait', async () => {
+  // As on that day: the first is out of usage, and the one that takes over stops at a question that nobody saw coming.
+  await project('BOTH', 'limited');
+  const w = windowOf('BOTH', [['limited', 'limited'], ['asker', 'asks', { trust: 'claude' }]], { trustCheck: false });
+  const loop = await until('the board to say why', async () => ((await loopOf('BOTH')).out_of_usage ? loopOf('BOTH') : null));
+  assert.deepEqual(w.ran, ['limited', 'asker']);
+  assert.deepEqual(loop.participants.map((p) => p.agent), ['claude', 'limited']);
+  const [out] = loop.out_of_usage;
+  assert.deepEqual([loop.out_of_usage.length, out.agent, out.why], [1, 'limited', 'usage']);
+  const rest = Date.parse(out.until) - Date.now();
+  assert.ok(rest > 4 * 60_000 && rest < 5 * 60_000, `its rest, and not the other one's: ${rest} ms`);
+  assert.match(out.fix, /^run .+ and answer the question yourself, so that asker can take over$/);
+  assert.match(await waits('BOTH'), /review 1 task\(s\).+limited is out of usage until about .+ UTC\. To go on sooner: run .+ so that asker can take over\./);
+  assert.match(w.shows, /LIMITED \(limited\) ran out of usage too recently: it gets another try in 5 min \(.+\)\. To go on sooner: run .+ so that asker can take over\./);
+
+  w.answer();
+  await w.done;
+  assert.deepEqual(w.ran, ['limited', 'asker', 'asker']);
+  const later = await loopOf('BOTH');
+  assert.deepEqual([later.participants.map((p) => p.agent), later.out_of_usage], [['claude', 'asker'], undefined]);
+});
+
+test('the same with a CLI that keeps no list of folders: the board says so, and it gets its next try', async () => {
+  await project('BLIND', 'limited');
+  const w = windowOf('BLIND', [['limited', 'limited'], ['asker', 'asks']], { retryMinutes: 0.03 });
+  const [out] = await until('the board to say why', async () => (await loopOf('BLIND')).out_of_usage);
+  assert.deepEqual([out.agent, out.why], ['limited', 'usage']);
+  assert.match(out.fix, /^run .+ and answer the question yourself, so that asker can take over at its next try$/);
+  assert.match(await waits('BLIND'), /limited is out of usage until about .+ UTC\. To go on sooner: run /);
+  w.answer();
+  await w.done;
+  assert.equal(w.ran.at(-1), 'asker');
+  assert.match(w.shows, /asker working 5/);
+  assert.deepEqual((await loopOf('BLIND')).participants.map((p) => p.agent), ['claude', 'asker']);
 });

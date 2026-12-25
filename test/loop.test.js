@@ -666,7 +666,7 @@ test('loop supervisor: Gemini runs out of usage mid-task and Codex takes its sea
 
 // A fake supervised window for rotation tests. Each step of the plan is one agent session, in order:
 // worksFor = how long it works before its usage-limit error sits on screen; quitAfterPolls = the human
-// closes it after that many polls; missing = its CLI can't be started.
+// closes it after that many polls; silent = nothing on its window ever moves; missing = its CLI can't be started.
 function fakeRotationWindow(plan, { onSleep = async () => {} } = {}) {
   const MESSAGES = { agy: 'Error: You have exhausted your capacity on this model.', codex: "You've hit your usage limit. Try again at 3:15 PM." };
   const w = { clock: 0, spawned: [], logs: [], titles: [] };
@@ -683,6 +683,7 @@ function fakeRotationWindow(plan, { onSleep = async () => {} } = {}) {
       read: async () => {
         const step = plan[w.spawned.length - 1];
         if (step.quitAfterPolls && ++running.polls === step.quitAfterPolls) queueMicrotask(() => running.emit('exit', 0, null));
+        if (step.silent) return '> ';
         return w.clock - running.at < (step.worksFor ?? Infinity) ? `${running.bin} working ${w.clock}` : MESSAGES[running.bin];
       },
       setTitle: async (title) => w.titles.push(title),
@@ -778,6 +779,27 @@ test('loop supervisor: the seat goes round, Gemini → Codex → Gemini → Code
   assert.deepEqual(await swapsOn('ROTA'), ['antigravity→codex', 'codex→antigravity', 'antigravity→codex']);
   const loop = (await s.call('GET', '/api/projects/ROTA/loop')).body;
   assert.deepEqual(loop.participants.map((p) => p.agent), ['claude', 'codex']);
+});
+
+test('loop supervisor: while nobody can work, whoever can start first goes first', async () => {
+  await s.director('POST', '/api/projects', { key: 'SOON', name: 'Soon App' });
+  await s.director('POST', '/api/projects/SOON/loop/start', { goal: 'Ship it.', participants: ['claude', 'antigravity'] });
+  const cfg = { project: 'SOON', boardUrl: s.base, apiKey: '', cwd: repo.dir, goal: '', chain: agentChain(parseLaunchArgs(['SOON'], {})), stallMinutes: 5 };
+  const w = fakeRotationWindow([
+    { worksFor: MIN }, // Gemini runs out
+    { worksFor: 0 }, // Codex too, so both rest for 30 minutes
+    { worksFor: 0 }, // Gemini is still out, and rests for an hour
+    { worksFor: 20 * MIN }, // Codex works, runs out, and has rested for 30 minutes before Gemini's hour is over
+    { silent: true }, // it goes silent while Gemini still rests: it is started again, instead of nobody for the rest of that hour
+    { quitAfterPolls: 1 },
+  ]);
+  await superviseChain(cfg, w.deps);
+  assert.deepEqual(w.spawned.map((c) => c.bin), ['agy', 'codex', 'agy', 'codex', 'codex', 'codex']);
+  const [, , gemini, codex1, codex2, codex3] = w.spawned;
+  assert.ok(codex2.at - codex1.killedAt >= 30 * MIN && codex2.at - codex1.killedAt < 31 * MIN, `waited ${(codex2.at - codex1.killedAt) / MIN} min`);
+  assert.ok(codex2.at < gemini.killedAt + 60 * MIN);
+  assert.ok(codex3.at - codex2.killedAt < MIN && codex3.at < gemini.killedAt + 60 * MIN);
+  assert.deepEqual((await s.call('GET', '/api/projects/SOON/loop')).body.participants.map((p) => p.agent), ['claude', 'codex']);
 });
 
 test('loop supervisor: an agent that cannot start leaves the rotation, and a loop that ends stops the wait', async () => {

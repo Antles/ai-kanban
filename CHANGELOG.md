@@ -72,7 +72,8 @@ Each version says what changed and whether you need to do anything when you upgr
   task again, as long as nobody took or moved it. Otherwise the error says who has it and since when, or that it was changed.
 - The window of `npm run loop:agent` no longer hangs when an agent asks whether to trust the folder. The launcher says so before the loop starts,
   with what to do. An agent that would ask is passed over until you have answered, and one that asks anyway loses its seat to one that can work.
-  The Loop view says which agent can't work and why. Codex's question about updates is left out in that window, which hung in the same way.
+  While nobody can work, because the others are out of usage for instance, the Loop view says why and what would help, and whoever can start first
+  goes first. Codex's question about updates is left out in that window, which hung in the same way.
 - `npm run loop` runs a runner whenever none does, also later on. Started right after another one had stopped, it took that one to be still
   there, and nothing was checked or merged from then on.
 - Stopping `npm run loop` while an agent works no longer counts against the task. Three times used to send it back to be planned again.

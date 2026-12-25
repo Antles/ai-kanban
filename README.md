@@ -610,7 +610,8 @@ It opens beside you when you're in tmux, in Apple Terminal on a Mac, and otherwi
 Codex, Claude Code and Antigravity ask **"Trust this folder?"** the first time they open in one. Nobody may be there when an agent takes over, so
 the launcher looks first. It doesn't open an agent that would ask, and the window passes over one until you have answered: run it in that folder
 once. The answer is yours, because it is saved and lets the folder's settings run code. If an agent stops at such a question anyway, another one
-takes its place, and the board says why. `--skip-trust-check` leaves the look out.
+takes its place. While nobody can work, the Loop view says why, until when, and what to do to go on sooner. Once you have answered, that agent takes
+over by itself. `--skip-trust-check` leaves the look out.
 
 You can also paste the prompts from the Loop view into sessions you already have open. They call `loop_next_turn`, which
 waits for work and hands out the next turn.

@@ -8,6 +8,7 @@ import path from 'node:path';
 import { startServer, tempRepo } from './helpers.js';
 import { GitReader } from '../src/git.js';
 import { agentCommand, agentSpec, loadAgents, runnerEnv } from '../scripts/agents.js';
+import { trustQuestion } from '../scripts/folder-trust.js';
 import { HOSTS } from '../scripts/git-hosts.js';
 import { ensureBoard } from '../scripts/lead.js';
 import { tmuxScreen } from '../scripts/loop-agent-runner.js';
@@ -65,6 +66,19 @@ test('no program that the loop or the runner starts gets the Director key or the
 
   program(dir, 'gh');
   seen(await HOSTS.github.token('github.example', {}, { ...process.env, PATH: `${dir}:${process.env.PATH}` }), 'the program of a git host');
+
+  const heard = path.join(dir, 'heard.txt');
+  const { PATH } = process.env;
+  fs.mkdirSync(path.join(dir, 'bin'));
+  fs.writeFileSync(path.join(dir, 'bin', 'git'), `#!/bin/sh\nenv > '${heard}'\n`, { mode: 0o755 });
+  fs.mkdirSync(path.join(dir, '.codex'));
+  process.env.PATH = `${path.join(dir, 'bin')}:${PATH}`;
+  try {
+    await trustQuestion({ trust: 'codex', bin: 'codex' }, dir, { env: { HOME: dir } });
+  } finally {
+    process.env.PATH = PATH;
+  }
+  seen(fs.readFileSync(heard, 'utf8'), 'git of the look at which folders are trusted');
 
   let given;
   await tmuxScreen('%1', (bin, args, options, done) => done(null, (given = options.env))).read();

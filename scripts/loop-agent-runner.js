@@ -326,10 +326,13 @@ const LONGEST_HOLD_MS = 13 * 24 * 60 * 60_000;
 
 const clockTime = (ms) => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 
+// How the one that waits in the seat dropped out, in the window's own words.
+const RESTS_BECAUSE = { limit: 'ran out of usage', asking: 'stopped at a question' };
+
 // Runs the rotation: the first agent, then whoever is next whenever the one running drops out, round and
 // round (Gemini, Codex, Gemini, ...) until the loop is over. An agent whose CLI can't be started leaves the
 // rotation; one that ran out of usage gets its seat back once it has rested (see restAfter). One that would stop at a question
-// is passed over. If nobody else is left, the agent that dropped out keeps the seat, and the board says what everybody waits for.
+// is passed over. When nobody can start now, the board says until when, and what would help.
 export async function superviseChain(cfg, deps = {}) {
   const {
     board = boardClient(cfg),
@@ -337,7 +340,7 @@ export async function superviseChain(cfg, deps = {}) {
     log = (line) => console.log(line),
     sleep = realSleep,
     now = Date.now,
-    asks = async (entry) => (cfg.trustCheck && !entry.unwatched ? trustQuestion(entry, cfg.cwd) : null),
+    asks = async (entry) => (entry.unwatched ? null : trustQuestion(entry, cfg.cwd)),
   } = deps;
   const shared = { ...deps, board, screen, sleep, log, now };
   const pollMs = (cfg.pollSeconds ?? 15) * 1000;
@@ -347,41 +350,90 @@ export async function superviseChain(cfg, deps = {}) {
   let replaced = cfg.replaced ?? null;
   let entry = rotation[0];
 
+  const lastOf = (e) => history.findLast((h) => h.agent === e.agent);
+  const after = (e) => [...rotation.slice(rotation.indexOf(e) + 1), ...rotation.slice(0, rotation.indexOf(e))];
+
+  // Who needs an answer from the user first: agent → {fix, reads}. reads: what its CLI saved says so too, so an answer will show there.
+  const asking = new Map();
+  const passedOver = (e) => Boolean(cfg.trustCheck && asking.get(e.agent)?.reads);
   // The first of these that can start now. Each one that is passed over is named once, until it can.
-  const passedOver = new Map();
   const firstReady = async (entries) => {
     for (const e of entries) {
-      const asked = await asks(e);
-      if (!asked) {
-        passedOver.delete(e.agent);
-        return e;
+      const known = asking.get(e.agent);
+      // Without the check beforehand, this only looks at one that has stopped at a question.
+      const asked = cfg.trustCheck || known?.reads ? await asks(e) : null;
+      if (asked && cfg.trustCheck) {
+        if (!known) log(`\x1b[1;35m=== ${e.label} (${e.agent}) is passed over: it would stop at "${asked.question}". To put that right: ${asked.fix} ===\x1b[0m`);
+        asking.set(e.agent, { fix: asked.fix, reads: true });
+        continue;
       }
-      if (!passedOver.has(e.agent)) log(`\x1b[1;35m=== ${e.label} (${e.agent}) is passed over: it would stop at "${asked.question}". To put that right: ${asked.fix} ===\x1b[0m`);
-      passedOver.set(e.agent, asked);
+      if (!asked && known?.reads) {
+        asking.delete(e.agent);
+        if (lastOf(e)?.why === 'asking') rests.delete(e.agent);
+      }
+      if ((rests.get(e.agent)?.until ?? 0) <= now()) return e;
     }
     return null;
   };
-  // Nobody else can take the seat. Resolves who goes on: another agent once its question is answered, this one when it has rested or its own
-  // question is answered, or null when the loop is over.
-  const holdSeat = async (holder, outcome, others, until) => {
-    const own = outcome.why === 'asking' && (await asks(holder));
+
+  // Nobody can start now, and this one has the seat. Resolves who goes on: this one when it has rested or its question is answered, another
+  // one as soon as it can start, or null when the loop is over.
+  const waitIn = async (seat, others, until) => {
     if (until > now()) {
-      const fixes = [(own || outcome).fix, ...others.map((o) => `${passedOver.get(o.agent).fix}, so that ${o.agent} can take over`)].filter(Boolean);
-      const again = until === Infinity ? '' : ` It gets another try at ${clockTime(until)}, or as soon as that is done.`;
-      log(`\x1b[1;35m=== Nobody can take over from ${holder.label} (${holder.agent}) now. To go on: ${fixes.join('. Or ')}.${again} ===\x1b[0m\n`);
-      await board.cant(holder.agent, { until: Math.min(until, now() + LONGEST_HOLD_MS), why: BOARD_REASONS[outcome.why] ?? 'broken', reason: outcome.reason, fix: fixes.join('. Or ') });
+      const { why, reason } = lastOf(seat);
+      const stopped = asking.get(seat.agent);
+      const helps = others.filter((o) => asking.has(o.agent)).map((o) => ({ ...asking.get(o.agent), agent: o.agent }));
+      // An answer that shows nowhere is only noticed when that one is tried again.
+      const fixes = [
+        stopped && `${stopped.fix}${stopped.reads ? '' : ' before its next try'}`,
+        ...helps.map((h) => `${h.fix}, so that ${h.agent} can take over${h.reads ? '' : ' at its next try'}`),
+      ].filter(Boolean);
+      const sooner = until < Infinity && [stopped, ...helps].some((a) => a?.reads);
+      const again =
+        until === Infinity
+          ? `Nobody can take over from ${seat.label} (${seat.agent}) now.`
+          : `${seat.label} (${seat.agent}) ${RESTS_BECAUSE[why] ?? 'dropped out'} too recently: it gets another try in ${Math.ceil((until - now()) / 60_000)} min (${clockTime(until)}).`;
+      log(`\x1b[1;35m=== ${again}${fixes.length ? ` To go on${sooner ? ' sooner' : ''}: ${fixes.join('. Or ')}.` : ''} ===\x1b[0m\n`);
+      await board.cant(seat.agent, { until: Math.min(until, now() + LONGEST_HOLD_MS), why: BOARD_REASONS[why] ?? 'broken', reason, fix: fixes.join('. Or ') });
     }
     while (now() < until) {
       if (LOOP_OVER.has(await board.status())) return null;
       await sleep(Math.min(pollMs, until - now()));
+      if (now() >= until || (asking.get(seat.agent)?.reads && !(await asks(seat)))) break;
       const ready = await firstReady(others);
       if (ready) return ready;
-      if (own && !(await asks(holder))) return holder;
     }
-    return holder;
+    return seat;
+  };
+
+  // Gives the seat to another one on the board. Resolves false when the board doesn't take that.
+  const handOver = async (from, to) => {
+    const { why, reason } = lastOf(from);
+    let swap = null;
+    for (let attempt = 1; !swap; attempt++) {
+      try {
+        swap = await board.swap(from.agent, to.agent, reason);
+      } catch (err) {
+        if (attempt >= 3) {
+          log(`Could not swap ${from.agent} for ${to.agent} on the board: ${err.message}`);
+          history.push({ agent: to.agent, failover: false, error: err.message });
+          return false;
+        }
+        await sleep(3000);
+      }
+    }
+    const freed = swap.released.filter((r) => r.key).map((r) => r.key);
+    log(
+      `\x1b[1;36m=== ${to.label} (${to.agent}) is taking over its seat in the ${cfg.project} loop` +
+        `${freed.length ? ` · handed back to the board: ${freed.join(', ')}` : ''} ===\x1b[0m\n`,
+    );
+    await screen.setTitle(loopWindowTitle(cfg.project, to));
+    replaced = { agent: from.agent, reason: TAKEOVER_REASONS[why] };
+    return true;
   };
 
   while (entry) {
+    asking.delete(entry.agent);
     const prompt = buildKickoffPrompt(cfg.project, entry.agent, { boardUrl: cfg.boardUrl, goal: cfg.goal, replaced });
     const startedAt = now();
     const outcome = await runAgent(cfg, entry, prompt, shared);
@@ -392,59 +444,34 @@ export async function superviseChain(cfg, deps = {}) {
     const rest = restAfter(rests.get(entry.agent), outcome, now() - startedAt, now(), cfg);
     if (rest) rests.set(entry.agent, rest);
     else rests.delete(entry.agent);
-    const at = rotation.indexOf(entry);
-    const others = [...rotation.slice(at + 1), ...rotation.slice(0, at)];
-    if (outcome.why === 'missing') rotation.splice(at, 1);
+    if (outcome.why === 'asking') {
+      const asked = await asks(entry);
+      asking.set(entry.agent, { fix: (asked ?? outcome).fix, reads: Boolean(asked) });
+    }
+    const others = after(entry);
+    if (outcome.why === 'missing') rotation.splice(rotation.indexOf(entry), 1);
     let next = await firstReady(others);
-    if (!next && (others.length || outcome.why === 'asking')) {
-      next = await holdSeat(entry, outcome, others, outcome.why === 'missing' ? Infinity : (rest?.until ?? 0));
-      if (!next) {
-        log(`The ${cfg.project} loop is over: nobody else is started.`);
-        break;
-      }
-      if (next === entry) {
-        replaced = null;
-        continue;
-      }
-    }
     if (!next) {
-      log('No other agent is left to take over. Relaunch one with: npm run loop:gemini -- ' + `${cfg.project} --cli <agent> --replace ${entry.agent}`);
-      break;
-    }
-    let swap = null;
-    for (let attempt = 1; !swap; attempt++) {
-      try {
-        swap = await board.swap(entry.agent, next.agent, outcome.reason);
-      } catch (err) {
-        if (attempt >= 3) {
-          log(`Could not swap ${entry.agent} for ${next.agent} on the board: ${err.message}`);
-          history.push({ agent: next.agent, failover: false, error: err.message });
-          return history;
-        }
-        await sleep(3000);
-      }
-    }
-    const freed = swap.released.filter((r) => r.key).map((r) => r.key);
-    log(
-      `\x1b[1;36m=== ${next.label} (${next.agent}) is taking over its seat in the ${cfg.project} loop` +
-        `${freed.length ? ` · handed back to the board: ${freed.join(', ')}` : ''} ===\x1b[0m\n`,
-    );
-    await screen.setTitle(loopWindowTitle(cfg.project, next));
-    replaced = { agent: entry.agent, reason: TAKEOVER_REASONS[outcome.why] };
-    entry = next;
-
-    // Everyone is out of usage: hold the seat until the next agent has rested, unless the loop ends first.
-    const until = rests.get(next.agent)?.until ?? 0;
-    if (until > now()) {
-      const minutes = Math.ceil((until - now()) / 60_000);
-      const why = history.findLast((h) => h.agent === next.agent)?.why === 'asking' ? 'stopped at a question' : 'ran out of usage';
-      log(`\x1b[1;35m=== ${next.label} (${next.agent}) ${why} too recently: it gets another try in ${minutes} min (${clockTime(until)}) ===\x1b[0m\n`);
-      while (now() < until && !LOOP_OVER.has(await board.status())) await sleep(Math.min(pollMs, until - now()));
-      if (now() < until) {
-        log(`The ${cfg.project} loop is over: ${next.label} won't be started.`);
+      if (!others.length && outcome.why !== 'asking') {
+        log('No other agent is left to take over. Relaunch one with: npm run loop:gemini -- ' + `${cfg.project} --cli <agent> --replace ${entry.agent}`);
         break;
       }
+      // One that needs no rest goes on itself. Otherwise the seat goes to the one that has rested first, or stays where it is when all the
+      // others are passed over.
+      const until = outcome.why === 'missing' ? Infinity : (rest?.until ?? 0);
+      const resting = until > now() ? others.filter((e) => !passedOver(e)).sort((a, b) => rests.get(a.agent).until - rests.get(b.agent).until) : [];
+      const seat = resting[0] ?? entry;
+      if (seat === entry) replaced = null;
+      else if (!(await handOver(entry, seat))) return history;
+      next = await (seat === entry ? waitIn(entry, others, until) : waitIn(seat, after(seat), rests.get(seat.agent).until));
+      if (!next) {
+        log(`The ${cfg.project} loop is over: ${seat.label} won't be started.`);
+        break;
+      }
+      entry = seat;
     }
+    if (next !== entry && !(await handOver(entry, next))) return history;
+    entry = next;
   }
   return history;
 }

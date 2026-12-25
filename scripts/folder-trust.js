@@ -6,6 +6,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { withoutKeys } from '../src/keys.js';
 
 const real = (dir) => {
   try {
@@ -14,7 +15,7 @@ const real = (dir) => {
     return path.resolve(dir);
   }
 };
-const git = (cwd, ...args) => new Promise((resolve) => execFile('git', ['-C', cwd, 'rev-parse', '--path-format=absolute', ...args], { timeout: 10_000 }, (err, out) => resolve(err ? null : out.trim())));
+const git = (cwd, ...args) => new Promise((resolve) => execFile('git', ['-C', cwd, 'rev-parse', '--path-format=absolute', ...args], { env: withoutKeys(), timeout: 10_000 }, (err, out) => resolve(err ? null : out.trim())));
 
 // {top, main}: the top of the checkout that a folder is in, and of the repo that a worktree belongs to. null outside git.
 async function repoOf(cwd) {
