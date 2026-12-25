@@ -41,6 +41,7 @@ async function ranAgain({ task, runs }, key, opts = { machineId: HERE }) {
   assert.equal(done.status, 'done', JSON.stringify(done.merge));
   assert.deepEqual(runs(), ['verify', 'merge']);
   assert.equal(done.merge.proven_by, undefined);
+  assert.deepEqual(Object.keys(done.merge.checks[0]).sort(), ['duration_ms', 'name', 'passed']);
 }
 
 test('a merge of the very files that passed runs nothing, also after a restart of the runner, and says which run it rests on', async () => {
@@ -53,7 +54,7 @@ test('a merge of the very files that passed runs nothing, also after a restart o
   const [verify, merge] = jobsOf(task);
   const rests = { job_id: verify.id, commit };
   assert.deepEqual(done.merge.proven_by, rests);
-  assert.deepEqual(done.merge.checks, [{ name: 'test', passed: true }]);
+  assert.deepEqual(done.merge.checks, [{ name: 'test', passed: true, duration_ms: 0 }]);
   assert.deepEqual(done.activity.find((a) => a.action === 'merged').detail.proven_by, rests);
   assert.deepEqual(JSON.parse(merge.result).proven_by, rests);
   assert.match(log.join('\n'), new RegExp(`the same files passed the checks already \\(job ${verify.id}, ${commit.slice(0, 10)}\\): not run again`));
@@ -94,10 +95,67 @@ test('the same ids under another name: everything runs', async () => {
   await ranAgain(it, 'NAME', { machineId: HERE, name: 'another' });
 });
 
+test('another time limit runs everything again', async () => {
+  const it = await accepted('TIMEOUT', { opts: { machineId: HERE, checkTimeoutMinutes: 1 } });
+  await ranAgain(it, 'TIMEOUT', { machineId: HERE, checkTimeoutMinutes: 2 });
+});
+
+test('a check that failed before on the same commit runs again at the merge, including after a KB-144 rerun pass', async () => {
+  const dir = fs.mkdtempSync(path.join(workDir, 'flaky-'));
+  const notes = path.join(dir, 'ran');
+  const count = path.join(dir, 'count');
+  fs.writeFileSync(count, '0');
+  // Fails on its 1st and 4th run: run 2 is the KB-144 rerun (passes), run 3 is the resubmit (passes), run 4 must happen at the merge and fail.
+  const check = { name: 'test', command: `basename "$PWD" >> '${notes}'; n=$(($(cat '${count}') + 1)); echo "$n" > '${count}'; test "$n" -ne 1 -a "$n" -ne 4`, required: true };
+  const repo = await project('FLAKY', { merge_queue: true, checks: [check] });
+  const { key: task, commit } = await work(repo, 'FLAKY', { 'b.txt': 'b\n' });
+  await run('FLAKY', s, { machineId: HERE });
+  const [first] = jobsOf(task);
+  assert.equal(first.status, 'failed');
+  assert.equal(JSON.parse(first.result).checks[0].rerun.passed, true);
+  assert.equal((await get(task)).status, 'todo');
+  assert.equal((await s.call('POST', `/api/tasks/${task}/claim`, {}, 'ann')).status, 200);
+  assert.equal((await s.call('POST', `/api/tasks/${task}/submit`, { summary: 'again', commit, checks: [{ name: 'test', passed: true }] }, 'ann')).status, 200);
+  await run('FLAKY', s, { machineId: HERE });
+  assert.equal((await review(task, 'accept')).status, 200);
+  await run('FLAKY', s, { machineId: HERE });
+  const done = await get(task);
+  assert.equal(done.status, 'todo', 'the merge ran the flaky check and sent it back');
+  assert.equal(done.merge, undefined);
+  assert.equal(fs.readFileSync(count, 'utf8').trim(), '4');
+  assert.deepEqual(fs.readFileSync(notes, 'utf8').split('\n').filter(Boolean).map((folder) => folder.split('-')[0]), ['verify', 'verify', 'verify', 'merge']);
+});
+
+test('a merge that failed on another machine makes the original machine run the checks again', async () => {
+  const dir = fs.mkdtempSync(path.join(workDir, 'two-'));
+  const notes = path.join(dir, 'ran');
+  const flag = path.join(dir, 'fail');
+  const check = { name: 'test', command: `basename "$PWD" >> '${notes}'; test ! -f '${flag}'`, required: true };
+  const repo = await project('TWORUN', { merge_queue: true, checks: [check] });
+  const dirA = fs.mkdtempSync(path.join(workDir, 'runnerA-'));
+  const dirB = fs.mkdtempSync(path.join(workDir, 'runnerB-'));
+  const { key: task, commit } = await work(repo, 'TWORUN', { 'b.txt': 'b\n' });
+  await run('TWORUN', s, { machineId: 'machine-a', workDir: dirA });
+  assert.equal((await review(task, 'accept')).status, 200);
+  fs.writeFileSync(flag, 'bad\n');
+  await run('TWORUN', s, { machineId: 'machine-b', workDir: dirB });
+  assert.equal((await get(task)).status, 'todo');
+  fs.rmSync(flag);
+  assert.equal((await s.call('POST', `/api/tasks/${task}/claim`, {}, 'ann')).status, 200);
+  assert.equal((await s.call('POST', `/api/tasks/${task}/submit`, { summary: 'again', commit, checks: [{ name: 'test', passed: true }] }, 'ann')).status, 200);
+  assert.equal(jobsOf(task).filter((j) => j.kind === 'verify').length, 1, 'resubmission reused the earlier verify pass');
+  assert.equal((await review(task, 'accept')).status, 200);
+  await run('TWORUN', s, { machineId: 'machine-a', workDir: dirA });
+  const done = await get(task);
+  assert.equal(done.status, 'done');
+  assert.equal(done.merge.proven_by, undefined);
+  assert.deepEqual(fs.readFileSync(notes, 'utf8').split('\n').filter(Boolean).map((folder) => folder.split('-')[0]), ['verify', 'merge', 'merge']);
+});
+
 test('an identity that is not known, then or now, or a run without a record: everything runs', async () => {
   await ranAgain(await accepted('THEN', { opts: { machineId: null } }), 'THEN');
   await ranAgain(await accepted('NOW'), 'NOW', { machineId: null });
-  for (const [key, field] of [['NOID', 'identity'], ['NOSETUP', 'setup_command']]) {
+  for (const [key, field] of [['NOID', 'identity'], ['NOSETUP', 'setup_command'], ['NOTIMEOUT', 'timeout_ms']]) {
     const it = await accepted(key);
     s.app.kanban.q(`UPDATE runner_jobs SET result = json_remove(result, '$.${field}') WHERE task_id = ?`).run(s.app.kanban.taskRow(it.task).id);
     await ranAgain(it, key);
@@ -116,13 +174,15 @@ test('the ids stay when the runner starts again, and neither is the name of the 
 
 test('the board takes no merge that names a run it has no record of', async () => {
   const it = await accepted('CLAIM');
-  const client = runnerClient({ url: s.base, projects: ['CLAIM'], name: 'runner', workDir, machineId: HERE, apiKey: '', runnerKey: '' });
+  const client = runnerClient({ url: s.base, projects: ['CLAIM'], name: 'runner', workDir, checkTimeoutMinutes: 1, machineId: HERE, apiKey: '', runnerKey: '' });
   const job = await client.claim(0);
   const [verify] = jobsOf(it.task);
   assert.deepEqual(job.proven, { job_id: verify.id, commit: it.commit });
-  const say = (extra) => client.finish(job.id, { status: 'passed', checks: [], merged_sha: it.commit, base_sha: it.commit, lease: job.lease, identity: client.identity, setup_command: job.setup_command, ...extra });
+  const say = (extra) => client.finish(job.id, { status: 'passed', checks: [], merged_sha: it.commit, base_sha: it.commit, lease: job.lease, identity: client.identity, timeout_ms: client.timeoutMs, setup_command: job.setup_command, ...extra });
   await assert.rejects(say({ proven_by: verify.id + 1000 }), /can't rest on job/);
   await assert.rejects(say({ proven_by: verify.id, identity: undefined }), /can't rest on job/);
+  await assert.rejects(say({ proven_by: verify.id, timeout_ms: undefined }), /can't rest on job/);
+  await assert.rejects(say({ proven_by: verify.id, timeout_ms: 120_000 }), /can't rest on job/);
   await assert.rejects(say({ proven_by: verify.id, setup_command: 'other' }), /can't rest on job/);
   await assert.rejects(say({}), /without a passing result for "test"/);
   assert.equal((await say({ proven_by: verify.id })).status, 'passed');

@@ -438,7 +438,7 @@ finished goal. The run stops when a *different* agent than the one proposing it 
 - **One folder per task, one merge at a time.** Every task gets its own branch and git worktree, so agents don't trip over
   each other. Accepted work is merged onto the current base, tested as merged, and only then lands. When the merged files are
   exactly the ones that passed on submission, they aren't tested twice: the task names the run it rests on. That takes the
-  same checks, setup command, runner and machine, or everything runs again. If the base branch
+  same checks, setup command, time limit, runner and machine, with no failure on record for that commit, or everything runs again. If the base branch
   itself breaks, the runner files an urgent fix and holds the rest until it's in.
 - **Failures change something.** Work that keeps being sent back goes to a planner, who rewrites or splits it, and then to
   an agent that hasn't failed it. After two new plans it's shelved and the loop carries on.
