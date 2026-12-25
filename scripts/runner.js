@@ -307,6 +307,7 @@ export function runCommand(command, cwd, { timeoutMs, signal } = {}) {
   });
 }
 
+const timeoutMsOf = (opts) => (opts.checkTimeoutMinutes > 0 ? Math.round(opts.checkTimeoutMinutes * 60_000) : null);
 const limits = (opts) => ({ timeoutMs: opts.checkTimeoutMinutes * 60_000, signal: opts.signal });
 
 // Runs the setup command in a checkout. Returns how it failed, or null.
@@ -1068,6 +1069,7 @@ export function runnerClient(opts, fetchFn = fetch) {
   };
   const repos = Object.keys(opts.repos ?? {});
   const identity = opts.workDir ? identityOf(opts) : null;
+  const timeoutMs = timeoutMsOf(opts);
   // The projects this machine has the code of: those on its list, or without one, those whose folder on the board's disk is here too. A list is
   // what its owner agreed to: of the others only what they name (npm run runner -- APP) is added.
   let here = { at: 0, keys: repos, elsewhere: {} };
@@ -1081,7 +1083,7 @@ export function runnerClient(opts, fetchFn = fetch) {
     return here;
   };
   const claim = async (waitSeconds, scale) => {
-    const data = await call('POST', '/api/runner/claim', { kinds: Object.keys(DOING), projects: opts.projects, repos: (await look()).keys, identity, wait_seconds: waitSeconds, ...(scale && { scale }) }, {}, opts.signal);
+    const data = await call('POST', '/api/runner/claim', { kinds: Object.keys(DOING), projects: opts.projects, repos: (await look()).keys, identity, ...(timeoutMs !== null && { timeout_ms: timeoutMs }), wait_seconds: waitSeconds, ...(scale && { scale }) }, {}, opts.signal);
     claim[WAITING] = typeof data.waiting === 'number' ? data.waiting : null;
     return data.job ?? null;
   };
@@ -1089,6 +1091,7 @@ export function runnerClient(opts, fetchFn = fetch) {
     call,
     look,
     identity,
+    timeoutMs,
     claim,
     claimReads: (waitSeconds) => call('POST', '/api/runner/reads/claim', { projects: repos, wait_seconds: waitSeconds }, {}, opts.signal),
     // Not opts.signal, which is why it is leaving. A board that can't be reached finds out by itself.
@@ -1312,7 +1315,8 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
     // A run cut short by a shutdown says nothing about the work, unless it had already landed.
     if (opts.signal?.aborted && !result.merged_sha && !result.pull_request) result = { status: 'retry', busy: true, checks: [], message: 'The runner was stopped.' };
     // What this run of the checks was, so that a merge later knows whether it can rest on it.
-    const ran = ['verify', 'merge'].includes(job.kind) ? { identity: client.identity, setup_command: job.setup_command } : {};
+    const timeoutMs = timeoutMsOf(opts);
+    const ran = ['verify', 'merge'].includes(job.kind) ? { identity: client.identity, setup_command: job.setup_command, ...(timeoutMs !== null && { timeout_ms: timeoutMs }) } : {};
     await finishJob(job, { ...result, ...ran }, label, say);
   };
 

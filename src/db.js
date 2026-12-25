@@ -743,6 +743,18 @@ export const MIGRATIONS = [
     PRIMARY KEY (name, token_id)
   );`,
 
+  // KB-159: what the agent that holds a task has read of it, as JSON {criteria, description, scope, comment: the last one's id}, to tell it what
+  // others changed since. It outlasts a claim that ran out, since the agent's next tick takes that up again.
+  `CREATE TABLE holder_reads (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    agent   TEXT NOT NULL,
+    seen    TEXT NOT NULL
+  );
+  CREATE TRIGGER holder_reads_done AFTER UPDATE OF status ON tasks WHEN NEW.status = 'done'
+  BEGIN
+    DELETE FROM holder_reads WHERE task_id = NEW.id;
+  END;`,
+
   // Finished work on its way to users (KB-152, src/deliveries.js). sha: the commit of the main branch. covers: the commits of the accepted work
   // that it brings. said: the end of what the command printed. task_id: the task that puts right what went wrong.
   `CREATE TABLE deliveries (
