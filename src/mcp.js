@@ -547,7 +547,7 @@ const TOOLS = [
             },
             required: ['name', 'passed'],
           },
-          description: 'Results of the checks in your briefing. Run them yourself.',
+          description: 'Results of the checks you ran.',
         },
         first_check: { type: 'object', description: 'Only if the task asks for it: {command, setup}' },
         verbose,
