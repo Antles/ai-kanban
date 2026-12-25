@@ -13,6 +13,8 @@ const SUPPORTED_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const CONTENT = Symbol('mcp content');
 // Larger images are too big to inline for the model; the tool points at the URL instead.
 const MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
+// For the tools that hand out briefings: Claude Code saves a longer answer than 50,000 characters to a file unless the tool says so.
+const BRIEFING = { 'anthropic/maxResultSizeChars': 100_000 };
 
 const str = (description) => ({ type: 'string', description });
 const strList = (description) => ({ type: 'array', items: { type: 'string' }, description });
@@ -389,6 +391,7 @@ const TOOLS = [
   },
   {
     name: 'claim_task',
+    _meta: BRIEFING,
     description:
       'Claim a specific task: assigns it to you and moves it to in_progress. Fails (409) if claimed by someone else, done, blocked by unfinished dependencies or unticked prerequisites (the human\'s setup steps, named in the error), or waiting on the Director. A backlog task lacking required_fields is a 400. Returns the full briefing (see claim_next_task).',
     inputSchema: schema({ task, agent, force: { type: 'boolean', description: 'Director only (agents get 403). Ask the Director instead of forcing.' } }, ['task']),
@@ -396,6 +399,7 @@ const TOOLS = [
   },
   {
     name: 'claim_next_task',
+    _meta: BRIEFING,
     description:
       'Claim the most important available task, atomically. Order: a task you hold whose question was answered since you last acted (resumed: true; not with new_only), then your rework, ' +
       'then the top unblocked To Do card (priority, then board order) that isn\'t waiting on the Director and is unassigned or pre-assigned to you. ' +
@@ -607,6 +611,7 @@ const TOOLS = [
   },
   {
     name: 'claim_review',
+    _meta: BRIEFING,
     description:
       'Claim the review of a task, or of the next one in project, and get its briefing (agent_brief, checks, decisions, diff_stat). Hands-off projects.',
     inputSchema: schema({ project, task, agent }),
@@ -728,6 +733,7 @@ const TOOLS = [
   },
   {
     name: 'loop_next_turn',
+    _meta: BRIEFING,
     description:
       'Get next loop turn: verify_completion, review, implement, plan, wait, or stop; or a lead_turn, answered with lead_answer. Long-poll: wait_seconds 55 (240 is unproven).',
     inputSchema: schema(
@@ -834,7 +840,7 @@ const TOOLS = [
         title: str('Short name of the theme, e.g. "Checkout"'),
         description: str('Markdown: the outcome and scope of the epic'),
         priority: taskFields.priority,
-        labels: taskFields.labels,
+        labels: { ...taskFields.labels, description: 'See create_task.' },
         tasks: strList('Existing task keys to put in this epic'),
         verbose,
       },
@@ -1027,7 +1033,7 @@ async function handleMessage(msg, kanban, actor, signal, nameFor) {
       return reply({});
     case 'tools/list':
       // On a team board, without the tools no agent there may use.
-      return reply({ tools: TOOLS.filter((t) => !currentRequest()?.team || ACCESS[t.name].agent !== 'no').map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) });
+      return reply({ tools: TOOLS.filter((t) => !currentRequest()?.team || ACCESS[t.name].agent !== 'no').map(({ name, description, inputSchema, _meta }) => ({ name, description, inputSchema, _meta })) });
     case 'tools/call': {
       const tool = TOOLS.find((t) => t.name === msg.params?.name);
       if (!tool) return rpcError(msg.id, -32602, `Unknown tool: ${msg.params?.name}`);

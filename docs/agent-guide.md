@@ -498,6 +498,10 @@ Tools: `list_projects`, `create_project`, `get_board`, `list_tasks`, `get_task`,
 `list_epics`, `create_epic`, `get_plan`, `list_sprints`, `create_sprint`, `update_sprint`,
 `list_milestones`, `get_milestone`, `create_milestone`, `update_milestone`.
 
+A briefing can be long, so `claim_task`, `claim_next_task`, `claim_review` and `loop_next_turn` declare in `tools/list` that their
+answer may be up to 100,000 characters (`_meta["anthropic/maxResultSizeChars"]`); Claude Code then shows it in full instead of saving
+it to a file above 50,000. A longer answer is still saved to a file: read all of that file before you start.
+
 MCP is for agents, so the Director-only actions (project settings, the glossary import, backups) aren't tools there, and
 `review_task` works only in hands-off projects. Write tools (`create_task(s)`, `update_task`, `check_criteria`, `submit_for_review`, `review_task`, `recheck_context`,
 `release_task`, `create_epic`) answer compactly: `{key, status, changed, verification?, merge?, warnings?, violations?,
