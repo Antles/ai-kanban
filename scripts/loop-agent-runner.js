@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { USAGE_LIMIT_PATTERNS, agentEnv, findUsageLimit } from './agents.js';
 import { boardFetch } from './board-fetch.js';
+import { withoutKeys } from '../src/keys.js';
 import { buildKickoffPrompt, entryArgs, loopWindowTitle } from './launch-gemini-loop.js';
 
 export { USAGE_LIMIT_PATTERNS, findUsageLimit };
@@ -71,7 +72,7 @@ JSON.stringify(out);
 
 function osascript(script) {
   return new Promise((resolve, reject) => {
-    execFile('osascript', ['-l', 'JavaScript', '-e', script], { timeout: 15_000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
+    execFile('osascript', ['-l', 'JavaScript', '-e', script], { env: withoutKeys(), timeout: 15_000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
       if (err) reject(err);
       else resolve(stdout.trim());
     });
@@ -82,7 +83,7 @@ function osascript(script) {
 export function tmuxScreen(pane, run = execFile) {
   const tmux = (...args) =>
     new Promise((resolve) => {
-      run('tmux', args, { timeout: 15_000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => resolve(err ? null : stdout));
+      run('tmux', args, { env: withoutKeys(), timeout: 15_000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => resolve(err ? null : stdout));
     });
   return {
     read: () => tmux('capture-pane', '-p', '-t', pane),
@@ -96,7 +97,7 @@ export function terminalScreen() {
   if (process.env.TMUX_PANE) return tmuxScreen(process.env.TMUX_PANE);
   let tty = '';
   try {
-    tty = execFileSync('tty', { stdio: ['inherit', 'pipe', 'ignore'], encoding: 'utf8' }).trim();
+    tty = execFileSync('tty', { env: withoutKeys(), stdio: ['inherit', 'pipe', 'ignore'], encoding: 'utf8' }).trim();
   } catch {}
   if (!tty.startsWith('/dev/')) return { read: async () => null, setTitle: async () => {} };
   const run = async (title) => {
@@ -150,7 +151,7 @@ const realSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function resetTerminal() {
   if (!process.stdout.isTTY) return;
   process.stdout.write('\x1b[?1047l\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[0m\x1b[999;1H\r\n');
-  spawnSync('stty', ['sane'], { stdio: 'inherit' });
+  spawnSync('stty', ['sane'], { env: withoutKeys(), stdio: 'inherit' });
 }
 
 function spawnAgentCli(bin, args, { cwd, env }) {
@@ -163,7 +164,7 @@ function signalTree(child, signal) {
   const pids = [];
   if (child.pid) {
     try {
-      const rows = execFileSync('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8' })
+      const rows = execFileSync('ps', ['-axo', 'pid=,ppid='], { env: withoutKeys(), encoding: 'utf8' })
         .trim()
         .split('\n')
         .map((line) => line.trim().split(/\s+/).map(Number));
