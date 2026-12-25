@@ -238,10 +238,16 @@ export class DockerBoard extends Board {
     }
   }
 
+  // A name for one of the board's images, beside the one that Docker Compose uses.
+  called(version) {
+    return `${this.tag.replace(/@.*$|:[^:/]*$/, '')}:${version}`;
+  }
+
   // Builds the image from the commit itself, never from the files in the folder. Returns its id.
   async build(commit) {
-    await run('docker', ['build', '--label', `${REVISION}=${commit}`, '-t', `ai-kanban:${commit.slice(0, 12)}`, '-'], { from: ['git', '-C', this.repo, 'archive', '--format=tar', commit], signal: this.signal, timeout: 30 * 60_000 });
-    return (await this.docker(['image', 'inspect', '--format', '{{.Id}}', `ai-kanban:${commit.slice(0, 12)}`])).stdout;
+    const name = this.called(commit.slice(0, 12));
+    await run('docker', ['build', '--label', `${REVISION}=${commit}`, '-t', name, '-'], { from: ['git', '-C', this.repo, 'archive', '--format=tar', commit], signal: this.signal, timeout: 30 * 60_000 });
+    return (await this.docker(['image', 'inspect', '--format', '{{.Id}}', name])).stdout;
   }
 
   // Every test file of that commit on Linux with this version of Node, in a container that can't reach the internet. One that fails is run a
@@ -324,9 +330,11 @@ export class DockerBoard extends Board {
 
   // ------------------------------------------------------------- the exchange
 
-  // Gives the image that runs now a name of its own, so that nothing clears it away.
-  async keepImage(name) {
+  // Gives the image that runs now a name of its own, so that nothing clears it away. Returns that. before: the commit that comes in its place.
+  async keepImage(before) {
+    const name = this.called(`before-${before.slice(0, 12)}`);
     await this.docker(['tag', this.image, name]);
+    return name;
   }
 
   // From here on, nothing is cut short.
@@ -394,10 +402,10 @@ export class DockerBoard extends Board {
 
   // Removes what earlier updates kept, except for the last three: images of this program's own, by the names that it gives them.
   async tidy(keep = 3) {
-    const rows = (await this.docker(['image', 'ls', '--format', '{{.Tag}} {{.ID}}', 'ai-kanban'], { allowFail: true })).stdout.split('\n').map((row) => row.split(' '));
+    const rows = (await this.docker(['image', 'ls', '--format', '{{.Tag}} {{.ID}}', this.called('').slice(0, -1)], { allowFail: true })).stdout.split('\n').map((row) => row.split(' '));
     for (const mine of [/^before-[0-9a-f]{12}$/, /^[0-9a-f]{12}$/]) {
       // Docker lists the newest first.
-      for (const [tag] of rows.filter(([t]) => mine.test(t)).slice(keep)) await this.docker(['image', 'rm', `ai-kanban:${tag}`], { allowFail: true });
+      for (const [tag] of rows.filter(([t]) => mine.test(t)).slice(keep)) await this.docker(['image', 'rm', this.called(tag)], { allowFail: true });
     }
   }
 }

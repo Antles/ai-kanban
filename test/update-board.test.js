@@ -149,7 +149,7 @@ test('one command brings a board in use to the next version: loops, claims and a
 
   assert.equal(out.to, versions.good);
   for (let step = 1; step <= 8; step++) assert.match(said, new RegExp(`^${step}/8  `, 'm'));
-  assert.deepEqual(b.place.asked, ['test 22.13', 'build', 'copies', 'keep ai-kanban', 'stop', 'aside', 'open', 'tidy']);
+  assert.deepEqual(b.place.asked, ['test 22.13', 'build', 'copies', 'keep', 'stop', 'aside', 'open', 'tidy']);
   assert.match(said, /2 projects and 5 tasks are the same in every column, and the database went from version \d+ to \d+/);
   assert.match(said, /1 running loop and 2 claims: the same in both versions after 2 seconds/);
   assert.match(said, /APP-1: a heartbeat keeps the claim/);

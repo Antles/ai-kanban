@@ -259,8 +259,7 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
       note(`built from ${short(to)}`);
       await tryOnCopy(image);
       begin('Keep the version that runs now');
-      now.kept = `ai-kanban:before-${to.slice(0, 12)}`;
-      await place.keepImage(now.kept);
+      now.kept = await place.keepImage(to);
       note(`its image is ${now.kept}. Its data is copied in the next step, when nobody can change it any more`);
       return await exchange({ now, folder, image, project });
     } finally {

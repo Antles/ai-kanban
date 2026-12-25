@@ -147,8 +147,9 @@ export class LocalBoard extends DockerBoard {
   async left() {
     return fs.readdirSync(this.home).filter((f) => f.startsWith('copy-'));
   }
-  async keepImage(name) {
-    this.asked.push(`keep ${name.split(':')[0]}`);
+  async keepImage(before) {
+    this.asked.push('keep');
+    return `before-${before.slice(0, 12)}`;
   }
 
   async stop() {
