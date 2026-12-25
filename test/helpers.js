@@ -37,7 +37,7 @@ export async function startServer(opts = {}) {
   const app = createApp({ dbPath: ':memory:', ...opts });
   // A connection for each request. With Node 26.7, fetch sends the next one on a connection that was quiet only once something else wakes this
   // process, up to half a second later.
-  app.server.maxRequestsPerSocket = 1;
+  app.server.prependListener('request', (req, res) => res.setHeader('connection', 'close'));
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${app.server.address().port}`;
 

@@ -86,9 +86,14 @@ test('a busy board is backed up whole, and restored elsewhere it is the same boa
     }
   });
   while (written < 20) await new Promise((r) => setTimeout(r, 5));
-  const before = written;
-  const made = await s.app.backups.run('manual');
-  const during = written;
+  // A backup takes so little that on a busy computer it can be over before this process gets a turn. One that holds the board up lets nothing
+  // through, however often it is made.
+  let [made, before, during] = [null, 0, 0];
+  for (let tries = 0; tries < 10 && during === before; tries++) {
+    before = written;
+    made = await s.app.backups.run('manual');
+    during = written;
+  }
   busy = false;
   await Promise.all(writers);
   assert.ok(during > before, 'the board kept answering while it was backed up');
