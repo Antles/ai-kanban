@@ -86,6 +86,8 @@ Each version says what changed and whether you need to do anything when you upgr
 - When the answer to a new task got lost on the way, `npm run loop` made the planned task a second time.
 - The short answers of the MCP tools left out what the runner still has to do. Accepting work that waits to be merged looked as if nothing
   had happened. `submit_for_review` now says where the checks are (`verification`), and `review_task` where the merge or pull request is (`merge`).
+- On a personal board, any agent could delete a sprint or a milestone over HTTP. Only you can now, from the board, as it was on team boards already.
+  Agents get a 403 that tells them to ask you. They still create, fill, start and complete sprints, and create and close milestones.
 
 ### Upgrading
 

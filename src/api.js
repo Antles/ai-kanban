@@ -209,7 +209,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   );
   router.get('/api/milestones/:id', (ctx) => kanban.getMilestone(ctx.params.id));
   router.patch('/api/milestones/:id', (ctx) => kanban.updateMilestone(ctx.params.id, ctx.body, as(ctx)));
-  router.delete('/api/milestones/:id', (ctx) => kanban.deleteMilestone(ctx.params.id, as(ctx)));
+  router.delete('/api/milestones/:id', (ctx) => kanban.deleteMilestone(ctx.params.id, as(ctx), { role: ctx.role }));
 
   // Epics (tasks of type "epic") and sprints
   router.get('/api/projects/:key/epics', (ctx) => kanban.listEpics(ctx.params.key));
@@ -219,7 +219,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   router.post('/api/projects/:key/sprints', (ctx) => created(ctx, kanban.createSprint(ctx.params.key, ctx.body, as(ctx))));
   router.get('/api/sprints/:id', (ctx) => kanban.getSprint(ctx.params.id));
   router.patch('/api/sprints/:id', (ctx) => kanban.updateSprint(ctx.params.id, ctx.body, as(ctx)));
-  router.delete('/api/sprints/:id', (ctx) => kanban.deleteSprint(ctx.params.id, as(ctx)));
+  router.delete('/api/sprints/:id', (ctx) => kanban.deleteSprint(ctx.params.id, as(ctx), { role: ctx.role }));
 
   // Tasks
   router.get('/api/tasks', (ctx) => kanban.listTasks(ctx.query));
