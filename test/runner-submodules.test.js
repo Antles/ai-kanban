@@ -244,6 +244,23 @@ landing('whoever does what the board says about a submodule is not held up by th
   },
 ]);
 
+// A submodule that git was told to look away from: what counts is the commit that is checked out in it.
+const assume = (sub, { git }) => git('update-index', '--assume-unchanged', sub);
+landing('a submodule that git was told to look away from waits only while another commit is checked out in it', 'ASSUMED', [
+  { sub: 'same', git: 'around', files: { same: file }, begin: assume },
+  { sub: 'absent', git: 'around', files: { absent: file }, begin: all((sub, { git }) => git('submodule', '--quiet', 'deinit', '-f', sub), assume) },
+  { sub: 'inward', git: 'around', nested: true, files: { inward: file }, begin: (sub, { git }) => git('-C', sub, 'update-index', '--assume-unchanged', 'inner') },
+  {
+    sub: 'other',
+    git: 'around',
+    files: { other: file },
+    begin: all(inIt(...T, 'commit', '-q', '--allow-empty', '-m', 'mine'), assume),
+    says: `there is work in other that isn't committed`,
+    fix: 'Commit it',
+    end: inIt('checkout', '-q', 'HEAD~'),
+  },
+]);
+
 const has = (...dir) => (sub, { git, at }) => assert.match(git('--git-dir', at(...dir), '--work-tree', at('.'), 'branch'), /mine/);
 landing('a submodule goes when nothing is lost with it', 'NOTHING', [
   { sub: 'stays', git: 'around', files: { stays: file }, begin: branch(), after: has('.git/modules/stays') },

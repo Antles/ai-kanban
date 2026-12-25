@@ -730,6 +730,49 @@ export const MIGRATIONS = [
   BEGIN
     DELETE FROM heard WHERE task_id = NEW.id;
   END;`,
+
+  // KB-154: how many checks a runner runs at once, whether it picks that itself, and why it last changed.
+  `CREATE TABLE runner_scale (
+    name       TEXT NOT NULL,
+    token_id   INTEGER NOT NULL DEFAULT 0,
+    at_once    INTEGER NOT NULL,
+    auto       INTEGER NOT NULL DEFAULT 1,
+    max        INTEGER NOT NULL,
+    reason     TEXT,
+    changed_at TEXT NOT NULL,
+    PRIMARY KEY (name, token_id)
+  );`,
+
+  // KB-159: what the agent that holds a task has read of it, as JSON {criteria, description, scope, comment: the last one's id}, to tell it what
+  // others changed since. It outlasts a claim that ran out, since the agent's next tick takes that up again.
+  `CREATE TABLE holder_reads (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    agent   TEXT NOT NULL,
+    seen    TEXT NOT NULL
+  );
+  CREATE TRIGGER holder_reads_done AFTER UPDATE OF status ON tasks WHEN NEW.status = 'done'
+  BEGIN
+    DELETE FROM holder_reads WHERE task_id = NEW.id;
+  END;`,
+
+  // Finished work on its way to users (KB-152, src/deliveries.js). sha: the commit of the main branch. covers: the commits of the accepted work
+  // that it brings. said: the end of what the command printed. task_id: the task that puts right what went wrong.
+  `CREATE TABLE deliveries (
+    id INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    sha TEXT,
+    state TEXT NOT NULL,
+    by TEXT NOT NULL,
+    covers TEXT NOT NULL DEFAULT '[]',
+    tries INTEGER NOT NULL DEFAULT 0,
+    said TEXT,
+    task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    started_at TEXT NOT NULL,
+    heard_at TEXT NOT NULL,
+    again_at TEXT,
+    ended_at TEXT
+  );
+  CREATE INDEX deliveries_project ON deliveries(project_id, id);`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

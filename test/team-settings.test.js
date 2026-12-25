@@ -9,9 +9,10 @@ import { tokenVar } from '../scripts/agents.js';
 import { parseRunnerArgs } from '../scripts/runner.js';
 import { DEFAULT_REQUESTS } from '../src/limits.js';
 import { VENDORS } from '../src/tokens.js';
-import { startServer } from './helpers.js';
+import { cheapPasswords, startServer } from './helpers.js';
 
 const PASSWORD = 'correct horse battery';
+cheapPasswords();
 const read = (file) => fs.readFileSync(new URL(`../public/${file}`, import.meta.url), 'utf8');
 // What a shell makes of a command: its arguments, and the variables set in front of it.
 const words = (command, program) => execFileSync('/bin/sh', ['-c', `${program}() { printf '%s\\n' "$KANBAN_RUNNER_TOKEN" "$@"; }; ${command}`], { encoding: 'utf8' }).trimEnd().split('\n');

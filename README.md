@@ -263,7 +263,8 @@ Tasks are tracked on the AI Kanban board (project key `APP`), not in this repo. 
 - If the task is flagged `rework`, review sent it back: the latest comment is the feedback. Address every point.
 - Post progress and findings with `add_comment`, and tick criteria with `check_criteria` as you meet them, with
   evidence (test name, command output, file:line). Never tick `[director]` items; say how I can check them.
-- Run the `checks` listed in the briefing and report them in `submit_for_review`.
+- Run the `checks` listed in the briefing and report them in `submit_for_review`. If the briefing has `runner_checks`, a runner
+  runs the ones it names on what you submit: run only what it asks of you.
 - When finished, `submit_for_review` with a summary, branch, commit, changed files, exact steps to verify and what you didn't test.
   Attach screenshots of anything visual. Don't move tasks to `done` yourself.
 - If I ask you to review, take tasks from `get_review_queue` that you didn't submit, verify them against their
@@ -436,7 +437,9 @@ finished goal. The run stops when a *different* agent than the one proposing it 
   A check that fails is run once more, only to tell the agent whether the same commit can also pass.
   The board itself still never runs anything.
 - **One folder per task, one merge at a time.** Every task gets its own branch and git worktree, so agents don't trip over
-  each other. Accepted work is merged onto the current base, tested as merged, and only then lands. If the base branch
+  each other. Accepted work is merged onto the current base, tested as merged, and only then lands. When the merged files are
+  exactly the ones that passed on submission, they aren't tested twice: the task names the run it rests on. That takes the
+  same checks, setup command, time limit, runner and machine, with no failure on record for that commit, or everything runs again. If the base branch
   itself breaks, the runner files an urgent fix and holds the rest until it's in.
 - **Failures change something.** Work that keeps being sent back goes to a planner, who rewrites or splits it, and then to
   an agent that hasn't failed it. After two new plans it's shelved and the loop carries on.
@@ -522,7 +525,7 @@ The board also counts trouble in its own records, without a model: work that is 
 that get stuck, checks that keep failing, long waits, and claims that run out. If other projects on the board use what this one makes,
 name them in the project's settings, and their history counts too.
 
-When there is nothing left to build, the lead **looks for evidence** itself: three turns, each with one question. Two of them search the web
+When an agent has nothing to build, the lead **looks for evidence** itself: three turns, each with one question. Two of them search the web
 for what people like your users complain about, miss or do today. The others use your product, or read its code or the board's history.
 Another agent opens every source and tries to prove the findings wrong. Research needs agents that a command here starts, not a session that
 you opened.
@@ -533,10 +536,19 @@ to that (Antigravity without the web), other CLIs [if you say how](agents.exampl
 be, so it does no research. Research doesn't see your code either, unless you allow it in the project's settings. Do that for public code:
 the lead can then tell what the product does already. Without internet, research is skipped and the rest goes on.
 
-From findings that hold, the lead picks up to three **bets**, or none.
+From findings that hold, the lead picks one or more **bets**, or none.
 A bet says who it helps, what should change, how anyone can see that, and what would make us stop. Another agent then tries to show that
 it is wrong, and measures how things are today. Only a bet that gets through that has tasks. Something big first becomes its smallest
-version. Known bugs can go straight to To Do. You can stop any bet in the Lead view, and you never have to approve one.
+version. Known bugs can go straight to To Do.
+You can stop any bet in the Lead view, and you never have to approve one.
+
+**It doesn't wait for the last work to be finished.** As soon as less is ready than its agents could build, it looks and chooses again, while
+the last tasks are still being tested, reviewed or merged. Whoever chooses sees those tasks with their files, can't pick the same thing again, and is
+told to prefer other files. It still needs new evidence that has been checked, and it waits while a bet hasn't been challenged or planned yet.
+
+**It decides itself how much to take on.** No setting limits how many bets or fixes one choice has. Whoever chooses sees how many agents can
+build now, what is ready for them, and how many tasks wait for a check, a review or a merge, and for how long. The Lead view shows how much it
+took on and why. If too much is waiting already, it can leave the choice for later: then it chooses again once fewer tasks are unfinished.
 
 **It rests when nothing is worth doing:** for 6 hours at first, and up to 48 if that happens again and again. The board says until when and why.
 A finding you add, or a task you put in To Do, is taken up at once. When all agents are out of usage it waits for the first to come back.
@@ -550,6 +562,11 @@ needs one before the lead starts. Costs are what the agents report, and a turn t
 that built no part of it repeats the check that was fixed before building, on the version before and the version after, and says what else
 changed. What nobody can count gets a trial: an agent does a user's task in both versions, without being told which one is newer. That shows
 whether something is easier to do, not whether people want it.
+
+**It can bring finished work to your users by itself,** if you say how. Write a command into Project settings → Repository, under "After a merge into the main
+branch, run". While the lead runs, the runner starts it on your machine each time work that passed its review is on the main branch, and marks the
+bets that users have then. If it fails, that becomes the next thing to fix, and the Lead view shows what it said. If it ends with 75, something
+else was in the way, and it is tried again later. Empty, which is the default, nothing goes out. Agents can't change it. It is there on personal boards only.
 
 **One update a day** says what came of it, and takes about a minute to read. It is at the top of the Lead view, opens with what changed, or says
 that nothing did, and shows what didn't help as plainly as what did. Each line leads to the task, bet, finding or web page behind it. It also says
@@ -673,6 +690,8 @@ What it does with accepted work:
   exactly that commit. The pull request still comes after. On a personal board only accepted work is pushed.
 - If something is wrong with the login or the connection, the work stays accepted (or waits for its review) and the task and your Inbox say how to fix it. The runner
   keeps trying. Only what an agent has to fix, such as a conflict or a file the host refuses, goes back to the agent.
+- Accepted work that only conflicts goes back to be merged, not redone: the agent is told to solve just the conflict, the next reviewer
+  checks what changed since the accepted commit, and it counts toward no review round limit. This goes for the merge queue too.
 - What agents and reviewers wrote can't notify people, close issues, or give GitLab orders such as `/merge`.
 
 Then the runner looks at open pull requests every minute, for as long as it runs. It asks, so the git host never has to reach your board:
@@ -821,6 +840,33 @@ Get the new version and start it: `git pull && docker compose up -d --build`, or
 [bundle](release/INSTALL.md). If the new version stores things differently, it first makes a backup named
 `...-before-upgrade.db`, even with scheduled backups off, and the log says where it is. The upgrade then happens
 in full or not at all. If it fails, the board stops, your data is as it was, and the version you had before can still use it.
+Afterwards, stop each `npm run loop` and `npm run lead` that still runs, and start it again: an older one can lose an agent's turn on a newer board.
+
+**One command will do it, with proof, but isn't ready yet:** if it is cut off, for example by a power cut, it could lose what was done since. Until that is put
+right it only says so and changes nothing. It is for people who run the board with Docker from a clone of its repo and work on it, or let agents work on it:
+
+```sh
+npm run update-board
+```
+
+This is how it will bring what is on the main branch (of `origin`, if there is one) to the board that runs from this folder:
+
+1. It looks through the new lines, commit messages and pull requests for keys, and for names of your other projects.
+2. It runs every test, on Linux with the oldest Node that is supported and on your machine.
+3. It builds the new version, from the commit and not from the files in your folder.
+4. It tries the upgrade on a copy of your data, without a network. Every project has to have the same tasks in the same columns.
+5. It watches the running loops there for 80 seconds, next to the version that you have now, and does what your agents do first: keep a claim, ask for a turn.
+6. It keeps the version you have now under a name of its own.
+7. It asks a lead that runs from here to finish its turns, and exchanges the version. The new one opens your data where nobody can reach it, and is compared
+   with before. Only then it is there for everybody. The board is away for a few seconds, or longer if it has gigabytes.
+8. It watches the loops and claims for another 80 seconds. Then the lead goes on, in the same window.
+
+The first thing that is wrong ends it, and up to step 6 nothing on your board has changed. If something is wrong after that, the board goes back to
+the version and the data from before by itself. If agents had already done something on the new one, it says what, and keeps all of it. Ctrl-C stops
+it too, until the exchange begins in step 7. From there it goes on to the new version or back to the old one, since the board would be down otherwise.
+It asks a person in a terminal nothing. An agent or a script can only start it if you put it into the project's settings (`deliver_command`), and then
+the lead does it by itself after each reviewed merge. It needs room on the disk for three copies of the database for a while.
+`npm run update-board -- --help` has the options.
 
 To go back after an upgrade that worked, start the version you had before. It refuses the newer board without touching it, and prints
 the command that restores the copy from before the upgrade. What was done on the board since then is lost.
@@ -847,6 +893,8 @@ src/upgrade.js   opens boards from other versions
 src/teams.js     teams, people, roles src/access.js    who may use each route and tool
 src/tokens.js    agents' and machines' tokens
 src/limits.js    wrong passwords, requests per token   src/tls.js   HTTPS
+src/deliveries.js   finished work on its way to users   scripts/deliver.js   starts the command for that
+scripts/update-board.js   a new version for the board that you use, with proof   scripts/board-docker.js   its Docker part
 scripts/runner.js    runs checks and merges on your machine, opens pull requests
 scripts/git-hosts.js what differs between git hosts (GitHub, GitLab)
 scripts/loop-bridge.js   runs agent CLIs (scripts/agents.js lists them)

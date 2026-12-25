@@ -203,6 +203,7 @@ function compact(task, before = null, { submit = false } = {}) {
     ...(task.unchecked_criteria && { unchecked_criteria: task.unchecked_criteria }),
     ...(task.reclaimed && { reclaimed: true }),
     ...(task.note && { note: task.note }),
+    ...(task.changed_by_others && { changed_by_others: task.changed_by_others }),
     ...(task.awaiting_director && { awaiting_director: task.awaiting_director }),
     ...(task.missing_fields && { missing_fields: task.missing_fields }),
     ...(task.stale_context && { stale_context: task.stale_context.map((c) => c.path) }),
@@ -244,6 +245,7 @@ const write = (fn, opts) => async (k, a, actor) => {
   return a.verbose ? after : compact(after, before, opts);
 };
 
+const withoutOutput = ({ delivery, ...lead }) => ({ ...lead, delivery: delivery && { ...delivery, said: undefined } });
 const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 const pick = (obj, keys) => Object.fromEntries(keys.filter((k) => obj[k] !== undefined).map((k) => [k, obj[k]]));
 const TASK_KEYS = Object.keys(taskFields);
@@ -333,8 +335,8 @@ const TOOLS = [
       'Full task details: description, criteria, questions, dependencies, subtasks, comments, history. upstream is what each direct dependency handed over (summary, files, commit, review): build on it. ' +
       'With repo_path, repo {path, base_branch, head} says where to work; protected_paths lists files you may not change unless unlocked.',
     inputSchema: schema({ task, activity: { type: 'boolean', description: 'Include the activity log' } }, ['task']),
-    run: async (k, a) => {
-      const { activity, ...detail } = await k.getTask(a.task);
+    run: async (k, a, actor) => {
+      const { activity, ...detail } = await k.getTask(a.task, { reader: actor });
       return a.activity ? { ...detail, activity } : detail;
     },
   },
@@ -444,12 +446,12 @@ const TOOLS = [
   {
     name: 'heartbeat',
     description:
-      'Keep a claim (work or review) alive during long checks without touching the task. Pass minutes (1-240, e.g. 60) to hold past claim_ttl_minutes; sleep does not count. Returns {key, claimed_by, minutes?, held_until?}.',
+      'Keep a claim (work or review) alive during long checks without touching the task. Pass minutes (1-240, e.g. 60) to hold past claim_ttl_minutes; sleep does not count. Returns {key, claimed_by, minutes?, held_until?, changed_by_others?}.',
     inputSchema: schema(
       {
         task,
         agent,
-        minutes: { type: 'number', minimum: 1, maximum: 240, description: 'Awake minutes from now to hold the claim (1-240).' },
+        minutes: { type: 'number', minimum: 1, maximum: 240, description: 'Awake minutes from now' },
       },
       ['task'],
     ),
@@ -479,9 +481,9 @@ const TOOLS = [
   {
     name: 'check_criteria',
     description:
-      'Tick off acceptance criteria as you meet them (or untick with done: false), with evidence of how you verified each: ' +
+      'Tick acceptance criteria as you meet them (or untick with done: false), with evidence of how you verified each: ' +
       'a test name, a command and its output, or file:line. Director items (owner: human) can only be ticked by the human (403). ' +
-      'Holder only (403 names holder and when; reclaims if your own claim expired).',
+      'Holder only (403 names holder and when; reclaims your own expired claim). 409 once if others reworded one since you read it.',
     inputSchema: schema(
       {
         task,
@@ -494,8 +496,8 @@ const TOOLS = [
               {
                 type: 'object',
                 properties: {
-                  item: { type: ['integer', 'string'], description: '0-based index or exact text' },
-                  evidence: { type: 'string', description: 'How you verified it' },
+                  item: { type: ['integer', 'string'] },
+                  evidence: { type: 'string' },
                 },
                 required: ['item'],
               },
@@ -517,8 +519,9 @@ const TOOLS = [
       'Moves it to review, with a handoff. Only when move_task to done is refused or a criterion can\'t be met. Tick criteria with check_criteria (with evidence) first. ' +
       'The result lists unchecked_criteria (yours), awaiting_director (the human\'s) and warnings: a required check missing or failed, files that don\'t match the diff, page files and no picture from you, a protected path touched, a file outside the scope; each says what to do. ' +
       'With verification, verification.state says where the runner\'s checks are. ' +
-      'Only the holder may submit (409 unclaimed, 403 names holder and when; reclaims if your own claim expired). ' +
-      'With repo_path, a commit (or, without one, a branch) the repo lacks is a 409 and nothing is saved.',
+      'Only the holder may submit (409 unclaimed, 403 names holder and when; reclaims your own expired claim). ' +
+      '409 once if others changed the task and you weren\'t told: check changed_by_others, then submit again. ' +
+      'With repo_path, a commit (or, without one, a branch) the repo lacks is a 409.',
     inputSchema: schema(
       {
         task,
@@ -545,7 +548,7 @@ const TOOLS = [
             },
             required: ['name', 'passed'],
           },
-          description: 'Results of the checks in your briefing. Run them yourself.',
+          description: 'Results of the checks you ran.',
         },
         first_check: { type: 'object', description: 'Only if the task asks for it: {command, setup}' },
         verbose,
@@ -773,9 +776,10 @@ const TOOLS = [
   },
   {
     name: 'get_lead',
-    description: "A project's lead: its brief (who the product is for), what it is doing, its bets and latest turns.",
+    description: "A project's lead: its brief (who the product is for), what it is doing, its bets, latest turns and last delivery to users.",
     inputSchema: schema({ project, finding: str('One finding or bet in full instead: F-012, B-003') }, ['project']),
-    run: (k, a) => (!a.finding ? k.lead.get(a.project) : (isBet(a.finding) ? k.bets : k.findings).get(a.project, a.finding)),
+    // What a command printed is on the page, and in the task that puts it right.
+    run: (k, a) => (!a.finding ? withoutOutput(k.lead.get(a.project)) : (isBet(a.finding) ? k.bets : k.findings).get(a.project, a.finding)),
   },
   {
     name: 'update_brief',
@@ -954,10 +958,10 @@ const TOOLS = [
   {
     name: 'add_comment',
     description:
-      'Add a Markdown comment to a task: progress notes, findings, or a summary of what changed (questions for the human go through ask_director). ' +
+      'Add a Markdown comment to a task: progress, findings, or what changed (questions for the human go through ask_director). ' +
       'checkpoint: true also saves it as the task\'s resume note, shown first in the next briefing.',
     inputSchema: schema(
-      { task, agent, body: str('Markdown comment'), checkpoint: { type: 'boolean', description: 'Also make this the resume note (replaces the previous one)' } },
+      { task, agent, body: str('Markdown'), checkpoint: { type: 'boolean', description: 'Also make this the resume note (replaces the previous one)' } },
       ['task', 'body'],
     ),
     run: (k, a, actor) => k.addComment(a.task, a, a.agent ?? actor),
@@ -997,7 +1001,7 @@ function attachmentContent(file) {
 const INSTRUCTIONS = `AI Kanban: a task board shared by AI agents and their human, the Director.
 Loop: claim_next_task (answered first; held lists rest) -> read briefing -> work + add_comment -> check_criteria with evidence -> checks -> wrap-up, move_task to done. Needs the Director (needs_review, Director criteria, unmeetable)? submit_for_review. Rework first.
 Project loops: loop_start/loop_update (hands_off), then loop_next_turn (wait_seconds: 55) until stop. Answer lead_turn with lead_answer. Long check? Call heartbeat (minutes: 60) to keep your claim.
-Only a task's holder ticks, submits or moves it; subagents pass agent: "<name>".
+Only a task's holder ticks, submits or moves it; subagents pass agent: "<name>". changed_by_others: others changed your task; fit your work to it.
 hands_off projects: done is refused; submit, and another agent calls claim_review + review_task. Questions don't park; use check_prerequisites, answer_question, create_decision.
 You run sprints: start the next planned one if none is active; complete it when done.
 Director only (403; propose with ask_director): review verdicts (unless hands_off), "human" criteria, prerequisites, project settings, unlock labels (unless hands_off), needs_review, forced claims, deleting sprints or milestones.

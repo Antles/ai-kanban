@@ -20,6 +20,13 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
 2. **Only work on tasks you have claimed.** Claiming is atomic, so two agents never get the same task. Ticking
    criteria, submitting and re-checking context are the holder's: on a task another agent holds you get a 403
    naming the holder, and submitting a task nobody has claimed is a 409 (claim it first). Comments stay open to all.
+   **Others can change your task while you work on it.** Your next call on it (`heartbeat`, a comment, a tick, a submit, an update) then
+   answers with `changed_by_others`: what is different in its criteria, description, scope and comments since you read it, with the new
+   text. You are told once, so act on it right away. Ticking a criterion that was reworded is a 409 the first time, and so is submitting
+   (or moving to `done`) with changes you haven't been told about. Nothing is saved then: check your work against the list, then call again.
+   If a script of yours sends heartbeats in the background, let it send `by_program: true` (HTTP only). A plain heartbeat uses the news up, and you never see
+   it. Of two sessions that work under one name, only the first to call is told, so give each its own name.
+   What you said yourself is no news to you. For a subagent on a team board, that includes comments under its token's name.
 3. **Read the whole briefing.** A claim returns the task with its `agent_brief` (the project's standing
    instructions), acceptance `criteria`, `context` (files and docs to read first), comments and attachments.
    `upstream` holds what each task it depends on handed over (summary, files, commit, final review): build on
@@ -33,11 +40,12 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    marked `needs_review`, it has open Director criteria (`owner: "human"`), or a criterion can't be met (say why in
    the submit). An unticked criterion of yours is a 409: tick it with evidence first.
    **Submitting** (`submit`) hands work to the Director: a summary, the branch/commit, the files
-   you changed and exact steps to verify. If the briefing lists `checks`, run each command yourself and report
-   `{name, passed, output_tail}`; a required check that is missing or failed comes back in `warnings` (the submit
-   still goes through, and the reviewer sees them). If the handoff lists page files (HTML, CSS, `.jsx`, `.tsx`, `.vue`,
-   `.svelte`, or JavaScript under `public/`) and you attached no image, a warning starting "If this changes what people
-   see" asks you to look at the page and attach a picture of the changed part, or say in a comment why not. It goes once
+   you changed and exact steps to verify. If the briefing has `runner_checks`, run only the tests that cover your
+   change and any optional checks it names; otherwise, if it lists `checks`, run each command yourself. Report
+   `{name, passed, output_tail}` for each check you ran. In a project without `verification`, a required check
+   that is missing or failed comes back in `warnings` (the submit still goes through, and the reviewer sees them).
+   If the handoff lists page files (HTML, CSS, `.jsx`, `.tsx`, `.vue`, `.svelte`, or JavaScript under `public/`) and you
+   attached no image, a warning starting "If this changes what people see" asks you to look at the page and attach a picture of the changed part, or say in a comment why not. It goes once
    you attach one. When the project has a `repo_path`, the board also checks your
    `commit` exists (or, without one, your `branch`): if the repo doesn't have it, the submit is a 409 and the task
    stays in progress, since a handoff pointing at nothing can't be reviewed. It takes `files` from the git diff if
@@ -54,7 +62,12 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    New tasks (`create_task(s)`, `import_tasks`) start in `backlog` or `todo` for the same reason. A task another
    agent holds is theirs to hand off: setting its `assignee` (or `null`) is a 403 naming the holder.
 6. **Rework comes first.** A task flagged `rework: true` was sent back by review and is handed to you before new
-   work. The feedback is the latest comment; address every point, then submit again.
+   work. The feedback is the latest comment; address every point, then submit again. In a loop, if the author is busy
+   with other work or can't work (out of usage, signed out, etc.) and another agent is idle, that agent can take over
+   the rework — immediately for fresh-process workers, or after 10 minutes (awake time) for open sessions — as long as
+   another agent would remain who may review it. If the author has no `implement` role in the loop or has left it,
+   nothing is kept for it. The turn includes `rework_from`: the previous `author`, `why` it isn't theirs now, `branch`,
+   `commit`, `handoff`, and in `review` what sent the work back last (a reviewer, the runner, or people on the git host).
 7. **Ask, don't guess.** When docs disagree or a choice is the human's, ask the Director
    (`POST /api/tasks/:key/questions`, MCP `ask_director`) with options and your recommendation. A blocking question
    parks the task (`waiting_on_director`) until it's answered. You keep the claim (the response's `parked` says so):
@@ -120,6 +133,8 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
      why. `triage`: the backlog needs sorting. `next`: decide what the goal still needs. `bet`: plan the tasks of the `bet` that was
      accepted, in its epic. With `most_tasks`, no more than that: only the smallest version of a big bet is built first.
      The rest of a big bet takes no tasks (409) until a daily update has named that bet, so that a person can object.
+     Name in each task's `context` the files it will change: tasks in different files are built at the same time. Where two change the same
+     files, or one of them those of a task in `under_way`, let the later one depend on the other (`depends_on`).
    - `shelved_tasks`: work the loop gave up on. When you audit the goal, reject if it needs any of them.
    - `lead_turn`: one question from the project lead (a loop with `mode: "lead"`, which has a brief instead of a goal). The turn has the
      `question`, its material, `guidance` and an `answer_format`. Answer with `lead_answer` (`POST /api/lead/turns/:id/answer`,
@@ -140,22 +155,45 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
      the `quote` that shows it. The answer lists the `closest` findings and open tasks. If yours is one of them, say so with `finding` and
      `same_as`, so that the sightings add up. The board adds findings of its own, counted in its records (`by: system`). If you know before that it is there, send `same_as` right away.
    - **Bets** (B-003): what a lead builds because it expects it to help users. They are proposed (`choose`) and challenged (`challenge`)
-     only as answers to lead turns, and never judged by an agent that wrote one. A bet has tasks once it is accepted, in its epic. Only
-     a person can stop one (`POST /api/projects/:key/bets/B-003/stop`). Then its tasks go back to the backlog, also the one you are working on.
+     only as answers to lead turns, and never judged by an agent that wrote one. A bet has tasks once it is accepted, in its epic. The lead
+     chooses as soon as less is ready than its agents could build, so a choice can come while other work is still being built, checked,
+     reviewed or merged. That work is in `under_way`: `tasks` with their `files`, and the `bets` whose result isn't in yet. A task that isn't
+     finished is refused if you choose it again, and so is a finding that such a task or one of those bets is about. Prefer other files, and
+     leave a bet for later if it would change what one of those bets measures. With very much under way, `more_tasks` and `more_bets` say how
+     many aren't listed.
+     How many bets and `fixes` a choice has is yours to decide. `team` has the facts: `agents_that_build`, `can_build_now`, `tasks`
+     (`unfinished`, `ready`, `blocked`, `being_built`) and `waiting_for` (`check`, `review`, `merge` and `person`, each with its `tasks`,
+     `longest_minutes` and `average_minutes`). Say in `how_much` how much you take on and why: a choice with a bet or a fix is refused without it.
+     `nothing` means that nothing here is worth a bet, and the lead rests once the board is empty. If something is worth one and too much is
+     under way for it now, answer `later: {"why": "...", "at_most_unfinished": 2}` instead. You choose again, also without new evidence, once
+     no more than that many tasks are unfinished (half of them, if you give no number), or once none of them can move by itself.
+     Deal with a finding once: an answer with a bet and a fix on the same one is refused.
+     Only a person can stop a bet (`POST /api/projects/:key/bets/B-003/stop`). Then its tasks go back to the backlog, also the one you are working on.
      Once users have a bet, an agent that didn't build it checks whether it helped (`check_result`), or tries the version before and the
      version after without knowing which is which (`trial`). Repeat the measure as it was written down, don't look for a nicer one, and say
      in `what_else` what else changed: without that, the answer is refused. `cant_tell` is a fine result. Where the brief says that users
-     have what is `delivered`, whoever deploys says so with `POST /api/projects/:key/bets/all/delivered`.
+     have what is `delivered`, whoever deploys says so with `POST /api/projects/:key/bets/all/delivered`. With `deliver_command` that happens by
+     itself: the runner brings what is on the main branch to users, and `delivery` in `GET /api/projects/:key/lead` says how the last time went.
+     When it fails, a task "Fix what keeps finished work from users" has what the command printed. Find the cause there, and don't run the command yourself.
    - `caused_by` on a finding or a fix is the finished task that brought the fault in. Look it up with `git blame`, and say `unknown` rather
      than guess.
 13. **Proof.** In a project with `verification`, a runner checks out the exact commit you submit into a clean folder and
    runs the required checks. If one fails, the task comes back to you with the output, whatever you reported. A check that
    failed is run once more on the same commit, and the message says how that went: if it passed then, the work still comes
-   back, since the product can be at fault, for example when two things race. So commit everything, pass the commit's
-   hash, and run the checks on a clean tree first. Work that changes no files says so with `no_code: true`. A task shows up for review once its commit has passed; reviewers judge what checks can't: does
-   it do what was asked, and do the tests test it. With `merge_queue`, don't merge yourself: accepting a task queues
-   the merge, and it's done once the merge has passed the checks. If it conflicts, the task comes back: merge the base
-   branch into yours, resolve, and submit again. With `pull_requests`, never push and never open one yourself: the
+   back, since the product can be at fault, for example when two things race. A failure while other checks ran beside it is no
+   verdict: everything runs again alone, and only that counts. If it passed then, `verification.checks` says
+   `failed_beside_others`: mostly two checks wanted the same port, but a reviewer looks whether the change can race. So commit
+   everything and pass the commit's hash. When a runner is online, the briefing has `runner_checks`, which names what it will run: run only the tests that
+   cover your change, and any optional checks it names, and submit. Without it, run the checks on a clean tree first.
+   Work that changes no files says so with `no_code: true`. A task shows up for review once its commit has passed;
+   reviewers judge what checks can't: does it do what was asked, and do the tests test it. With `merge_queue`, don't
+   merge yourself: accepting a task queues the merge, and it's done once the merge has passed the checks, with nothing of the runner beside them. When the merged
+   files are exactly those of your commit, which passed them already, they aren't run again: `merge.proven_by` names the
+   run (job and commit). If it conflicts, the task comes back: merge the base
+   branch into yours (don't rebase), resolve, and submit again. The briefing has `accepted_work`: the commit that was
+   accepted, the files that conflict, and a `note` saying what to do. Only solve the conflict, and what a comment made since
+   then asks for. The reviewer gets the same field and only looks at what changed since that commit. Such a return counts
+   toward no review round limit. With `pull_requests`, never push and never open one yourself: the
    runner pushes accepted work and opens or updates the task's pull request (on GitLab, a merge request). On a team board it
    pushes your branch before the review; `sharing` says that this is still to come. To review, get the commit first if your clone
    lacks it: `git fetch origin <handoff.pushed.branch>`. An accepted task then stays in review with
@@ -196,7 +234,7 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
 | scope        | Task field: globs of the files the task may change (`["src/checkout/**", "docs/checkout.md"]`). Files outside it are flagged on submit. Widen it with `PATCH /api/tasks/:key {"scope": [...]}` if the work truly needs more files, and say why in a comment. |
 | external_id  | An ID from outside the board, like `T07` in a repo's backlog doc; unique per project. `POST /api/projects/:key/import` upserts on it, and `GET /api/projects/:key/export.md` gives a read-only Markdown snapshot for the repo. |
 | handoff      | What you submitted for review: `summary`, `branch`, `commit`, `files`, `verify`, `untested`, `media`. |
-| rework       | `true` when review sent the task back. It goes first to the agent that submitted it. |
+| rework       | `true` when review sent the task back. It goes first to the agent that submitted it; in a loop, if that author is busy or can't work, another idle agent can take it over (at once for fresh-process workers, after 10 minutes of awake time for open sessions, and at once if the author can't implement in this loop) when another reviewer would remain, with `rework_from` naming the previous author, branch, handoff and what sent it back last. |
 | needs_review | Set by the Director on a task they want to review themselves: its holder submits it instead of moving it to `done`, and no agent may give its verdict, even in a hands-off project. Agents can't set it (403). |
 | reviewer     | On tasks in the review queue: `agent` when an agent may give the verdict (`hands_off`), else `director`. |
 | reviewer_rule | Project setting: `different_agent` (default), `different_vendor` or `different_owner`. Who may review (rule 10). |
@@ -230,6 +268,7 @@ Each project may set these (`GET /api/projects/:key` shows them). A project with
 | merge_queue  | Project setting: `true` has the runner merge accepted work into the base branch, one task at a time, testing each merge first. Needs `repo_path`. |
 | pull_requests | Project setting, off by default: `"github"` or `"gitlab"` has the runner push accepted work to `kanban/<key>` on the repo's `origin` and open a pull request (on GitLab, a merge request), or update the one the task has. Never with `merge_queue`. The Director turns it on. The task shows it as `pull_request: {host, number, url, state, branch, head_sha, looked_at, checks?, trouble?}`. The runner looks at it every minute: `state` is `open`, `closed` or `merged`; `checks` is `{state, total, failed: [{name, url}]}` as the host has them; `trouble` says why the runner can't see it now. |
 | setup_command | Project setting: what the runner runs in a clean checkout before the checks, e.g. `npm ci`. |
+| deliver_command | Project setting, empty by default: what brings the main branch to the people who use it, e.g. `npm run update-board`. While the project's lead runs, the runner starts it after a merge of reviewed work into the main branch. Exit 0: users have it. 75: something else was in the way, tried again later. Anything else: a bug is filed. Only the Director sets it, also when a project is created (403), and only on a personal board (400). |
 | brief_sections | Project setting `[{title?, match: {labels?, epic?, type?}, body}]`: extra standing rules appended to `agent_brief` in the briefings of matching tasks (the briefing's `brief_sections` names the ones that applied). |
 | protected_paths | Project setting `[{glob, unlock_label?}]`: files no task may change unless it has the unlocking label (`tests/golden/**` unlocked by `golden-change`). Touching one is flagged on submit. In a hands-off project they are open: a change is listed in the handoff's `protected_changes`, not flagged. |
 | glossary     | Project setting `[{term, avoid, allow?}]` (import one from a CONTEXT.md with `POST /api/projects/:key/glossary/import`). Creating or editing a task, and submitting, return `warnings` when text uses an avoided word ("user" where the term is "Customer"). Reword; it never blocks. |
@@ -271,6 +310,10 @@ decide it yourself and say why in the `note`.
 question was answered since you last acted on it (`resumed: true`; `new_only: true` skips this). Then any of your
 tasks that review sent back (`rework`), then the top card of the To Do column (highest priority, then board order) that is unblocked (no
 unfinished dependencies or unticked prerequisites), not waiting on the Director, and unassigned or assigned to you.
+In a loop (`loop_next_turn`), if nothing else is ready, an idle agent can also take over rework pinned to another agent
+that is busy or can't work (at once for fresh-process workers; after 10 minutes of awake time for open sessions, since
+an open session still holds the context; at once if that agent has no `implement` role in the loop or has left it) as
+long as another agent would remain who may review it; the turn carries `rework_from` (rule 6).
 Your other `in_progress` tasks aren't handed out again, since another session under your name may be working them:
 the response lists them in `held: [{key, title, last_activity_at}]` (newest first, `waiting_on_director` on parked
 ones), with or without a task. To pick one back up on purpose, `claim_task` it.

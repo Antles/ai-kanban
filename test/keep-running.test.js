@@ -10,6 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Login, labelOf, nodePath, plistOf } from '../scripts/at-login.js';
 import { ensureBoard, parseLeadArgs, startLead } from '../scripts/lead.js';
+import { thisProcess } from '../scripts/processes.js';
 import { installFakes } from './fake-agent-cli.js';
 import { installLaunchd, readJob } from './fake-launchctl.js';
 import { tempRepo } from './helpers.js';
@@ -109,19 +110,17 @@ async function machine({ url } = {}) {
   fs.writeFileSync(path.join(kanban, '.env'), `KANBAN_PORT=${port}\n${url ? 'KANBAN_API_KEY=\n' : ''}`);
   const fakes = installFakes({ claude: {}, codex: {} });
   const launchd = installLaunchd(home);
-  const bin = path.join(home, 'bin');
+  // Not called "bin": a git that is linked into one takes the folder around it for where all of git is.
+  const bin = path.join(home, 'tools');
   fs.mkdirSync(bin);
-  fs.symlinkSync(launchd.file, path.join(bin, 'launchctl'));
   fs.writeFileSync(path.join(bin, 'caffeinate'), `#!/bin/sh\necho "$@" >> '${home}/caffeinate.txt'\n`, { mode: 0o755 });
   for (const tool of ['git', 'sh', 'ps', 'grep', 'cat', 'env', 'npm', 'node', 'sleep']) {
     const at = process.env.PATH.split(':').map((d) => path.join(d, tool)).find((f) => fs.existsSync(f));
     if (at) fs.symlinkSync(at, path.join(bin, tool));
   }
-  const repo = tempRepo();
-  repo.git('config', 'user.name', 't');
-  repo.git('config', 'user.email', 't@t');
+  const repo = tempRepo({ named: true });
   repo.commit({ 'package.json': JSON.stringify({ name: 'app', scripts: { test: 'node --test' } }), 'app.test.js': "import('node:test').then(({ test }) => test('works', () => {}));\n" }, 'Start');
-  const env = { HOME: home, TMPDIR: os.tmpdir(), USER: 'x', PATH: `${bin}:${fakes.bin}`, ANTHROPIC_API_KEY: 'sk-not-real', KANBAN_MAIL_FILE: path.join(home, 'mail.json') };
+  const env = { HOME: home, TMPDIR: os.tmpdir(), USER: 'x', PATH: `${bin}:${fakes.bin}:${launchd.state}`, ANTHROPIC_API_KEY: 'sk-not-real', KANBAN_MAIL_FILE: path.join(home, 'mail.json') };
   const lead = (...args) =>
     new Promise((resolve) => {
       execFile(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(kanban, 'scripts', 'lead.js'), ...args], { cwd: home, env, timeout: 90_000 }, (err, stdout, stderr) => resolve({ code: err?.code ?? 0, out: `${stdout}\n${stderr}` }));
@@ -155,7 +154,7 @@ async function machine({ url } = {}) {
       } catch {}
     }
   };
-  const login = () => execFileSync(path.join(bin, 'launchctl'), ['bootstrap', 'gui/501', plist()], { env });
+  const login = () => execFileSync(path.join(launchd.state, 'launchctl'), ['bootstrap', 'gui/501', plist()], { env });
   ends.push(async () => {
     for (const child of windows) endGroup(child, 'SIGKILL');
     if (plist()) await lead('--stop');
@@ -299,6 +298,43 @@ test('one Ctrl-C through npm finishes the turns that run, and another one ends t
   await second.done;
   assert.ok(Date.now() - began < 10_000, second.out());
   assert.equal(finished(), before[1]);
+});
+
+test('a lead in a window makes room for an update of the board, and goes on there with the new version (KB-152)', { timeout: 120_000 }, async () => {
+  const m = await machine();
+  const begun = () => m.fakes.calls().filter((c) => c.kind).length;
+  const finished = () => m.fakes.calls().filter((c) => c.finished).length;
+  for (const name of ['claude', 'codex']) m.fakes.set(name, { slow: 1200 });
+  const w = m.openWithNpm(m.repo.dir);
+  await until('a turn', () => begun() > 0);
+  const note = path.join(m.data, 'update.json');
+  const versions = [];
+  for (let i = 1; i <= 2; i++) {
+    const { pid } = m.entry();
+    versions.push(pid);
+    fs.writeFileSync(note, JSON.stringify({ ...thisProcess(), phase: 'leads', asked: [pid] }));
+    process.kill(pid, 'SIGINT');
+    await until('that it is out of the way', () => m.entry().waits_for_update === pid);
+    assert.equal(finished(), begun(), 'its turns came to their end');
+    const turns = begun();
+    fs.appendFileSync(path.join(m.home, 'ai-kanban', 'scripts', 'lead.js'), `\nif (process.env.KANBAN_LEAD_IN) console.log('Version ${i} runs');\n`);
+    await sleep(1200);
+    assert.equal(begun(), turns, 'nothing starts while the version is exchanged');
+    fs.rmSync(note);
+    await until('that it goes on', () => m.entry().pid && m.entry().pid !== pid && begun() > turns);
+  }
+  assert.equal(w.out().match(/The board gets a new version\. The lead lets the turns end/g)?.length, 2, w.out());
+  assert.match(w.out(), /Version 1 runs[\s\S]*Version 1 runs\nVersion 2 runs/);
+  assert.doesNotMatch(w.out(), /Stopping after the turns/);
+  // The one from the window waits for the newest, and there is none in between.
+  const there = (pid) => { try { return process.kill(pid, 0); } catch { return false; } };
+  assert.deepEqual([...versions, m.entry().pid].map(there), [true, false, true]);
+  // Ctrl-C there still ends it.
+  endGroup(w.child, 'SIGINT');
+  await w.done;
+  assert.match(w.out(), /Stopping after the turns that are running/);
+  assert.equal(m.entry().pid, undefined);
+  assert.equal(there(versions[0]), false);
 });
 
 test('after a restart it waits until the board is there, as with Docker, and starts none of its own', { skip: !mac && 'launchd is only on a Mac', timeout: 240_000 }, async () => {

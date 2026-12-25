@@ -80,7 +80,7 @@ async function accepted({ participants = TWO, settings = {}, brief = {}, bet = {
 async function chosen(key, refs, bet, { by = ['ann', 'bob'], commit } = {}) {
   const choose = await next(key, by[0]);
   assert.equal(choose.action, 'choose', JSON.stringify(choose).slice(0, 400));
-  const { bets } = await answer(choose, by[0], { ranking: 'Trust first', bets: [words(refs, bet)], not_picked: ['Speed: nobody asked'], no_research: 'None is there' });
+  const { bets } = await answer(choose, by[0], { ranking: 'Trust first', how_much: 'One', bets: [words(refs, bet)], not_picked: ['Speed: nobody asked'], no_research: 'None is there' });
   const turn = await next(key, by[1]);
   assert.equal(turn.action, 'challenge', JSON.stringify(turn).slice(0, 400));
   await answer(turn, by[1], { verdict: 'accept', reason: 'It carries', questions: GOOD, starting_point: START }, commit && { commits: { code: commit } });
@@ -724,10 +724,8 @@ test('which of the two is newer changes from trial to trial, and a trial does no
 
 const kit = runnerKit(() => s);
 // A bet in a project with a merge queue, and what lands for it through the real runner: lands(files, again) → {key, sha}.
-async function queued(bet = {}) {
-  const repo = tempRepo();
-  repo.git('config', 'user.name', 't');
-  repo.git('config', 'user.email', 't@t');
+async function queued(bet = {}, runner = {}) {
+  const repo = tempRepo({ named: true });
   const base = repo.commit({ 'app.js': 'old\n' });
   const it = await accepted({ settings: { repo_path: repo.dir, merge_queue: true, verification: true }, bet, commit: base });
   const reopen = async (task) => {
@@ -740,9 +738,9 @@ async function queued(bet = {}) {
     assert.equal((await post(`/api/tasks/${key}/claim`, {}, 'ann')).status, 200);
     const commit = kit.commitOn(repo, `kanban/${key.toLowerCase()}`, files);
     assert.equal((await post(`/api/tasks/${key}/submit`, { summary: 'Done', commit }, 'ann')).status, 200);
-    await kit.run(it.key);
+    await kit.run(it.key, s, runner);
     assert.equal((await kit.review(key, 'accept')).status, 200);
-    await kit.run(it.key);
+    await kit.run(it.key, s, runner);
     const task = await get(`/api/tasks/${key}`);
     assert.equal(task.status, 'done', JSON.stringify(task.merge));
     return { key, sha: task.merge.sha };
@@ -793,6 +791,25 @@ test('the version before is the one before the first part landed, also when a pa
     for (const { key, sha: commit } of landed) assert.match(description, new RegExp(`- ${key} \\(.*${commit.slice(0, 10)}`), `${name}: whoever takes it back finds every part`);
     it.repo.remove();
   }
+});
+
+test('a part that lands on the result of its submission is recorded with the same landing and the same version before', async () => {
+  const it = await queued({}, { machineId: 'this-machine' });
+  const one = await it.lands({ 'app.js': 'new\n' });
+  const two = await it.lands({ 'b.txt': 'b\n' });
+  const landed = [];
+  for (const [part, from] of [[one, it.base], [two, one.sha]]) {
+    const { merge } = await get(`/api/tasks/${part.key}`);
+    assert.ok(merge.proven_by, `${part.key} ran no check at the merge`);
+    const { merged } = JSON.parse(s.app.kanban.q('SELECT handoff FROM landings WHERE task_id = ?').get(s.app.kanban.taskRow(part.key).id).handoff);
+    assert.deepEqual([merged.sha, merged.base_sha, merged.proven_by], [part.sha, from, merge.proven_by]);
+    landed.push(merged.sha);
+  }
+  assert.equal(it.repo.git('rev-parse', 'main'), two.sha);
+  const { before, after } = await it.versions();
+  assert.equal(before.commit, it.base);
+  assert.deepEqual(landed.filter((sha) => after.has.includes(sha)), landed);
+  it.repo.remove();
 });
 
 test('what takes a bet back names only its own work, also when a part was accepted once more without anything new', async () => {
@@ -970,7 +987,7 @@ test('a bet measured in the history gives it at least a day', async () => {
   await s.director('POST', `/api/projects/${key}/bets/B-001/stop`, {});
   await finding(key);
   const turn = await next(key, 'ann');
-  const res = await send(turn, 'ann', { ranking: 'x', bets: [words(['F-002'], { measured_in: 'history' })], not_picked: ['y'], no_research: 'z' });
+  const res = await send(turn, 'ann', { ranking: 'x', how_much: 'One', bets: [words(['F-002'], { measured_in: 'history' })], not_picked: ['y'], no_research: 'z' });
   assert.match(res.body.error, /check_after_days: how many days .*something has to happen first.*from 1 to 90/);
 });
 
@@ -986,7 +1003,7 @@ test('choosing turns get earlier results and counts by kind of evidence, and no 
     turn = await next(key, 'ann');
     assert.equal(turn.action, 'choose');
     assert.deepEqual(turn.results_by_evidence.map((k) => [k.from, k.results, k.says]), [['use', i - 1, `Too few to conclude anything (${i - 1} of 5)`]]);
-    const { bets } = await answer(turn, 'ann', { ranking: 'x', bets: [words([ref])], not_picked: ['y'], no_research: 'z' });
+    const { bets } = await answer(turn, 'ann', { ranking: 'x', how_much: 'One', bets: [words([ref])], not_picked: ['y'], no_research: 'z' });
     await answer(await next(key, 'bob'), 'bob', { verdict: 'accept', reason: 'x', questions: GOOD, starting_point: START });
     await built(key, (await betOf(key, bets[0])).epic);
     await answer(await next(key, 'bob'), 'bob', i === 5 ? { ...RESULT, result: 'cant_tell' } : RESULT);
@@ -1029,7 +1046,7 @@ test('a check says which finished task brought a fault in, and the fix carries t
   const choose = await next(key, 'ann');
   assert.deepEqual(choose.findings.map((f) => [f.ref, f.caused_by]).filter(([, c]) => c).sort(), [['F-002', done], ['F-003', 'unknown']]);
   const fix = (finding) => ({ finding, title: 'It prints again', criteria: ['It prints'] });
-  const { fixes } = await answer(choose, 'ann', { nothing: 'Only fixes', fixes: [fix('F-002'), fix('F-003')] });
+  const { fixes } = await answer(choose, 'ann', { nothing: 'Only fixes', how_much: 'Both', fixes: [fix('F-002'), fix('F-003')] });
   assert.equal((await get(`/api/tasks/${fixes[0]}`)).caused_by, done);
   assert.match((await get(`/api/tasks/${fixes[1]}`)).description, /Which finished task brought this bug in is not known/);
 });

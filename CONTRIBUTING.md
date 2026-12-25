@@ -3,7 +3,7 @@
 Thanks for helping. You need Node 22.13 or newer and git. There is nothing to install and no build step.
 
 ```bash
-npm test                 # everything, about half a minute
+npm test                 # everything, about two to five minutes on 10 processors, depending on what else runs
 npm run demo             # a whole loop with pretend agents, no API keys; watch it on the board
 npm run demo -- --exit   # the same at full speed, checked, as CI runs it
 npm run proof            # a team of two on two machines, in containers; needs Docker and openssl, about five minutes
@@ -70,6 +70,7 @@ To rehearse without publishing, run the Release workflow by hand from the Action
 | Path | What |
 |---|---|
 | `src/service.js` | Board rules, the loop's turns |
+| `src/news.js` | What the holder of a task has read of it, and what others changed since. Whatever answers a holder's call on its task passes `changed_by_others` on, since each change is said once |
 | `src/access.js` | Who may use each route and tool on a team board. A new one needs a row there and in `docs/design/teams.md`, or the server doesn't start |
 | `src/runner-jobs.js`, `scripts/runner.js` | Proof and merges: the queue on the board, the work on the host |
 | `src/teams.js` | Teams, people and their roles; the design is in `docs/design/teams.md` |

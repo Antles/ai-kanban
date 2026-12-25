@@ -82,7 +82,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
 
   // Projects
   router.get('/api/projects', () => kanban.listProjects());
-  router.post('/api/projects', (ctx) => created(ctx, kanban.createProject(ctx.body, ctx.actor)));
+  router.post('/api/projects', (ctx) => created(ctx, kanban.createProject(ctx.body, ctx.actor, { role: ctx.role })));
   router.get('/api/projects/:key', (ctx) => kanban.getProject(ctx.params.key));
   router.patch('/api/projects/:key', (ctx) => kanban.updateProject(ctx.params.key, ctx.body, ctx.actor, { role: ctx.role }));
   router.delete('/api/projects/:key', (ctx) => kanban.deleteProject(ctx.params.key, ctx.actor, { role: ctx.role }));
@@ -183,7 +183,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
     return ctx.runner;
   };
   router.get('/api/projects/:key/runner', (ctx) => kanban.jobs.status(ctx.params.key));
-  router.post('/api/runner/claim', async (ctx) => ({ job: await kanban.jobs.claim(ctx.actor, ctx.body, { ...runner(ctx), signal: ctx.signal }) }));
+  router.post('/api/runner/claim', async (ctx) => kanban.jobs.claimWithQueue(ctx.actor, ctx.body, { ...runner(ctx), signal: ctx.signal }));
   // The board's questions about code that is on the runner's machine, and the answers (src/runner-reads.js).
   // Two teams can have a runner of the same name, so here one is known by its token if it has one.
   const reader = (ctx) => (runner(ctx), ctx.caller?.key ?? ctx.actor);
@@ -199,6 +199,10 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
   router.post('/api/runner/mails/claim', (ctx) => kanban.mails.claim(ctx.actor, ctx.body, { ...runner(ctx), base: ctx.baseUrl }));
   router.post('/api/runner/mails/off', (ctx) => kanban.mails.off(ctx.actor, ctx.body));
   router.post('/api/runner/mails/:id/report', (ctx) => kanban.mails.report(ctx.params.id, ctx.actor, ctx.body, runner(ctx)));
+  // What is on the main branch, on its way to the people who use it (src/deliveries.js)
+  router.post('/api/runner/deliveries/claim', (ctx) => (runner(ctx), kanban.deliveries.claim(ctx.actor, ctx.body)));
+  router.post('/api/runner/deliveries/start', (ctx) => (runner(ctx), kanban.deliveries.start(ctx.actor, ctx.body)));
+  router.post('/api/runner/deliveries/:id/report', (ctx) => (runner(ctx), kanban.deliveries.report(ctx.params.id, ctx.actor, ctx.body)));
   router.post('/api/runner/jobs/:id/heartbeat', (ctx) => kanban.jobs.heartbeat(ctx.params.id, ctx.actor, ctx.body, runner(ctx)));
   router.post('/api/runner/jobs/:id/finish', (ctx) => kanban.jobs.finish(ctx.params.id, ctx.actor, ctx.body, runner(ctx)));
 
@@ -249,7 +253,7 @@ export function registerApi(router, kanban, { guide, openapi, directorLocked = f
     }),
   );
   router.post('/api/tasks/:ref/heartbeat', (ctx) =>
-    kanban.heartbeat(ctx.params.ref, ctx.body.agent ?? ctx.actor, { minutes: ctx.body.minutes }),
+    kanban.heartbeat(ctx.params.ref, ctx.body.agent ?? ctx.actor, { minutes: ctx.body.minutes, by_program: ctx.body.by_program }),
   );
   router.post('/api/tasks/:ref/criteria', (ctx) => kanban.checkCriteria(ctx.params.ref, ctx.body, as(ctx), { role: ctx.role }));
   router.post('/api/tasks/:ref/criteria/extract', (ctx) => kanban.extractCriteria(ctx.params.ref, as(ctx), { role: ctx.role }));

@@ -66,7 +66,7 @@ const OF_LEAD = ['--status', '--stop', '--stop-board', '--keep-running', '--stay
 // Without "--" before them, npm keeps the options for itself and passes on the rest: "npm run lead --stop ~/my-app" would start a lead, and
 // a limit would be gone. What npm kept is in its environment. So is what stands in an .npmrc, and "email" is an old setting there.
 export function assertNotKept(env, command, script, example) {
-  const kept = [...[FLAGS, TEXTS, BUDGETS, TIMES].flatMap(Object.keys), '--per', ...OF_LEAD].filter((o) => {
+  const kept = [...[FLAGS, TEXTS, BUDGETS, TIMES].flatMap(Object.keys), '--per', '--checks', ...OF_LEAD].filter((o) => {
     const value = env[`npm_config_${o.replace(/^--(no-)?/, '').replaceAll('-', '_')}`];
     return value !== undefined && (o !== '--email' || ['true', 'off'].includes(value));
   });
@@ -123,6 +123,15 @@ export function parseBridgeArgs(argv = process.argv.slice(2), env = process.env)
     else if (TEXTS[arg]) opts[TEXTS[arg]] = text();
     else if (BUDGETS[arg]) opts.budgets[BUDGETS[arg]] = limitOf(arg, argv[++i]);
     else if (arg === '--per') opts.budgets.budget_period = text();
+    else if (arg === '--checks') {
+      const value = text();
+      if (value === 'auto') opts.checks = null;
+      else {
+        const n = Number(value);
+        if (!Number.isInteger(n) || n < 1 || n > 8) throw new Error(`--checks needs a whole number from 1 to 8, or auto, not "${value}".`);
+        opts.checks = n;
+      }
+    }
     else if (TIMES[arg]) {
       const [name, least, most, usual] = TIMES[arg];
       opts[name] = Math.min(most, Math.max(least, limitOf(arg, argv[++i]) || usual));
@@ -140,10 +149,21 @@ export function buildTurnPrompt(project, agentName, turn, boardUrl) {
   const header = `AI Kanban autonomous loop turn #${turn.iteration ?? '?'} for project ${project} as agent "${agentName}" (board: ${boardUrl}).`;
   if (turn.action === 'implement') {
     const t = turn.task;
+    const from = turn.rework_from;
+    const takeover = from
+      ? [
+          `Previous author: ${from.author}${from.branch ? ` (branch: ${from.branch})` : ''}`,
+          from.review ? `What sent it back last: ${from.review.heading} (review round ${from.review.round}${from.review.by === 'runner' ? '' : `, by ${from.review.by}`}):\n${from.review.feedback}` : '',
+          from.handoff?.summary ? `Previous handoff (${from.handoff.submitted_by ?? from.author}):\n${from.handoff.summary}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+      : '';
     return [
       header,
       `ACTION: ${turn.is_rework ? 'REWORK' : 'IMPLEMENT'} ${t.key} — ${t.title}`,
       t.repo ? `Repo: ${t.repo.path} (base: ${t.repo.base_branch})` : '',
+      takeover,
       t.checkpoint ? `Checkpoint:\n${t.checkpoint.body}` : '',
       `Instructions: ${turn.instructions}`,
       `Always pass agent: "${agentName}" on kanban MCP calls (or header X-Agent: ${agentName} on HTTP).`,
@@ -440,7 +460,7 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
   // Where the code is on this machine, when the board doesn't have it (repos.json).
   const repos = opts.repos ?? (await loadRepos({ file: env.reposFile, log: (line) => log('bridge', line) }));
   const mine = Object.hasOwn(repos, opts.project) ? { [opts.project]: repos[opts.project] } : {};
-  const runnerOpts = { ...env, repos: mine, url: opts.url, apiKey: opts.apiKey || env.apiKey, projects: [opts.project], name: `runner-${opts.project.toLowerCase()}`, ...opts.runner };
+  const runnerOpts = { ...env, repos: mine, url: opts.url, apiKey: opts.apiKey || env.apiKey, projects: [opts.project], name: `runner-${opts.project.toLowerCase()}`, ...(opts.checks && { concurrency: opts.checks }), ...opts.runner };
   if (opts.enable) {
     // Agents that run unattended need something that fails bad work. A lead makes its first check itself, before anything else.
     const [before, loop] = await Promise.all([board('GET', at), board('GET', `${at}/loop`)]);
@@ -593,6 +613,7 @@ Options:
   --turn-timeout <min>       Minutes one turn may take (default: 90)
   --retry-minutes <n>        How long an agent out of usage rests before it tries again (default: 30, then doubling)
   --no-runner                Don't run checks and merges here, even if no runner is up
+  --checks <n|auto>          Checks at once (default: auto, adjusts to queue, load and check speed)
   --cwd <dir>                Where agents work outside a task's own folder (default: the project's repo, from its settings or repos.json)
 
 Without --agents: Claude Code and Antigravity, as before.

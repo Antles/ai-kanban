@@ -7,6 +7,37 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### New
 
+- **An agent is told when its task changes while it works on it.** When somebody else changes the criteria, description or scope, or writes a
+  comment, the next call of the agent that holds the task says so in `changed_by_others`, once, with the new text. Ticking a criterion that was
+  reworded, and submitting or closing with changes the agent hasn't been told about, are refused once with that list. The task's page says
+  while the agent doesn't know yet (`changes_unread_by`). An agent that only answers in text can't be told. If the wording of the criteria, the
+  description or the scope changed, its work goes back to To Do with a note of what changed, and that doesn't count as a failed try. Comments and
+  ticks go to the reviewer with the work. A script that sends heartbeats for an agent should send `by_program: true`, or it uses the news up.
+  An agent's own comments are no news to it. On a team board, neither are those under its token's name to a subagent (`token/name`).
+- **Several checks at once.** The runner, also the one that `npm run lead` and `npm run loop` start, finds out by itself how many checks to
+  run side by side: more when work waits and the computer has room, fewer when the load gets high, checks get slow, or one fails beside
+  others and passes alone. The log, the Loop view and the activity say how many and why. Merges still go one at a time and run their checks
+  with nothing beside them, and accepted work gets its turn before new submissions. Nothing for you to do. To fix the number, use `--checks <n>`, or
+  `--concurrency <n>` with `npm run runner`, which did one at a time until now.
+- **A check that fails beside others is no verdict.** Two of them may want the same port, or the computer has too much to do. So all checks of
+  that job run again with nothing beside them, and only that counts: for a submission, a merge and the base branch. If a check passes then,
+  nothing runs beside that project's checks for an hour, and twice as long each time it happens again, up to a day. The reviewer and the
+  activity are told (`failed_beside_others` in `verification.checks`), and the merge runs the checks again. The runner only knows what it runs
+  itself: a check that you or an agent start by hand at the same time can still be in its way, and so can a second runner for the same project
+  on this computer. Two jobs that make or remove their
+  checkouts at the same moment no longer hand each other's work back. Update the runner with the board.
+- **A merge conflict costs less.** Accepted work that only conflicts with the base branch goes back with the accepted commit and the
+  files: the agent solves the conflict and nothing that wasn't asked for since, and the next reviewer checks what changed since that commit. It counts toward no
+  review round limit and is no finding about work sent back. The check before a pull request reads `.gitattributes` from the base branch
+  (git 2.41 or newer), so that `merge=union` and the like hold there too. Update the runner with the board.
+- A merge no longer runs the checks again when the merged files are exactly the ones that passed when the work was submitted: same checks, same
+  setup command, same time limit, same runner on the same machine, nothing beside them, and no check that ever failed on that commit (whether on
+  submission or at a merge, also if the project's checks were others then). The task says which run it rests on (`merge.proven_by`: job and commit). If any of that differs or isn't known, everything runs
+  as before. Update the runner with the board. A runner tells the board an id of its machine (hashed), one of its own kept in its work folder, and
+  its check time limit; where the system has no machine id (many containers), everything runs as before. The runner's environment isn't compared:
+  if you restart a runner with different environment variables, change the setup command or the checks (or pass a different `--check-timeout`)
+  if the checks must run again. A check that passes only by chance (without having failed on that commit before), or that reads git history,
+  gets no second run.
 - Long briefings reach Claude Code agents in the tool's answer, not as a file: `claim_task`, `claim_next_task`, `claim_review` and
   `loop_next_turn` declare a limit of 100,000 characters (Claude Code's own is 50,000). Nothing for you to do; an agent that is already
   connected gets it when it reconnects.
@@ -24,10 +55,27 @@ Each version says what changed and whether you need to do anything when you upgr
 - **Findings from the board's own history,** by fixed rules and without a model: tasks sent back again and again, bugs in accepted work,
   stuck runs, checks that keep failing, long waits and claims that run out. The setting `user_projects` names projects whose agents use
   what this one makes, so that their history counts too. It is empty by default.
-- **Bets:** from checked findings the lead picks up to three things to build, or nothing. Each says who it helps, what should change and
+- **Bets:** from checked findings the lead picks what to build, or nothing. Each says who it helps, what should change and
   how anyone can see that. Another agent challenges it and measures how things are today before any task exists. Known bugs can go straight
   to To Do. You can stop a bet at any time.
 
+- **The lead doesn't wait for the last work to be finished.** It used to choose only with To Do, In Progress and Review empty, so one slow test
+  run kept every agent waiting. Now it looks and chooses again as soon as less is ready than its agents could build. It sees what is still
+  being built, checked or merged, with the files, and can't choose that again. Nothing for you to do, but it uses more of your AI plans in the
+  same time: set a budget if you don't want that. When all work waits for you, it isn't paused as stuck (`stuck_minutes`) while one of its
+  agents still looks for evidence, chooses or challenges.
+- **Not ready yet: one command that brings a new version to your board, with proof.** `npm run update-board` only says so for now and changes nothing, since a cut-off
+  update could lose work. It is for a board that runs with Docker from a clone. It looks for keys
+  and names of your other projects in what is new, runs every test on Linux and here, and tries the upgrade on a copy of your data without a
+  network. Then it lets the lead finish its turns, exchanges the version and compares loops and claims with before. The board is away for a few seconds. If
+  something is wrong afterwards, it goes back by itself and says what agents had done meanwhile. README, "Upgrading, and going back".
+- **The lead can bring finished work to your users by itself,** after each reviewed merge into the main branch: write the command for that into Project settings,
+  under Repository (`deliver_command`). What fails becomes the next bug to fix. It is off until you do, agents can't switch it on, and it is there on
+  personal boards only.
+- **The lead decides how much it takes on.** There is no fixed number of bets or known bugs any more. It sees how many agents can build and how
+  long work has waited for a check, a review or a merge, and says how much it takes on and why. The Lead view shows that. When too much is
+  waiting, it can leave a choice for later, and chooses again once as few tasks are unfinished as it said, or half of them if it gave no
+  number. It deals with a finding once: a choice with a bet and a fix on the same one is refused.
 - **The lead looks for evidence:** on the web, by using the product, in its code and in the board's history. Another agent checks every finding
   before the lead chooses. These turns run in a copy that is thrown away, without the board, its keys or a way to push. One that reads the
   web can't run commands, and one that runs commands has no internet. Research needs agents that the bridge starts (`npm run loop`). The
@@ -66,9 +114,27 @@ Each version says what changed and whether you need to do anything when you upgr
 - **A check that fails on submitted work runs once more,** on the same commit in a new checkout. The work goes back either way, and its agent reads whether
   the second run passed: that can be chance, or a fault that only shows sometimes. The activity feed says it too. Not after a check that timed
   out or a setup command that failed, and not for merges. An older runner works as before, without the second run.
+- When verification is on and a runner is online, the agent that builds is told which checks the runner will run on its commit (`runner_checks`
+  in the briefing and in the turn's instructions) and asked to run only the tests that cover its change, plus any optional checks the runner
+  doesn't run. Without a runner online, or with verification off, nothing changes.
 
 ### Fixed
 
+- Accepted work that is taken back to To Do while its merge waits or runs its checks no longer lands.
+- Rework no longer keeps an idle agent waiting while the agent that built it is busy with other work or can't work (out of usage, signed out,
+  offline, etc.). In a loop of fresh-process workers the idle agent takes it over at once; for an author running in an open session (which
+  still holds the context), the rework stays pinned for 10 minutes of awake time first, and the wait reason says how long and why. Rework of
+  an agent that has no `implement` role in the loop, or has left it, is handed over at once. Takeover only happens when another agent would
+  remain who may review it (excluding earlier builders), and the turn carries `rework_from` naming the previous author, branch, commit and
+  handoff, and what sent the work back last: a reviewer, the runner, or people on the git host. When a task has more than one builder,
+  earlier builders leave its review to an independent reviewer only while one can work, has been seen recently, and for up to 10 minutes of
+  awake time. Meanwhile nobody leaves that review to an earlier builder for being from another vendor.
+- A loop with a goal was paused as "No agent has joined" after it was resumed, while a reviewer held a review or an agent was auditing
+  the completion, and when every agent reported that it was out of usage before one asked for a turn. It waits now: for a review as long
+  as its claim holds, for an audit up to 90 minutes, and for an agent that is out until `stuck_minutes` after it said it would be back.
+- A check or an agent that was stopped at its time limit could leave something running that it had just started, or get to its next command
+  before it ended. It is now stopped as a whole, and the runner looks whether all of it is gone and tries again if not. If something can't be
+  ended, the check's output says what and why; for an agent, the log of `npm run loop` does.
 - A task whose scope names one file, such as `LOG.md`, was warned that it is protected because another file name is, such as `AGENTS.md`
   or `KICKOFF*.md`. A scope of a whole folder is still warned, since the folder could hold a file of that name.
 - The loop window no longer swaps out an agent that is waiting on the board. Some CLIs fold repeated `loop_next_turn` calls into one
@@ -80,7 +146,8 @@ Each version says what changed and whether you need to do anything when you upgr
   Nor do footnotes that nothing refers to, cells of a table beyond the width of its header, `<? ?>` and `<! >`, or a comment after what only
   looks like a block of code. What is in code stays, and so does `<!--` inside a line without an end, since people see it.
 - A merge that would touch a file somebody has uncommitted work in now waits for that person, and the board says so. Before, the work was sent back
-  after five tries as if something were wrong with it. A file that git ignores isn't written over any more either.
+  after five tries as if something were wrong with it. A file that git ignores isn't written over any more either. Moving your work away
+  is enough for the merge to go on.
 - A merge that puts a file or a link in place of a submodule deleted the submodule's folder, with ignored files in it such as an `.env`, and
   with commits that were never pushed if its `.git` folder was in there. Now it waits, and the board says what is in there and what to do.
 - A merge waits while somebody is in the middle of a merge or rebase of the base branch. One that was cut off, or that finds another runner merging,
@@ -132,10 +199,23 @@ Each version says what changed and whether you need to do anything when you upgr
 - With Docker and no `KANBAN_REPOS`, a correct repo path was refused as one that "does not exist". The message now says to set it.
 - `npm start` with its port taken ended in a stack trace. It says how to choose another port.
 - When git itself failed, a submit was told that its commit or branch doesn't exist. It now says that git couldn't be asked, and why.
+- When the same check failed on three tasks, the board wrote a lesson that told every agent to run that whole check before it submits. Where
+  a runner checks the work, the turn says the opposite, so there the lesson isn't written any more, and one from before reaches no briefing.
+  Where the runner only merges, it is written as before, but a check that passed when it was run again, that failed only beside other
+  checks, or that fails on the base branch too, no longer counts towards it. For the last two, update the runner with the board.
 
 ### Upgrading
 
 For the lead, update the board too (`docker compose up -d --build`). With an older one, `npm run lead` says so and starts nothing.
+
+**After updating the board, stop every `npm run loop` and `npm run lead` that still runs, and start it again** with the same command as before. A lead
+with `--keep-running` is stopped with `npm run lead -- --stop <folder>`. The new board tells agents when somebody changes their task or comments on
+it, and a loop or lead that still runs from before can't handle that:
+
+- An agent that only answers in text can lose a turn. The board refuses its finished work once, because of a change or a comment that it hasn't
+  been told about. The old loop then gives up instead of handing the work in again. The work stays on its branch, and the task goes back to
+  To Do for another turn.
+- Other agents hear of changes to their task only when a new turn starts, as before: the old loop asks for their news in their place, and drops it.
 
 ## 1.0.0
 

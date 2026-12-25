@@ -3,6 +3,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { startServer } from './helpers.js';
 import { runnerKit, workDir } from './runner-helpers.js';
@@ -127,6 +128,57 @@ test("someone's uncommitted work on the base branch is never overwritten", async
   assert.equal(fs.readFileSync(path.join(repo.dir, 'a.txt'), 'utf8'), 'theirs\n');
 });
 
+test('whoever moves a changed file away, as the board says, is not held up by it again, but a meant deletion that is staged holds', async () => {
+  const repo = await project('AWAY', { merge_queue: true });
+  repo.commit({ 'dir/a.js': '1\n', 'gone/b.js': '1\n' }, 'folders');
+  const at = (f) => path.join(repo.dir, f);
+  const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'kanban-away-'));
+  const away = (f) => fs.renameSync(at(f), path.join(elsewhere, f.replaceAll('/', '-')));
+  const retry = () => s.app.kanban.q("UPDATE runner_jobs SET not_before = NULL WHERE status = 'queued'").run();
+  // held: what a person does that still holds it, with the file that is then named.
+  const cases = [
+    { file: 'a.txt', files: { 'a.txt': 'theirs\n' } },
+    { file: 'dir/a.js', files: { 'dir/a.js': 'theirs\n' } },
+    // The merge takes away what they moved away.
+    { file: 'gone/b.js', files: { 'gone/b.js': null } },
+    { file: 'a.txt', files: { 'a.txt': 'staged deletion\n' }, held: () => repo.git('rm', '-q', '--cached', 'a.txt'), end: () => repo.git('reset', '-q', '--', 'a.txt') },
+    { file: 'a.txt', files: { 'a.txt': 'staged change\n' }, held: () => repo.git('add', 'a.txt'), end: () => repo.git('reset', '-q', '--', 'a.txt') },
+    // A file or a link of theirs where the folder of the missing file was.
+    { file: 'dir/a.js', files: { 'dir/a.js': 'under a file\n' }, held: () => fs.writeFileSync(at('dir'), 'mine\n'), end: () => fs.rmSync(at('dir')), moveFolder: true },
+    { file: 'dir/a.js', files: { 'dir/a.js': 'under a link\n' }, held: () => fs.symlinkSync(elsewhere, at('dir')), end: () => fs.rmSync(at('dir')), moveFolder: true },
+  ];
+  for (const { file, files, held, end, moveFolder } of cases) {
+    const { key } = await work(repo, 'AWAY', files);
+    await run('AWAY');
+    await review(key, 'accept');
+    fs.writeFileSync(at(file), 'mine, not committed\n');
+    await run('AWAY');
+    const says = `there is work in ${file} that isn't committed`;
+    assert.ok((await get(key)).merge.problem.endsWith(says), JSON.stringify((await get(key)).merge));
+    assert.match((await get(key)).merge.fix, /^Commit it, or move it away\./);
+    if (moveFolder) away(path.dirname(file));
+    else away(file);
+    if (held) {
+      held();
+      retry();
+      await run('AWAY');
+      const { status, merge } = await get(key);
+      assert.equal(status, 'review', `${file}: ${JSON.stringify(merge)}`);
+      assert.ok(merge.problem.includes(file), merge.problem);
+      end();
+    }
+    retry();
+    const log = (await run('AWAY')).join('\n');
+    const { status, merge } = await get(key);
+    assert.equal(status, 'done', `${file}: ${JSON.stringify(merge)}\n${log}`);
+    for (const [f, content] of Object.entries(files)) assert.equal(fs.existsSync(at(f)) && fs.readFileSync(at(f), 'utf8'), content ?? false);
+    assert.equal(repo.git('status', '--porcelain'), '');
+    fs.rmSync(elsewhere, { recursive: true, force: true });
+    fs.mkdirSync(elsewhere);
+  }
+  fs.rmSync(elsewhere, { recursive: true, force: true });
+});
+
 test('a runner that stays says once that a merge waits, however often it tries', async () => {
   const repo = await project('ONCE', { merge_queue: true });
   const { key } = await work(repo, 'ONCE', { 'a.txt': 'theirs\n' });
@@ -163,9 +215,10 @@ test('agents that start right after a runner stopped still get one, so accepted 
   const file = path.join(workDir, 'agents.json');
   fs.writeFileSync(file, JSON.stringify({ agents: { zed: { bin: process.execPath, headless: ['-v', '{prompt}'], provider: 'zed' } } }));
   const agents = loadAgents({ file });
+  const stop = new AbortController();
   const loop = runAgents(
     { ...parseBridgeArgs(['AGAIN', '--agents', 'zed'], {}), url: s.base, waitSeconds: 0, repo: repo.dir, runnerLookMs: 30, runner: { workDir, checkTimeoutMinutes: 1, waitSeconds: 0 } },
-    { agents, log: (tag, m) => log.push(`${tag}: ${m}`), sleep: () => new Promise((r) => setTimeout(r, 20)) },
+    { agents, signal: stop.signal, log: (tag, m) => log.push(`${tag}: ${m}`), deps: { sleep: () => new Promise((r) => setTimeout(r, 20)) } },
   );
   await new Promise((r) => setTimeout(r, 300));
   assert.doesNotMatch(log.join('\n'), /bridge runs one/, 'the one that just stopped still seems to be there');
@@ -173,6 +226,7 @@ test('agents that start right after a runner stopped still get one, so accepted 
   for (let i = 0; i < 400 && (await get(key)).status !== 'done'; i++) await new Promise((r) => setTimeout(r, 25));
   const { status } = await get(key);
   await s.call('POST', '/api/projects/AGAIN/loop/stop', {});
+  if (status !== 'done') stop.abort(); // Without a runner the agents would wait for one, and this for them.
   await loop;
   assert.equal(status, 'done', log.join('\n'));
   assert.equal(log.filter((l) => /bridge runs one/.test(l)).length, 1);

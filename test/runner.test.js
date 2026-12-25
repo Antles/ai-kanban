@@ -216,11 +216,14 @@ test('the setup command runs first, and its failure is reported as one', async (
 
 test('a check that hangs is stopped with everything it started', async () => {
   const mark = path.join(workDir, 'late');
+  const began = Date.now();
   const out = await runCommand(`(sleep 1; touch '${mark}') & sleep 30`, workDir, { timeoutMs: 200 });
   assert.equal(out.passed, false);
   assert.equal(out.timed_out, true);
   await new Promise((r) => setTimeout(r, 1200));
-  assert.equal(fs.existsSync(mark), false);
+  // At about 200 ms its shell went on when the "sleep" was killed, and at 1000 or later it wasn't ended at all (KB-91).
+  const wrote = fs.existsSync(mark) && Math.round(fs.statSync(mark).mtimeMs - began);
+  assert.equal(wrote, false, `it still wrote its file, ${wrote} ms after the start. The output: ${out.output_tail}`);
 });
 
 test("the checks don't see the board's keys", () => {

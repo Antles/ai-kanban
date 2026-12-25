@@ -563,7 +563,7 @@ async function betToPlan() {
   };
   const { finding } = (await s.director('POST', `/api/projects/${key}/findings`, { kind: 'research', title: 'Seen', claim: 'Reports leave out what was not tested', quote: 'They leave it out', url: 'https://example.com/a' })).body;
   await s.director('PATCH', `/api/projects/${key}/findings/${finding.ref}`, { state: 'holds', reason: 'Looked' });
-  await answer('ann', { ranking: 'Trust first', not_picked: ['Speed: nobody asked'], bets: [{ title: 'Say what was not tested', kind: 'change', helps: 'Builders see what to look at', evidence: [{ finding: finding.ref, here: 'No such line' }], expected: 'Every report has it', measure: 'Count the reports that have it', measured_in: 'product', check_after_days: 0, gives_up_when: 'Nobody says it', turns: 6 }] });
+  await answer('ann', { ranking: 'Trust first', how_much: 'One', not_picked: ['Speed: nobody asked'], bets: [{ title: 'Say what was not tested', kind: 'change', helps: 'Builders see what to look at', evidence: [{ finding: finding.ref, here: 'No such line' }], expected: 'Every report has it', measure: 'Count the reports that have it', measured_in: 'product', check_after_days: 0, gives_up_when: 'Nobody says it', turns: 6 }] });
   await answer('bob', { verdict: 'accept', reason: 'I ran it', questions: { carried: { answer: 'yes', why: 'F-001' }, smaller: { answer: 'no', why: 'One line' }, exists: { answer: 'no', why: 'Not there' }, only_copies: { answer: 'no', why: 'Users say it' } }, starting_point: { is: '2 of 10', how: 'npm run report', printed: '2 of 10' } });
   return { key, bet: () => kanban.q('SELECT * FROM bets WHERE project_id = ?').get(project.id), loop: () => kanban.loopRow(project.id) };
 }
@@ -694,9 +694,7 @@ const nothing = { stdout: '', stderr: '', code: 0, slept: 0 };
 // Agents of one program, on a project where each task has a folder of its own. Each takes one turn, and `run` stands in for its CLI.
 async function together(opts = {}) {
   const key = await lead();
-  const repo = tempRepo();
-  repo.git('config', 'user.name', 't');
-  repo.git('config', 'user.email', 't@t');
+  const repo = tempRepo({ named: true });
   repo.commit({ 'a.txt': 'a' }, 'Start');
   await s.director('PATCH', `/api/projects/${key}`, { repo_path: repo.dir, merge_queue: true });
   const shared = newShared();

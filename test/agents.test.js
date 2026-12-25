@@ -7,12 +7,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { startServer, tempRepo } from './helpers.js';
 import { runnerKit } from './runner-helpers.js';
-import { BUILTIN_AGENTS, agentCommand, agentSpec, ensureMcp, loadAgents, parseAgentList, parseOutput, tokenVar } from '../scripts/agents.js';
+import { BUILTIN_AGENTS, agentCommand, agentSpec, deniedIn, ensureMcp, ignoredRulesIn, loadAgents, parseAgentList, parseOutput, tokenVar } from '../scripts/agents.js';
 import { parseBridgeArgs, runAgents } from '../scripts/loop-bridge.js';
 import { launchGeminiLoop, parseLaunchArgs } from '../scripts/launch-gemini-loop.js';
 import { boardClient } from '../scripts/loop-agent-runner.js';
 import { boardApi, createWorker, putAt, runCli } from '../scripts/loop-worker.js';
-import { applyPlan, buildTextPrompt, parseReply } from '../scripts/text-protocol.js';
+import { applyPlan, buildTextPrompt, parseReply, repairPrompt } from '../scripts/text-protocol.js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kanban-agents-'));
 let s;
@@ -431,6 +431,123 @@ test('work that was handed in is not called unfinished when the agent runs out b
   assert.match((await kit.get(key)).checkpoint.body.split('\n')[0], /ran out of usage\.$/);
 });
 
+test('a task that changed while an agent worked that only answers at the end: its work goes back with a note, and the next turn has the new wording', async () => {
+  const { worker, repo, log } = await setup('MOVED', { ann: '', bob: '' });
+  for (const [change, criteria, note] of [
+    [{ criteria: ['Blue'] }, ['Red'], /criteria\[0\] now reads: "Blue" \(before: "Red"\)/],
+    [{ description: 'Only on phones' }, ['Red'], /The description was edited\. New in it: "Only on phones"/],
+    [{ description: 'Only on phones' }, [], /The description was edited\. New in it: "Only on phones"/],
+    [{ scope: ['src/**'] }, ['Red'], /The scope is now: "src\/\*\*"/],
+  ]) {
+    const { key } = (await s.call('POST', '/api/tasks', { project: 'MOVED', title: 'T', status: 'todo', criteria })).body;
+    const prompts = [];
+    // Changed in the middle of the first turn. The bridge's heartbeats go on around that, and must not use up what the agent is to be told.
+    const run = async ({ args }, { cwd }) => {
+      prompts.push(args.find((x) => x.includes('# Do this task')));
+      const beats = () => new Promise((resolve) => setTimeout(resolve, 60));
+      if (prompts.length === 1) {
+        await beats();
+        await s.director('PATCH', `/api/tasks/${key}`, change);
+        await beats();
+      }
+      fs.writeFileSync(path.join(cwd, `${key}.txt`), `turn ${prompts.length}\n`);
+      return { code: 0, stdout: 'SUMMARY: done\nCRITERION 1: seen', stderr: '' };
+    };
+    const once = () => worker('ann', { opts: { once: true, beatMs: 10 }, run }).work();
+    await once();
+    let task = await kit.get(key);
+    assert.deepEqual([task.status, task.assignee, task.handoff], ['todo', null, null], log.join('\n'));
+    if (change.criteria) assert.equal(task.criteria[0].done, false, 'what it did is no proof of the new wording');
+    assert.match(task.checkpoint.body, note);
+    assert.match(task.checkpoint.body, new RegExp(`Its unfinished work is committed on kanban/${key.toLowerCase()}\\.\n`));
+    await once();
+    assert.match(prompts[1], note);
+    task = await kit.get(key);
+    assert.equal(task.status, 'review', log.join('\n'));
+    assert.ok(task.criteria.every((c) => c.done));
+    assert.equal(repo.git('show', `${task.handoff.commit}:${key}.txt`), 'turn 2');
+  }
+});
+
+test('comments and ticks by others take no finished work from an agent that only answers at the end: they go to the reviewer with it', async () => {
+  const { worker, log } = await setup('NICE', { ann: '', bob: '' });
+  const comment = (key) => s.call('POST', `/api/tasks/${key}/comments`, { body: 'Nice,\ngo on' }, 'bob');
+  const tick = (key) => s.director('POST', `/api/tasks/${key}/criteria`, { items: [1] });
+  const human = { text: 'Feels right', owner: 'human' };
+  for (const [name, criteria, change, news] of [
+    // With a criterion to tick, its answer has the news. Without one, the first submit is refused with it.
+    ['comment', ['A'], comment, ['- New comment by bob: "Nice,\n  go on"']],
+    ['comment, nothing to tick', [], comment, ['- New comment by bob: "Nice,\n  go on"']],
+    ['tick', ['A', human], tick, ['- criteria[1] was ticked: "Feels right" [by human]']],
+    ['both', ['A', human], async (key) => [await comment(key), await tick(key)], ['- New comment by bob: "Nice,\n  go on"', '- criteria[1] was ticked: "Feels right" [by human]']],
+    ['nothing', ['A'], async () => {}, []],
+  ]) {
+    const { key } = (await s.director('POST', '/api/tasks', { project: 'NICE', title: name, status: 'todo', criteria })).body;
+    let turns = 0;
+    const run = async (_, { cwd }) => {
+      await change(key);
+      fs.writeFileSync(path.join(cwd, `${key}.txt`), `turn ${++turns}\n`);
+      return { code: 0, stdout: 'SUMMARY: done\nCRITERION 1: seen', stderr: '' };
+    };
+    await worker('ann', { opts: { once: true }, run }).work();
+    const task = await kit.get(key);
+    assert.deepEqual([task.status, turns], ['review', 1], `${name}: ${log.join('\n')}`);
+    assert.ok(task.criteria.every((c) => c.done), name);
+    const [summary, ...told] = task.handoff.summary.split('\n\n');
+    assert.equal(summary, 'done');
+    if (!news.length) assert.deepEqual(told, []);
+    else assert.deepEqual([told.length, /^\*\*For the reviewer:\*\*/.test(told[0]), told[1]], [2, true, news.join('\n')], name);
+  }
+});
+
+test('a comment that comes between the tick and the submit is passed on too, and a new wording still sends the work back', async () => {
+  const { worker, opts, log } = await setup('LATE', { ann: '', bob: '' });
+  for (const [change, status] of [
+    [(key) => s.call('POST', `/api/tasks/${key}/comments`, { body: 'Late' }, 'bob'), 'review'],
+    [(key) => s.director('PATCH', `/api/tasks/${key}`, { criteria: ['B'] }), 'todo'],
+  ]) {
+    const { key } = (await s.director('POST', '/api/tasks', { project: 'LATE', title: 'T', status: 'todo', criteria: ['A'] })).body;
+    await s.director('PATCH', `/api/tasks/${key}`, { priority: 'urgent' });
+    const real = boardApi(opts, 'ann');
+    let submits = 0;
+    const api = async (method, at, body, more) => {
+      if (at.endsWith('/submit') && !submits++) {
+        await s.call('POST', `/api/tasks/${key}/comments`, { body: 'First' }, 'bob');
+        await change(key);
+      }
+      return real(method, at, body, more);
+    };
+    const run = async (_, { cwd }) => {
+      fs.writeFileSync(path.join(cwd, `${key}.txt`), 'x');
+      return { code: 0, stdout: 'SUMMARY: done\nCRITERION 1: seen', stderr: '' };
+    };
+    await worker('ann', { opts: { once: true }, api, run }).work();
+    const task = await kit.get(key);
+    assert.equal(task.status, status, log.join('\n'));
+    if (status === 'review') assert.match(task.handoff.summary, /- New comment by bob: "First"\n- New comment by bob: "Late"$/);
+    else assert.match(task.checkpoint.body, /criteria\[0\] now reads: "B" \(before: "A"\).*New comment by bob: "First"/);
+  }
+});
+
+test('work that goes back because the task was reworded says nothing about the task or the agent, however often', async () => {
+  const { worker, log } = await setup('WORDY', { ann: '', bob: '' });
+  const { key } = (await s.director('POST', '/api/tasks', { project: 'WORDY', title: 'T', status: 'todo', criteria: ['Version 0'] })).body;
+  const state = {};
+  let turns = 0;
+  // More often than either the board (3) or the worker (5) puts up with turns that come to nothing.
+  const run = async (_, { cwd }) => {
+    turns++;
+    if (turns <= 6) await s.director('PATCH', `/api/tasks/${key}`, { criteria: [`Version ${turns}`] });
+    else state.stopping = true;
+    fs.writeFileSync(path.join(cwd, 'w.txt'), `turn ${turns}\n`);
+    return { code: 0, stdout: 'SUMMARY: done\nCRITERION 1: seen', stderr: '' };
+  };
+  const { ended } = await worker('ann', { run }).work(state);
+  const task = await kit.get(key);
+  assert.deepEqual([ended, turns, task.status, task.escalation], ['asked', 7, 'review', undefined], log.join('\n'));
+  assert.deepEqual(task.activity.filter((a) => a.action === 'released').map((a) => a.detail.interrupted), Array(6).fill('changed'));
+});
+
 test('mentioning a usage limit in work that succeeded is not one', async () => {
   const { worker, log } = await setup('WORDS', { ann: "fs.writeFileSync('limit.js', '// usage limit reached'); console.log('SUMMARY: shows \"usage limit reached\" when the rate limit is hit');", bob: '' });
   const { key } = (await s.call('POST', '/api/tasks', { project: 'WORDS', title: 'Rate limiter', status: 'todo' })).body;
@@ -617,4 +734,104 @@ test('a task’s folder goes to the submitted commit, but never over work that i
   } finally {
     repo.remove();
   }
+});
+
+test('Antigravity stream-json output, denied tool details, and ignored permission rules are read', () => {
+  const agy = builtin.gemini;
+  const okStream = [
+    JSON.stringify({ event: 'init', conversation_id: 'c1', init: { cwd: '/tmp/d' } }),
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'DONE', step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file', parameters: { Path: '/tmp/d/ok.txt' } } } }),
+    JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'hello\n', usage: { input_tokens: 100, output_tokens: 10, cache_read_tokens: 20 } } }),
+  ].join('\n');
+  assert.deepEqual(parseOutput(agy, okStream), { text: 'hello\n', error: false, usage: { input_tokens: 100, output_tokens: 10, cached_tokens: 20 } });
+  assert.equal(deniedIn(agy, okStream, ''), null);
+  assert.equal(ignoredRulesIn(agy, ''), null);
+
+  // read_file denied with ERROR state
+  const readDenied = [
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'DONE', step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file', parameters: { Path: '/tmp/d/ok.txt' } } } }),
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 4, state: 'ERROR', step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file', parameters: { Path: '/etc/hosts' }, error: { type: 'TOOL_ERROR', message: 'permission check failed for read_file "/private/etc/hosts": user denied permission' } } } }),
+    JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', usage: { input_tokens: 50, output_tokens: 5 }, denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }] } }),
+  ].join('\n');
+  const readLog = 'I1225 05:26:23.500207 978 tool_confirmation_manager.go:222] Print mode: soft-denying tool confirmation "ReadFile" at step 4';
+  assert.equal(deniedIn(agy, readDenied, readLog), 'it stopped because read_file (/etc/hosts) was refused');
+
+  // run_command soft-denied with DONE state, matched by step index in log
+  const cmdDenied = [
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'touch /tmp/outside.txt' } } } }),
+    JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', denied_actions: [{ action: 'command', display_name: 'Bash' }] } }),
+  ].join('\n');
+  const cmdLog = 'I1225 05:26:48.176054 956 tool_confirmation_manager.go:222] Print mode: soft-denying tool confirmation "Bash" at step 2';
+  assert.equal(deniedIn(agy, cmdDenied, cmdLog), 'it stopped because run_command (touch /tmp/outside.txt) was refused');
+
+  // Plain JSON fallback and log-only fallback
+  assert.equal(deniedIn(agy, JSON.stringify({ status: 'SUCCESS', response: '', denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }] }), ''), 'it stopped because ReadFile was refused');
+  assert.equal(deniedIn(agy, JSON.stringify({ status: 'SUCCESS', response: '' }), readLog), 'it stopped because ReadFile was refused');
+  assert.equal(deniedIn(builtin.claude, readDenied, readLog), null);
+
+  // Ignored permission rules warning from agy 1.5.19 log format, deduplicated
+  const warnLog = [
+    'W1225 05:26:21.122481 244 permissions.go:216] Invalid "unsandboxed" permission rules found; they are ignored and grant nothing:',
+    '  ~/.gemini/antigravity-cli/settings.json:',
+    '    • unsandboxed(*)',
+    '',
+    'Fix: replace "unsandboxed" with "command" (e.g. command(git status)), or remove the rule.',
+  ].join('\n');
+  assert.equal(ignoredRulesIn(agy, warnLog, warnLog), 'Gemini (Antigravity) ignored invalid permission rule: unsandboxed(*)');
+  assert.equal(ignoredRulesIn(agy, 'Invalid "foo" permission rules found; they are ignored.'), 'Gemini (Antigravity) ignored invalid permission rule: foo');
+  assert.equal(ignoredRulesIn(builtin.claude, warnLog), null);
+});
+
+test('a refused Antigravity lead turn names the tool and target, and ignored rules reach the lead and daily update', async () => {
+  const { opts, log } = await setup('AGYDENY', { ann: '', bob: '' });
+  await s.director('POST', '/api/projects/AGYDENY/loop/start', { mode: 'lead' });
+  const parts = Object.fromEntries(['users', 'value', 'different', 'signals', 'off_limits', 'in_hands_when'].map((p) => [p, p === 'in_hands_when' ? 'merged' : `The ${p}`]));
+  const answerStream = JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: `\`\`\`json\n${JSON.stringify({ parts })}\n\`\`\`` } });
+  const deniedStream = [
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'ERROR', step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file', parameters: { Path: '/etc/hosts' }, error: { type: 'TOOL_ERROR', message: 'permission check failed' } } } }),
+    JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }] } }),
+  ].join('\n');
+  const warn = 'W1225 05:26:21 1 permissions.go:216] Invalid "future_rule" permission rules found; they are ignored and grant nothing:\n    • future_rule(*)';
+  const deniedLog = 'I1225 05:26:23 1 tool_confirmation_manager.go:222] Print mode: soft-denying tool confirmation "ReadFile" at step 2';
+
+  let logPathSeen = null;
+  let turnNum = 0;
+  const run = async (command) => {
+    turnNum++;
+    const logIdx = command.args.indexOf('--log-file');
+    assert.ok(logIdx >= 0, 'passes --log-file to agy');
+    logPathSeen = command.args[logIdx + 1];
+    assert.ok(!command.args[command.args.indexOf('--settings') + 1].includes('unsandboxed(*)'), 'no unsandboxed(*)');
+    if (turnNum === 1) {
+      fs.writeFileSync(logPathSeen, `${warn}\n${deniedLog}\n`);
+      return { code: 0, stdout: deniedStream, stderr: '' };
+    }
+    fs.writeFileSync(logPathSeen, `${warn}\n`);
+    return { code: 0, stdout: answerStream, stderr: '' };
+  };
+  const spec = { ...builtin.gemini, agent: 'ann', bin: process.execPath };
+  await createWorker({ ...opts, once: true }, spec, { run, log: (m) => log.push(m), sleep: async () => {} }).work();
+  assert.equal(fs.existsSync(logPathSeen), false, 'temp log dir is cleaned up');
+  let lead = (await s.call('GET', '/api/projects/AGYDENY/lead')).body;
+  assert.deepEqual([lead.turns[0].status, lead.turns[0].note], ['failed', 'it stopped because read_file (/etc/hosts) was refused; Gemini (Antigravity) ignored invalid permission rule: future_rule(*)']);
+  assert.match(log.join('\n'), /ignored invalid permission rule: future_rule\(\*\)/);
+
+  // Second turn succeeds, but still records the ignored permission rule warning on the turn and in the daily update.
+  await createWorker({ ...opts, once: true }, spec, { run, log: (m) => log.push(m), sleep: async () => {} }).work();
+  lead = (await s.call('GET', '/api/projects/AGYDENY/lead')).body;
+  assert.deepEqual([lead.turns[0].status, lead.turns[0].note], ['done', 'Gemini (Antigravity) ignored invalid permission rule: future_rule(*)']);
+  const update = (await s.call('GET', '/api/projects/AGYDENY/updates/latest')).body;
+  const wrong = update.sections.find((sec) => sec.id === 'wrong').items.map((i) => i.text).join(' | ');
+  assert.match(wrong, /ann reported a problem with its limits: Gemini \(Antigravity\) ignored invalid permission rule: future_rule\(\*\)/);
+});
+
+test('confined turn prompts and repair prompts name the folder that may be read', () => {
+  const folder = '/tmp/ai-kanban-lead-abc123';
+  const base = { question: 'Q?', guidance: 'G.', answer_format: { ok: true }, lead_turn: { limits: 'read', folder: ['code'] } };
+  const prompt = buildTextPrompt(base, { project: 'KB', agent: 'antigravity', dir: folder });
+  assert.match(prompt, new RegExp(`read files inside ${folder} only`));
+  assert.match(prompt, new RegExp(`Don't ask for files outside ${folder}`));
+  const repair = repairPrompt(base, { problems: ['missing ok'], reply: '{}' }, { dir: folder });
+  assert.match(repair, new RegExp(`Work only in ${folder}`));
+  assert.match(repair, new RegExp(`read files inside ${folder} only`));
 });

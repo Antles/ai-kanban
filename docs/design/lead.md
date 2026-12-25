@@ -24,7 +24,7 @@ How a loop goes from building what somebody asked for to deciding what is worth 
 | 2. Check the draft | `review`, another agent | What it doubts, and the alternatives with their addresses |
 | 3. Look, 3 turns by default, 2 of them research | `plan` | Findings |
 | 4. Check the findings | `review`, another agent | Each one holds, holds partly (with a narrower wording) or is wrong |
-| 5. Choose | `plan` | One to three bets, up to three fixes, or nothing, with the reason |
+| 5. Choose | `plan` | Bets, fixes, nothing, or "later". How many is for the agent that chooses, and it says why |
 | 6. Challenge | `review`, another agent | Accept, change or drop, and the starting point, measured |
 | 7. Plan the bet's tasks, with the loop's `plan` turn | `plan` | Tasks in the bet's epic |
 | 8. Build, review, prove, land | as today | Merged work |
@@ -44,12 +44,22 @@ Steps 1 and 2 only run when the brief is empty, and come before everything else,
 4. Rethink tasks that keep failing (as today)
 5. Build (as today)
 6. Plan the tasks of an accepted bet, or revise a bet that the challenge sent back
-7. When To Do, In Progress and Review are empty: the next step of the cycle
+7. When less is ready than the agents could build: the next step of the cycle
 8. Rest, or wait for the others
 
-So work that exists is always finished before the lead looks for more. Revising a bet comes after building on purpose: fixes that are ready shouldn't wait for an idea that isn't. It doesn't wait for the columns to be empty, so an agent that can't build anything takes it at once.
+So whoever can build or review does that before the lead looks for more. Revising a bet comes after building on purpose: fixes that are ready shouldn't wait for an idea that isn't. It doesn't wait for the columns to be empty, so an agent that can't build anything takes it at once.
 
-**A cycle ends** when its bets are built, stopped or dropped. The next one starts right away. Results don't hold it up, because some can only be checked days later. There are two exceptions, and in both the lead rests first (section 8): when nothing was worth choosing, and when nothing of what was chosen got through. Without the second one, a lead whose ideas are all turned down would go around at full price.
+**The next cycle doesn't wait for the last one** (KB-153). At first it did: the lead only looked and chose with To Do, In Progress and Review empty. In the first 6.5 hours on this project, the runner spent 174 of 389 minutes on tests, one after another, and the two agents that build waited 75 and 85 minutes for it. So now the lead goes on as soon as fewer tasks are ready than there are agents that build and can work now.
+
+- **Ready** is a task in To Do that nothing blocks. What waits for a check, a review, a merge, a person or another task isn't, and neither is what somebody builds already.
+- **It holds back** while a bet still has to be challenged or planned, because nobody knows yet how much work that brings; while somebody plans; and before the first check is in.
+- **How much to take on is the lead's decision,** also when a long queue waits. The board gives it the facts and sets no number. See "How much to take on" in section 6.
+- **What is under way is shown to whoever chooses** (`under_way`), with the files of each task: those handed in, or else its scope, or else what its context and its text name. The board refuses a finding that an unfinished task is about, or that a bet rests on whose result isn't in yet, also under another number. Preferring other files is only asked for, because the files of work that isn't handed in are a guess. For the same reason a chosen task names its files in `context` and not in `scope`, which would hold up its review when the guess was wrong.
+- **A choice still needs evidence that no choice has settled:** none has seen it, or the last one left it for later, and it isn't being dealt with already.
+- **A finding that didn't fit isn't seen** (KB-175). One choice gets at most 36,000 characters. Those that didn't fit are recorded with its turn and come first in the next one, so the lead chooses again, also before a rest. While a "later" waits, they wait with it, and only newly checked findings or results bring a choice. What a "later" was shown isn't settled either: it is offered again, also when another choice comes in between. To keep room for at least 8 findings, what is under way is made shorter: first the words of the bets, which `earlier_bets` lists too, then file names, then entries.
+- **It rests for want of ideas only when nothing on the board can move by itself.** Until then it waits. A pull request that stays open for days therefore doesn't keep it from looking again. While there is something on the board, the Lead view shows that and not the rest. A choice of which nothing got through still leads to a rest at once.
+
+**A cycle ends** when its choice is made, and its bets go on by themselves. Results don't hold it up, because some can only be checked days later. There are two exceptions, and in both the lead rests first (section 8): when nothing was worth choosing, and when nothing of what was chosen got through. Without the second one, a lead whose ideas are all turned down would go around at full price.
 
 ## 3. How it relates to the loop
 
@@ -63,7 +73,7 @@ So work that exists is always finished before the lead looks for more. Revising 
 | | Goal | Lead |
 |---|---|---|
 | What it works from | The goal | The brief. A goal can still be written, and is then shown as "what the Director wants most" |
-| When the columns are empty | A planning turn: more tasks, or "it's done" | The next step of the cycle |
+| When the columns are empty | A planning turn: more tasks, or "it's done" | The next step of the cycle, which also comes earlier: when less is ready than the agents could build |
 | Proposing completion | Ends the loop once another agent agrees | Refused (409), with how to stop the lead |
 | `max_iterations` | Pauses the loop | Not used |
 | `auto_triage_backlog` | As set | Not used. The backlog is only touched by the choosing turn |
@@ -190,13 +200,21 @@ In the trial, everything that was built came from the board's history. That is o
 
 **Further rules**
 
-- **Known bugs aren't bets.** The choosing turn may move up to three to To Do as fixes. In the trial, a small known bug pushed out a better idea because it was easier to check.
+- **Known bugs aren't bets.** The choosing turn may move some to To Do as fixes. In the trial, a small known bug pushed out a better idea because it was easier to check.
 - **A bug that the choosing turn sees itself,** and that no finding or task names, becomes a finding about the code (`bugs_seen`, three at most). It isn't a fix or a task yet: another agent checks it like any other, and a later choice can name it as a fix. The reason: the turn reads the code with the findings beside it, and in a real run it saw that the list showed oldest first where the README promised newest first. With nowhere to put that but `not_picked`, the bug was lost until some later look happened to see it. A side effect that a check names goes the same way. Turned down: making it a task at once, since then nobody but the agent that saw it has looked. One that can't be written down as a finding doesn't send the choice back, which would cost another call of the model. It is kept in `not_picked`.
 - **A fix is a bug task or a finding from inside.** A finding from research never is: what it points to needs a bet. The guidance of the turn says so beforehand, because an answer that the board refuses costs another call.
 - **A competitor having something isn't evidence.** A bet that rests only on that is sent back.
 - **What the product does today** has to be said for each research finding that nobody compared with the code (`here`). Without it the bet is refused.
-- **At most three open bets,** counted from proposed to built. Bets that wait for their result don't count, or a project that rarely releases would block its lead.
+- **Bets must not blur each other's result.** Whoever chooses sees what each open bet, and each one that waits for its result, should change and how that is measured, and leaves a bet for later that would change the same. Whoever challenges looks at that too. The board can only tell in one case, and refuses it: two bets with the same `counted_by`. Whether two bets blur each other is a judgement, so the board doesn't stand in for it with a limit on open bets. What else landed between the two versions is told to whoever checks the result, as before (section 7).
 - **Nothing** is a good answer. It is recorded with its reason, and the lead rests.
+
+**How much to take on** (KB-153). At first a choice had at most three bets and three fixes, whether two agents built or six. The Director decided on 25 December 2026 that settings shouldn't limit the lead, so the agent that chooses decides, and gives its reason (`how_much`), which the Lead view shows with the last choice.
+
+- **The facts are in the turn** (`team`): how many agents build and how many of them can work now, how many tasks are ready, blocked and being built, and how many wait for a check, a review, a merge or a person, with the longest and the average wait in minutes. Time in which the machine slept doesn't count.
+- **"Not now" is an answer of its own** (`later`). "Nothing" says that no evidence here is worth a bet, and leads to a rest of hours. "Later" says that something is worth one and too much is under way for it. It names how many tasks may still be unfinished when the lead chooses again, and that doesn't need new evidence. Until then nobody looks for more, because there is something to choose from. New evidence that comes in by itself still leads to a choice at once.
+- **"Later" can't go around in circles.** The number has to be lower than what is unfinished after the answer, or the same question would come back at once, at full price. Without a number it is half of what is unfinished: one fewer led to a full choosing turn after every finished task. When nothing on the board can move by itself, the lead chooses again without waiting, and that turn doesn't offer "later".
+- **One limit is left:** more than 50 bets or fixes in one answer are refused, because that is a broken answer.
+- **Turned down:** a formula from the number of agents, and holding back at a certain length of the queue. Both were in the first version of KB-153. A number that the board works out knows neither which tasks touch the same files nor how long the checks take today.
 
 **The challenge** comes before anything is built. A bet can only be accepted while every finding that it rests on still holds. The other agent gets the bet, its findings and the code. It asks: does the evidence carry this? Is there a smaller version? Is it on the board already? Does it only copy? What did the lead turn down too quickly? The first four have a yes or no, and the board refuses to accept a bet against them. So a bet that only copies can't be accepted by mistake. The challenge also measures the starting point, since it is there anyway and didn't propose the bet, and a bet isn't accepted without one. The project's reviewer rule applies, against everyone who wrote a version of the bet.
 
@@ -220,7 +238,7 @@ In the trial, everything that was built came from the board's history. That is o
 - **`not_enough`:** one follow-up on the smallest version. If that helps, the rest follows.
 - **`no_help` or `cant_tell`:** the rest is never planned. A new bet may try the idea again, with a measure that can tell.
 
-A bet that comes back like this is open again and counts toward the three. If three are already open it goes on anyway, because its idea has been shown to work, and no new bet is chosen until there is room.
+A bet that comes back like this is open again.
 
 **Stopping a bet.** The Director can do it at any moment. Its unfinished tasks go back to the backlog and leave the bet: running ones are released with a checkpoint, and submitted ones aren't merged. Tasks made for the bet count as given up on, so the lead doesn't pick them up again. Tasks that were there before it can be used again.
 
@@ -295,7 +313,7 @@ That is weaker, and acceptable: the measure and the starting point were fixed be
 - **One start at a time** (`oneAtATime` in `scripts/lead.js`). A lead writes itself down before it does anything that takes long, so of two commands in the same moment one says that the other is running.
 - **What is asked of a lead that runs already isn't dropped.** The board keeps the limits, so they hold at once. For the rest the command says what it didn't do, and how to do it.
 - **A CLI that is new on the machine joins** when a person runs the command again, unless they named the agents.
-- **Agents stay out of the folder where a person works,** also when they plan: they get a clean copy. A merge waits while it would touch a file with uncommitted work, or while they are in the middle of a merge or rebase of the base branch. What is only staged counts as such work too, and so does a file that git ignores. A file is also in the way where the merge needs a folder of its name, or puts a file in place of its folder. Where a file or a link takes the place of a submodule, or of a folder above it, git deletes the submodule's folder without a word. So the merge waits while something in there is nowhere else: files that no commit has, and, if its `.git` folder is in there too, what is staged and commits that no remote has. A file that is only missing there holds nothing up, so moving the work away is enough. What they have staged stays staged, whatever their git is set to do with a merge.
+- **Agents stay out of the folder where a person works,** also when they plan: they get a clean copy. A merge waits while it would touch a file with uncommitted work, or while they are in the middle of a merge or rebase of the base branch. A file that is only missing is no such work, so moving the work away is enough; a deletion holds the merge once it is staged. Of a submodule that git was told to look away from, the commit that is checked out in it is compared. What is only staged counts as such work too, and so does a file that git ignores. A file is also in the way where the merge needs a folder of its name, or puts a file in place of its folder. Where a file or a link takes the place of a submodule, or of a folder above it, git deletes the submodule's folder without a word. So the merge waits while something in there is nowhere else: files that no commit has, and, if its `.git` folder is in there too, what is staged and commits that no remote has. There too, a file that is only missing holds nothing up. What they have staged stays staged, whatever their git is set to do with a merge.
 
 **A first check comes first** (`src/first-check.js`). Without a check that has to pass, "accepted" means only that another agent thought so. So in a project without one:
 
@@ -346,7 +364,7 @@ From a used-up budget, only a higher budget wakes it.
 
 **It stops** only when somebody stops or pauses it, or when it is stuck in a way only a person can clear, as today. Accepted work that can't land yet isn't that: the runner notices when the way is clear, so the lead waits, says for what, and goes on by itself. The first real run showed why. One uncommitted line in the only source file held up every task, and after half an hour the lead would have paused and stayed paused after the commit.
 
-Only time in which the lead could have gone on counts as being stuck (`stuck_minutes`). A rest for a budget or for usage doesn't. When an agent that plans could clear the way, neither does the time in which that agent is out of usage or at work. Otherwise the reviewer, asking first in the morning, would pause the lead before the planner could say anything.
+Only time in which the lead could have gone on counts as being stuck (`stuck_minutes`). A rest for a budget or for usage doesn't. Nor does the time in which an agent looks for evidence, chooses or challenges, because that can bring new work also while every task waits for the Director. When an agent that plans could clear the way, neither does the time in which that agent is out of usage or at work. Otherwise the reviewer, asking first in the morning, would pause the lead before the planner could say anything.
 
 **Budgets** (D-011). None by default. `budget_minutes`, `budget_tokens` and `budget_cost_usd` count per `budget_period` (`day` or `week`). They are checked before each turn is handed out, so the running turn is finished.
 
@@ -358,6 +376,32 @@ Only time in which the lead could have gone on counts as being stuck (`stuck_min
 - **A budget is for the lead's own project.** Two projects each have their own.
 
 **Sharing agents with other loops.** In the trial, one experiment used up a subscription that another project's loop needed. So the choosing and challenging turns are told which other running loops of the team use the same agents. A bet says how many turns it needs, and an experiment gets 20 at most. The board can't see how much of a subscription is left, so this lowers the risk and doesn't remove it.
+
+### Bringing finished work to users (KB-152)
+
+Up to here a round ends on the main branch, and users have what is there only once somebody brings it to them. For AI Kanban itself that was half an hour by hand after each round: look for keys, test on Linux, try the upgrade on a copy, back up, restart, compare. Now a project can name a command for it, `deliver_command`, and the lead does it.
+
+- **Only where the Director allowed it.** The setting is the permission. Agents can't write it, not even in a project they create. It is refused on a team board, since the command runs on one person's machine and changes what others use. It needs a lead that runs: a loop with a goal starts nothing.
+- **When.** The runner looks at the main branch each minute (at `origin` every five). It is time when the commit of an accepted task has got there that no delivery has brought. Commits of a person go along, but start nothing. Somebody who squashes the lead's branch into one commit takes its commits away, and then nothing is seen to arrive. Switching it on starts nothing either: what is there already goes with the first work that comes after.
+- **How it went** is the exit code. 0: users have it, and the bets whose work is all in it count as delivered. 75: something was in the way that says nothing about the work, such as Docker that isn't running. It is tried again after 15 minutes, then up to three hours apart, and the daily update names it under what needs you. Anything else: the work is at fault. One bug is filed with what the command printed, and the next try waits for new work on the main branch.
+- **It outlives the lead.** The command can end the program that started it, since `update-board` asks the lead to make room. So it runs in a process of its own (`scripts/deliver.js`), which tells the board how it went as soon as that is back. Nothing heard for ten minutes counts as something in the way.
+
+**`npm run update-board`** is that command for AI Kanban, and works by hand too. It is locked until KB-181 is done: a cut-off update could lose work. README, "Upgrading, and going back", lists its eight steps. What was decided on the way:
+
+- **Checked where nobody can reach it.** After the backup, the new version opens the real data without a port, and is compared with the board as it was a moment before. A fault that shows there costs a few seconds and no work. Only what shows later, in the 80 seconds that follow, can cost what agents did meanwhile.
+- **Two versions side by side** on two copies, the one that runs now and the next. A loop that runs out of time in both is no fault of the new one, so the old one is the measure and not a list of what may change.
+- **Going back** puts the old image and the backup in place, since an older version refuses a newer database. What was done in between is listed, written to `data/updates/`, and the database that has it stays beside the board's own. It isn't played back: that would be guessing.
+- **Whose doing was it?** A loop that isn't running any more, or a claim that is gone, counts as a fault only if the board did it by itself, and it wasn't due.
+- **Killed in the middle.** `data/update.json` says how far it was. The next run first takes back an exchange that wasn't finished.
+- **Ctrl-C** ends it at any moment before the exchange, and the last look at that is right before the exchange begins. From there on, and while an exchange that wasn't finished is taken back, no call to Docker hears it (`toTheEnd` in `scripts/board-docker.js`): the way back needs Docker as much as the way there.
+- **The lead** gets the same signal as Ctrl-C, finishes its turns, waits, and starts itself again with the new files in the same window. One of a version before this can't, and goes on in the background.
+- **Turned down:** two boards at a time on one database, and a switch without any break. A few seconds do no harm, since agents and the lead try again by themselves.
+
+| Road, for runners | For |
+|---|---|
+| `POST /api/runner/deliveries/claim` | Which projects may have something: `from` (users have everything up to there), `failed`, and `works`, the commits to look for |
+| `POST /api/runner/deliveries/start` | It starts for `commit`, which `covers` these works |
+| `POST /api/runner/deliveries/:id/report` | `said`, and at the end `state`: `done`, `failed` or `later` |
 
 ### The daily update
 
@@ -371,7 +415,7 @@ One page for each day on which the lead ran, for somebody who didn't watch (D-01
 - **About a minute.** At most 240 words, and 400 for a longer stretch. First it leaves out what matters least and says how many there are, then it says things shorter. What needs a person, a big bet and what went wrong are never left out, only said shorter, and agents that need the same thing done share a line. What a person has to do is never cut, since half a command is of no use. Why the lead is paused is cut at 600 letters, which is more than the board's own reasons mostly need. These are the only words that can make an update longer than 240. The other parts keep their first lines. The names of tasks and pages aren't counted, since nobody reads those one by one. In languages without spaces between words, the words are counted too, and texts are cut at a third of the letters.
 - **In this order:** what changed, in one sentence, or that nothing did. Then what needs somebody, what changed and whether it helped, results of earlier changes, what went wrong, what was learned, what comes next, and what wasn't tested. Builders say the last in `untested` of their handoff.
 - **Trouble stays where it is.** An update that can't be made, because a record can't be read, says so and holds up no other day and no other project.
-- **A big bet waits for one update.** "Nobody is surprised" and "nothing waits for a person" (D-010) both hold: the rest of it waits until midnight at the latest, not for an answer. An update that named the bet while its smallest version was being built is enough, so mostly nothing waits. It has to have named what was accepted: before the challenge, the same number can still become another bet. A big bet is never left out for want of room. After three updates that couldn't name it, it goes on all the same. A bet that does wait doesn't hold up other work, and it still counts toward the three.
+- **A big bet waits for one update.** "Nobody is surprised" and "nothing waits for a person" (D-010) both hold: the rest of it waits until midnight at the latest, not for an answer. An update that named the bet while its smallest version was being built is enough, so mostly nothing waits. It has to have named what was accepted: before the challenge, the same number can still become another bet. A big bet is never left out for want of room. After three updates that couldn't name it, it goes on all the same. A bet that does wait doesn't hold up other work.
 
 | Road | For |
 |---|---|
@@ -414,8 +458,8 @@ Loop agents run commands unattended. Text from strangers can try to give them or
 | Look: use the product, read the code | No | Yes | No |
 | Check findings from use and code | No | Yes | Only those findings |
 | Look: history, and checking it | No | No | As files in the folder |
-| Choose, or revise a bet | No | No | Findings, bets, open work, as text |
-| Challenge, check a result: `measured_in` the product | No | Yes | The bet and its findings, as text |
+| Choose, or revise a bet | No | No | Findings, bets, open work and what is under way, as text |
+| Challenge, check a result: `measured_in` the product | No | Yes | The bet and its findings, as text. For a challenge also what is under way |
 | Trial of two versions | No | Yes | No: only the brief and a user's task |
 | Challenge, check a result: `measured_in` the history | No | No | The same, and the history as files in the folder |
 | Plan, build, review | As today | As today | As today |

@@ -314,6 +314,23 @@ describe('what becomes of a pull request', { concurrency: 4 }, () => {
       assert.match(task.comments.at(-1).body, /> Wait/);
     });
 
+    test(`${label}: what a person asks for after a conflict sent accepted work back counts too`, async (t) => {
+      const { host, repo, run, accepted, again, elsewhere } = await on(t, 'LATE');
+      const { key, commit } = await accepted({ 'a.txt': 'one\n' });
+      await s.director('POST', `/api/tasks/${key}/review`, { verdict: 'changes', feedback: 'Once more' });
+      elsewhere('main', { 'a.txt': 'theirs\n' });
+      const second = commitOn(repo, `kanban/${key.toLowerCase()}`, { 'a.txt': 'two\n' });
+      await again(key, second);
+      assert.notEqual(second, commit);
+      host.ask(11, 'octo', 'Please add a test.');
+      await run();
+      const briefing = (await s.call('POST', `/api/tasks/${key}/claim`, {}, 'ann')).body;
+      // It was only a comment there, so the note has to leave room for it.
+      assert.match(briefing.comments.at(-1).body, /> Please add a test\./);
+      assert.equal(briefing.accepted_work.commit, second);
+      assert.match(briefing.accepted_work.note, /Don't change anything else, unless a comment made since it came back asks for more/);
+    });
+
     test(`${label}: on a public repository only those who have a role in it are heard`, async (t) => {
       const { host, run, accepted } = await on(t, 'OPEN');
       const { key } = await accepted({ 'a.txt': 'one\n' });

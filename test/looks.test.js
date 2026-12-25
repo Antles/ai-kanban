@@ -650,7 +650,7 @@ test('a bet can be measured in the history without a rule: the challenge gets th
   const { finding } = (await s.director('POST', `/api/projects/${key}/findings`, { kind: 'use', ...seen() })).body;
   await s.director('PATCH', `/api/projects/${key}/findings/${finding.ref}`, { state: 'holds', reason: 'Seen' });
   const bet = { title: 'Fewer second reviews', kind: 'change', helps: 'Builders wait less', evidence: [{ finding: finding.ref }], expected: 'One in ten', measure: 'Of the tasks accepted in the last 30 days, count those with round 2 or more in events.jsonl', measured_in: 'history', check_after_days: 14, gives_up_when: 'No change after 20 tasks', turns: 4 };
-  await answer(await next(key, 'ann', true), 'ann', { ranking: 'Speed', bets: [bet], not_picked: ['Faster builds: nobody asked'], no_research: 'None yet' });
+  await answer(await next(key, 'ann', true), 'ann', { ranking: 'Speed', how_much: 'One', bets: [bet], not_picked: ['Faster builds: nobody asked'], no_research: 'None yet' });
   const turn = await next(key, 'bob', true);
   assert.equal(turn.action, 'challenge');
   assert.deepEqual([turn.lead_turn.limits, turn.lead_turn.folder, turn.lead_turn.web], ['read', ['code', 'history'], false]);
@@ -930,6 +930,12 @@ test('the built-in CLIs get exactly the tools of their limits, and no login fold
   const agy = settings(command('gemini', 'read'));
   assert.deepEqual(agy.permissions.allow, ['read_file(/x/y)']);
   for (const rule of ['mcp(*)', 'command(*)', 'read_url(*)', `read_file(${home})`]) assert.ok(agy.permissions.deny.includes(rule), rule);
+  assert.ok(!agy.permissions.deny.includes('unsandboxed(*)'), 'removed invalid rule');
+  assert.equal(command('gemini', 'read').args.includes('--log-file'), false);
+  const logged = command('gemini', 'read', { logFile: '/tmp/agy-test.log' }).args;
+  assert.deepEqual(logged.slice(logged.indexOf('--log-file'), logged.indexOf('--log-file') + 2), ['--log-file', '/tmp/agy-test.log']);
+  assert.equal(logged[logged.indexOf('--output-format') + 1], 'stream-json');
+  assert.ok(!settings(command('gemini', 'run')).permissions.deny.includes('unsandboxed(*)'));
   assert.throws(() => command('gemini', 'web'), /can't be held to the limits of this turn \(web\)/);
   assert.throws(() => command('aider', 'read'), /can't be held/);
   assert.ok(agentCommand(agents.claude, 'headless', { prompt: 'x' }).args.includes('mcp__kanban'), 'other turns are as before');

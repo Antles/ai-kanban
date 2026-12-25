@@ -15,7 +15,8 @@
 // accepted work, to the task's own branch on "origin", never with force and never to the base branch.
 //
 // Zero dependencies: Node >= 22 built-ins only.
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,8 +31,10 @@ import { boardFetch, boardIsAway, rest } from './board-fetch.js';
 import { readJson, readText } from './files.js';
 import { CERT_FIX, HOSTS, HostTrouble } from './git-hosts.js';
 import { sendUpdates } from './mailer.js';
-import { isStill, newProcess, onStop, outliveReader, thisProcess } from './processes.js';
+import { followMain } from './deliver.js';
+import { endGroup, isStill, newProcess, onStop, outliveReader, thisProcess } from './processes.js';
 import { loadRepos, parseRepo } from './repos.js';
+import { createPlaces, createScaler } from './runner-scale.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUTPUT_KEEP = 64 * 1024;
@@ -79,13 +82,14 @@ export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env,
     name: 'runner',
     workDir: path.join(os.homedir(), '.cache', 'ai-kanban', 'runner'),
     checkTimeoutMinutes: 20,
-    concurrency: 1,
+    concurrency: null, // null = automatic (scripts/runner-scale.js)
     repos: {}, // project → folder: from --repo here, with those in reposFile once they are loaded
     reposFile: get('KANBAN_REPOS_FILE'),
     // Logins for pull requests, when not the git host's own program's. They stay here. ca: a company's own certificate authority.
     hosts: Object.fromEntries(['github', 'gitlab'].map((h) => [h, { token: get(`KANBAN_${h.toUpperCase()}_TOKEN`), url: get(`KANBAN_${h.toUpperCase()}_URL`), ca: get('KANBAN_CA_FILE') }])),
     // The account that the lead's daily update is sent with, if there is one (mailer.js).
     mailFile: get('KANBAN_MAIL_FILE') || path.join(REPO_ROOT, 'data', 'mail.json'),
+    dataDir: path.join(REPO_ROOT, 'data'),
     enable: false,
     once: false,
     untilLoopEnds: false,
@@ -103,7 +107,10 @@ export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env,
     else if (arg === '--name') opts.name = next() || 'runner';
     else if (arg === '--work-dir') opts.workDir = path.resolve(next());
     else if (arg === '--check-timeout') opts.checkTimeoutMinutes = Math.max(0.01, Number(next()) || 20);
-    else if (arg === '--concurrency') opts.concurrency = Math.min(8, Math.max(1, Math.round(Number(next()) || 1)));
+    else if (arg === '--concurrency') {
+      const value = next();
+      opts.concurrency = value === 'auto' ? null : Math.min(8, Math.max(1, Math.round(Number(value) || 1)));
+    }
     else if (arg === '--repos-file') opts.reposFile = path.resolve(next());
     else if (arg === '--repo') {
       const [key, dir] = parseRepo(next());
@@ -116,6 +123,39 @@ export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env,
   }
   opts.url = opts.url.replace(/\/+$/, '');
   return opts;
+}
+
+// ------------------------------------------------------------------- identity
+
+// The operating system's own id of this machine, or null. A host name isn't one: two machines can have the same.
+function machineId() {
+  try {
+    if (process.platform === 'darwin') {
+      const out = execFileSync('/usr/sbin/ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice'], { encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] });
+      return /"IOPlatformUUID" = "([^"]+)"/.exec(out)?.[1] ?? null;
+    }
+    return ['/etc/machine-id', '/var/lib/dbus/machine-id'].map((file) => readText(file).trim()).find(Boolean) ?? null;
+  } catch {
+    return null;
+  }
+}
+let thisMachine;
+
+// What the board compares to know that a run of the checks was on this machine, by this runner: {machine, runner}, or null when one of the two
+// can't be said, and then every check runs. runner: made up once and kept in the work folder, so it lasts over a restart. machine: a hash, so
+// that the id itself doesn't leave here. opts.machineId: instead of the system's, for tests.
+export function identityOf(opts) {
+  const id = opts.machineId === undefined ? (thisMachine ??= machineId()) : opts.machineId;
+  if (!id) return null;
+  const file = path.join(opts.workDir, 'runner-id');
+  try {
+    fs.mkdirSync(opts.workDir, { recursive: true });
+    if (!fs.existsSync(file)) fs.writeFileSync(file, randomUUID(), { flag: 'wx' });
+  } catch {
+    // Another one that started at the same time made it, or the folder can't be written.
+  }
+  const runner = readText(file).trim();
+  return runner ? { machine: createHash('sha256').update(`ai-kanban:${id}`).digest('hex'), runner } : null;
 }
 
 // ------------------------------------------------------------------- git
@@ -143,8 +183,21 @@ const revParse = async (cwd, ref) => {
   return out.ok ? out.stdout : null;
 };
 
+// `git worktree` reads all worktrees of the repo, and gives up on one that another job or an agent is just making. It has changed nothing then,
+// so it is asked again.
+async function gitWorktree(repo, args) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await git(repo, ['worktree', ...args]);
+    } catch (err) {
+      if (attempt >= 6 || !/worktrees[/\\][^/\\]+[/\\]commondir/.test(err.message)) throw err;
+      await rest(50 * attempt);
+    }
+  }
+}
+
 const worktrees = async (repo) =>
-  (await git(repo, ['worktree', 'list', '--porcelain'])).stdout.split('\n\n').map((block) => {
+  (await gitWorktree(repo, ['list', '--porcelain'])).stdout.split('\n\n').map((block) => {
     const get = (key) => block.match(new RegExp(`^${key} (.*)$`, 'm'))?.[1] ?? null;
     return { path: get('worktree'), branch: get('branch') };
   });
@@ -155,7 +208,14 @@ export async function forgetWorktree(repo, dir) {
   const common = (await git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'], { allowFail: true })).stdout;
   const all = path.join(common, 'worktrees');
   const same = [dir, real(dir)].map((d) => path.join(d, '.git'));
-  for (const name of common && fs.existsSync(all) ? fs.readdirSync(all) : []) {
+  let names = [];
+  try {
+    if (common) names = fs.readdirSync(all);
+  } catch (err) {
+    // Git removes the folder with the last worktree in it, which may be that of another job that ends at the same moment.
+    if (err.code !== 'ENOENT') throw err;
+  }
+  for (const name of names) {
     if (same.includes(readText(path.join(all, name, 'gitdir')).trim())) fs.rmSync(path.join(all, name), { recursive: true, force: true });
   }
 }
@@ -179,7 +239,7 @@ export async function withCheckout(repo, commit, workDir, label, fn) {
   const dir = fs.mkdtempSync(path.join(workDir, `${label}-${process.pid}-`));
   inUse.add(dir);
   try {
-    await git(repo, ['worktree', 'add', '--detach', '--force', dir, commit]);
+    await gitWorktree(repo, ['add', '--detach', '--force', dir, commit]);
     return await fn(dir);
   } finally {
     await removeCheckout(repo, dir);
@@ -201,19 +261,14 @@ export async function sweepCheckouts(workDir) {
     const dir = path.join(workDir, name);
     if (!pid || inUse.has(dir) || (await isStill({ pid }))) continue;
     const runs = readJson(notesOf(dir));
-    if (runs?.started && (await isStill(runs))) endGroup(runs.pid);
+    const left = runs?.started && (await isStill(runs)) ? await endGroup(runs.pid) : null;
+    if (left) console.error(left);
     // "gitdir: <repo>/.git/worktrees/<name>"
     const repo = /^gitdir: (.*)[/\\]worktrees[/\\][^/\\]+$/m.exec(readText(path.join(dir, '.git')))?.[1];
     if (repo && fs.existsSync(repo)) await removeCheckout(repo, dir);
     else for (const gone of [dir, notesOf(dir)]) fs.rmSync(gone, { recursive: true, force: true });
   }
 }
-
-const endGroup = (pid) => {
-  try {
-    process.kill(-pid, 'SIGKILL');
-  } catch {}
-};
 
 // ---------------------------------------------------------------- checks
 
@@ -226,6 +281,8 @@ export function childEnv(env = process.env) {
   return out;
 }
 
+// Runs a command to its end, or ends it at the timeout or when `signal` says so. Either way it is over only once all that it had started is
+// gone. If that can't be done, the last line of the output says what is left.
 export function runCommand(command, cwd, { timeoutMs, signal } = {}) {
   return new Promise((resolve) => {
     const started = Date.now();
@@ -234,27 +291,34 @@ export function runCommand(command, cwd, { timeoutMs, signal } = {}) {
     // Its own process group, so a timeout also ends what the command started.
     const child = spawn('/bin/sh', ['-c', command], { cwd, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     if (child.pid && inUse.has(cwd)) fs.writeFileSync(notesOf(cwd), JSON.stringify(newProcess(child.pid)));
-    const kill = () => child.pid && endGroup(child.pid);
+    let ending = null;
+    const end = () => (ending ??= child.pid ? endGroup(child.pid) : Promise.resolve(null));
+    // What can't be ended may never exit, and nobody waits for that.
+    const cutOff = () => end().then((left) => left && done(null));
     const limit = afterAwake(timeoutMs, () => {
       timedOut = true;
-      kill();
+      cutOff();
     });
-    signal?.addEventListener('abort', kill, { once: true });
+    signal?.addEventListener('abort', cutOff, { once: true });
     const keep = (chunk) => {
       output = (output + chunk).slice(-OUTPUT_KEEP);
     };
     child.stdout.on('data', keep);
     child.stderr.on('data', keep);
-    const done = (code, error) => {
+    let over = false;
+    const done = async (code, error) => {
+      if (over) return;
+      over = true;
+      const duration = Date.now() - started;
       limit.clear();
-      signal?.removeEventListener('abort', kill);
-      kill();
+      signal?.removeEventListener('abort', cutOff);
+      const left = await end();
       resolve({
         passed: code === 0 && !timedOut,
         ...(Number.isInteger(code) && { exit_code: code }),
         ...(timedOut && { timed_out: true }),
-        duration_ms: Date.now() - started,
-        output_tail: error ? `${output}\n${error.message}` : output,
+        duration_ms: duration,
+        output_tail: [output, error?.message, left].filter((text, i) => !i || text).join('\n'),
       });
     };
     child.on('error', (error) => done(null, error));
@@ -263,6 +327,7 @@ export function runCommand(command, cwd, { timeoutMs, signal } = {}) {
   });
 }
 
+const timeoutMsOf = (opts) => (opts.checkTimeoutMinutes > 0 ? Math.round(opts.checkTimeoutMinutes * 60_000) : null);
 const limits = (opts) => ({ timeoutMs: opts.checkTimeoutMinutes * 60_000, signal: opts.signal });
 
 // Runs the setup command in a checkout. Returns how it failed, or null.
@@ -289,11 +354,33 @@ async function runChecks(job, dir, opts, log) {
   return results;
 }
 
+// Runs all checks of a job with run() and returns their results. What failed beside other checks is no verdict: the two may want the same port,
+// or the computer had too much to do. So all of them run once more with nothing beside them, and only that counts. What failed the first time
+// has that as `beside_others`. After any failure nothing starts beside this job any more, so what it does next to judge the failure runs alone too.
+// opts.company: who runs beside it. Without it, nobody does.
+async function judge(run, { company }, log) {
+  const first = await run();
+  const failed = first.filter((c) => !c.passed);
+  if (!failed.length || !company) return first;
+  const ran = company.most();
+  if (ran > 1) log(`${failed.map((c) => c.name).join(', ')} failed beside other checks, which is no verdict: all of them run again once nothing else does`);
+  if (!(await company.leave())) throw new Error('The runner was stopped.');
+  if (ran < 2) return first;
+  const again = await run();
+  for (const c of again) {
+    const { name, output_tail: _, not_run, rerun, ...was } = failed.find((f) => f.name === c.name) ?? {};
+    if (name) c.beside_others = was;
+  }
+  const clash = again.find((c) => c.passed && c.beside_others);
+  if (clash) company.clashed(ran, clash.name);
+  return again;
+}
+
 // Runs the checks that failed on a submitted commit once more, in a new checkout, and notes on each how that went (`rerun`). They stay failed:
-// it only tells the agent and the board whether the same commit can also pass. One that timed out would take as long again. Whatever goes
-// wrong in here says nothing about the work, so the first results stand as they are.
+// it only tells the agent and the board whether the same commit can also pass. One that timed out would take as long again, and one that failed
+// beside others before has run twice already. Whatever goes wrong in here says nothing about the work, so the first results stand as they are.
 async function runAgain(job, failed, opts, log) {
-  const again = failed.filter((c) => !c.timed_out && !c.not_run);
+  const again = failed.filter((c) => !c.timed_out && !c.not_run && !c.beside_others);
   const stopped = () => Boolean(opts.signal?.aborted);
   if (!again.length || stopped()) return;
   log(`running again on the same commit: ${again.map((c) => c.name).join(', ')}`);
@@ -325,7 +412,7 @@ export async function testChanges(repo, from, to) {
     .map(([added, removed, file]) => ({ file, added: Number(added) || 0, removed: Number(removed) || 0, ...(deleted.has(file) && { deleted: true }) }));
 }
 
-// Which of the failed checks also fail on the base branch, so this work isn't to blame for them.
+// Which of the failed checks also fail on the base branch, so this work isn't to blame for them. Notes it on each, too (`fails_on_base`).
 async function brokenOnBase(job, baseSha, failed, opts, log) {
   if (!job.compare_base || !failed.length) return [];
   log(`checking whether ${job.base_branch} fails too`);
@@ -333,7 +420,9 @@ async function brokenOnBase(job, baseSha, failed, opts, log) {
   const results = await withCheckout(job.repo_path, baseSha, opts.workDir, 'base', (dir) =>
     runChecks({ ...job, checks: job.checks.filter((c) => names.has(c.name)) }, dir, opts, () => {}),
   );
-  return results.filter((r) => !r.passed).map((r) => r.name);
+  const broken = results.filter((r) => !r.passed).map((r) => r.name);
+  for (const c of failed) if (broken.includes(c.name)) c.fails_on_base = true;
+  return broken;
 }
 
 // ------------------------------------------------------------------ jobs
@@ -343,7 +432,7 @@ async function verify(job, opts, log) {
   const baseSha = await revParse(repo, job.base_branch);
   // A base branch that is behind the one the team merges into can't be blamed for anything.
   if (!(await hasLanded(job, baseSha))) job = { ...job, compare_base: false };
-  const checks = await withCheckout(repo, job.commit, opts.workDir, 'verify', (dir) => runChecks(job, dir, opts, log));
+  const checks = await judge(() => withCheckout(repo, job.commit, opts.workDir, 'verify', (dir) => runChecks(job, dir, opts, log)), opts, log);
   const failed = checks.filter((c) => !c.passed);
   if (failed.length) {
     await runAgain(job, failed, opts, log);
@@ -360,7 +449,7 @@ async function verify(job, opts, log) {
 async function checkBase(job, opts, log) {
   const baseSha = await revParse(job.repo_path, job.base_branch);
   if (!baseSha) return { status: 'failed', checks: [], message: `The base branch ${job.base_branch} doesn't exist.` };
-  const checks = await withCheckout(job.repo_path, baseSha, opts.workDir, 'base', (dir) => runChecks(job, dir, opts, log));
+  const checks = await judge(() => withCheckout(job.repo_path, baseSha, opts.workDir, 'base', (dir) => runChecks(job, dir, opts, log)), opts, log);
   return { status: checks.every((c) => c.passed) ? 'passed' : 'failed', checks, base_sha: baseSha };
 }
 
@@ -478,15 +567,28 @@ function inPlaceOf(home, file, known, as) {
 }
 
 const above = (file) => file.split('/').slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join('/'));
+// Whether a file is only missing: moved away, or deleted. Not where a file or a link of theirs now stands where one of its folders was.
+const onlyMissing = (home, file) => !entryAt(path.join(home, file)) && above(file).every((d) => entryAt(path.join(home, d))?.isDirectory() !== false);
 const few = (list) => `${list.slice(0, 5).join(', ')}${list.length > 5 ? ` and ${list.length - 5} more` : ''}`;
 const listOf = async (dir, ...args) => (await git(dir, args)).stdout.split('\0').filter(Boolean);
 
 // Files that git was told to look away from, and that aren't as they were committed. "S": skip-worktree. A small letter: assume-unchanged.
 async function hiddenWork(dir, among = () => true) {
-  const hidden = (await listOf(dir, 'ls-files', '-z', '-v')).filter((l) => /^[Sa-z] /.test(l)).map((l) => l.slice(2)).filter((f) => among(f) && fs.existsSync(path.join(dir, f)));
+  // "h 100644 <sha> 0", a tab, the file. 160000: a submodule.
+  const hidden = (await listOf(dir, 'ls-files', '-z', '-v', '-s'))
+    .filter((l) => /^[Sa-z] /.test(l))
+    .map((l) => ({ f: l.slice(l.indexOf('\t') + 1), submodule: l.slice(2, 8) === '160000' }))
+    .filter(({ f }) => among(f) && fs.existsSync(path.join(dir, f)));
   const theirs = [];
-  for (const f of hidden) {
-    const [here, known] = await Promise.all([['hash-object', '--', f], ['rev-parse', `HEAD:${f}`]].map((args) => git(dir, args, { allowFail: true })));
+  for (const { f, submodule } of hidden) {
+    const place = path.join(dir, f);
+    // Of a submodule, the commit that is checked out in it. Where it isn't fetched, none is, and git would answer for the repo around it.
+    const folder = submodule && entryAt(place)?.isDirectory();
+    if (folder && !entryAt(path.join(place, '.git'))) continue;
+    const [here, known] = await Promise.all([
+      git(folder ? place : dir, folder ? ['rev-parse', 'HEAD'] : ['hash-object', '--', f], { allowFail: true }),
+      git(dir, ['rev-parse', `HEAD:${f}`], { allowFail: true }),
+    ]);
     if (here.stdout !== known.stdout) theirs.push(f);
   }
   return theirs;
@@ -551,7 +653,10 @@ async function inTheWay(job, baseSha, mergedSha) {
   const replaced = changes.filter((c) => c.was === '160000' && [c.file, ...above(c.file)].some((f) => put.has(as(f)))).map((c) => c.file);
   // lostWith looks at the files in those. Of the submodule itself, only that another commit is checked out in it counts here.
   const apart = replaced.length ? await list('diff', '-z', '--name-only', '--no-renames', '--ignore-submodules=dirty', 'HEAD') : [];
-  const theirs = [...edited.filter((f) => !replaced.includes(f) || apart.includes(f)), ...staged].filter((f) => touched.has(as(f)) || folders.has(as(f)) || above(f).some((d) => touched.has(as(d))));
+  // A file that is only missing loses nothing: the merge brings it back, or takes it away too. So moving work away is enough. A deletion that
+  // is meant is held once it is staged.
+  const changedHere = edited.filter((f) => (!replaced.includes(f) || apart.includes(f)) && !onlyMissing(home.path, f));
+  const theirs = [...changedHere, ...staged].filter((f) => touched.has(as(f)) || folders.has(as(f)) || above(f).some((d) => touched.has(as(d))));
   theirs.push(...(await hiddenWork(home.path, (f) => touched.has(as(f)))));
   const known = changes.filter((c) => c.was !== '000000').map((c) => c.file);
   for (const c of changes.filter((c) => c.was === '000000')) theirs.push(...inPlaceOf(home.path, c.file, known, as));
@@ -657,7 +762,15 @@ async function merge(job, opts, log) {
         const theirs = await inTheWay(job, baseSha, mergedSha);
         if (theirs) return { status: 'retry', held: true, checks: [], ...theirs };
       }
-      const checks = await runChecks(job, dir, opts, log);
+      // Files that are exactly the ones these checks passed on, when the work was submitted, don't have to pass them again.
+      const proven = job.proven && (await treeOf(dir, mergedSha)) === (await treeOf(dir, job.proven.commit)) ? job.proven : null;
+      if (proven) log(`the same files passed the checks already (job ${proven.job_id}, ${proven.commit.slice(0, 10)}): not run again`);
+      // What lands has passed with nothing of this runner beside it: a check can also pass on what another job has started, such as its server.
+      if (!proven && job.checks.length && opts.company && !(await opts.company.leave())) throw new Error('The runner was stopped.');
+      // The merge is in this folder. A second run gets a new one, without what the first has left in it.
+      let used = false;
+      const inFolder = (fn) => (used ? withCheckout(repo, mergedSha, opts.workDir, 'merge', fn) : ((used = true), fn(dir)));
+      const checks = proven ? [] : await judge(() => inFolder((folder) => runChecks(job, folder, opts, log)), opts, log);
       const failed = checks.filter((c) => !c.passed);
       if (failed.length) {
         const broken = await brokenOnBase(job, baseSha, failed, opts, log);
@@ -669,7 +782,7 @@ async function merge(job, opts, log) {
         log(`landed on ${job.base_branch} as ${mergedSha.slice(0, 10)}`);
       }
       await tidy(job, mergedSha);
-      return { status: 'passed', checks, base_sha: baseSha, merged_sha: mergedSha };
+      return { status: 'passed', checks, base_sha: baseSha, merged_sha: mergedSha, ...(proven && { proven_by: proven.job_id }) };
     });
   });
 }
@@ -679,16 +792,20 @@ async function merge(job, opts, log) {
 const isAncestor = async (repo, a, b) => (await git(repo, ['merge-base', '--is-ancestor', a, b], { allowFail: true })).ok;
 const treeOf = async (repo, commit) => (await git(repo, ['rev-parse', `${commit}^{tree}`])).stdout;
 
+// Makes merge-tree go by the .gitattributes of the base commit, as a merge into it would, not by those in whatever is checked out. It is
+// what `git --attr-source` sets; a git too old for it (before 2.41) ignores it.
+const attributesOf = (commit) => ({ GIT_ATTR_SOURCE: commit });
+
 // Whether the work of `commit` is in `base`: as itself, or squashed or rebased, when merging it would change nothing more.
 export async function isIn(repo, commit, base) {
   if (await isAncestor(repo, commit, base)) return true;
-  const merged = await git(repo, ['merge-tree', '--write-tree', base, commit], { allowFail: true });
+  const merged = await git(repo, ['merge-tree', '--write-tree', base, commit], { allowFail: true, env: attributesOf(base) });
   return merged.ok && merged.stdout.split('\n')[0] === (await treeOf(repo, base));
 }
 
 // Files that conflict when the work is merged into the base branch. None too when git is too old to say (before 2.38): then the git host does.
-async function conflictsWith(repo, base, commit) {
-  const out = await git(repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', base, commit], { allowFail: true });
+export async function conflictsWith(repo, base, commit) {
+  const out = await git(repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', base, commit], { allowFail: true, env: attributesOf(base) });
   return out.code === 1 ? out.stdout.split('\n').slice(1).filter(Boolean) : [];
 }
 
@@ -981,6 +1098,8 @@ export async function runJob(job, opts, log = () => {}) {
 
 // The kinds of job it can do, which it tells the board.
 const DOING = { verify: 'verifying', merge: 'merging', base: 'checking', pull_request: 'opening a pull request for', share: 'pushing for review' };
+// Carries the queue count from runnerClient's claim without adding a second method that mocks miss.
+const WAITING = Symbol('waiting');
 
 export function runnerClient(opts, fetchFn = fetch) {
   const call = async (method, apiPath, body, extra = {}, signal) => {
@@ -999,6 +1118,8 @@ export function runnerClient(opts, fetchFn = fetch) {
     return data;
   };
   const repos = Object.keys(opts.repos ?? {});
+  const identity = opts.workDir ? identityOf(opts) : null;
+  const timeoutMs = timeoutMsOf(opts);
   // The projects this machine has the code of: those on its list, or without one, those whose folder on the board's disk is here too. A list is
   // what its owner agreed to: of the others only what they name (npm run runner -- APP) is added.
   let here = { at: 0, keys: repos, elsewhere: {} };
@@ -1011,11 +1132,17 @@ export function runnerClient(opts, fetchFn = fetch) {
     here = { at: Date.now(), keys: [...repos, ...found.map((p) => p.key)], elsewhere: Object.fromEntries(not.map((p) => [p.key, p.repo_path])) };
     return here;
   };
+  const claim = async (waitSeconds, scale) => {
+    const data = await call('POST', '/api/runner/claim', { kinds: Object.keys(DOING), projects: opts.projects, repos: (await look()).keys, identity, ...(timeoutMs !== null && { timeout_ms: timeoutMs }), wait_seconds: waitSeconds, ...(scale && { scale }) }, {}, opts.signal);
+    claim[WAITING] = typeof data.waiting === 'number' ? data.waiting : null;
+    return data.job ?? null;
+  };
   return {
     call,
     look,
-    claim: async (waitSeconds) =>
-      (await call('POST', '/api/runner/claim', { kinds: Object.keys(DOING), projects: opts.projects, repos: (await look()).keys, wait_seconds: waitSeconds }, {}, opts.signal)).job,
+    identity,
+    timeoutMs,
+    claim,
     claimReads: (waitSeconds) => call('POST', '/api/runner/reads/claim', { projects: repos, wait_seconds: waitSeconds }, {}, opts.signal),
     // Not opts.signal, which is why it is leaving. A board that can't be reached finds out by itself.
     leaveReads: () => call('POST', '/api/runner/reads/claim', { projects: repos, leaving: true }, {}, AbortSignal.timeout(3000)).catch(() => {}),
@@ -1027,7 +1154,10 @@ export function runnerClient(opts, fetchFn = fetch) {
     claimMails: (body) => call('POST', '/api/runner/mails/claim', body, {}, opts.signal),
     endMails: (receiver) => call('POST', '/api/runner/mails/off', { receiver }),
     reportMail: (id, result) => call('POST', `/api/runner/mails/${encodeURIComponent(id)}/report`, result),
-    heartbeat: (id, lease) => call('POST', `/api/runner/jobs/${id}/heartbeat`, { lease }),
+    claimDeliveries: (projects) => call('POST', '/api/runner/deliveries/claim', { projects }, {}, opts.signal),
+    startDelivery: (body) => call('POST', '/api/runner/deliveries/start', body),
+    reportDelivery: (id, body) => call('POST', `/api/runner/deliveries/${id}/report`, body),
+    heartbeat: (id, lease, scale) => call('POST', `/api/runner/jobs/${id}/heartbeat`, { lease, ...(scale && { scale }) }),
     finish: (id, result) => call('POST', `/api/runner/jobs/${id}/finish`, result),
     me: () => call('GET', '/api/auth'),
     project: (key) => call('GET', `/api/projects/${encodeURIComponent(key)}`),
@@ -1110,82 +1240,218 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
   const held = new Map(); // merges that wait for a person: said once, not every minute
   const startedAt = Date.now();
   await sweepCheckouts(opts.workDir).catch((err) => log(`(${err.message})`));
-  const worker = async () => {
-    while (!opts.signal?.aborted) {
-      let job;
+  const fixed = Number.isInteger(opts.concurrency) && opts.concurrency >= 1 ? opts.concurrency : null;
+  const scaler = opts.scaler ?? createScaler({ fixed });
+  const logScale = (change) => {
+    if (change) log(`checks at once: ${change.from} -> ${change.to} (${change.reason})`);
+  };
+  const places = createPlaces(scaler, { onChange: logScale });
+  if (!opts.once) {
+    if (fixed) log(`checks at once: fixed at ${fixed}`);
+    else log(`checks at once: automatic (starts at ${scaler.limit}, up to ${scaler.max})`);
+  }
+
+  const take = async (waitSeconds) => {
+    const job = await client.claim(waitSeconds, scaler.state());
+    const waiting = typeof client.claim[WAITING] === 'number' ? client.claim[WAITING] : null;
+    client.claim[WAITING] = null;
+    return { job: job ?? null, waiting };
+  };
+
+  const finishJob = async (job, result, label, say) => {
+    for (let attempt = 1; ; attempt++) {
       try {
-        job = await client.claim(opts.once ? 0 : (opts.waitSeconds ?? 25));
+        const out = await client.finish(job.id, { ...result, lease: job.lease });
+        if (!result.held) say(`${result.status}${out.next ? ` (${out.next})` : ''}${['retry', 'not_here'].includes(result.status) ? `: ${result.message}` : ''}`);
+        else if (held.get(label) !== result.message) say(`waits: ${result.message}${result.fix ? `. ${result.fix}` : ''}`);
+        if (result.held) held.set(label, result.message);
+        else held.delete(label);
+        break;
+      } catch (err) {
+        if (!boardIsAway(err) || attempt >= 5) {
+          say(`couldn't report the result: ${err.message}`);
+          break;
+        }
+        await rest(1000 * 2 ** attempt);
+      }
+    }
+  };
+
+  const running = new Set();
+  const claiming = new Set();
+  let fatal = null;
+  let exhausted = false;
+  let loopEnded = false;
+  let wakeFn = null;
+  const wake = () => {
+    const fn = wakeFn;
+    wakeFn = null;
+    fn?.();
+  };
+  const sleepUntilWake = () =>
+    new Promise((resolve) => {
+      wakeFn = resolve;
+    });
+  const onStopMain = () => wake();
+  opts.signal?.addEventListener('abort', onStopMain, { once: true });
+
+  const runOne = async (job, waiting) => {
+    const label = job.kind === 'base' ? job.project : job.task.key;
+    const say = (line) => log(`${label}: ${line}`);
+    const stop = new AbortController();
+    const onAbort = () => stop.abort();
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+    // The board takes a job back when it's cancelled (the agent resubmitted) or handed to another machine, and refuses a token that was
+    // revoked: stop working on it. Resolves with whether the board said that the job is still this runner's.
+    let dropped = false;
+    const confirm = () => {
+      logScale(scaler.checkLoad());
+      return client.heartbeat(job.id, job.lease, scaler.state()).then(
+        (res) => {
+          logScale(scaler.onQueue(res?.waiting));
+          if (scaler.canStartMore(claiming.size) || scaler.canScout(claiming.size)) wake();
+          return true;
+        },
+        (err) => {
+          if ([401, 403, 404, 409].includes(err.status)) {
+            dropped = true;
+            stop.abort();
+          }
+          return false;
+        },
+      );
+    };
+    const beat = setInterval(confirm, HEARTBEAT_MS);
+    const end = () => {
+      clearInterval(beat);
+      opts.signal?.removeEventListener('abort', onAbort);
+    };
+    // Every job takes a place before it does anything, also a merge that may rest on an earlier run: whether it can is known only once it has
+    // merged, and the place it needs then would be taken. With once, nobody comes back for a job that was handed back, so all of them wait.
+    // A merge runs its checks alone. Where it can't rest on an earlier run that is known now, so nothing gets in before it.
+    const alone = job.kind === 'merge' && !job.proven && job.checks.length > 0;
+    let { token = null, why } = await places.take(job, { signal: stop.signal, wait: Boolean(opts.once), alone });
+    const stopped = { status: 'retry', busy: true, checks: [], message: 'The runner was stopped.' };
+    let result = stopped;
+    if (why) result = { status: 'retry', busy: true, checks: [], message: `No room for another check beside those that run (${why}).` };
+    if (token) {
+      logScale(scaler.onQueue(waiting));
+      // It may have waited, and nobody was asked for more work meanwhile.
+      wake();
+      if (!held.has(label)) say(`${DOING[job.kind]} ${job.commit?.slice(0, 10) ?? `the base branch${job.base_branch ? `, ${job.base_branch}` : ''}`}`);
+      // What runs beside this job, for judge(): a failure only counts with nothing beside it.
+      const company = {
+        most: () => token.peakActive,
+        // From here on nothing runs beside it. Where something does, it gives its place back and waits until it can run alone. False: it was stopped.
+        leave: async () => {
+          if (scaler.active > 1) {
+            scaler.onFinish(token, stopped);
+            ({ token = null } = await places.take(job, { signal: stop.signal, wait: true, alone: true }));
+          }
+          if (token) Object.assign(token, { alone: true, peakActive: 1 });
+          return Boolean(token) && !stop.signal.aborted;
+        },
+        clashed: (ran, name) => {
+          const { minutes, change } = scaler.clashed(job.project, ran, name);
+          say(`${name} passed alone, so nothing runs beside the checks of ${job.project} for the next ${minutes} minutes`);
+          logScale(change);
+        },
+      };
+      result = await runJob(job, { ...opts, signal: stop.signal, confirm, company }, say);
+      if (token) logScale(scaler.onFinish(token, result));
+    }
+    end();
+    if (dropped) {
+      say('dropped: the board no longer needs it');
+      return;
+    }
+    // A run cut short by a shutdown says nothing about the work, unless it had already landed.
+    if (opts.signal?.aborted && !result.merged_sha && !result.pull_request) result = stopped;
+    // What this run of the checks was, so that a merge later knows whether it can rest on it.
+    const timeoutMs = timeoutMsOf(opts);
+    const ran = ['verify', 'merge'].includes(job.kind) ? { identity: client.identity, setup_command: job.setup_command, ...(timeoutMs !== null && { timeout_ms: timeoutMs }), ...(token && { most_at_once: token.peakActive }) } : {};
+    await finishJob(job, { ...result, ...ran }, label, say);
+  };
+
+  const startClaim = ({ scout = false } = {}) => {
+    const waitSeconds = opts.once ? 0 : scout ? Math.min(opts.waitSeconds ?? 25, 5) : (opts.waitSeconds ?? 25);
+    const promise = (async () => {
+      let claimed;
+      try {
+        claimed = await take(waitSeconds);
         trouble = 0;
         for (const [key, dir] of Object.entries((await client.look?.())?.elsewhere ?? {})) {
           if (opts.projects.includes(key) && !told.has(key)) log(`${key} is in ${dir}, which isn't on this machine. Say where it is here with --repo ${key}=<folder>`);
           told.add(key);
         }
       } catch (err) {
-        if (opts.signal?.aborted) return;
+        if (opts.signal?.aborted || fatal) return;
         // A refusal (bad key, unknown project) won't fix itself; a board that's restarting will.
-        if (err.status >= 400 && err.status < 500) throw err;
-        if (opts.once) throw err;
+        if ((err.status >= 400 && err.status < 500) || opts.once) {
+          fatal = err;
+          return;
+        }
         if (trouble++ === 0) log(`Can't reach the board at ${opts.url} (${err.message}); trying again.`);
         await rest(Math.min(30_000, 1000 * 2 ** Math.min(trouble, 5)), opts.signal);
-        continue;
+        return;
       }
+      const { job, waiting } = claimed ?? { job: null, waiting: null };
       if (!job) {
-        if (opts.once) return;
-        if (opts.untilLoopEnds && opts.projects.length) {
+        if (opts.once) {
+          if (!scout) exhausted = true;
+          return;
+        }
+        if (scout && waitSeconds === 0) {
+          await rest(50, opts.signal);
+          return;
+        }
+        if (opts.untilLoopEnds && opts.projects.length && running.size === 0 && !scout) {
           const states = await Promise.all(opts.projects.map((p) => client.loop(p).then((l) => l.status, () => null)));
           sawLoop ||= states.includes('running');
           // One that hasn't started yet isn't over, for an hour.
-          if ((sawLoop || Date.now() - startedAt > 3_600_000) && states.every((s) => LOOP_OVER.has(s))) return;
+          if ((sawLoop || Date.now() - startedAt > 3_600_000) && states.every((s) => LOOP_OVER.has(s))) loopEnded = true;
         }
-        continue;
+        return;
       }
+      exhausted = false;
       sawLoop = true;
-      const label = job.kind === 'base' ? job.project : job.task.key;
-      const say = (line) => log(`${label}: ${line}`);
-      if (!held.has(label)) say(`${DOING[job.kind]} ${job.commit?.slice(0, 10) ?? `the base branch${job.base_branch ? `, ${job.base_branch}` : ''}`}`);
-      const stop = new AbortController();
-      const onAbort = () => stop.abort();
-      opts.signal?.addEventListener('abort', onAbort, { once: true });
-      // The board takes a job back when it's cancelled (the agent resubmitted) or handed to another machine, and refuses a token that was
-      // revoked: stop working on it. Resolves with whether the board said that the job is still this runner's.
-      let dropped = false;
-      const confirm = () =>
-        client.heartbeat(job.id, job.lease).then(
-          () => true,
-          (err) => {
-            if ([401, 403, 404, 409].includes(err.status)) {
-              dropped = true;
-              stop.abort();
-            }
-            return false;
-          },
-        );
-      const beat = setInterval(confirm, HEARTBEAT_MS);
-      let result = await runJob(job, { ...opts, signal: stop.signal, confirm }, say);
-      clearInterval(beat);
-      opts.signal?.removeEventListener('abort', onAbort);
-      if (dropped) {
-        say('dropped: the board no longer needs it');
-        continue;
-      }
-      // A run cut short by a shutdown says nothing about the work, unless it had already landed.
-      if (opts.signal?.aborted && !result.merged_sha && !result.pull_request) result = { status: 'retry', busy: true, checks: [], message: 'The runner was stopped.' };
-      for (let attempt = 1; ; attempt++) {
-        try {
-          const out = await client.finish(job.id, { ...result, lease: job.lease });
-          if (!result.held) say(`${result.status}${out.next ? ` (${out.next})` : ''}${['retry', 'not_here'].includes(result.status) ? `: ${result.message}` : ''}`);
-          else if (held.get(label) !== result.message) say(`waits: ${result.message}${result.fix ? `. ${result.fix}` : ''}`);
-          if (result.held) held.set(label, result.message);
-          else held.delete(label);
-          break;
-        } catch (err) {
-          if (!boardIsAway(err) || attempt >= 5) {
-            say(`couldn't report the result: ${err.message}`);
-            break;
-          }
-          await rest(1000 * 2 ** attempt);
+      let work;
+      work = runOne(job, waiting).finally(() => {
+        running.delete(work);
+        // A job that finished may unblock a queued merge (once mode) or open capacity.
+        if (opts.once) exhausted = false;
+        wake();
+      });
+      running.add(work);
+    })().finally(() => {
+      claiming.delete(promise);
+      wake();
+    });
+    claiming.add(promise);
+  };
+
+  const pump = async () => {
+    try {
+      while (!opts.signal?.aborted && !fatal && !loopEnded) {
+        logScale(scaler.checkLoad());
+        // When idle, one claim is enough; once work is running, fill up to the current limit. Not while a job waits here for a place.
+        while (!exhausted && !opts.signal?.aborted && !fatal && !loopEnded && (running.size === 0 ? claiming.size === 0 : places.open && scaler.canStartMore(claiming.size))) {
+          startClaim({ scout: false });
         }
+        // In auto continuous mode, when a job is already running and the computer has room, keep one scout
+        // listening so a newly arriving job starts right away instead of waiting for the running job to finish.
+        if (!opts.once && !opts.signal?.aborted && !fatal && !loopEnded && places.open && scaler.canScout(claiming.size)) {
+          startClaim({ scout: true });
+        }
+        if (opts.once && exhausted && running.size === 0 && claiming.size === 0) break;
+        if (claiming.size === 0 && running.size === 0) continue;
+        await sleepUntilWake();
       }
+      await Promise.all([...claiming]);
+      await Promise.all([...running]);
+      if (fatal) throw fatal;
+    } finally {
+      opts.signal?.removeEventListener('abort', onStopMain);
     }
   };
   const reads = Object.keys(opts.repos ?? {}).length > 0;
@@ -1198,12 +1464,14 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
   const reading = reads ? serveReads({ ...opts, once: false, signal }, beside, log) : null;
   const following = opts.once ? null : followPulls({ ...opts, signal }, beside, log);
   const mailing = opts.once || !opts.mailFile ? null : sendUpdates({ ...opts, signal }, beside, log);
+  // Finished work goes on to users, where the project says how. Only from this machine's own board.
+  const delivering = opts.once || opts.token ? null : followMain({ ...opts, signal }, beside, log);
   try {
-    await Promise.all(Array.from({ length: opts.concurrency ?? 1 }, worker));
+    await pump();
     if (opts.once) await followPulls(opts, client, log);
   } finally {
     done.abort();
-    await Promise.all([reading, following, mailing]);
+    await Promise.all([reading, following, mailing, delivering]);
     // Stopped, it says so. One that only ran out of work (once) is expected back, and keeps its place among the machines.
     await Promise.all([reads && beside.leaveReads(), opts.signal?.aborted && client.leave()]);
   }
@@ -1230,7 +1498,8 @@ Options:
                            $KANBAN_RUNNER_TOKEN, which keeps it out of the list of running programs)
   --director-key <key>     For --enable, on boards that have one (default: $KANBAN_DIRECTOR_KEY)
   --check-timeout <min>    Minutes one check may take (default: 20)
-  --concurrency <n>        Jobs at a time (default: 1; merges are always one at a time per project)
+  --concurrency <n|auto>   Jobs at a time (default: auto; merges are always one at a time per project). What fails beside others runs
+                           again alone before it counts
   --work-dir <dir>         Where checkouts go (default: ~/.cache/ai-kanban/runner)
   --name <name>            Name on the board (default: runner). On a team board it's the token's
   --until-loop-ends        Exit when the named projects' loops are over

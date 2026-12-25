@@ -697,6 +697,15 @@ ${['github', 'gitlab']
       <label class="field check"><input type="checkbox" name="verification" ${project.verification ? 'checked' : ''}><span>Prove work with the runner</span></label>
       <label class="field grow"><span>Setup command (runs before the checks in a clean checkout)</span><input name="setup_command" value="${esc(project.setup_command ?? '')}" placeholder="npm ci" spellcheck="false"></label>
     </div>
+${
+      state.auth?.mode === 'team'
+        ? ''
+        : `    <div class="setting-row">
+      <label class="field grow"><span>After a merge into the main branch, run</span><input name="deliver_command" value="${esc(project.deliver_command ?? '')}" placeholder="npm run deploy" spellcheck="false">
+        <small>Leave it empty, and nothing reaches your users by itself. With a command, the project lead brings them finished work: each time work that passed its review is on the main branch, the
+          runner starts this in the repo on its machine, as you. Only you can set this, not an agent.</small></label>
+    </div>`
+    }
   </details>`;
 }
 
@@ -809,6 +818,7 @@ function openProjectModal(project) {
               ...(form.elements.verification.checked !== Boolean(project.verification) && { verification: form.elements.verification.checked }),
               ...(data.landing !== landingOf(project) && { merge_queue: data.landing === 'merge', pull_requests: GIT_HOSTS[data.landing] ? data.landing : null }),
               ...((data.setup_command.trim() || null) !== (project.setup_command || null) && { setup_command: data.setup_command.trim() || null }),
+              ...(data.deliver_command !== undefined && (data.deliver_command.trim() || null) !== (project.deliver_command || null) && { deliver_command: data.deliver_command.trim() || null }),
               // Only re-validate the repo when it changed, so an unreachable path doesn't block other edits.
               ...((data.repo_path.trim() || null) !== project.repo_path && { repo_path: data.repo_path.trim() || null }),
               ...(data.repo_source !== (project.repo_source ?? 'disk') && { repo_source: data.repo_source }),
@@ -1306,7 +1316,7 @@ function proofState(t) {
   const merge = t.merge;
   const on = (p) => (p.commit ? ` ${p.commit.slice(0, 8)}` : '');
   if (merge?.via && merge.state === 'merged') return ['pass', 'merged', `Merged on ${gitHost(merge).label} as ${merge.sha.slice(0, 8)}${merge.merged_by ? ` by ${merge.merged_by}` : ''}`];
-  if (merge?.state === 'merged') return ['pass', 'merged', `Checked and merged as ${merge.sha.slice(0, 8)}${merge.owner ? ` on ${machineOf(merge)}` : ''}`];
+  if (merge?.state === 'merged') return ['pass', 'merged', `${merge.proven_by ? `Merged as ${merge.sha.slice(0, 8)} (checks not run again: passed in job ${merge.proven_by.job_id})` : `Checked and merged as ${merge.sha.slice(0, 8)}`}${merge.owner ? ` on ${machineOf(merge)}` : ''}`];
   if (merge?.via === 'pull_request') {
     const { label, pull, mark } = gitHost(merge);
     if (merge.state === 'open' && t.pull_request?.checks?.state === 'failed') return ['warn', `checks fail on ${label}`, `Accepted, and its ${pull} is open: ${t.pull_request.checks.failed.map((c) => c.name).join(', ')} failed there`];
@@ -1709,8 +1719,10 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       }`;
     case 'check_added':
       return `made <code>${esc(a.detail.command)}</code> a check that all work has to pass${task ? `, from${task}` : ''}`;
-    case 'verified':
-      return `ran the checks on ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}${task ? ` for${task}` : ''}${on(a.detail)}: all passed`;
+    case 'verified': {
+      const alone = (a.detail.checks ?? []).filter((c) => c.failed_beside_others).map((c) => esc(c.name));
+      return `ran the checks on ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}${task ? ` for${task}` : ''}${on(a.detail)}: all passed${alone.length ? ` (${alone.join(', ')} only when run alone)` : ''}`;
+    }
     case 'verify_failed': {
       const again = (a.detail.failed_checks ?? []).filter((c) => c.rerun?.passed).map((c) => esc(c.name));
       return `sent back${task}: ${a.detail.failed.length ? `${a.detail.failed.map(esc).join(', ')} failed` : esc(a.detail.message ?? 'it could not be checked')}${
@@ -1748,6 +1760,8 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `merged${task} as ${copyCode(a.detail.sha, a.detail.sha.slice(0, 8))}${on(a.detail)}`;
     case 'merge_held':
       return `can't merge${task} yet: ${esc(a.detail.message)}`;
+    case 'runner_scale':
+      return `changed checks at once from ${esc(a.detail.from)} to ${esc(a.detail.to)}${a.detail.reason ? ` (${esc(a.detail.reason)})` : ''}`;
     case 'base_verified':
       return `checked the base branch${a.detail.commit ? ` at ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}` : ''}${on(a.detail)}: all passed`;
     case 'base_failed':
@@ -1763,6 +1777,7 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
     case 'loop_started':
       return a.detail.mode === 'lead' ? 'started the project lead' : 'started the loop';
     case 'lead_chose':
+      if (a.detail.later && !a.detail.fixes.length) return `left the next choice for later: ${esc(a.detail.later)}`;
       return a.detail.nothing && !a.detail.fixes.length ? `chose to build nothing: ${esc(a.detail.nothing)}` : `chose what to build: ${esc([...a.detail.bets, ...a.detail.fixes].join(', '))}`;
     case 'bet_proposed':
       return `proposed ${a.detail.bet}: ${esc(a.detail.title)}`;
@@ -1780,6 +1795,14 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `finished building ${a.detail.bet}: ${esc(a.detail.title)}`;
     case 'bet_in_hands':
       return a.detail.how === 'tagged' ? `saw that users have ${a.detail.bet}: it is in ${esc(a.detail.tag)}` : `says that users have ${a.detail.bet}`;
+    case 'delivery_started':
+      return `began to bring ${a.detail.tasks} finished ${a.detail.tasks === 1 ? 'task' : 'tasks'} to your users (${esc(a.detail.commit.slice(0, 8))})`;
+    case 'delivered':
+      return `brought ${a.detail.tasks} finished ${a.detail.tasks === 1 ? 'task' : 'tasks'} to your users (${esc(a.detail.commit.slice(0, 8))})`;
+    case 'delivery_failed':
+      return `couldn't bring finished work to your users: ${esc(a.detail.reason || 'the command failed')}`;
+    case 'delivery_waits':
+      return `has to wait before finished work can go to your users: ${esc(a.detail.reason || 'nobody said why')}`;
     case 'bet_goes_on':
       return a.detail.stage === 'rest' ? `found that the smallest version of ${a.detail.bet} helped, so its rest is built: ${esc(a.detail.title)}` : `found that ${a.detail.bet} helps, but not enough, so it gets a follow-up: ${esc(a.detail.title)}`;
     case 'bet_helped':
@@ -2163,6 +2186,7 @@ function handoffHtml(t, { skipLead = false } = {}) {
               ${h.commit ? `<dt>Commit</dt><dd>${copyCode(h.commit, h.commit.slice(0, 10))}</dd>` : ''}
               ${t.pull_request ? `<dt>${capital(gitHost(t.pull_request).pull)}</dt><dd>${pullLink(t.pull_request)} <span class="muted">on ${gitHost(t.pull_request).label}</span></dd>` : ''}
               ${h.merged ? `<dt>Merged</dt><dd>${copyCode(h.merged.sha, h.merged.sha.slice(0, 10))} <span class="muted">${mergedBy(h.merged)}</span></dd>` : ''}
+              ${h.merged?.proven_by ? `<dt>Checks</dt><dd>Not run again: the same files passed them in runner job ${h.merged.proven_by.job_id} <span class="muted">on ${esc(h.merged.proven_by.commit.slice(0, 10))}</span></dd>` : ''}
               ${h.first_check ? `<dt>New check</dt><dd>${copyCode(h.first_check.command)}${h.first_check.setup ? ` <span class="muted">after</span> ${copyCode(h.first_check.setup)}` : ''}</dd>` : ''}
               ${h.test_changes?.length ? `<dt>Tests changed</dt><dd>${h.test_changes.map((c) => copyCode(c.file)).join(' ')}${h.test_changes.some((c) => c.deleted || c.removed > c.added) ? ' <span class="warn">fewer tests than before</span>' : ''}</dd>` : ''}
               ${files}
@@ -2575,6 +2599,11 @@ function renderTaskModal(isNew) {
               ? `<div class="glossary-strip" title="From the project glossary">Wording: ${t.glossary_warnings
                   .map((w) => `<span>“${esc(w.word)}”: say <b>${esc(w.term)}</b> <span class="muted">(${esc(w.field.replace('_', ' '))})</span></span>`)
                   .join(' · ')}</div>`
+              : ''
+          }
+          ${
+            t.changes_unread_by
+              ? `<div class="unread-note muted small">${icon('eye', { size: 14 })}<span><b>${esc(t.changes_unread_by)}</b> hasn't seen the latest changes to this task yet. The board tells it at its next call.</span></div>`
               : ''
           }
           ${staleBanner}
@@ -4520,19 +4549,23 @@ function runnerHtml(l, runner) {
     if (l.status !== 'running' && !runner.queue.length) return '';
     return `<div class="loop-banner"><span class="small"><strong>No runner is connected.</strong> Work waits until one checks it. Loops started with <code>npm run loop</code> bring their own; to start one by itself: ${team ? 'make it a token in Team settings, under Machines' : copyCode(cmd)}.</span></div>`;
   }
-  const now = runner.queue.find((j) => j.status === 'running');
   const doing = (j) => runnerDoes(j.kind, gitHost({ host: runner.pull_requests }));
+  const describe = (list) => list.map((j) => `${doing(j)}${j.task ? ` ${taskLink(j.task)}` : ''}`).join(', ');
+  const capacity = (r) =>
+    r?.at_once ? ` · ${r.at_once} check${r.at_once === 1 ? '' : 's'} at a time${r.reason ? ` (${esc(r.reason)})` : ''}` : '';
   if (runner.machines.some((m) => m.owner)) {
-    const busy = (m) => runner.queue.find((j) => j.status === 'running' && j.machine === m.name);
+    const busy = (m) => runner.queue.filter((j) => j.status === 'running' && j.machine === m.name);
     const line = (m) => `<li><strong>${esc(m.name)}</strong> <span class="muted">(${esc(m.owner)})</span> ${
-      !m.online ? `<span class="muted">last seen ${ago(m.last_seen_at)}</span>` : busy(m) ? `${doing(busy(m))}${busy(m).task ? ` ${taskLink(busy(m).task)}` : ''}` : 'connected'
-    }</li>`;
+      !m.online ? `<span class="muted">last seen ${ago(m.last_seen_at)}</span>` : busy(m).length ? describe(busy(m)) : 'connected'
+    }${m.online ? `<span class="muted">${capacity(m)}</span>` : ''}</li>`;
     const waiting = runner.queue.filter((j) => j.status === 'queued').length;
     return `<div class="small"><p class="muted">Machines that check and merge the work${waiting ? ` · ${waiting} waiting` : ''}</p><ul class="machine-list">${runner.machines.map(line).join('')}</ul></div>`;
   }
+  const active = runner.queue.filter((j) => j.status === 'running');
+  const waiting = runner.queue.filter((j) => j.status === 'queued').length;
   return `<p class="muted small">Runner <strong>${esc(runner.runner.name)}</strong> is connected${runner.runner.signed ? ', results signed' : ''}: ${
-    now ? `${doing(now)}${now.task ? ` ${taskLink(now.task)}` : ''}` : 'idle'
-  }${runner.queue.length > (now ? 1 : 0) ? ` · ${runner.queue.length - (now ? 1 : 0)} waiting` : ''}</p>`;
+    active.length ? describe(active) : 'idle'
+  }${capacity(runner.runner)}${waiting ? ` · ${waiting} waiting` : ''}</p>`;
 }
 
 const percent = (r) => (r === null ? '<span class="muted">n/a</span>' : `${Math.round(r * 100)}%`);

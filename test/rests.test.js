@@ -87,7 +87,7 @@ const ANSWERS = {
   check_brief: (turn) => ({ parts: Object.fromEntries(Object.keys(turn.answer_format.parts).map((p) => [p, { verdict: 'holds' }])), alternatives: [{ name: 'Other', url: 'https://example.com', note: 'Does it too' }] }),
   look: looked,
   check_findings: (turn) => ({ checks: turn.findings.map((f) => ({ finding: f.ref, verdict: 'holds', found: 'I opened it and it says so' })) }),
-  choose: (turn) => ({ ranking: 'Trust first', bets: [aBet(turn)], not_picked: ['Speed: nobody asked'], ...(turn.findings[0].kind !== 'research' && { no_research: 'Nobody looked on the web' }) }),
+  choose: (turn) => ({ ranking: 'Trust first', how_much: 'One at a time', bets: [aBet(turn)], not_picked: ['Speed: nobody asked'], ...(turn.findings[0].kind !== 'research' && { no_research: 'Nobody looked on the web' }) }),
   challenge: () => ({ verdict: 'accept', reason: 'It holds', questions: GOOD, starting_point: { is: '2 of 10', how: 'npm run report', printed: '2 of 10' } }),
 };
 async function act(key, name, turn, on, answers = ANSWERS) {
@@ -216,16 +216,41 @@ test('a review goes before a challenge, a challenge before building, and buildin
   assert.equal((await ask(key, 'ann')).action, 'plan', 'the bet is accepted, so its tasks are planned while bob\'s work waits for a review');
 });
 
-test('while a review is open, the agent that waits for it gets no look', async () => {
+test('while a review is open, the agent that has nothing to build looks for what comes next, and the lead doesn\'t rest', async () => {
   const key = await lead({ config: { look_turns: 1 } });
   await ok(s.director('POST', '/api/tasks', { project: key, title: 'Do', status: 'todo' }));
   await act(key, 'ann', await ask(key, 'ann'), s);
   const open = await ask(key, 'bob');
   assert.equal(open.action, 'review');
+  const look = await ask(key, 'ann');
+  assert.equal(look.action, 'look');
+  assert.match((await leadOf(key)).now, /Building: 0 to do, 0 in progress, 1 in review\. ann is looking for evidence\./);
+  await ok(s.call('POST', `/api/lead/turns/${look.lead_turn.id}/answer`, { answer: { looked_into: 'The forum', findings: [], not_found: 'Anything new' } }, 'ann'));
   const { action, reason } = await ask(key, 'ann');
   assert.deepEqual([action, /review 1 task/.test(reason)], ['wait', true], reason);
+  assert.deepEqual(restsOf(key), [], 'with work under way it waits, and that is no rest');
   await act(key, 'bob', open, s);
-  assert.equal((await ask(key, 'ann')).action, 'look');
+  await ask(key, 'ann');
+  assert.deepEqual(restsOf(key).map((r) => r.why), ['nothing'], 'once the board is empty it is');
+});
+
+test('a choice is fruitless only once its fixes are given up on, not while they are still being checked', async () => {
+  const key = await lead({ config: { look_turns: 0 } });
+  const { ref } = (await report(key)).finding;
+  const bug = await ok(s.director('POST', '/api/tasks', { project: key, title: 'It stops', type: 'bug' }));
+  await ok(s.director('PATCH', `/api/projects/${key}/findings/${ref}`, { state: 'holds', reason: 'Seen' }));
+  const turn = await ask(key, 'ann');
+  assert.equal(turn.action, 'choose');
+  await ok(s.call('POST', `/api/lead/turns/${turn.lead_turn.id}/answer`, { answer: { nothing: 'Only a fix', how_much: 'One', fixes: [{ task: bug.key, caused_by: 'unknown' }] } }, 'ann'));
+  // As if a bet of that choice had been dropped, so that only the fix is left of it.
+  s.app.kanban.q("UPDATE lead_turns SET answer = json_remove(answer, '$.nothing') WHERE id = ?").run(turn.lead_turn.id);
+  await act(key, 'ann', await ask(key, 'ann'), s);
+  assert.equal((await ok(s.call('GET', `/api/tasks/${bug.key}`))).status, 'review');
+  await ask(key, 'ann');
+  assert.deepEqual(restsOf(key), []);
+  s.app.kanban.q("UPDATE tasks SET status = 'backlog', shelved = 1, assignee = NULL WHERE id = ?").run(s.app.kanban.taskRow(bug.key).id);
+  await ask(key, 'ann');
+  assert.deepEqual(restsOf(key).map((r) => r.why), ['nothing']);
 });
 
 // ------------------------------------------------------------------- stuck
@@ -234,6 +259,11 @@ test('while a review is open, the agent that waits for it gets no look', async (
 async function blocked(key) {
   const first = await ok(s.director('POST', '/api/tasks', { project: key, title: 'First', status: 'backlog' }));
   await ok(s.director('POST', '/api/tasks', { project: key, title: 'Then', status: 'todo', depends_on: [first.key] }));
+}
+// Something to choose from.
+async function known(key) {
+  const { finding } = await report(key);
+  await ok(s.director('PATCH', `/api/projects/${key}/findings/${finding.ref}`, { state: 'holds', reason: 'Looked' }));
 }
 const goesOut = (key, agent, hrs) => ok(s.call('POST', `/api/projects/${key}/loop/resting`, { agent, until: new Date(Date.now() + hrs * HOUR).toISOString(), reason: 'usage limit reached' }, agent));
 
@@ -292,6 +322,61 @@ test('what no agent could clear stops the lead, also when one of them is out of 
   await goesOut(other, 'cy', 3);
   timeGoesBy(other, 0.6);
   assert.match((await ask(other, 'bob')).reason, /^Stuck for 30 minutes\. .* is blocked by/);
+});
+
+test('while an agent is busy with one of its turns the lead isn\'t stuck, although every task waits for the Director', async () => {
+  const key = await lead({ config: { look_turns: 0, stuck_minutes: 30 } });
+  const { key: waits } = await ok(s.director('POST', '/api/tasks', { project: key, title: 'A new name', status: 'todo', needs_review: true }));
+  assert.equal((await ask(key, 'ann')).task.key, waits);
+  await ok(s.call('POST', `/api/tasks/${waits}/submit`, { summary: 'Done' }, 'ann'));
+  await known(key);
+  const choose = await ask(key, 'ann');
+  assert.equal(choose.action, 'choose');
+  // timeGoesBy leaves the turn as it is: as if its agent had been heard from just now.
+  timeGoesBy(key, 1);
+  const during = await ask(key, 'bob');
+  assert.equal(during.action, 'wait', during.reason);
+  assert.equal(during.reason, `Nothing can move: ${waits} is waiting for the Director to review it. ann is choosing what to build next.`);
+
+  // What it chose is challenged and planned, however long that takes.
+  await act(key, 'ann', choose, s);
+  timeGoesBy(key, 1);
+  assert.equal((await ask(key, 'ann')).action, 'wait', 'the choice came in just now');
+  const challenge = await ask(key, 'bob');
+  assert.equal(challenge.action, 'challenge');
+  timeGoesBy(key, 1);
+  assert.match((await ask(key, 'ann')).reason, /^Nothing can move: .* bob is challenging a bet\.$/);
+  await act(key, 'bob', challenge, s);
+  assert.deepEqual([(await ask(key, 'ann')).action, (await leadOf(key)).status], ['plan', 'running']);
+});
+
+test('a turn that came to nothing doesn\'t pause the lead at once, but only after stuck_minutes', async () => {
+  const key = await lead({ config: { look_turns: 0, stuck_minutes: 30 } });
+  const { key: waits } = await ok(s.director('POST', '/api/tasks', { project: key, title: 'A new name', status: 'todo', needs_review: true }));
+  await ask(key, 'ann');
+  await ok(s.call('POST', `/api/tasks/${waits}/submit`, { summary: 'Done' }, 'ann'));
+  await known(key);
+  const choose = await ask(key, 'ann');
+  timeGoesBy(key, 1);
+  await ok(s.call('POST', `/api/lead/turns/${choose.lead_turn.id}/answer`, { failed: 'It gave no JSON block' }, 'ann'));
+  assert.equal((await ask(key, 'bob')).action, 'wait', 'ann can try again');
+  s.app.kanban.q('UPDATE lead_turns SET ended_at = ? WHERE id = ?').run(new Date(Date.now() - 0.6 * HOUR).toISOString(), choose.lead_turn.id);
+  assert.match((await ask(key, 'bob')).reason, /^Stuck for 30 minutes\. Nothing can move: .* is waiting for the Director to review it\.$/);
+});
+
+test('plans that change nothing don\'t pause the lead either while another agent is busy with one of its turns', async () => {
+  const key = await lead({ config: { look_turns: 0 } });
+  await known(key);
+  await act(key, 'ann', await ask(key, 'ann'), s);
+  const challenge = await ask(key, 'bob');
+  assert.equal(challenge.action, 'challenge');
+  await blocked(key);
+  for (let i = 0; i < 3; i++) assert.equal((await ask(key, 'ann')).why, 'unblock');
+  const { action, reason } = await ask(key, 'ann');
+  assert.equal(action, 'wait', reason);
+  assert.match(reason, /^Planned 3 times in a row without changing the board\. Stuck: .* is blocked by .* bob is challenging a bet\.$/);
+  await ok(s.call('POST', `/api/lead/turns/${challenge.lead_turn.id}/answer`, { failed: 'It gave no JSON block' }, 'bob'));
+  assert.match((await ask(key, 'ann')).reason, /^Planned 3 times in a row without changing the board, so more turns would only cost money\. Stuck: /);
 });
 
 // ------------------------------------------------------------------- resting
@@ -854,6 +939,8 @@ test('when somebody takes the limit away while the lead runs, an agent that pays
     assert.equal(await out(), '');
     await ok(patchLoop(key, { budget_minutes: 0 }));
     await until(async () => (await out()) === 'zed: uncapped');
+    // The bridge tells the board first, and writes its line once the board has answered.
+    await until(() => log.some((l) => l.startsWith('zed: it may cost money')));
     assert.match(log.join('\n'), /zed: it may cost money with each use, and the lead has no limit .*To put that right: start the lead again with a limit.* or as soon as that is over/);
     const last = asked().zed;
     await until(() => at > Date.now() + 9 * HOUR);
@@ -921,7 +1008,9 @@ test('an agent that is signed in with a key while the lead runs takes no turns w
     }
   };
   const says = (what) => until(async () => ((await leadOf(key)).out_of_usage ?? []).some((o) => `${o.agent}: ${o.why}` === what));
-  const told = () => (log.findLast(([m]) => /^codex: it may cost money/.test(m))[1] - changed) / MIN;
+  // The bridge tells the board first, and writes its line once the board has answered, so both are waited for.
+  const toldSince = () => log.find(([m, when]) => /^codex: it may cost money/.test(m) && when >= changed);
+  const told = () => (toldSince()[1] - changed) / MIN;
   const withKey = () => turns.filter(([how]) => how === KEY).map(([, when]) => (when - changed) / MIN);
   const longest = async () => {
     step = 4 * MIN;
@@ -930,6 +1019,7 @@ test('an agent that is signed in with a key while the lead runs takes no turns w
   };
   try {
     await says('codex: uncapped');
+    await until(toldSince);
     assert.ok(told() <= 6, `it no longer says that it is signed out, ${told()} min after that was over`);
     await longest();
     assert.deepEqual(withKey(), [], 'also after its longest rest');
@@ -939,6 +1029,7 @@ test('an agent that is signed in with a key while the lead runs takes no turns w
     login = PLAN;
     await until(() => turns.length > 1 && login === KEY);
     await says('codex: uncapped');
+    await until(toldSince);
     assert.ok(told() <= 15, `${told()} min`);
     await longest();
     assert.ok(withKey().every((when) => when <= 10), withKey().join());
