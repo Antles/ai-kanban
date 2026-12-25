@@ -88,6 +88,9 @@ export function renderClaudeLoopCommand({
   const fallbackNote = next
     ? `\n   - The window is supervised: if Gemini runs out of usage (or its CLI crashes or goes silent) while the loop is running, the supervisor swaps ${nextLabel} in by itself. The board replaces participant \`"${agAgent}"\` with \`"${nextAgent}"\`, hands Gemini's unfinished claims back, and \`${next}\` starts in the same window. When ${nextLabel} runs out in turn, Gemini gets the seat back the same way, and so on until the loop is over; if both are out, the window waits for usage to come back. You don't need to do anything: your partner's name simply changes.`
     : '';
+  const trustNote = `\n   - If it says that an agent would stop at a question such as "Trust this folder?", tell the user, with what to do about it. Never answer it yourself: that is saved, and lets the folder's settings run code. ${
+    next ? `If it opened no terminal because of that and names ${nextLabel} as able to start, run it again with the options it gives.` : 'If it opened no terminal because of that, go on alone until the user has answered, then run it again.'
+  }`;
   const waitNote = next
     ? ` If the loop sits waiting on your partner for several turns, peek. A window that says it is waiting for usage to come back is handled: carry on. If it shows a usage-limit error that has sat there for minutes and no swap has happened (\`loop_status\` still lists the same partner), swap it yourself: \`node ${launcherPath} <PROJECT> --cli ${next} --replace ${agAgent} --cwd "$(pwd)"${flagSuffix}\` when \`"${agAgent}"\` is the one out, or \`--cli gemini --replace ${nextAgent}\` when it is \`"${nextAgent}"\`, then carry on.`
     : '';
@@ -124,7 +127,7 @@ Follow these steps in order:
      \`\`\`bash
      node ${launcherPath} <PROJECT> --cwd "$(pwd)"${flagSuffix}
      \`\`\`
-   - This automatically checks/registers the \`kanban\` MCP server in \`agy\`, opens it next to this one (a pane when you're in tmux, else an Apple Terminal window on a Mac, else a new tmux session: the output then says how to attach), starts the runner if the project has its work checked or merged by one, and starts \`agy --mode ${mode} -i "<kickoff prompt>"\` so Gemini immediately begins calling \`loop_next_turn\`.${fallbackNote}
+   - This automatically checks/registers the \`kanban\` MCP server in \`agy\`, opens it next to this one (a pane when you're in tmux, else an Apple Terminal window on a Mac, else a new tmux session: the output then says how to attach), starts the runner if the project has its work checked or merged by one, and starts \`agy --mode ${mode} -i "<kickoff prompt>"\` so Gemini immediately begins calling \`loop_next_turn\`.${fallbackNote}${trustNote}
    - Report in one short line that the loop for \`<PROJECT>\` is running and the Gemini terminal is open side-by-side (include the window ID, or the \`tmux attach\` command, from the launcher output and the board URL \`${url}\`).
 
 4. **Immediately join the loop in this Claude Code terminal**

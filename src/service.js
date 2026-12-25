@@ -5049,6 +5049,7 @@ export class Kanban {
 
   formatLoop(project, row) {
     const settings = readSettings(project);
+    const out = this.rests.outOfUsage(row);
     const config = normLoopConfig({}, row ? JSON.parse(row.config || '{}') : {});
     return {
       project: project.key,
@@ -5069,6 +5070,7 @@ export class Kanban {
       run_id: row?.run_id ?? null,
       spent: row?.started_at ? this.scores.spentOnLoop(project.id, row.started_at) : { tokens: 0, cached_tokens: 0, cost_usd: 0, turns: 0 },
       seen: row ? JSON.parse(row.seen) : {},
+      ...(out.length && { out_of_usage: out }),
       ...((settings.verification || landsLater(settings)) && { runner: { online: Boolean(this.jobs.online(project.key)), pending: this.jobs.pending(project.id) } }),
       board_summary: this.boardSummary(project.id),
     };

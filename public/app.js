@@ -9,7 +9,7 @@ import { fuzzyRank } from './fuzzy.js';
 import { fileChip, imageHtml } from './media.js';
 import { createTeamUi, joinSecret } from './team.js';
 import { createTeamSettings } from './team-settings.js';
-import { createLeadView } from './lead.js';
+import { createLeadView, outHtml } from './lead.js';
 import { hereZone } from './updates.js';
 import { sendKey, tradeSavedKey } from './key.js';
 
@@ -1825,8 +1825,8 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
     case 'plan_released':
       return `gave its planning turn back${a.detail.interrupted ? `: ${esc({ usage: 'out of usage', signed_out: 'signed out', offline: 'no connection', asleep: 'the machine slept', stopped: 'it was stopped' }[a.detail.interrupted] ?? 'it can’t work for now')}` : ''}`;
     case 'loop_out_of_usage':
-      if (a.detail.why) return `can’t work for now: ${esc({ signed_out: 'signed out', offline: 'no connection', missing: 'its program isn’t there', uncapped: 'it may cost money with each use, and has no limit' }[a.detail.why] ?? a.detail.reason ?? a.detail.why)}${a.detail.fix ? `. To put that right: ${esc(a.detail.fix)}` : ''}`;
-      return `is out of usage until about ${esc(fullDate(a.detail.until))}`;
+      if (a.detail.why) return `can’t work for now: ${esc({ signed_out: 'signed out', offline: 'no connection', missing: 'its program isn’t there', uncapped: 'it may cost money with each use, and has no limit', asking: 'it stopped at a question before it started' }[a.detail.why] ?? a.detail.reason ?? a.detail.why)}${a.detail.fix ? `. To put that right: ${esc(a.detail.fix)}` : ''}`;
+      return `is out of usage until about ${esc(fullDate(a.detail.until))}${a.detail.fix ? `. To go on sooner: ${esc(a.detail.fix)}` : ''}`;
     case 'alternatives_looked_up':
       return `looked up what users could use instead, and found ${a.detail.alternatives}`;
     case 'research_skipped':
@@ -4351,6 +4351,7 @@ function renderLoop() {
           }
         </div>
         ${l.stop_reason ? `<p class="muted small">${esc(l.stop_reason)}</p>` : ''}
+        ${running && l.out_of_usage ? `<div class="loop-banner">${outHtml(l.out_of_usage, { fullDate })}</div>` : ''}
         ${
           l.active_plan_agent
             ? `<div class="loop-banner"><span class="small"><strong>${esc(l.active_plan_agent)}</strong> is currently planning or triaging backlog tasks (since ${ago(l.active_plan_at)}).</span></div>`

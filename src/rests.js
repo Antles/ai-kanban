@@ -40,7 +40,8 @@ const plural = (n, one) => `${n} ${n === 1 ? one : `${one}s`}`;
 // Why an agent can't work for now, in words.
 function sayOne({ agent, why = 'usage', until, reason, fix }) {
   const again = `It is tried again at about ${clock(until)}`;
-  if (why === 'usage') return `${agent} is out of usage until about ${clock(until)}`;
+  if (why === 'usage') return `${agent} is out of usage until about ${clock(until)}${fix ? `. To go on sooner: ${fix}` : ''}`;
+  if (why === 'asking') return `${agent} stopped at a question before it started, and goes on once somebody has answered it${fix ? `: ${fix}` : ''}`;
   if (why === 'signed_out') return `${agent} is signed out, and goes on once somebody signs in${fix ? `: ${fix}` : ''}`;
   if (why === 'offline') return `${agent} has no connection. ${again}`;
   if (why === 'missing') return `${agent} can't be started${fix ? `: ${fix}` : ''}. ${again}`;

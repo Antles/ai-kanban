@@ -14,10 +14,13 @@
 //   run_local    the same, with servers of its own on this machine (only used when the board refuses calls without a key)
 //   files        what else belongs in the folder for that: {path: text}
 // A CLI without limits gets no turns of a lead, and one without web none that read the web.
+//
+// trust says how the CLI remembers which folders the user trusts (scripts/folder-trust.js). It asks about any other before it starts in a window.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { TRUST_CHECKS } from './folder-trust.js';
 import { withoutKeys } from '../src/keys.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -47,6 +50,9 @@ const agyLimits = (name, { allow, deny = [], ...settings }, ...more) => [
   { agentMode: '', permissions: { allow, deny: ['mcp(*)', 'unsandboxed(*)', 'execute_url(*)', 'download_url(*)', 'read_url(*)', 'read_file({home})', ...deny] }, ...settings },
 ];
 
+// In a window Codex stops at "Update available" before anything else, when there is a newer one. This leaves that out for the one run.
+export const CODEX_NO_UPDATE = ['-c', 'check_for_update_on_startup=false'];
+
 // In args, {prompt} {model} {repo} {project} {agent} {board} and {mcp_config} are filled in, and
 // {model_args} becomes the model_args when a model is set, or nothing. {codex_mcp} points Codex at the board
 // for this run, whatever its own config says. interactive is for the side window,
@@ -62,6 +68,7 @@ export const BUILTIN_AGENTS = {
     interactive: ['{model_args}', '--permission-mode', 'auto', '--mcp-config', '{mcp_config}', '--allowedTools', 'mcp__kanban', '--', '{prompt}'],
     model_args: ['--model', '{model}'],
     output: 'claude-json',
+    trust: 'claude',
     signed_out: { ask: ['auth', 'status'], says: '"loggedIn":\\s*false', fix: 'run claude and sign in' },
     // Claude Code takes another model by itself when a plan doesn't have one of these.
     models: ['opus', 'sonnet'],
@@ -86,6 +93,7 @@ export const BUILTIN_AGENTS = {
     mcp_list: ['mcp', 'list'],
     mcp_add: ['mcp', 'add', '--header', 'X-Agent: {agent}', '{auth_header}', 'kanban', '{board}/mcp'],
     output: 'agy-json',
+    trust: 'agy',
     signed_out: { ask: ['models'], says: 'sign in', fix: 'run agy and sign in' },
     models: { ask: ['models'], read: 'lines' },
     pays: 'plan', // It signs in with a Google account, and takes no key.
@@ -103,9 +111,10 @@ export const BUILTIN_AGENTS = {
     bin: 'codex',
     protocol: 'mcp',
     headless: ['exec', '{codex_mcp}', '{model_args}', '{prompt}', '--json', '--approve-for-me', '--add-dir', '{repo}'],
-    interactive: ['--approve-for-me', '{codex_mcp}', '{model_args}', '{prompt}'],
+    interactive: ['--approve-for-me', ...CODEX_NO_UPDATE, '{codex_mcp}', '{model_args}', '{prompt}'],
     model_args: ['--model', '{model}'],
     output: 'codex-jsonl',
+    trust: 'codex',
     signed_out: { ask: ['login', 'status'], says: 'not logged in', fix: 'run codex login' },
     models: { ask: ['debug', 'models'], read: 'json' },
     pays: { ask: ['login', 'status'], plan: 'using ChatGPT', use: 'API key' },
@@ -216,6 +225,20 @@ export function findUsageLimit(screen, patterns = USAGE_LIMIT_PATTERNS) {
   return null;
 }
 
+// What agent CLIs ask before they start, and what stands under such a menu ("enter to confirm", "enter continue").
+const START_QUESTIONS = [/\b(?:do you )?trust (?:this|the) [^?\n]{0,60}\?/i, /\bupdate available\b[^\n]*/i, /\bhooks? needs? review\b/i, /\buntrusted folders stay disabled\b/i];
+const MENU = /\benter\b.{0,12}\b(?:continue|confirm|select)\b/i;
+
+// The question that a CLI's screen has stopped at, or null. The words alone aren't one: the menu has to be the last thing there.
+export function findQuestion(screen) {
+  const lines = String(screen ?? '').split('\n').filter((l) => l.trim());
+  const menu = lines.findLastIndex((l) => MENU.test(l));
+  if (menu < 0 || menu < lines.length - 4) return null;
+  const above = lines.slice(Math.max(0, menu - 24), menu).join('\n');
+  const asked = START_QUESTIONS.map((re) => re.exec(above)?.[0]).find(Boolean);
+  return asked ? asked.trim().slice(0, 160) : null;
+}
+
 const UNITS = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 };
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 
@@ -252,7 +275,7 @@ const strings = (value, field, name) => {
 // Checks one entry of agents.json, on top of the built-in it extends (or shares its name with).
 function normAgent(name, raw, base = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`agents.${name} must be an object`);
-  const known = ['label', 'agent', 'provider', 'bin', 'protocol', 'headless', 'interactive', 'model', 'model_args', 'mcp_list', 'mcp_add', 'output', 'usage_limit', 'roles', 'env', 'limits', 'pays', 'signed_out', 'models', 'extends'];
+  const known = ['label', 'agent', 'provider', 'bin', 'protocol', 'headless', 'interactive', 'model', 'model_args', 'mcp_list', 'mcp_add', 'output', 'usage_limit', 'roles', 'env', 'limits', 'pays', 'signed_out', 'models', 'trust', 'extends'];
   const unknown = Object.keys(raw).filter((k) => !known.includes(k) && !k.startsWith('_'));
   if (unknown.length) throw new Error(`agents.${name} has unknown fields: ${unknown.join(', ')} (known: ${known.join(', ')})`);
   const spec = { protocol: 'text', output: 'text', model_args: [], ...base, label: raw.label ?? (base.label && raw.extends ? `${base.label} (${name})` : (base.label ?? name)), ...(raw.extends && { agent: name }) };
@@ -287,6 +310,7 @@ function normAgent(name, raw, base = {}) {
     if (!Array.isArray(ask) || typeof plan !== 'string' || typeof use !== 'string') throw new Error(`agents.${name}.pays must be "plan" (a subscription, or a model of your own), "use" (a key that costs money per use), or {ask, plan, use}`);
   }
   if (spec.signed_out && (!Array.isArray(spec.signed_out.ask) || typeof spec.signed_out.says !== 'string')) throw new Error(`agents.${name}.signed_out must be {ask: [args], says: "pattern", fix: "what to do"}`);
+  if (spec.trust !== undefined && !TRUST_CHECKS.includes(spec.trust)) throw new Error(`agents.${name}.trust must be one of: ${TRUST_CHECKS.join(', ')}`);
   // Your own patterns come on top of the shared ones.
   if (spec.usage_limit) strings(spec.usage_limit, 'usage_limit', name).forEach((p) => new RegExp(p, 'i'));
   return { kind: name, ...spec };
