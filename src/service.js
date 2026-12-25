@@ -11,6 +11,7 @@ import { ApiError, agentName, csv, flag, interruption, list, now, num, obj, oneO
 import { PullFollower } from './pull-follow.js';
 import { GIT_HOSTS, gitHost, landsLater, taskBranch } from './pull-request.js';
 import { RunnerJobs } from './runner-jobs.js';
+import { TaskNews } from './news.js';
 import { Scores, normProvider } from './scores.js';
 import { Bets, isBet } from './bets.js';
 import { Findings } from './findings.js';
@@ -605,6 +606,8 @@ function missingFields(task, required) {
 // Backlog tasks may lack required fields until they move to todo; past backlog they just aren't ready.
 const readinessWarning = (missing, status = 'backlog') =>
   `Needs ${missing.join(', ')} ${status === 'backlog' ? 'before it can move to todo' : 'to be ready'}.`;
+// What others changed on the task since its holder read it (src/news.js).
+const withNews = (answer, news) => (news.length ? { ...answer, changed_by_others: news } : answer);
 const withWarnings = (task, warnings) => (warnings.length ? { ...task, warnings: [...(task.warnings ?? []), ...warnings] } : task);
 
 function checkEstimate(estimate, allowed, key) {
@@ -1159,6 +1162,7 @@ export class Kanban {
     this.waitForChange = waitForChange;
     this.stmts = new Map();
     this.beats = new Heard(this);
+    this.news = new TaskNews(this);
     this.jobs = new RunnerJobs(this);
     this.pulls = new PullFollower(this);
     this.scores = new Scores(this);
@@ -1242,6 +1246,7 @@ export class Kanban {
       return result;
     } catch (err) {
       this.db.exec('ROLLBACK');
+      err?.afterRollback?.(); // All that stays of a refusal: that the agent was told why.
       throw err;
     }
   }
@@ -1656,8 +1661,10 @@ export class Kanban {
     const changed = updated ? DRIFT_FIELDS.filter((f) => JSON.stringify(was[f]) !== JSON.stringify(updated[f])) : [];
     const baseline = await this.recordBaselines(row.id, { reset: true });
 
+    const news = [...(updated?.changed_by_others ?? [])];
     this.tx(() => {
       const ts = now();
+      news.push(...this.news.take(this.taskRow(row.id), actor, role));
       this.q('UPDATE tasks SET updated_at = ? WHERE id = ?').run(ts, row.id);
       this.log(row.project_id, row.id, taskKey(row), actor, 'context_rechecked', {
         paths: Object.keys(baseline),
@@ -1675,7 +1682,7 @@ export class Kanban {
     const task = await this.getTask(row.id);
     this.emit('task.updated', task.project, task.key);
     // What is still off (a missing file, a rule ID its doc lacks) comes back as warnings.
-    return withWarnings(task, [...(skipped ? [skipped] : []), ...(updated ? (updated.warnings ?? []) : skipped ? [] : await this.planningWarnings(row.id))]);
+    return withNews(withWarnings(task, [...(skipped ? [skipped] : []), ...(updated ? (updated.warnings ?? []) : skipped ? [] : await this.planningWarnings(row.id))]), news);
   }
 
   // Reads one file from the project repo at the base branch (for rule-ID links in the UI).
@@ -1966,7 +1973,8 @@ export class Kanban {
       });
   }
 
-  async getTask(ref) {
+  // reader: the agent that gets to see all of this. If it holds the task, it has now read what others changed on it.
+  async getTask(ref, { reader = null } = {}) {
     let row = this.taskRow(ref);
     // One reader per request, so a query both need runs git once.
     const git = this.repoFor(row.project_id);
@@ -1988,9 +1996,11 @@ export class Kanban {
         : {};
     const task = this.formatTask(row);
     const wording = this.glossaryFindings(row.project_id, task);
-    return {
+    const unread = this.news.holds(row, reader) ? null : this.news.unreadBy(row);
+    const detail = {
       ...task,
       ...epicInfo,
+      ...(unread && { changes_unread_by: unread }),
       ...(wording.length && { glossary_warnings: wording }),
       ...workspace,
       ...insights,
@@ -2009,6 +2019,8 @@ export class Kanban {
         .all(row.id)
         .map(formatActivity),
     };
+    this.news.read(detail, reader);
+    return detail;
   }
 
   // The task that this agent's request made already, when it is sent again because the answer got lost.
@@ -2202,9 +2214,12 @@ export class Kanban {
 
   async updateTask(ref, patch, actor, { role = 'agent' } = {}) {
     let missingBefore = [];
+    let news = [];
     const task = this.tx(() => {
       const row = this.taskRow(ref);
       missingBefore = this.formatTask(row).missing_fields ?? [];
+      // Before the edit, which may write over what somebody else changed. Closing the task has a refusal of its own (assertClosable).
+      if (patch.status === undefined) news = this.news.take(row, actor, role);
       return this.applyTaskPatch(row, patch, actor, { role });
     });
     if (patch.context !== undefined) await this.recordNewBaselines([task]);
@@ -2212,7 +2227,8 @@ export class Kanban {
     const touchedText = ['title', 'description', 'criteria', 'extract_criteria'].some((f) => patch[f] !== undefined);
     const cleared = (task.missing_fields ?? []).filter((f) => !missingBefore.includes(f));
     const planning = touchedText || ['context', 'scope', 'labels'].some((f) => patch[f] !== undefined) ? await this.planningWarnings(task.id) : [];
-    return withWarnings(touchedText ? this.withGlossaryWarnings(task) : task, [...(cleared.length ? [readinessWarning(task.missing_fields, task.status)] : []), ...planning]);
+    const out = withWarnings(touchedText ? this.withGlossaryWarnings(task) : task, [...(cleared.length ? [readinessWarning(task.missing_fields, task.status)] : []), ...planning]);
+    return withNews(out, news);
   }
 
   // The required fields a task lacks (or an estimate that isn't allowed); epics are never held to them.
@@ -2439,6 +2455,7 @@ export class Kanban {
     if (changes.status) this.unshelve(row, sets.status, role);
     const updated = this.taskRow(row.id);
     if (changes.status) this.assertReady(updated, role);
+    this.news.own(row, updated, actor, role);
     return this.formatTask(updated);
   }
 
@@ -2461,6 +2478,7 @@ export class Kanban {
     }
     if (landsLater(settings)) throw new ApiError(409, `${key} is done once it's accepted and ${settings.pull_requests ? `its ${gitHost(settings.pull_requests).pull} is merged` : 'the runner has merged it'}.`);
     this.assertProven(row);
+    this.news.assertTold(row, actor, role, `${key} isn't closed yet: others changed it since you read it. Make sure that your work fits changed_by_others, then close it again.`);
   }
 
   // Taking a shelved task out of the backlog gives it another go; the Director's go starts from scratch.
@@ -2649,7 +2667,7 @@ export class Kanban {
       return wasReview ? this.claimReviewRow(fresh, name, force, role) : this.claimRow(fresh, name, force, role);
     });
     this.emit(wasReview ? 'task.review_claimed' : 'task.claimed', task.project, task.key, { actor: name });
-    return wasReview ? this.reviewBriefing(task.key) : this.briefing(task.key);
+    return wasReview ? this.reviewBriefing(task.key) : this.briefing(task.key, name);
   }
 
   async claimReview(ref, agent, { force = false, role = 'agent' } = {}) {
@@ -2770,9 +2788,9 @@ export class Kanban {
   }
 
   // What an agent needs to start work, in one response: the full task (criteria, context,
-  // comments, review feedback, attachments) plus the project's standing instructions.
-  async briefing(ref) {
-    const { activity, ...task } = await this.getTask(ref);
+  // comments, review feedback, attachments) plus the project's standing instructions. holder: the agent that starts work with it.
+  async briefing(ref, holder = null) {
+    const { activity, ...task } = await this.getTask(ref, { reader: holder });
     const decisions = this.decisionsFor(this.taskRow(task.key));
     const project = this.projectRow(task.project);
     const { checks, brief_sections: sections, hands_off: handsOff } = readSettings(project);
@@ -2922,7 +2940,7 @@ export class Kanban {
     });
     if (!task) return null;
     this.emit(resumed ? 'task.updated' : 'task.claimed', task.project, task.key);
-    const briefing = await this.briefing(task.key);
+    const briefing = await this.briefing(task.key, name);
     return resumed ? { ...briefing, resumed: true } : briefing;
   }
 
@@ -3085,9 +3103,17 @@ export class Kanban {
   // force releases another agent's claim (say, one it abandoned); anyone may.
   // Keeps a claim (work or review) from expiring while its agent is busy. The bridge sends one a minute.
   // Optional minutes (1-240) holds the claim past claim_ttl_minutes during long checks; sleep still does not count.
-  heartbeat(ref, agent, { minutes } = {}) {
+  // by_program: the agent doesn't get to see the answer, so what others changed on its task waits for its own next call.
+  heartbeat(ref, agent, { minutes, by_program: byProgram = false } = {}) {
     const name = requireAgent(agent);
     const row = this.taskRow(ref);
+    const held = this.keepClaim(row, name, minutes);
+    const news = byProgram === true ? [] : this.news.take(row, name);
+    if (news.length) this.emit('task.updated', row.project_key, taskKey(row));
+    return withNews(held, news);
+  }
+
+  keepClaim(row, name, minutes) {
     const key = taskKey(row);
     const holder = row.status === 'review' ? row.review_assignee : row.status === 'in_progress' ? row.assignee : null;
     if (!same(holder, name)) {
@@ -3236,21 +3262,25 @@ export class Kanban {
       }
       this.assertTaskHolder(current, actor, role);
       const criteria = readCriteria(current.criteria);
-      if (!criteria.length) throw new ApiError(400, `${key} has no acceptance criteria`);
       const refs = items === undefined || items === null ? [] : Array.isArray(items) ? items : [items];
+      const named = (r) => {
+        const entry = r !== null && typeof r === 'object' ? r : { item: r };
+        return String(entry.item ?? entry.index ?? entry.text ?? '').trim();
+      };
+      this.news.assertRead(current, refs.map(named), actor, role, key);
+      if (!criteria.length) throw new ApiError(400, `${key} has no acceptance criteria`);
       if (!refs.length) throw new ApiError(400, 'items is required: criterion indexes (0-based) or exact texts');
       const shared = text(evidence, 'evidence', { max: 2000 }) || undefined;
       const value = done !== false && done !== 'false';
       const picks = new Map();
       for (const r of refs) {
-        const entry = r !== null && typeof r === 'object' ? r : { item: r };
-        const s = String(entry.item ?? entry.index ?? entry.text ?? '').trim();
+        const s = named(r);
         const i = /^\d+$/.test(s) ? Number(s) : criteria.findIndex((c) => c.text === s);
         if (i < 0 || i >= criteria.length) {
           throw new ApiError(400, `No criterion ${JSON.stringify(r)} on ${key}; it has ${criteria.length} (indexes 0-${criteria.length - 1})`);
         }
         if (criteria[i].owner === 'human' && role !== 'director') throw humanItemError(key, criteria[i]);
-        picks.set(i, text(entry.evidence, 'evidence', { max: 2000 }) || shared);
+        picks.set(i, text(r?.evidence, 'evidence', { max: 2000 }) || shared);
       }
       const changed = [];
       for (const [i, proof] of picks) {
@@ -3262,18 +3292,20 @@ export class Kanban {
         else delete c.evidence;
         changed.push(i);
       }
+      const news = this.news.take(current, actor, role);
       if (!changed.length) {
-        const out = this.formatTask(current);
+        const out = withNews(this.formatTask(current), news);
         return reclaimed ? { ...out, reclaimed: true, note: reclaimed.note } : out;
       }
       this.q('UPDATE tasks SET criteria = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(criteria), now(), current.id);
+      this.news.own(current, this.taskRow(current.id), actor, role);
       this.log(current.project_id, current.id, key, actor, 'criteria_checked', {
         done: value,
         items: changed.map((i) => criteria[i].text),
         ...(changed.some((i) => criteria[i].evidence) && { evidence: changed.map((i) => criteria[i].evidence ?? null) }),
         progress: criteriaSummary(criteria),
       });
-      const out = this.formatTask(this.taskRow(current.id));
+      const out = withNews(this.formatTask(this.taskRow(current.id)), news);
       return reclaimed ? { ...out, reclaimed: true, note: reclaimed.note } : out;
     });
     this.emit('task.updated', task.project, task.key);
@@ -3293,6 +3325,7 @@ export class Kanban {
       this.log(row.project_id, row.id, key, actor, 'updated', {
         changes: { description: 'edited', criteria: [criteriaSummary(before), criteriaSummary(criteria)] },
       });
+      this.news.own(row, this.taskRow(row.id), actor, role);
       return { ...this.formatTask(this.taskRow(row.id)), extracted: items.length };
     });
     this.emit('task.updated', task.project, task.key);
@@ -3381,6 +3414,7 @@ export class Kanban {
       }
       const key = submittable(row);
       this.bets.assertMayMove(row, 'review');
+      this.news.assertTold(row, actor, role, `${key} wasn't submitted and stays in progress: others changed it since you read it. Make sure that your work fits changed_by_others, then submit again.`);
       // Files attached by repo path become attachments; the handoff keeps their URLs in place.
       for (const file of repoMedia) {
         const { url } = this.insertAttachment(row, file, actor);
@@ -4490,7 +4524,8 @@ export class Kanban {
     const row = this.taskRow(ref);
     const asCheckpoint = input.checkpoint === true || input.checkpoint === 'true';
     const comment = this.tx(() => {
-      const created = this.insertComment(row, body, actor, now());
+      const news = this.news.take(this.taskRow(row.id), actor);
+      const created = withNews(this.insertComment(row, body, actor, now()), news);
       if (asCheckpoint) {
         this.q('UPDATE tasks SET checkpoint = ?, updated_at = ? WHERE id = ?').run(makeCheckpoint(body.slice(0, 20000), actor), created.created_at, row.id);
         this.log(row.project_id, row.id, taskKey(row), actor, 'checkpoint_set', { excerpt: body.slice(0, 160) });
@@ -6000,7 +6035,7 @@ export class Kanban {
       if (step._kind === 'implement') {
         this.emit(step.resumed ? 'task.updated' : 'task.claimed', step.projectKey, step.taskKey, { actor: name });
         this.emit('loop.turn', step.projectKey, step.taskKey, { action: 'implement', actor: name });
-        const task = await this.briefing(step.taskKey);
+        const task = await this.briefing(step.taskKey, name);
         return {
           action: 'implement',
           iteration: step.iteration,

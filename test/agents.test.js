@@ -431,6 +431,43 @@ test('work that was handed in is not called unfinished when the agent runs out b
   assert.match((await kit.get(key)).checkpoint.body.split('\n')[0], /ran out of usage\.$/);
 });
 
+test('a task that changed while an agent worked that only answers at the end: its work goes back with a note, and the next turn has the new wording', async () => {
+  const { worker, repo, log } = await setup('MOVED', { ann: '', bob: '' });
+  for (const [change, criteria, note] of [
+    [{ criteria: ['Blue'] }, ['Red'], /criteria\[0\] now reads: "Blue" \(before: "Red"\)/],
+    [{ description: 'Only on phones' }, ['Red'], /The description was edited\. New in it: "Only on phones"/],
+    [{ description: 'Only on phones' }, [], /The description was edited\. New in it: "Only on phones"/],
+  ]) {
+    const { key } = (await s.call('POST', '/api/tasks', { project: 'MOVED', title: 'T', status: 'todo', criteria })).body;
+    const prompts = [];
+    // Changed in the middle of the first turn. The bridge's heartbeats go on around that, and must not use up what the agent is to be told.
+    const run = async ({ args }, { cwd }) => {
+      prompts.push(args.find((x) => x.includes('# Do this task')));
+      const beats = () => new Promise((resolve) => setTimeout(resolve, 60));
+      if (prompts.length === 1) {
+        await beats();
+        await s.director('PATCH', `/api/tasks/${key}`, change);
+        await beats();
+      }
+      fs.writeFileSync(path.join(cwd, `${key}.txt`), `turn ${prompts.length}\n`);
+      return { code: 0, stdout: 'SUMMARY: done\nCRITERION 1: seen', stderr: '' };
+    };
+    const once = () => worker('ann', { opts: { once: true, beatMs: 10 }, run }).work();
+    await once();
+    let task = await kit.get(key);
+    assert.deepEqual([task.status, task.assignee, task.handoff], ['todo', null, null], log.join('\n'));
+    if (change.criteria) assert.equal(task.criteria[0].done, false, 'what it did is no proof of the new wording');
+    assert.match(task.checkpoint.body, note);
+    assert.match(task.checkpoint.body, new RegExp(`Its unfinished work is committed on kanban/${key.toLowerCase()}\\.\n`));
+    await once();
+    assert.match(prompts[1], note);
+    task = await kit.get(key);
+    assert.equal(task.status, 'review', log.join('\n'));
+    assert.ok(task.criteria.every((c) => c.done));
+    assert.equal(repo.git('show', `${task.handoff.commit}:${key}.txt`), 'turn 2');
+  }
+});
+
 test('mentioning a usage limit in work that succeeded is not one', async () => {
   const { worker, log } = await setup('WORDS', { ann: "fs.writeFileSync('limit.js', '// usage limit reached'); console.log('SUMMARY: shows \"usage limit reached\" when the rate limit is hit');", bob: '' });
   const { key } = (await s.call('POST', '/api/tasks', { project: 'WORDS', title: 'Rate limiter', status: 'todo' })).body;

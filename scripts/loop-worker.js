@@ -64,7 +64,7 @@ export function boardApi({ url, apiKey }, agent, fetchFn = fetch) {
       ...(body !== undefined && { body: JSON.stringify(body) }),
     }, { fetchFn });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status} on ${method} ${apiPath}`), { status: res.status, missing: data.missing });
+    if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status} on ${method} ${apiPath}`), { status: res.status, missing: data.missing, changes: data.changed_by_others });
     return data;
   };
 }
@@ -287,15 +287,24 @@ export function createWorker(opts, spec, deps = {}) {
       const changed = head !== before;
       if (!changed && !reply.no_code) return 'it changed no files';
       const met = [...reply.criteria].filter(([n]) => n >= 1 && n <= (task.criteria ?? []).length && task.criteria[n - 1].owner !== 'human');
-      if (met.length) await quietly(api('POST', `${taskUrl(task.key)}/criteria`, { items: met.map(([n, evidence]) => ({ item: n - 1, evidence })) }));
-      await api('POST', `${taskUrl(task.key)}/submit`, {
+      // This agent has ended, so it can't be told what others changed on the task meanwhile. Whoever takes it up next reads it in the note.
+      const outdated = (changes) => `the task was changed while it was worked on, and this work doesn't take that into account (${changes.join('; ')})`;
+      if (met.length) {
+        const items = met.map(([n, evidence]) => ({ item: n - 1, evidence }));
+        const changes = await api('POST', `${taskUrl(task.key)}/criteria`, { items }).then((t) => t.changed_by_others, (err) => err.changes ?? log(`(${err.message})`));
+        if (changes) return outdated(changes);
+      }
+      const refused = await api('POST', `${taskUrl(task.key)}/submit`, {
         summary: reply.summary || `(${me} gave no summary)`,
         checks: reply.checks,
         ...(reply.untested && { untested: reply.untested }),
         ...(reply.first_check && { first_check: reply.first_check }),
         ...(changed ? { commit: head, branch: task.workspace.branch } : { no_code: true }),
+      }).then(() => null, (err) => {
+        if (!err.changes) throw err;
+        return err.changes;
       });
-      return null;
+      return refused && outdated(refused);
     }
     if (turn.action === 'review') {
       const verdict = reply.verdict === 'reject' ? 'changes' : reply.verdict;
@@ -377,7 +386,8 @@ export function createWorker(opts, spec, deps = {}) {
     let heard = now();
     const beat = async () => {
       try {
-        await callBoard('POST', `${held}/heartbeat`, {});
+        // by_program: the agent doesn't see the answer, so what others changed on its task is kept for its own next call.
+        await callBoard('POST', `${held}/heartbeat`, { by_program: true });
       } catch (err) {
         if (boardIsAway(err)) throw err;
         if (err.status === 409 && (await lost())) over.abort();

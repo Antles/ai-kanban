@@ -70,6 +70,7 @@ To rehearse without publishing, run the Release workflow by hand from the Action
 | Path | What |
 |---|---|
 | `src/service.js` | Board rules, the loop's turns |
+| `src/news.js` | What the holder of a task has read of it, and what others changed since. Whatever answers a holder's call on its task passes `changed_by_others` on, since each change is said once |
 | `src/access.js` | Who may use each route and tool on a team board. A new one needs a row there and in `docs/design/teams.md`, or the server doesn't start |
 | `src/runner-jobs.js`, `scripts/runner.js` | Proof and merges: the queue on the board, the work on the host |
 | `src/teams.js` | Teams, people and their roles; the design is in `docs/design/teams.md` |
