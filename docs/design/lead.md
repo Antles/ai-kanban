@@ -392,6 +392,7 @@ Up to here a round ends on the main branch, and users have what is there only on
 - **Going back** puts the old image and the backup in place, since an older version refuses a newer database. What was done in between is listed, written to `data/updates/`, and the database that has it stays beside the board's own. It isn't played back: that would be guessing.
 - **Whose doing was it?** A loop that isn't running any more, or a claim that is gone, counts as a fault only if the board did it by itself, and it wasn't due.
 - **Killed in the middle.** `data/update.json` says how far it was. The next run first takes back an exchange that wasn't finished.
+- **Ctrl-C** ends it at any moment before the exchange, and the last look at that is right before the exchange begins. From there on, and while an exchange that wasn't finished is taken back, no call to Docker hears it (`toTheEnd` in `scripts/board-docker.js`): the way back needs Docker as much as the way there.
 - **The lead** gets the same signal as Ctrl-C, finishes its turns, waits, and starts itself again with the new files in the same window. One of a version before this can't, and goes on in the background.
 - **Turned down:** two boards at a time on one database, and a switch without any break. A few seconds do no harm, since agents and the lead try again by themselves.
 

@@ -857,10 +857,12 @@ It brings what is on the main branch (of `origin`, if there is one) to the board
    with before. Only then it is there for everybody. The board is away for a few seconds, or longer if it has gigabytes.
 8. It watches the loops and claims for another 80 seconds. Then the lead goes on, in the same window.
 
-The first thing that is wrong ends it, and up to step 6 nothing on your board has changed. If something is wrong after that, the board goes back to the
-version and the data from before by itself. If agents had already done something on the new one, it says what, and keeps all of it. It asks a person in
-a terminal nothing. An agent or a script can only start it if you put it into the project's settings (`deliver_command`), and then the lead does it by
-itself after each reviewed merge. It needs room on the disk for three copies of the database for a while. `npm run update-board -- --help` has the options.
+The first thing that is wrong ends it, and up to step 6 nothing on your board has changed. If something is wrong after that, the board goes back to
+the version and the data from before by itself. If agents had already done something on the new one, it says what, and keeps all of it. Ctrl-C stops
+it too, until the exchange begins in step 7. From there it goes on to the new version or back to the old one, since the board would be down otherwise.
+It asks a person in a terminal nothing. An agent or a script can only start it if you put it into the project's settings (`deliver_command`), and then
+the lead does it by itself after each reviewed merge. It needs room on the disk for three copies of the database for a while. `npm run update-board --
+--help` has the options.
 
 To go back after an upgrade that worked, start the version you had before. It refuses the newer board without touching it, and prints
 the command that restores the copy from before the upgrade. What was done on the board since then is lost.

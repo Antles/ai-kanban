@@ -683,7 +683,7 @@ const USAGE = `Brings what is on the main branch to your board, if that runs in 
 
 It looks through what is new, tests it on Linux and here, builds it, tries the upgrade on a copy of your data without a network, lets the lead
 finish its turns, and exchanges the version. The first thing that is wrong ends it. If that is after the exchange, the board goes back to the
-version and the data from before, and this says what agents had done meanwhile.
+version and the data from before, and this says what agents had done meanwhile. Ctrl-C stops it until the exchange begins, and not after that.
 
   --allow <word>    A name or a word that it found and that is fine. Repeat for more
   --commit <sha>    Not the newest commit of the main branch, but this one
