@@ -478,15 +478,28 @@ function inPlaceOf(home, file, known, as) {
 }
 
 const above = (file) => file.split('/').slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join('/'));
+// Whether a file is only missing: moved away, or deleted. Not where a file or a link of theirs now stands where one of its folders was.
+const onlyMissing = (home, file) => !entryAt(path.join(home, file)) && above(file).every((d) => entryAt(path.join(home, d))?.isDirectory() !== false);
 const few = (list) => `${list.slice(0, 5).join(', ')}${list.length > 5 ? ` and ${list.length - 5} more` : ''}`;
 const listOf = async (dir, ...args) => (await git(dir, args)).stdout.split('\0').filter(Boolean);
 
 // Files that git was told to look away from, and that aren't as they were committed. "S": skip-worktree. A small letter: assume-unchanged.
 async function hiddenWork(dir, among = () => true) {
-  const hidden = (await listOf(dir, 'ls-files', '-z', '-v')).filter((l) => /^[Sa-z] /.test(l)).map((l) => l.slice(2)).filter((f) => among(f) && fs.existsSync(path.join(dir, f)));
+  // "h 100644 <sha> 0", a tab, the file. 160000: a submodule.
+  const hidden = (await listOf(dir, 'ls-files', '-z', '-v', '-s'))
+    .filter((l) => /^[Sa-z] /.test(l))
+    .map((l) => ({ f: l.slice(l.indexOf('\t') + 1), submodule: l.slice(2, 8) === '160000' }))
+    .filter(({ f }) => among(f) && fs.existsSync(path.join(dir, f)));
   const theirs = [];
-  for (const f of hidden) {
-    const [here, known] = await Promise.all([['hash-object', '--', f], ['rev-parse', `HEAD:${f}`]].map((args) => git(dir, args, { allowFail: true })));
+  for (const { f, submodule } of hidden) {
+    const place = path.join(dir, f);
+    // Of a submodule, the commit that is checked out in it. Where it isn't fetched, none is, and git would answer for the repo around it.
+    const folder = submodule && entryAt(place)?.isDirectory();
+    if (folder && !entryAt(path.join(place, '.git'))) continue;
+    const [here, known] = await Promise.all([
+      git(folder ? place : dir, folder ? ['rev-parse', 'HEAD'] : ['hash-object', '--', f], { allowFail: true }),
+      git(dir, ['rev-parse', `HEAD:${f}`], { allowFail: true }),
+    ]);
     if (here.stdout !== known.stdout) theirs.push(f);
   }
   return theirs;
@@ -551,7 +564,10 @@ async function inTheWay(job, baseSha, mergedSha) {
   const replaced = changes.filter((c) => c.was === '160000' && [c.file, ...above(c.file)].some((f) => put.has(as(f)))).map((c) => c.file);
   // lostWith looks at the files in those. Of the submodule itself, only that another commit is checked out in it counts here.
   const apart = replaced.length ? await list('diff', '-z', '--name-only', '--no-renames', '--ignore-submodules=dirty', 'HEAD') : [];
-  const theirs = [...edited.filter((f) => !replaced.includes(f) || apart.includes(f)), ...staged].filter((f) => touched.has(as(f)) || folders.has(as(f)) || above(f).some((d) => touched.has(as(d))));
+  // A file that is only missing loses nothing: the merge brings it back, or takes it away too. So moving work away is enough. A deletion that
+  // is meant is held once it is staged.
+  const changedHere = edited.filter((f) => (!replaced.includes(f) || apart.includes(f)) && !onlyMissing(home.path, f));
+  const theirs = [...changedHere, ...staged].filter((f) => touched.has(as(f)) || folders.has(as(f)) || above(f).some((d) => touched.has(as(d))));
   theirs.push(...(await hiddenWork(home.path, (f) => touched.has(as(f)))));
   const known = changes.filter((c) => c.was !== '000000').map((c) => c.file);
   for (const c of changes.filter((c) => c.was === '000000')) theirs.push(...inPlaceOf(home.path, c.file, known, as));
