@@ -87,6 +87,9 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### Fixed
 
+- A loop with a goal was paused as "No agent has joined" after it was resumed, while a reviewer held a review or an agent was auditing
+  the completion, and when every agent reported that it was out of usage before one asked for a turn. It waits now: for a review as long
+  as its claim holds, for an audit up to 90 minutes, and for an agent that is out until `stuck_minutes` after it said it would be back.
 - A check or an agent that was stopped at its time limit could leave something running that it had just started, or get to its next command
   before it ended. It is now stopped as a whole, and the runner looks whether all of it is gone and tries again if not. If something can't be
   ended, the check's output says what and why; for an agent, the log of `npm run loop` does.
