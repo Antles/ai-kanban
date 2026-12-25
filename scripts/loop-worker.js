@@ -349,6 +349,10 @@ export function createWorker(opts, spec, deps = {}) {
     const command = apart
       ? limitedCommand(spec, limits, { prompt, dir, local, closed: [repo] })
       : agentCommand(spec, 'headless', { prompt, repo, project: opts.project, board: opts.url, apiKey: opts.apiKey });
+    // Headless Claude Code stops a background command after 10 minutes unless it asks for longer. A default that was set by hand stands.
+    if (!apart && !turn.lead_turn && spec.output === 'claude-json' && ['implement', 'review'].includes(turn.action) && process.env.BASH_DEFAULT_TIMEOUT_MS === undefined && spec.env?.BASH_DEFAULT_TIMEOUT_MS === undefined) {
+      command.env.BASH_DEFAULT_TIMEOUT_MS = '1800000';
+    }
     if (opts.dryRun) {
       log(`Dry run: ${command.bin} ${JSON.stringify(command.args).slice(0, 600)} (in ${dir})`);
       return {};
