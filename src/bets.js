@@ -7,7 +7,7 @@ import { Looks } from './looks.js';
 import { quoted, visible } from './pull-request.js';
 import { clock } from './rests.js';
 import { RESULTS } from './results.js';
-import { ApiError, now, oneOf, same, text } from './validate.js';
+import { ApiError, cutIn, now, oneOf, prose, same, text } from './validate.js';
 
 export const BET_STATES = ['proposed', 'accepted', 'built', 'helped', 'not_enough', 'no_help', 'cant_tell', 'stopped', 'dropped'];
 // Bets that wait for their result don't count, or a project that rarely releases would block its lead.
@@ -730,10 +730,12 @@ export class Bets {
   // ------------------------------------------------------------- answers
 
   // One text of an answer, cleaned, or '' with the reason in problems.
-  say(problems, value, field, max, what) {
-    const words = typeof value === 'string' ? visible(value).trim() : '';
+  // exact: a command, a number or the like, which is of no use when it is cut.
+  say(problems, value, field, max, what, { exact = false } = {}) {
+    const given = typeof value === 'string' ? visible(value).trim() : '';
+    const words = exact ? given : prose(given, field, max);
     if (!words && what) problems.push(`${field}: ${what}`);
-    if (words.length > max) problems.push(`${field} is too long (at most ${max} characters)`);
+    if (words.length > max) problems.push(`${field} is too long (at most ${max} characters, it has ${words.length})`);
     return words;
   }
 
@@ -746,7 +748,7 @@ export class Bets {
   // Reads a proposed bet. Whatever is missing goes into problems, all of it at once. own: the bet that it replaces.
   read(project, given, at, problems, own = null) {
     const bet = object(given);
-    const say = (field, max, what) => this.say(problems, bet[field], `${at}${field}`, max, what);
+    const say = (field, max, what, how) => this.say(problems, bet[field], `${at}${field}`, max, what, how);
     const title = line(say('title', 1000, 'what it is, in a few words'), 160);
     const kind = String(bet.kind ?? '').trim().toLowerCase();
     if (!['change', 'experiment'].includes(kind)) problems.push(`${at}kind must be change or experiment`);
@@ -755,7 +757,7 @@ export class Bets {
     const terms = {
       helps: say('helps', 800, 'who it helps, and what they get'),
       expected: say('expected', 800, 'what should change for them, and by how much if that can be measured'),
-      measure: say('measure', 1500, 'how anyone can check it: what to run or to count, before and after'),
+      measure: say('measure', 1500, 'how anyone can check it: what to run or to count, before and after', { exact: true }),
       measured_in: where,
       check_after_days: this.whole(problems, bet.check_after_days, `${at}check_after_days`, where === 'history' ? 1 : 0, MAX_CHECK_DAYS, `how many days after users have it we look${where === 'history' ? ' (in the history something has to happen first)' : ''}`),
       gives_up_when: say('gives_up_when', 600, 'what would make us stop'),
@@ -772,7 +774,13 @@ export class Bets {
       }
     }
     if (kind === 'experiment') {
-      terms.outcomes = array(bet.outcomes).slice(0, 6).map((o) => ({ if: this.say([], object(o).if, '', 400), then: this.say([], object(o).then, '', 400) })).filter((o) => o.if && o.then);
+      // Only an outcome with both halves is kept, so only of such a one is anything cut.
+      const whole = (o) => ['if', 'then'].every((half) => typeof o[half] === 'string' && visible(o[half]).trim());
+      terms.outcomes = array(bet.outcomes).slice(0, 6).flatMap((raw, i) => {
+        const o = object(raw);
+        const half = (name) => this.say([], o[name], `${at}outcomes[${i}].${name}`, 400);
+        return whole(o) ? [{ if: half('if'), then: half('then') }] : [];
+      });
       if (terms.outcomes.length < 2) problems.push(`${at}outcomes: an experiment says what we do for each outcome, at least two ({if, then})`);
     }
     const big = bet.big === true || String(bet.big).toLowerCase() === 'true';
@@ -815,6 +823,11 @@ export class Bets {
     const fix = object(given);
     const taken = this.taken(project.id);
     const patch = Object.fromEntries(['title', 'description', 'criteria', 'priority', 'estimate', 'labels', 'context'].filter((k) => fix[k] !== undefined && fix[k] !== null).map((k) => [k, fix[k]]));
+    // These go into the task, which has limits of its own.
+    if (patch.title !== undefined) patch.title = prose(patch.title, `${at}.title`, 500);
+    if (Array.isArray(patch.criteria)) {
+      patch.criteria = patch.criteria.map((c, i) => (typeof c?.text === 'string' ? { ...c, text: prose(c.text, `${at}.criteria[${i}]`, 500) } : prose(c, `${at}.criteria[${i}]`, 500)));
+    }
     if (fix.task) {
       const name = line(fix.task, 40);
       const row = this.q('SELECT t.*, p.key AS project_key FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.project_id = ? AND p.key || \'-\' || t.number = ?').get(project.id, name.toUpperCase());
@@ -840,7 +853,7 @@ export class Bets {
               ? `${name} is under way already: ${taken.get(found.id)}`
               : null;
     if (no) problems.push(`${at}: ${no}`);
-    this.say(problems, fix.title, `${at}.title`, 500, 'what has to work again');
+    this.say(problems, patch.title, `${at}.title`, 500, 'what has to work again');
     if (!array(fix.criteria).length) problems.push(`${at}.criteria: how anyone can check that it is fixed`);
     return { found, patch, cause: this.causeOf(project, fix.caused_by, JSON.parse(found?.checked ?? 'null')?.caused_by, at, problems) };
   }
@@ -875,10 +888,10 @@ export class Bets {
   bugsSeen(project, agent, given, ts) {
     const findings = [];
     const lost = [];
-    for (const raw of array(given).slice(0, MOST_AT_ONCE)) {
+    for (const [i, raw] of array(given).slice(0, MOST_AT_ONCE).entries()) {
       const { title, claim, affects, file, quote, same_as: sameAs } = object(raw);
       try {
-        const made = this.kanban.findings.insert(project, { kind: 'code', title, claim, affects, file, quote, same_as: sameAs }, agent, { ts });
+        const made = cutIn(`bugs[${i}]`, () => this.kanban.findings.insert(project, { kind: 'code', title, claim, affects, file, quote, same_as: sameAs }, agent, { ts }));
         findings.push(findingRef(made.number));
       } catch (err) {
         if (!(err instanceof ApiError)) throw err;
@@ -1033,8 +1046,8 @@ export class Bets {
     const start = object(answer.starting_point);
     const required = verdict === 'accept';
     const point = {
-      is: this.say(problems, start.is === undefined || start.is === null ? '' : String(start.is), 'starting_point.is', 1000, required && 'a bet is only accepted with what it is today, or nobody can see later whether it helped'),
-      how: this.say(problems, start.how, 'starting_point.how', 1000, required && 'the command, or what was counted, so that somebody can repeat it'),
+      is: this.say(problems, start.is === undefined || start.is === null ? '' : String(start.is), 'starting_point.is', 1000, required && 'a bet is only accepted with what it is today, or nobody can see later whether it helped', { exact: true }),
+      how: this.say(problems, start.how, 'starting_point.how', 1000, required && 'the command, or what was counted, so that somebody can repeat it', { exact: true }),
       printed: this.say(problems, start.printed, 'starting_point.printed', 4000),
     };
     // A finding may have been put away, or turned out wrong, since the bet was proposed.

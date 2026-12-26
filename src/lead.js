@@ -9,7 +9,7 @@ import { clock } from './rests.js';
 import { RESULT_TURNS, readCommits } from './results.js';
 import { ROUND_TURNS } from './rounds.js';
 import { TEAM_TURNS } from './staffing.js';
-import { ApiError, flag, interruption, list, now, obj, oneOf, requireAgent, same, text } from './validate.js';
+import { ApiError, cutting, flag, interruption, list, now, obj, oneOf, prose, requireAgent, same, text } from './validate.js';
 
 export const LOOP_MODES = ['goal', 'lead'];
 // What whoever makes the folders says when work of the bet is in the version from before it. Agents put quotes around it, or a sentence before it.
@@ -478,14 +478,16 @@ export class Lead {
       const about = JSON.parse(row.about);
       const answer = input.answer === undefined || input.answer === null ? {} : obj(input.answer, 'answer');
       const problems = [];
-      const result = this[row.kind](row, about, answer, problems, now(), { commits: readCommits(input.commits) });
+      const cuts = [];
+      const result = cutting(cuts, () => this[row.kind](row, about, answer, problems, now(), { commits: readCommits(input.commits) }));
       if (problems.length) {
         throw new ApiError(400, `The answer isn't complete, so nothing was saved: ${problems.join('; ')}. Send all of it again`, { missing: problems });
       }
-      const note = text(input.note, 'note', { max: 1000 });
+      const note = cutting(cuts, () => text(prose(input.note, 'note', 1000), 'note', { max: 1000 }));
       const { events = [], keep, ...rest } = result;
-      this.end(row, 'done', note || null, keep ?? answer);
-      return { project: row.project_key, turn: row.id, status: 'done', ...rest, events };
+      const cut = cuts.length ? `Cut to fit: ${cuts.map((c) => `${c.field} (${c.was} characters, at most ${c.max})`).join(', ')}.` : null;
+      this.end(row, 'done', [note, cut].filter(Boolean).join(' ') || null, keep ?? answer);
+      return { project: row.project_key, turn: row.id, status: 'done', ...rest, ...(cut && { cut }), events };
     });
     const { events = [], ...said } = out;
     for (const [type, key] of events) this.kanban.emit(type, out.project, key, { actor: name });
@@ -550,7 +552,8 @@ export class Lead {
     for (const part of about.parts) {
       const p = typeof given[part] === 'string' ? { text: given[part] } : (given[part] ?? {});
       if (part === 'alternatives' && !p.text) continue; // Another agent looks them up.
-      const words = this.asked(problems, p.text, `parts.${part}`, MAX_PART);
+      // in_hands_when is a choice: cut, it could lose the second word that makes it unclear.
+      const words = this.asked(problems, part === 'in_hands_when' ? p.text : prose(p.text, `parts.${part}`, MAX_PART), `parts.${part}`, MAX_PART);
       if (words === undefined) continue;
       // Agents like to explain a choice ("merged: people run the main branch"), so one of the words in a sentence is enough.
       const named = part === 'in_hands_when' ? IN_HANDS.filter((w) => new RegExp(`\\b${w}\\b`, 'i').test(words)) : [];

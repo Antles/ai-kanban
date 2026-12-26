@@ -625,6 +625,87 @@ test('a lead that stands still does not wait for a look that is days away, but f
   assert.equal(pass(long, 61), null, 'bob is still at a long task');
   assert.equal(pass(long, 239), null);
   assert.equal(pass(long, 241), 'taken_back', 'that explains hours, not days');
+
+  // Handed in, it still has to be reviewed and checked. That gets an hour, too.
+  const handedIn = async (endedAgo, took) => {
+    const key = await before();
+    const at = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
+    sql('INSERT INTO lead_clock (project_id, agent, action, started_at, ended_at) VALUES (?, ?, ?, ?, ?)', idOf(key), 'bob', 'implement', at(endedAgo + took), at(endedAgo));
+    return pass(key, 90);
+  };
+  assert.equal(await handedIn(1, 75), null, 'bob has just handed in a long task');
+  assert.equal(await handedIn(55, 32), null);
+  assert.equal(await handedIn(1, 20), 'taken_back', 'that was no long one');
+  assert.equal(await handedIn(65, 31), 'taken_back', 'that one is over for long');
+});
+
+test('time in which somebody had paused the lead is held against no change', async () => {
+  const key = await project(TEAM, { tasks: 5 });
+  finish(key, 'Task 0', 5);
+  assert.equal((await answer(await staffTurn(key), 'ann', { ...more([cy]), expects: { measure: 'done_per_hour', check_after_minutes: 1440 } })).status, 200);
+  const at = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
+  const pause = (from, to) => {
+    for (const [status, minutes] of [['paused', from], ['running', to]]) sql("INSERT INTO activity (project_id, actor, action, detail, created_at) VALUES (?, 'human', 'loop_updated', ?, ?)", idOf(key), JSON.stringify({ status }), at(minutes));
+  };
+  later(key, 130);
+  finish(key, 'Task 0', 135);
+  pause(125, 2);
+  settle(key);
+  assert.equal(teamOf(key).changes[0].result, null, 'it ran for 7 minutes of these 130');
+  // A rest that goes on meanwhile counts once.
+  sql("INSERT INTO lead_rests (project_id, why, note, cycle, in_a_row, started_at, until, ended_at) VALUES (?, 'usage', '', 0, 1, ?, ?, ?)", idOf(key), at(120), at(10), at(10));
+  later(key, 50);
+  finish(key, 'Task 0', 195);
+  settle(key);
+  assert.equal(teamOf(key).changes[0].result, null, 'and for 57 of these 180');
+  later(key, 5);
+  settle(key);
+  assert.equal(teamOf(key).changes[0].result, 'taken_back', 'over an hour of work, and nothing finished');
+});
+
+test('time in which no program ran the lead, as after its window was closed, is held against no change', async () => {
+  const key = await project(TEAM, { tasks: 5 });
+  finish(key, 'Task 0', 5);
+  assert.equal((await answer(await staffTurn(key), 'ann', { ...more([cy]), expects: { measure: 'done_per_hour', check_after_minutes: 1440 } })).status, 200);
+  // Its last word was two hours ago, 5 minutes after the change. Then the window was closed.
+  later(key, 125);
+  finish(key, 'Task 0', 130);
+  const team = teamOf(key);
+  const quiet = new Date(Date.now() - 120 * 60_000).toISOString();
+  team.heard = team.program.at = quiet;
+  s.app.kanban.leadTeam.save(idOf(key), team);
+  await sync(key);
+  settle(key);
+  assert.equal(teamOf(key).changes[0].result, null);
+  assert.deepEqual(teamOf(key).unled.map(([from]) => from), [quiet]);
+  await sync(key);
+  assert.equal(teamOf(key).unled.length, 1, 'only a gap is kept');
+  later(key, 60);
+  finish(key, 'Task 0', 200);
+  settle(key);
+  assert.equal(teamOf(key).changes[0].result, 'taken_back', 'the rest of the time counts');
+});
+
+test('a team that has somebody for work that nobody can do now may be tried again, also when it was taken back before', async () => {
+  const key = await project(TEAM, { tasks: 6 });
+  for (const [i, minutes] of [50, 30, 15].entries()) finish(key, `Task ${i}`, minutes);
+  await goesOut(key, 'bob', 5);
+  const standIn = { why: 'Nobody can review while bob is out', agents: [{ agent: 'ann', cli: 'claude', model: 'opus' }, { agent: 'cy', cli: 'claude', model: 'sonnet' }], expects: { measure: 'done_per_hour', check_after_minutes: 60 } };
+  assert.equal((await answer(await staffTurn(key), 'ann', standIn)).status, 200);
+  // The CLI had named no time, so the lead took it for back. It isn't.
+  const known = teamOf(key);
+  known.changes[0].out[0].until = new Date(Date.now() - 1000).toISOString();
+  s.app.kanban.leadTeam.save(idOf(key), known);
+  sql('UPDATE project_loops SET out_of_usage = ? WHERE project_id = ?', '{}', idOf(key));
+  later(key, 61);
+  for (const [i, minutes] of [111, 91, 76].entries()) finish(key, `Task ${i}`, minutes);
+  settle(key);
+  assert.deepEqual([teamOf(key).changes[0].result, await names(key)], ['taken_back', ['ann', 'bob']]);
+  await goesOut(key, 'bob', 1);
+  for (const [i, minutes] of [40, 20, 10].entries()) finish(key, `Task ${i}`, minutes);
+  const res = await answer(await staffTurn(key), 'ann', standIn);
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(await names(key), ['ann', 'cy']);
 });
 
 test('an agent that stands in for one who is still out stays, though less gets finished than with both', async () => {

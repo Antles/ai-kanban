@@ -518,6 +518,24 @@ test('the choosing turn is told beforehand what the board refuses as a fix', asy
   assert.equal((await answer(turn, 'ann', { nothing: 'Nothing to fix' })).status, 200, 'without fixes');
 });
 
+test("of a choice's long texts only what is saved is named as cut, and what has to be exact is refused", async () => {
+  const { key, refs } = await lead();
+  const turn = await next(key, 'ann');
+  const long = 'word '.repeat(500).trim();
+  const experiment = (extra) => bet(refs, { kind: 'experiment', outcomes: [{ if: long, then: 'Use it' }, { if: long }, { if: 'It does not', then: long }], ...extra });
+  const exact = await answer(turn, 'ann', choice([experiment({ measure: long })]));
+  assert.equal(exact.status, 400);
+  assert.match(exact.body.missing.join('\n'), /bets\[0\]\.measure is too long \(at most 1500 characters, it has 2499\)/);
+  // This bug has no quote, so it isn't written down.
+  const res = await answer(turn, 'ann', choice([experiment()], { bugs_seen: [{ title: 'Half a thought', claim: long, file: 'src/list.js' }] }));
+  assert.equal(res.status, 200, res.body.error);
+  assert.equal(res.body.cut, 'Cut to fit: bets[0].outcomes[0].if (2499 characters, at most 400), bets[0].outcomes[2].then (2499 characters, at most 400).');
+  const check = await next(key, 'bob');
+  const how = await answer(check, 'bob', verdict('accept', { starting_point: { is: '2 of 10', how: long } }));
+  assert.equal(how.status, 400);
+  assert.match(how.body.missing.join('\n'), /starting_point\.how is too long/);
+});
+
 test('a bug that the choosing turn sees itself becomes a finding, and one that is not written down does not send the choice back', async () => {
   const { key, refs } = await lead();
   const turn = await next(key, 'ann');

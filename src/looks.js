@@ -2,7 +2,7 @@
 // gets one question and answers with findings. What the turn may touch is decided here, and the bridge holds the agent to it.
 import { OUTSIDE, findingRef, line } from './findings.js';
 import { quoted } from './pull-request.js';
-import { ApiError } from './validate.js';
+import { ApiError, cutIn, prose } from './validate.js';
 
 // web: search and open pages, no commands. read: read the folder, no web and no commands. run: commands in the folder, no web.
 export const LIMITS = ['web', 'read', 'run'];
@@ -121,7 +121,7 @@ export const LOOK_TURNS = {
       checks: refs.map((finding, i) => ({
         finding,
         verdict: i ? '…' : 'holds, partly, wrong or cant_tell',
-        ...(!i && { narrower: 'Only with partly: the part that holds', found: 'What you saw when you opened it', ...(group === 'research' && code && { here: 'What the product does about it today' }), ...(group !== 'research' && { caused_by: 'Only for a fault in finished work: the task that brought it in, like APP-12, or unknown' }), same_as: null }),
+        ...(!i && { narrower: 'Only with partly: the part that holds, in at most 2000 characters', found: 'What you saw when you opened it, in at most 2000 characters', ...(group === 'research' && code && { here: 'What the product does about it today, in at most 800 characters' }), ...(group !== 'research' && { caused_by: 'Only for a fault in finished work: the task that brought it in, like APP-12, or unknown' }), same_as: null }),
       })),
     }),
   },
@@ -420,10 +420,10 @@ export class Looks {
         problems.push(`${at}: ${place.join(' or ')} says where you saw it${where.length ? `, and nothing else (it has ${where.join(', ')})` : ''}`);
         continue;
       }
-      const here = line(f.here, 800);
+      const here = line(f.here, Infinity);
       if (about.sees_code && !here) problems.push(`${at}.here: what the product does about it today, or which words you searched the code for`);
       try {
-        const made = this.kanban.findings.insert(project, { ...f, kind: about.look }, turn.agent, { here: about.sees_code && here, ts });
+        const made = cutIn(at, () => this.kanban.findings.insert(project, { ...f, kind: about.look }, turn.agent, { here: about.sees_code && prose(here, 'here', 800), ts }));
         refs.push(findingRef(made.number));
       } catch (err) {
         if (!(err instanceof ApiError)) throw err;
@@ -447,7 +447,7 @@ export class Looks {
         problems.push(`checks: ${ref} needs a verdict: holds, partly, wrong or cant_tell`);
         continue;
       }
-      const found = line(c.found, 2000);
+      const found = line(c.found, Infinity);
       if (!found) problems.push(`${ref}.found: what you saw when you opened it, or what you tried`);
       if (verdict === 'partly' && !line(c.narrower, 2000)) problems.push(`${ref}.narrower: the part that holds`);
       if (about.sees_code && verdict !== 'cant_tell' && verdict !== 'wrong' && !line(c.here, 800)) problems.push(`${ref}.here: what the product does about it today, or which words you searched the code for`);
@@ -458,11 +458,12 @@ export class Looks {
       verdicts[ref] = verdict;
       if (verdict === 'cant_tell') {
         const tried = this.turns(project.id, 'check_findings').filter((t) => t.status === 'done' && t.about.findings.includes(about.findings[i])).length + 1;
-        if (tried >= MAX_TRIES) this.kanban.findings.putAway(project, row, `Nobody could check it: ${found}`, turn.agent, ts);
+        if (tried >= MAX_TRIES) this.kanban.findings.putAway(project, row, `Nobody could check it: ${cutIn(ref, () => prose(found, 'found', 2000))}`, turn.agent, ts);
         continue;
       }
       try {
-        this.kanban.findings.check(row, { verdict, narrower: c.narrower, found, ...(about.sees_code && { here: c.here }), ...(cause && { caused_by: /^unknown$/i.test(cause) ? 'unknown' : cause.toUpperCase() }) }, turn.agent, { ts });
+        // found as the agent wrote it, so that a cut is marked and noted like the others.
+        cutIn(ref, () => this.kanban.findings.check(row, { verdict, narrower: c.narrower, found: c.found, ...(about.sees_code && { here: c.here }), ...(cause && { caused_by: /^unknown$/i.test(cause) ? 'unknown' : cause.toUpperCase() }) }, turn.agent, { ts }));
         if (c.same_as && verdict !== 'wrong') this.kanban.findings.merge(project, this.kanban.findings.row(project.id, ref), c.same_as, turn.agent, { ts });
       } catch (err) {
         if (!(err instanceof ApiError)) throw err;

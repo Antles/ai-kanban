@@ -2,7 +2,7 @@
 // become one. The same thing seen again is a sighting of the finding there is. The design is section 5 of docs/design/lead.md.
 import { similarity } from './lessons.js';
 import { quoted, visible } from './pull-request.js';
-import { ApiError, now, obj, oneOf, requireAgent, text } from './validate.js';
+import { ApiError, now, obj, oneOf, prose, requireAgent, text } from './validate.js';
 
 export const FINDING_KINDS = ['research', 'use', 'code', 'history', 'report'];
 export const VERDICTS = ['holds', 'partly', 'wrong'];
@@ -235,9 +235,10 @@ export class Findings {
     }
     // Reports are written by the product's users, unless a person on the board writes one down.
     const outside = Boolean(s?.outside) || (kind === 'report' && !person);
-    const [title, affects] = [line(text(input.title, 'title', { max: 1000 }), 200), line(text(input.affects, 'affects', { max: 1000 }), 400)];
-    const words = text(input.claim, 'claim', { max: 2000 }) || '';
-    const claim = outside ? visible(words) : words;
+    // What nobody can see in a stranger's words doesn't count towards a limit.
+    const read = (value, field, max) => text(prose(outside && typeof value === 'string' ? visible(value) : value, field, max), field, { max });
+    const [title, affects] = [line(read(input.title, 'title', 1000), 200), line(read(input.affects, 'affects', 1000), 400)];
+    const claim = read(input.claim, 'claim', 2000) || '';
     if (!title) problems.unshift('title');
     if (!claim) problems.push('claim: what was seen, in a few sentences');
     if (kind === 'research' && s && s.place !== 'url') problems.push('url: research says which page it was read on');
@@ -311,7 +312,7 @@ export class Findings {
   // from a checker that could read the code. Nobody checks their own. In a tx.
   check(row, input, by, { person = false, ts = now() } = {}) {
     const verdict = oneOf(input.verdict, VERDICTS, 'verdict');
-    const clean = (value, field, max) => (row.outside && !person ? visible(text(value, field, { max })) : (text(value, field, { max }) ?? ''));
+    const clean = (value, field, max) => text(prose(row.outside && !person && typeof value === 'string' ? visible(value) : value, field, max), field, { max }) ?? '';
     const narrower = clean(input.narrower, 'narrower', 2000);
     const found = clean(input.found, 'found', 2000);
     const here = clean(input.here, 'here', 800);

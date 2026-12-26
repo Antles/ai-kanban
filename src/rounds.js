@@ -9,7 +9,7 @@ import { line } from './findings.js';
 import { namedIn, OTHER_PROJECT, withoutPrivate } from './private.js';
 import { cleaned, forHost, quiet } from './pull-request.js';
 import { asProof, failedLine } from './runner-jobs.js';
-import { now, same, text } from './validate.js';
+import { now, prose, same, text } from './validate.js';
 
 const DONE = ['merged', 'nothing', 'dropped'];
 // A bet of which only a part has landed holds the round back, but not for longer than this.
@@ -476,7 +476,7 @@ export class Rounds {
     if (!['pass', 'changes'].includes(verdict)) problems.push('verdict must be pass or changes');
     let reason = '';
     try {
-      reason = text(answer.reason, 'reason', { max: 2000, required: true });
+      reason = text(prose(answer.reason, 'reason', 2000), 'reason', { max: 2000, required: true });
     } catch (err) {
       problems.push(err.message);
     }

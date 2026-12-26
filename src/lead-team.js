@@ -7,6 +7,7 @@ import { personLimits } from './rests.js';
 
 // A program that wasn't heard for this long no longer runs the team, and another one may.
 const PROGRAM_MS = 60_000;
+const KEEP_UNLED = 20;
 // How long the board goes on saying that an agent can't be started, when nobody repeats it.
 const CANT_MS = 60 * 60_000;
 const SEEN_MS = 10 * 60_000;
@@ -44,7 +45,8 @@ export class LeadTeam {
     return this.kanban.q(sql);
   }
 
-  // {program?: {id, at, running, clis}, leaving: {name: {agent, since}}, started_with?}
+  // {program?: {id, at, running, clis}, leaving: {name: {agent, since}}, started_with?, heard?, unled?}. heard: when a program last reported.
+  // unled: the last times in which none did, as [from, to].
   of(loop) {
     return { leaving: {}, ...JSON.parse(loop?.team ?? '{}') };
   }
@@ -163,6 +165,8 @@ export class LeadTeam {
         const ts = now();
         const names = running.map((r) => r.agent);
         news = !this.followed(team) || input.ends === true || names.join('\n') !== team.program.running.join('\n');
+        if (team.heard && Date.parse(ts) - Date.parse(team.heard) >= PROGRAM_MS) team.unled = [...(team.unled ?? []), [team.heard, ts]].slice(-KEEP_UNLED);
+        team.heard = ts;
         if (input.ends === true) delete team.program;
         else team.program = { id, at: ts, running: names, ...((clis.length || team.program?.clis) && { clis: clis.length ? clis : team.program.clis }) };
         this.save(project.id, team);

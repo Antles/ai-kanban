@@ -697,7 +697,7 @@ ${['github', 'gitlab']
         .join('\n')}
     </div>
     <div class="setting-row" ${after('merge')}>
-      <label class="field check"><input type="checkbox" name="merge_rounds" ${project.merge_rounds !== false ? 'checked' : ''}><span>A project lead brings finished rounds from the base branch to the main branch by itself, after a final review</span></label>
+      <label class="field check"><input type="checkbox" name="merge_rounds" ${project.merge_rounds !== false ? 'checked' : ''}><span>A project lead brings finished rounds from the base branch to the main branch by itself, after a final review. The first one takes along what is on your main branch and was never pushed</span></label>
       <label class="field"><span>Main branch (without one, rounds go nowhere)</span><input name="main_branch" value="${esc(project.main_branch ?? '')}" spellcheck="false"></label>
     </div>
     <div class="setting-row" ${after('merge')}>

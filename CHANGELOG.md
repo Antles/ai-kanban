@@ -12,6 +12,9 @@ Each version says what changed and whether you need to do anything when you upgr
   evidence that is checked. What still waits for its check is checked and chosen from later, and research that a round went without is made up for once the
   agent is back. The Lead view says that there is no research for now, and for whom it
   waits. With only two agents nothing changes, since a choice needs one that plans and another that judges. Nothing for you to do.
+- **A lead's turn is no longer lost because one text is too long.** The board cuts such a text at a word, marks it with "…" and notes in the turn what
+  it cut. What has to be exact, such as a quote, an address or a command, is still refused, and the message says how long it was. Nothing for you to
+  do.
 - **A bet that was sent back no longer waits for an agent that can't work.** While its author is out of usage, resting or not heard from for ten
   minutes, another agent that plans reworks it, as long as somebody else could then judge it at once. An author that can work still gets its own bet
   back. The lead also says better whom it waits for: it names who is reworking or challenging a bet, and leaves out an agent that is away while another could
@@ -55,8 +58,8 @@ Each version says what changed and whether you need to do anything when you upgr
   admin or the Director names the main branch in the project's settings. To keep merging yourself: `npm run lead -- <folder> --rounds off`,
   or the project's settings (`merge_rounds`).
   **Commits on your main branch that you haven't pushed yet go along with the first round,** since the lead's branch begins with them. With a GitHub or
-  GitLab origin, the start says how many there are and names the newest. A start that nobody sees (in the background, after an update, or without a terminal)
-  brings no rounds there while it has such commits to take along: they stay on your machine until you start the lead yourself, and its log and the Lead view say so.
+  GitLab origin, the start says how many there are and names the newest of your own. A start that nobody sees (in the background, after an update, or without a terminal)
+  brings no rounds there while it has such commits to take along: they stay on your machine until you have pushed those commits, or start the lead yourself. Its log and the Lead view say so.
   A round waits and says why when its pull request was pointed at another branch, when somebody else pushed to the round's branch, and when the
   machine that took it lacks work that another one merged: then the other machine gets it. Update the runner on every machine with the board.
   Before a push it looks for names of the other projects on your board, your home folder and keys: found in the files, they stop it, and found only in

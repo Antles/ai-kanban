@@ -7,7 +7,7 @@ import { Looks } from './looks.js';
 import { ReadRefused, RepoUnavailable, inTurns } from './repo-reads.js';
 import { clock } from './rests.js';
 import { roundsOf } from './rounds.js';
-import { ApiError, agentName, now, requireAgent, text } from './validate.js';
+import { ApiError, agentName, cutIn, now, prose, requireAgent, text } from './validate.js';
 
 export const RESULTS = ['helped', 'not_enough', 'no_help', 'cant_tell'];
 const DAY_MS = 24 * 60 * 60_000;
@@ -551,9 +551,9 @@ export class Results {
 
   point(problems, value, at, needed) {
     const p = object(value);
-    const say = (field, max, what) => this.kanban.bets.say(problems, typeof p[field] === 'number' ? String(p[field]) : p[field], `${at}.${field}`, max, what);
-    const is = say('is', 1000, needed && 'the number, or what you saw');
-    const how = say('how', 1000, needed && 'the command, or what you counted, so that somebody can repeat it');
+    const say = (field, max, what, how) => this.kanban.bets.say(problems, typeof p[field] === 'number' ? String(p[field]) : p[field], `${at}.${field}`, max, what, how);
+    const is = say('is', 1000, needed && 'the number, or what you saw', { exact: true });
+    const how = say('how', 1000, needed && 'the command, or what you counted, so that somebody can repeat it', { exact: true });
     const printed = say('printed', 4000);
     return is ? { is, how, ...(printed && { printed }) } : null;
   }
@@ -582,8 +582,12 @@ export class Results {
       }
       const kind = { file: 'code', command: 'use', task: 'history' }[place[0]];
       try {
-        const seen = `${plain(claim)}\n\nSeen when ${betRef(bet.number)} was checked${where}.`;
-        const made = this.kanban.findings.insert(project, { kind: places.includes('task') ? 'history' : kind, title: plain(title), claim: claim ? seen : '', affects: plain(affects), quote, same_as, [place[0]]: f[place[0]] }, turn.agent, { ts });
+        // Cut here, so that the line about where it was seen stays on.
+        const seenWhen = `\n\nSeen when ${betRef(bet.number)} was checked${where}.`;
+        const made = cutIn(at, () => {
+          const seenIn = claim ? `${prose(plain(claim), 'claim', 2000 - seenWhen.length)}${seenWhen}` : '';
+          return this.kanban.findings.insert(project, { kind: places.includes('task') ? 'history' : kind, title: plain(title), claim: seenIn, affects: plain(affects), quote, same_as, [place[0]]: f[place[0]] }, turn.agent, { ts });
+        });
         refs.push(findingRef(made.number));
       } catch (err) {
         if (!(err instanceof ApiError)) throw err;

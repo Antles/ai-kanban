@@ -396,33 +396,104 @@ async function withBranches(repo, project, { wanted = '' } = {}) {
   return { ...project, base_branch: lead, main_branch: main };
 }
 
+// Where the lead's branch begins. Once rounds go to a git host, no start says any more what goes along (notPushed). So one that is made again begins
+// with what is there, and what the person never pushed stays here.
+async function beginsAt(repo, project, main, hosts) {
+  const at = roundsOf(project) ? await pushedTo(repo, hosts) : null;
+  if (!at) return tipOf(repo.dir, main);
+  const there = await thereNow(repo, at, main);
+  if (!there) throw new Stop(`The lead's branch isn't here any more. To make it again, it has to be known what ${parseRemote(at.url).host} has on ${main}, and that can't be read there now. Try again when it answers: git ls-remote ${typed(at.url)}`);
+  return there;
+}
+
 // Gives the lead its branch, and tells the board where rounds go. From then on they go there (roundsOf in src/rounds.js), so the person hears of it
 // first. Returns the project as it is then.
 export async function ownBranch(api, repo, project, opts) {
   const { base_branch: lead, main_branch: main } = await withBranches(repo, project, opts);
+  // Also where the board knows them already: a new clone or another machine has no branch for the lead yet, and somebody can have deleted it.
+  if (project.merge_queue && !project.pull_requests && !(await tipOf(repo.dir, lead))) await git(repo.dir, ['branch', lead, await beginsAt(repo, project, main, opts?.hosts)]);
   if (project.base_branch === lead && project.main_branch === main) return project;
-  if (!(await tipOf(repo.dir, lead))) await git(repo.dir, ['branch', lead, await tipOf(repo.dir, main)]);
   return api('PATCH', `/api/projects/${project.key}`, { base_branch: lead, main_branch: main });
 }
 
 // Whether the next start of a lead is the first that brings its finished rounds to the main branch. planned: the project as it is to be then.
 const roundsAreNew = (project, planned) => !roundsOf(project) && Boolean(roundsOf(planned));
 
-// What goes to the git host with the first round though the host doesn't have it yet: {count, newest, host}, or null. The lead's branch begins with
-// what the person has on their main branch, also what they never pushed (KB-234), and a lead from before there were rounds merged its work there.
-// It goes by what was fetched last, so it may count some that are there by now, but leaves none out.
-async function notPushed(repo, { base_branch: lead, main_branch: main }, hosts = {}) {
-  const remote = await git(repo.dir, ['remote', 'get-url', '--push', 'origin'], { allowFail: true });
-  if (!remote.ok || !(await hostKind(remote.stdout, hosts))) return null;
+// What goes to the git host with the first round though the host doesn't have it yet: {count, own, newest, host}, or null. The lead's branch begins
+// with what the person has on their main branch, also what they never pushed (KB-234), and a lead from before there were rounds merged its work there.
+// own: how many of them no task brought. newest: the subject of the newest of those, or of all if there are none.
+async function notPushed(repo, { key, base_branch: lead, main_branch: main }, hosts = {}) {
+  const at = await pushedTo(repo, hosts);
+  if (!at) return null;
   const from = (await tipOf(repo.dir, lead)) || (await tipOf(repo.dir, main));
   if (!from) return null;
-  const missing = (...args) => git(repo.dir, [...args, from, '--not', '--remotes=origin']).then((out) => out.stdout.trim());
-  const count = Number(await missing('rev-list', '--count'));
-  if (!count) return null;
-  const subject = stripVTControlCharacters(await missing('log', '-1', '--format=%s')).replace(/\p{Cc}+/gu, ' ');
-  return { count, newest: subject.length > 80 ? `${subject.slice(0, 79)}…` : subject, host: parseRemote(remote.stdout).host };
+  const there = await onHost(repo, at, main);
+  const { stdout } = await git(repo.dir, ['log', '--format=%H%x00%P%x00%s', '--stdin'], { input: [from, ...there.map((sha) => `^${sha}`), ''].join('\n') });
+  if (!stdout) return null;
+  const commits = new Map(stdout.split('\n').map((l) => l.split('\0')).map(([sha, parents, subject]) => [sha, { parents: parents.split(' ').filter(Boolean), subject }]));
+  const reach = (start) => {
+    const seen = new Set();
+    for (const stack = [start]; stack.length; ) {
+      const sha = stack.pop();
+      if (seen.has(sha) || !commits.has(sha)) continue;
+      seen.add(sha);
+      stack.push(...commits.get(sha).parents);
+    }
+    return seen;
+  };
+  // What the merge of a finished task brought.
+  const brought = new Set();
+  for (const [sha, { parents, subject }] of commits) {
+    if (parents.length !== 2 || !new RegExp(`^Merge ${key}-\\d+: `).test(subject)) continue;
+    const before = reach(parents[0]);
+    for (const c of [sha, ...reach(parents[1])]) if (!before.has(c)) brought.add(c);
+  }
+  const own = [...commits].filter(([sha]) => !brought.has(sha)).map(([, c]) => c);
+  const newest = own.find((c) => c.parents.length < 2) ?? own[0] ?? commits.values().next().value;
+  const subject = stripVTControlCharacters(newest.subject).replace(/\p{Cc}+/gu, ' ');
+  return { count: commits.size, own: own.length, newest: subject.length > 80 ? `${subject.slice(0, 79)}…` : subject, host: parseRemote(at.url).host };
 }
-const inCommits = ({ count, newest, host }) => `${count} ${count === 1 ? 'commit' : 'commits'} that ${host} doesn't have yet (${count === 1 ? '' : 'the newest: '}"${newest}")`;
+
+// The git host that rounds are pushed to: {url, kind, same, net}, or null. same: whether it is also where this folder fetches from, so that
+// refs/remotes/origin is about it; an https and an ssh address of one repository are. net: git over the network with the host's login, never asking.
+async function pushedTo(repo, hosts = {}) {
+  const address = (...args) => git(repo.dir, ['remote', 'get-url', ...args, 'origin'], { allowFail: true });
+  const [push, fetch] = await Promise.all([address('--push'), address()]);
+  const kind = push.ok && (await hostKind(push.stdout, hosts));
+  if (!kind) return null;
+  const place = (url) => (({ host, repo: name }) => `${host}/${name}`.toLowerCase())(parseRemote(url) ?? { host: '', repo: url });
+  const login = await HOSTS[kind].connect(push.stdout, { ...hosts[kind], dir: repo.dir }).then((host) => host.gitEnv, () => ({}));
+  const env = { ...login, ...(process.env.GIT_SSH_COMMAND ? {} : { GIT_SSH_COMMAND: 'ssh -oBatchMode=yes -oConnectTimeout=10' }) };
+  return { url: push.stdout, kind, same: place(push.stdout) === place(fetch.stdout), net: (args, timeout = 15_000) => git(repo.dir, args, { allowFail: true, timeout, env }) };
+}
+
+const isHere = async (repo, sha) => (await git(repo.dir, ['cat-file', '-e', `${sha}^{commit}`], { allowFail: true })).ok;
+
+// What a branch of the git host is at now, or was at when it was fetched last if the host doesn't answer: a commit that this folder has, or null.
+async function thereNow(repo, { url, same, net }, branch) {
+  const sha = (await net(['ls-remote', url, `refs/heads/${branch}`])).stdout.split(/\s/)[0];
+  if (sha && ((await isHere(repo, sha)) || ((await net(['fetch', '-q', '--no-tags', '--no-recurse-submodules', url, `refs/heads/${branch}`], 120_000)).ok && (await isHere(repo, sha))))) return sha;
+  return (same && (await git(repo.dir, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}^{commit}`], { allowFail: true })).stdout) || null;
+}
+
+// The commits that the git host has, as far as this folder knows them. It is asked itself, at the address that rounds are pushed to: what was fetched
+// last can be from another one. Only if it doesn't answer does what was fetched count, and that only from the same address. A branch other than main
+// that moved on there counts up to where it was at the last fetch.
+async function onHost(repo, at, main) {
+  const lines = async (args, opts) => (await git(repo.dir, args, { allowFail: true, ...opts })).stdout.split('\n').filter(Boolean);
+  const fetched = new Map(at.same ? (await lines(['for-each-ref', '--format=%(objectname) %(refname:lstrip=3)', 'refs/remotes/origin'])).map((l) => [l.slice(l.indexOf(' ') + 1), l.split(' ')[0]]) : []);
+  const asked = await at.net(['ls-remote', '--heads', at.url]);
+  if (!asked.ok) return [...fetched.values()];
+  const heads = asked.stdout.split('\n').filter(Boolean).map((l) => l.split('\t')).map(([sha, ref]) => [sha, ref.replace('refs/heads/', '')]);
+  if (heads.some(([, name]) => name === main)) fetched.set(main, await thereNow(repo, at, main));
+  const known = new Set((await lines(['cat-file', '--batch-check=%(objectname) %(objecttype)'], { input: `${heads.map(([sha]) => sha).join('\n')}\n` })).filter((l) => l.endsWith(' commit')).map((l) => l.split(' ')[0]));
+  return heads.map(([sha, name]) => (known.has(sha) ? sha : fetched.get(name))).filter(Boolean);
+}
+
+const inCommits = ({ count, own, newest, host }) => {
+  const which = count === 1 ? '' : !own ? 'all came with finished tasks, the newest: ' : own === count ? 'the newest: ' : own === 1 ? '1 of them from no finished task: ' : `${own} of them from no finished task, the newest: `;
+  return `${count} ${count === 1 ? 'commit' : 'commits'} that ${host} doesn't have yet (${which}"${newest}")`;
+};
 
 // For whoever starts a lead where nobody sees what it says (update-board.js): where its rounds go from that start on, in one line, or null if that
 // is no news. repo: {dir, base}, as the lead was started with last.
@@ -433,12 +504,14 @@ export async function newRounds(repo, project, hosts) {
 }
 
 // Where finished rounds go, in one line, or null for a project that has none. hosts: the runner's logins, to ask who can read there. along: what
-// goes there with the first one (notPushed). unseen: nobody watches this start, so with something along they go nowhere yet.
+// goes there with the first one (notPushed), also for a project where that is switched off: the page can switch it on, and names nothing. unseen: nobody
+// watches this start, so with something along they go nowhere yet.
 export async function whereRoundsGo(repo, project, hosts = {}, { along = null, unseen = false } = {}) {
   if (!project.merge_queue || project.pull_requests || !project.main_branch) return null;
   const again = `npm run lead -- ${typed(repo.dir)} --rounds`;
   const main = project.main_branch;
-  if (project.merge_rounds === false) return `Finished rounds stay on ${project.base_branch}: nothing reaches ${main} until you merge it. To have the lead bring them there: ${again} on`;
+  const first = along ? ` The first one ${project.merge_rounds === false ? 'would then take' : 'takes'} along ${inCommits(along)}.` : '';
+  if (project.merge_rounds === false) return `Finished rounds stay on ${project.base_branch}: nothing reaches ${main} until you merge it. To have the lead bring them there: ${again} on${first && `.${first}`}`;
   const remote = await git(repo.dir, ['remote', 'get-url', '--push', 'origin'], { allowFail: true });
   const kind = remote.ok ? await hostKind(remote.stdout, hosts) : null;
   let where = `the branch ${main} here (nothing is pushed, so nobody else sees it)`;
@@ -455,9 +528,9 @@ export async function whereRoundsGo(repo, project, hosts = {}, { along = null, u
   }
   if (along && unseen) {
     const start = `npm run lead -- ${typed(repo.dir)}`;
-    return `Finished rounds can go to ${where}. They stay here until you start the lead yourself in a terminal, because the first one would take along ${inCommits(along)}: npm run lead -- --stop ${typed(repo.dir)}, and then ${start} (with --keep-running to have it in the background again)`;
+    return `Finished rounds can go to ${where}. The first one would take along ${inCommits(along)}, so none goes there before you have pushed those, or start the lead yourself in a terminal: npm run lead -- --stop ${typed(repo.dir)}, and then ${start} (with --keep-running to have it in the background again)`;
   }
-  return `Finished rounds go to ${where}, after a final review by another agent.${along ? ` The first one takes along ${inCommits(along)}.` : ''} To turn that off: ${again} off`;
+  return `Finished rounds go to ${where}, after a final review by another agent.${first} To turn that off: ${again} off`;
 }
 
 // ------------------------------------------------------------------ the tests
@@ -699,13 +772,14 @@ AI Kanban lead for ${short(repo.dir)}
   const current = await api('GET', path_);
   const planned = await withBranches(repo, current, { wanted: opts.base });
   const firstRounds = roundsAreNew(current, planned);
-  const along = firstRounds ? await notPushed(repo, planned, saved.hosts) : null;
+  const off = planned.merge_rounds === false && planned.merge_queue && !planned.pull_requests;
+  const along = firstRounds || off ? await notPushed(repo, planned, saved.hosts) : null;
   // Nobody sees this start (watched), so nobody could stop it: what the person hasn't pushed stays here. The lead works all the same, and names no
   // main branch. An update starts leads this way too (goOnWith in update-board.js).
-  const held = Boolean(!watched && along);
+  const held = Boolean(!watched && firstRounds && along);
   if (planned.merge_queue && !planned.pull_requests && !held) repo.base = planned.base_branch;
   const rounds = await whereRoundsGo(repo, planned, saved.hosts, { along, unseen: held });
-  const news = led && firstRounds;
+  const news = led && firstRounds && !held;
   // In the background nobody watches, so the log has at least this. Whoever updated the board has seen it there (newRounds).
   if (opts.background && rounds) say(rounds);
   tell(introduction({ repo, agents, project: planned, rounds, waits: limited.length ? `You limited it to ${and(limited)} a ${bridge.budgets.budget_period ?? caps.budget_period ?? 'day'}.` : undefined }));
@@ -719,7 +793,7 @@ AI Kanban lead for ${short(repo.dir)}
   };
   goOn();
   // Not before the person had the time to stop it: this is what makes rounds go to the main branch.
-  const ready = held ? current : await ownBranch(api, repo, current, { wanted: planned.main_branch });
+  const ready = held ? current : await ownBranch(api, repo, current, { wanted: planned.main_branch, hosts: saved.hosts });
   tell('');
 
   // Its tests: the check that all work has to pass.

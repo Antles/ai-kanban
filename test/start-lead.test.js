@@ -197,10 +197,16 @@ test('what the person never pushed is named before the first round takes it alon
 
   // As the command that updates the board starts a lead: no terminal, so nobody could stop it.
   const unseen = await start(repo.dir, { files, fakes, watched: false, until: goesOn });
-  assert.match(unseen.said, /Finished rounds can go to 127\.0\.0\.1:\d+\/acme\/app, branch main \(not public\), as a pull request\. They stay here until you start the lead yourself in a terminal, because the first one would take along 1 commit that 127\.0\.0\.1:\d+ doesn't have yet \("WIP: my own notes"\): npm run lead -- --stop \S+, and then npm run lead -- \S+ \(with --keep-running/);
+  assert.match(unseen.said, /Finished rounds can go to 127\.0\.0\.1:\d+\/acme\/app, branch main \(not public\), as a pull request\. The first one would take along 1 commit that 127\.0\.0\.1:\d+ doesn't have yet \("WIP: my own notes"\), so none goes there before you have pushed those, or start the lead yourself in a terminal: npm run lead -- --stop \S+, and then npm run lead -- \S+ \(with --keep-running/);
   assert.doesNotMatch(unseen.said, /New from this start on|Finished rounds go to/);
   const left = await project(unseen.key);
   assert.deepEqual([left.base_branch, left.main_branch, repo.git('branch', '--list', 'lead')], ['main', null, ''], 'it works as before, and no round starts');
+
+  // One that was led before hears no other story.
+  const again = await start(repo.dir, { files, fakes, watched: false, until: goesOn });
+  assert.match(again.said, /The first one would take along 1 commit/);
+  assert.doesNotMatch(again.said, /New from this start on|Finished rounds go to/);
+  assert.equal((await project(unseen.key)).main_branch, null);
 
   // The person starts it, and hears it in time.
   repo.commit({ 'more.txt': 'more\n' }, `More of my own \x1b[31m${'and more '.repeat(20)}`);
@@ -225,6 +231,22 @@ test('what the person never pushed is named before the first round takes it alon
   assert.doesNotMatch(after.said, /takes? along/);
   assert.equal((await project(unseen.key)).main_branch, 'main');
   assert.equal(host.git('rev-parse', 'main'), pushed);
+});
+
+test('with rounds off, a start says what the first one would take along, since the page that can switch them on does not know', { timeout: 120_000 }, async (t) => {
+  const host = await fakeGitHub();
+  t.after(() => host.close());
+  const files = await home();
+  fs.appendFileSync(files.env, `KANBAN_GITHUB_URL=${host.url}\nKANBAN_GITHUB_TOKEN=${TOKEN}\n`);
+  const repo = repoWith(NODE);
+  repo.git('branch', '-M', 'main');
+  repo.git('remote', 'add', 'origin', host.origin);
+  repo.git('push', '-q', '-f', host.dir, 'main');
+  repo.commit({ 'notes.txt': 'mine\n' }, 'WIP: my own notes');
+  const { key, said } = await start(repo.dir, { files, fakes: withClis({ claude: {}, codex: {} }), args: ['--rounds', 'off'], watched: false, until: (calls, all) => all.some((l) => /has started/.test(l)) });
+  assert.match(said, /Finished rounds stay on lead: .*--rounds on\. The first one would then take along 1 commit that 127\.0\.0\.1:\d+ doesn't have yet \("WIP: my own notes"\)\./);
+  const made = await boardOf(files)(`/api/projects/${key}`);
+  assert.deepEqual([made.merge_rounds, made.base_branch, made.main_branch], [false, 'lead', 'main']);
 });
 
 test('with everything pushed, a start that nobody sees brings rounds to the host as any other', { timeout: 120_000 }, async (t) => {

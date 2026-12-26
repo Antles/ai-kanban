@@ -134,6 +134,51 @@ test('an answer that says too little, or cites the wrong kind of source, is refu
   assert.match((await send(turn, 'ann', { answer: look(...Array.from({ length: 51 }, () => web())) })).body.error, /at most 50/);
 });
 
+test('a text that is over its limit is cut at a word and marked, and the rest of the answer is kept', async () => {
+  const key = await lead({ settings: { research_sees_code: true } });
+  meet(key);
+  const long = (start, length) => `${start} ${'word '.repeat(length / 5)}`.trim();
+  const found = await answer(await next(key, 'ann', true), 'ann', look(web({ claim: long('Claim', 2500), here: long('No such line.', 900) })));
+  const [ref] = found.findings;
+  assert.match(found.cut, /findings\[0\]\.here \(\d+ characters, at most 800\)/);
+  assert.match(found.cut, /findings\[0\]\.claim \(\d+ characters, at most 2000\)/);
+  const check = await next(key, 'bob', true);
+  assert.match(check.answer_format.checks[0].here, /at most 800 characters/);
+  const res = await send(check, 'bob', { answer: { checks: [{ finding: ref, verdict: 'holds', found: 'The thread says it', here: long('Nothing does that.', 900) }] }, note: long('Note', 1100) });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.match(res.body.cut, new RegExp(`${ref}\\.here \\(\\d+ characters, at most 800\\), note `));
+  const f = await findingOf(key, ref);
+  assert.equal(f.state, 'holds');
+  for (const [text, max] of [[f.claim, 2000], [f.checked.here, 800]]) {
+    const words = text.replace(/^> /gm, '');
+    assert.ok(words.length <= max + 2 && words.length > max - 20, `${words.length}`);
+    assert.match(words, / word…$/, 'whole words, and the mark');
+  }
+  const { note } = s.app.kanban.q('SELECT note FROM lead_turns WHERE id = ?').get(check.lead_turn.id);
+  assert.match(note, new RegExp(`^Note .*… Cut to fit: ${ref}\\.here `));
+});
+
+test('what has to be exact is refused when it is too long, with how long it was, and nothing is saved', async () => {
+  const key = await lead();
+  meet(key);
+  const turn = await next(key, 'ann', true);
+  for (const [field, finding, max] of [
+    ['quote', web({ quote: 'q'.repeat(2001) }), 2000],
+    ['url', web({ url: `https://example.com/${'a'.repeat(500)}` }), 500],
+  ]) {
+    const res = await send(turn, 'ann', { answer: look(finding) });
+    assert.equal(res.status, 400, field);
+    assert.match(res.body.error, new RegExp(`findings\\[0\\]\\.${field} must be at most ${max} characters \\(it has \\d+\\)`));
+  }
+  // A text that could be cut doesn't get a faulty answer through.
+  const res = await send(turn, 'ann', { answer: look(web({ claim: 'c'.repeat(2001), quote: '' })) });
+  assert.equal(res.status, 400);
+  assert.equal((await leadOf(key)).findings.counts.new ?? 0, 0);
+  // Outside a lead turn the limit holds as before: whoever adds a finding can shorten it.
+  const added = await s.call('POST', `/api/projects/${key}/findings`, web({ claim: 'c'.repeat(2001) }), 'ann');
+  assert.match(added.body.error, /claim must be at most 2000 characters/);
+});
+
 // ------------------------------------------------------------------- open sessions and no internet
 
 test('an open session never gets a turn that reads the web, and the board says why', async () => {

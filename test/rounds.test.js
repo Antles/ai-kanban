@@ -442,7 +442,7 @@ for (const [was, base] of [['on develop', 'develop'], ['on main, on a board that
     assert.equal(repo.git('rev-parse', 'main'), main);
     // The Lead view says why.
     const page = leadHtml(await lead(key), { participants: '', ago: () => '', fullDate: () => '', taskLink: () => '', findings: null });
-    assert.match(page, /They stay on the lead’s branch until it is said where they go: start the lead again/);
+    assert.match(page, /They stay on this project’s own machine until it is said where they go: start the lead again/);
     assert.doesNotMatch(page, /Switched off/);
 
     // What the next start does, once it has said where they go.
@@ -589,6 +589,51 @@ test('the start says in one line where rounds go, and the lead takes a branch th
   const made = await ownBranch(api, { dir: repo.dir, base: 'main' }, { key: 'X', merge_queue: true, base_branch: 'main' });
   assert.deepEqual([made.base_branch, made.main_branch], ['kanban-lead', 'main']);
   assert.equal(repo.git('rev-parse', 'kanban-lead'), repo.git('rev-parse', 'main'));
+
+  // A new clone, or another machine: the board knows the branches, and the lead's isn't here.
+  repo.git('branch', '-D', 'lead');
+  const known = { key: 'X', merge_queue: true, base_branch: 'lead', main_branch: 'main' };
+  assert.equal(await ownBranch(() => assert.fail('nothing to change'), { dir: repo.dir, base: 'lead' }, known), known);
+  assert.equal(repo.git('rev-parse', 'lead'), repo.git('rev-parse', 'main'));
+});
+
+test('a branch for the lead that is made again begins with what the host has, so nothing goes along unnamed', async (t) => {
+  const host = await fakeGitHub();
+  t.after(() => host.close());
+  const repo = tempRepo({ named: true });
+  t.after(() => repo.remove());
+  repo.commit({ 'a.txt': 'a\n' }, 'start');
+  repo.git('push', '-q', '-f', host.dir, 'main');
+  repo.git('remote', 'add', 'origin', host.origin);
+  const pushed = repo.git('rev-parse', 'main');
+  repo.commit({ 'notes.txt': 'mine\n' }, 'WIP: my own notes');
+  // Rounds go there since long, and somebody has deleted the lead's branch, as they do with one that is merged.
+  const known = { key: 'X', merge_queue: true, merge_rounds: true, base_branch: 'lead', main_branch: 'main' };
+  const again = (project = known) => ownBranch(async (method, at, patch) => ({ ...project, ...patch }), { dir: repo.dir, base: 'main' }, project, { hosts: host.hosts });
+  await again();
+  assert.equal(repo.git('rev-parse', 'lead'), pushed);
+  repo.git('branch', '-D', 'lead');
+  // Under another name than the board knows, too.
+  await again({ ...known, base_branch: 'kanban-lead' });
+  assert.equal(repo.git('rev-parse', 'lead'), pushed);
+  repo.git('branch', '-D', 'lead');
+  // Somebody merged there meanwhile, and nobody has fetched it.
+  const other = tempRepo({ named: true });
+  t.after(() => other.remove());
+  other.git('fetch', '-q', host.dir, 'main');
+  other.git('checkout', '-q', '-B', 'main', 'FETCH_HEAD');
+  other.commit({ 'theirs.txt': 't\n' }, 'Theirs');
+  other.git('push', '-q', host.dir, 'main');
+  await again();
+  assert.equal(repo.git('rev-parse', 'lead'), other.git('rev-parse', 'main'));
+  repo.git('branch', '-D', 'lead');
+  // Without an answer: as it was fetched last, or not at all.
+  host.down = true;
+  await assert.rejects(again(), /The lead's branch isn't here any more\. .*can't be read there now/);
+  assert.equal(repo.git('branch', '--list', 'lead'), '');
+  repo.git('update-ref', 'refs/remotes/origin/main', pushed);
+  await again();
+  assert.equal(repo.git('rev-parse', 'lead'), pushed);
 });
 
 test('whoever updates the board hears what the person never pushed, and that it stays here until they start the lead', async (t) => {
@@ -598,21 +643,75 @@ test('whoever updates the board hears what the person never pushed, and that it 
   t.after(() => repo.remove());
   repo.commit({ 'a.txt': 'a\n' }, 'start');
   repo.git('remote', 'add', 'origin', host.origin);
-  repo.git('update-ref', 'refs/remotes/origin/main', 'main');
+  repo.git('push', '-q', '-f', host.dir, 'main');
   const before = { key: 'X', merge_queue: true, merge_rounds: true, base_branch: 'main', main_branch: null };
   const at = { dir: repo.dir, base: 'main' };
   assert.match(await newRounds(at, before, host.hosts), /^Finished rounds go to 127\.0\.0\.1:\d+\/acme\/app, branch main \(not public\), as a pull request, after a final review by another agent\. To turn that off: /);
   repo.commit({ 'b.txt': 'b\n' }, 'Merge KB-7');
   repo.commit({ 'c.txt': 'c\n' }, 'My own idea');
-  assert.match(await newRounds(at, before, host.hosts), /^Finished rounds can go to .*They stay here until you start the lead yourself in a terminal, because the first one would take along 2 commits that 127\.0\.0\.1:\d+ doesn't have yet \(the newest: "My own idea"\): npm run lead -- --stop /);
-  // On another branch of the host already, so no news to it.
-  repo.git('update-ref', 'refs/remotes/origin/idea', 'main');
+  assert.match(await newRounds(at, before, host.hosts), /^Finished rounds can go to .*The first one would take along 2 commits that 127\.0\.0\.1:\d+ doesn't have yet \(the newest: "My own idea"\), so none goes there before you have pushed those, or start the lead yourself in a terminal: npm run lead -- --stop /);
+  // On another branch of the host already, also if nobody fetched it since, so no news to it.
+  repo.git('push', '-q', host.dir, 'main:idea');
   assert.match(await newRounds(at, before, host.hosts), /^Finished rounds go to /);
+  // Deleted there again: what was fetched before doesn't count.
+  repo.git('update-ref', 'refs/remotes/origin/idea', 'main');
+  repo.git('push', '-q', host.dir, ':idea');
+  assert.match(await newRounds(at, before, host.hosts), /take along 2 commits/);
   repo.git('update-ref', '-d', 'refs/remotes/origin/idea');
   // Nothing leaves the machine without a host, so nothing holds it.
   repo.git('remote', 'remove', 'origin');
   assert.match(await newRounds(at, before, host.hosts), /^Finished rounds go to the branch main here/);
   assert.equal(await newRounds(at, { ...before, merge_rounds: false }, host.hosts), null);
+});
+
+test('what goes along is counted by what the address has that rounds are pushed to, and named by what no task brought', async (t) => {
+  const host = await fakeGitHub();
+  t.after(() => host.close());
+  const repo = tempRepo({ named: true });
+  t.after(() => repo.remove());
+  repo.commit({ 'a.txt': 'a\n' }, 'start');
+  repo.git('push', '-q', '-f', host.dir, 'main');
+  const before = { key: 'X', merge_queue: true, merge_rounds: true, base_branch: 'main', main_branch: null };
+  const at = { dir: repo.dir, base: 'main' };
+
+  // All of it is at the private address that it is fetched from. Rounds go to the other one.
+  repo.commit({ 'b.txt': 'b\n' }, 'Private work');
+  repo.git('remote', 'add', 'origin', repo.dir);
+  repo.git('fetch', '-q', 'origin');
+  repo.git('remote', 'set-url', '--push', 'origin', host.origin);
+  assert.match(await newRounds(at, before, host.hosts), /take along 1 commit that 127\.0\.0\.1:\d+ doesn't have yet \("Private work"\)/);
+  host.down = true;
+  assert.match(await newRounds(at, before, host.hosts), /take along 2 commits/, 'without an answer from there, nothing is known to be there');
+  host.down = false;
+  repo.git('remote', 'set-url', '--delete', '--push', 'origin', '.*');
+  repo.git('remote', 'set-url', 'origin', host.origin);
+  repo.git('push', '-q', '-f', host.dir, 'main');
+  // Taken out there since, by rewriting history, and nobody has fetched that.
+  repo.git('update-ref', 'refs/remotes/origin/main', 'main');
+  const other = tempRepo({ named: true });
+  t.after(() => other.remove());
+  other.git('fetch', '-q', host.dir, 'main');
+  other.git('checkout', '-q', '-B', 'main', 'FETCH_HEAD~1');
+  other.commit({ 'c.txt': 'c\n' }, 'Without it');
+  other.git('push', '-q', '-f', host.dir, 'main');
+  assert.match(await newRounds(at, before, host.hosts), /take along 1 commit that \S+ doesn't have yet \("Private work"\)/);
+  repo.git('push', '-q', '-f', host.dir, 'main');
+
+  // A lead from before there were rounds merged its work into the main branch.
+  const task = (n) => {
+    repo.git('checkout', '-q', '-b', `t${n}`);
+    repo.commit({ [`t${n}.txt`]: 'x\n' }, `Work on ${n}`);
+    repo.git('checkout', '-q', 'main');
+    repo.git('merge', '-q', '--no-ff', '-m', `Merge X-${n}: Task ${n}`, `t${n}`);
+  };
+  task(1);
+  assert.match(await newRounds(at, before, host.hosts), /take along 2 commits that \S+ doesn't have yet \(all came with finished tasks, the newest: "Merge X-1: Task 1"\)/);
+  repo.commit({ 'notes.txt': 'n\n' }, 'WIP: my own notes');
+  task(2);
+  assert.match(await newRounds(at, before, host.hosts), /take along 5 commits that \S+ doesn't have yet \(1 of them from no finished task: "WIP: my own notes"\)/);
+  repo.commit({ 'notes.txt': 'more\n' }, 'More notes');
+  task(3);
+  assert.match(await newRounds(at, before, host.hosts), /take along 8 commits that \S+ doesn't have yet \(2 of them from no finished task, the newest: "More notes"\)/);
 });
 
 test('only a person can say where rounds go, and which names are only words, also for a new project', async () => {

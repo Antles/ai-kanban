@@ -3,7 +3,7 @@
 // what it was meant to. One that didn't is taken back. What keeps money, reviews and permissions safe is checked here, not left to the answer.
 import { roundsOf } from './rounds.js';
 import { PAYS_NOTHING_MORE, seatWords } from './team-words.js';
-import { ApiError, obj, same, text } from './validate.js';
+import { ApiError, obj, prose, same, text } from './validate.js';
 import { line } from './findings.js';
 
 const MINUTE = 60_000;
@@ -497,12 +497,12 @@ export class Staffing {
     const signals = Object.keys(about.signals);
     const keep = typeof answer.keep === 'string' ? answer.keep.trim() : '';
     if (keep && answer.agents === undefined) {
-      const why = text(keep, 'keep', { max: 1000 });
+      const why = text(prose(keep, 'keep', 1000), 'keep', { max: 1000 });
       this.save(project.id, { asked: signals, kept: { at: ts, by: row.agent, why } });
       this.kanban.log(project.id, null, null, row.agent, 'team_kept', { why: why.slice(0, 300) });
       return { kept: why };
     }
-    const why = text(answer.why, 'why', { max: 1000 });
+    const why = text(prose(answer.why, 'why', 1000), 'why', { max: 1000 });
     if (!why) problems.push('why: what doesn’t fit, and why this team fits better');
     const expects = answer.expects && typeof answer.expects === 'object' ? answer.expects : {};
     const measure = String(expects.measure ?? '').trim();
@@ -523,7 +523,9 @@ export class Staffing {
     }
     const left = this.stuck(project, [...next.sessions, ...next.seats]);
     for (const [role, words] of Object.entries(left)) if (signals.includes(NOBODY + role)) problems.push(`agents: ${words}, and that is why you are asked. Give it to an agent that can work now, or say in keep why it waits`);
-    const tried = (this.of(project.id).changes ?? []).findLast((c) => c.result === 'taken_back' && kindOf(c.to) === kindOf(next.seats) && signals.every((key) => c.signals.includes(key)) && Date.parse(ts) - Date.parse(c.ended_at) < NOT_AGAIN_MS);
+    // A team that has somebody for a role which nobody can fill now may be tried again: without them that work stands still.
+    const fills = signals.some((key) => key.startsWith(NOBODY) && !left[key.slice(NOBODY.length)]);
+    const tried = !fills && (this.of(project.id).changes ?? []).findLast((c) => c.result === 'taken_back' && kindOf(c.to) === kindOf(next.seats) && signals.every((key) => c.signals.includes(key)) && Date.parse(ts) - Date.parse(c.ended_at) < NOT_AGAIN_MS);
     if (tried) problems.push(`agents: this team was tried for the same reasons and taken back at ${tried.ended_at}${tried.because ? `: ${tried.because}` : `, as ${tried.expects.measure} went from ${tried.expects.before} to ${tried.measured}`}. Choose another one, or say in keep why the team stays as it is`);
     if (problems.length) return {};
     const baseline = this.measure(project.id, measure, this.awakeBefore(ts, minutes * MINUTE), ts, before);
@@ -588,14 +590,15 @@ export class Staffing {
     return true;
   }
 
-  // How long the lead rested since then while the machine was awake, because nobody could work or a budget was used up. No change of the team is
-  // to blame for that. Both can be so at once.
+  // How long the lead stood still since then while the machine was awake, because nobody could work, a budget was used up, somebody had paused it
+  // or its program didn't run, as when its window was closed. No change of the team is to blame for that. Several can be so at once.
   restedSince(projectId, from, ts) {
-    const rests = this.q("SELECT started_at, COALESCE(ended_at, until) AS ended FROM lead_rests WHERE project_id = ? AND why IN ('budget', 'usage') ORDER BY started_at").all(projectId);
+    const rests = this.q("SELECT started_at, COALESCE(ended_at, until) AS ended FROM lead_rests WHERE project_id = ? AND why IN ('budget', 'usage')").all(projectId).map((r) => [Date.parse(r.started_at), Date.parse(r.ended)]);
+    const unled = (this.of(projectId).unled ?? []).map((gap) => gap.map(Date.parse));
     let rested = 0;
     let to = Date.parse(from);
-    for (const r of rests) {
-      const [start, end] = [Math.max(Date.parse(r.started_at), to), Math.min(Date.parse(r.ended), Date.parse(ts))];
+    for (const [began, ended] of [...rests, ...unled, ...this.kanban.updates.off(projectId, ts)].sort((a, b) => a[0] - b[0])) {
+      const [start, end] = [Math.max(began, to), Math.min(ended, Date.parse(ts))];
       if (end <= start) continue;
       rested += this.kanban.awake.between(start, end);
       to = end;
@@ -612,7 +615,10 @@ export class Staffing {
     if (!finished(this.awakeBefore(since, Math.max(worked, STILL_MS)), since)) return null;
     const { tasks, waiting_for: waits } = this.kanban.bets.team(projectId);
     if (!(tasks.ready + tasks.being_built + waits.review.tasks > 0)) return null;
-    const atOne = this.q("SELECT 1 FROM lead_clock WHERE project_id = ? AND action = 'implement' AND ended_at IS NULL AND started_at <= ? LIMIT 1").get(projectId, this.awakeBefore(ts, LONG_TASK_MS));
+    // Also one that was handed in not long ago: it still has to be reviewed and checked.
+    const atOne = this.q("SELECT started_at, COALESCE(ended_at, ?) AS ended FROM lead_clock WHERE project_id = ? AND action = 'implement' AND (ended_at IS NULL OR ended_at >= ?)")
+      .all(ts, projectId, this.awakeBefore(ts, STILL_MS))
+      .some((t) => this.kanban.awake.between(Date.parse(t.started_at), Date.parse(t.ended)) >= LONG_TASK_MS);
     return { worked, long: worked >= (atOne ? STILL_AT_A_LONG_TASK_MS : STILL_MS) };
   }
 
