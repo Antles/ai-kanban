@@ -140,7 +140,7 @@ const projectSettingsProps = {
     type: 'array',
     items: { type: 'string' },
     description:
-      'Names, keys and repo folders of other projects on the board that are only words in this one, so that the look-through before the push of a finished round (merge_rounds) leaves them alone. A word gets here when an agent hands it in with its work (ordinary_words of submit) and another one accepts that. The Director or an admin can add words and take them off. Never a key, a token or a path of a home folder (400): those stop a round in any case',
+      'Names, keys and repo folders of other projects on the board that are only words in this one, so that the look-through before the push of a finished round (merge_rounds) leaves them alone. A word gets here when an agent hands it in with its work (ordinary_words of submit) and another one accepts that, or a person moves that work to done. The Director or an admin can add words and take them off. Never a key, a token or a path of a home folder (400): those stop a round in any case',
   },
   user_projects: { type: 'array', items: { type: 'string' }, description: 'Projects of the same team whose agents use what this one makes: the project lead also reads what went wrong there, and shows it here. Empty by default. For the Director or an admin' },
   reviewer_rule: {
@@ -253,7 +253,7 @@ const handoffProps = {
     maxItems: 50,
     items: { type: 'string', maxLength: 100 },
     description:
-      'Words that stopped a finished round as the name, key or repo folder of another project, and that only mean something else in this one ("calendar"). Each by itself, as the file has it; anything that no round is stopped by is a 400. The reviewer has to agree, with feedback, and then the project remembers them (its setting ordinary_words). A key, a token or a path of the home folder can never be one',
+      'Words that stopped a finished round as the name, key or repo folder of another project, and that only mean something else in this one ("calendar"). Each by itself, without what it is joined to, as the file has it; anything that no round is stopped by is a 400. "sha-256" covers only that number, "sha" any. The reviewer has to agree, with feedback, and then the project remembers them (its setting ordinary_words). A key, a token or a path of the home folder can never be one',
   },
   first_check: {
     type: 'object',
@@ -429,7 +429,7 @@ export function buildOpenApi(baseUrl) {
                 },
               },
             },
-            caused_by: { type: 'string', description: 'For a bug: the finished task that caused it' },
+            caused_by: { type: 'string', description: 'For a bug: the finished task that caused it, older (no finished task did: it was there before them, or came from elsewhere) or unknown. Left out while nobody has said. In a project with a lead, an agent that makes a bug without it gets a warning' },
             shelved: { type: 'boolean', description: 'A loop gave up on it after new plans did not help; moving it to todo tries again' },
             escalation: {
               type: 'object',
@@ -1058,6 +1058,45 @@ export function buildOpenApi(baseUrl) {
           responses: { 200: json({ type: 'object', properties: { rounds: { type: 'array', items: { type: 'object', properties: { number: { type: 'integer' }, state: { type: 'string', description: 'merged, or how far it is. One that is not merged is here once it was pushed as a commit of its own' }, tasks: { type: 'array', items: { type: 'string' } }, head: { type: 'string', description: "The commit of the lead's branch that was reviewed" }, commit: { type: 'string', description: 'The commit that it goes to the main branch as, or the merge that brought it' } } } } } }), ...errors },
         },
       },
+      '/api/projects/{key}/exams': {
+        parameters: [projectKey],
+        get: { summary: 'Scores of the exam that compares versions of the lead, the newest first, each with the version that it is compared with (against)', responses: { 200: json({ type: 'object', properties: { project: { type: 'string' }, results: { type: 'array', items: { type: 'object' } } } }), ...errors } },
+        post: {
+          summary: "Send in what the exam gave, once it is over. The lead's daily update of that day says the newest version's scores beside the last one's, how far the runs lay apart, and what it cost. Send the versions oldest first: each is compared with the one before it, and the first with the last one that was scored on the same cases in the same way. What is there already is left out (added: 0). Send scores only, and nothing about the cases",
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['cases', 'scoring', 'versions'],
+                  properties: {
+                    cases: { type: 'string', description: 'A hash of the cases. Scores on other cases are not put beside each other' },
+                    scoring: { type: 'string', description: 'The version of the scoring, such as 1. Nor are scores that were counted in another way' },
+                    versions: {
+                      type: 'array',
+                      maxItems: 20,
+                      items: {
+                        type: 'object',
+                        required: ['commit', 'runs', 'found', 'missed', 'false_alarms', 'minutes', 'tokens'],
+                        properties: {
+                          commit: { type: 'string', description: 'The version of the lead' },
+                          runs: { type: 'integer', minimum: 2 },
+                          ...Object.fromEntries(Object.entries({ found: 'Real faults that it found', missed: 'Real faults that it missed', false_alarms: 'What it called a fault and is none' }).map(([name, description]) => [name, { type: 'object', required: ['mean', 'spread'], description: `${description}, over all runs`, properties: { mean: { type: 'number' }, spread: { type: 'number', description: 'The highest run minus the lowest' } } }])),
+                          minutes: { type: 'number', description: "Of the agents' work, all runs together, with this version's part of the scoring" },
+                          tokens: { type: ['integer', 'null'], description: 'Counted like the minutes. null if the agent counts none: the update then says so' },
+                          cost_usd: { type: 'number' },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: { 200: json({ type: 'object' }), 201: json({ type: 'object' }), ...errors },
+        },
+      },
       '/api/projects/{key}/bets': {
         parameters: [projectKey],
         get: {
@@ -1169,7 +1208,7 @@ export function buildOpenApi(baseUrl) {
       },
       '/api/projects/{key}/updates/{day}': {
         parameters: [projectKey, pathParam('day', 'Such as 2026-12-24, or latest'), { name: 'from', in: 'query', schema: { type: 'string', format: 'date' }, description: 'One update for all the days from this one on' }],
-        get: { summary: 'One of them: what changed, whether it helped, what needs a person, what comes next. Each item has refs to the task, bet, finding or page behind it', responses: { 200: json({ type: 'object' }), ...errors } },
+        get: { summary: 'One of them: what changed, whether it helped, what needs a person, what comes next. Each item has refs to the task, bet, finding or page behind it. pace: finished tasks, how many of them repaired the lead\'s own changes of the seven days before (repairs, share), bugs that don\'t say where they came from (unknown), the hours in which the lead ran and the computer was awake, and tasks per hour, with the same of the day before (before). exam: the scores that came in that day, if any', responses: { 200: json({ type: 'object' }), ...errors } },
       },
       '/api/projects/{key}/updates/{day}/page.html': {
         parameters: [projectKey, pathParam('day', 'Such as 2026-12-24, or latest'), { name: 'from', in: 'query', schema: { type: 'string', format: 'date' } }, { name: 'download', in: 'query', schema: { type: 'boolean' } }],

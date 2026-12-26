@@ -216,15 +216,18 @@ export class Rests {
     return { period: config.budget_period, from, until, minutes: Math.round(this.minutesOfTurns(projectId, from) * 10) / 10, tokens, cached_tokens, cost_usd };
   }
 
-  // Minutes that the agents' turns took from one moment on, up to another one or now. agents: only the turns of these.
-  minutesOfTurns(projectId, from, until = null, agents = null) {
+  // Minutes that the agents' turns took from one moment on, up to another one or now. agents: only the turns of these. without: times that don't
+  // count, as [from, to] in ms, none of which overlap. A turn that was on when the lead's program was killed has no end until its agent is back.
+  minutesOfTurns(projectId, from, until = null, agents = null, without = []) {
     const at = Date.now();
     const [first, last] = [Date.parse(from), until ? Date.parse(until) : at];
     const ms = this.q('SELECT agent, started_at, ended_at, naps FROM lead_clock WHERE project_id = ? AND (ended_at IS NULL OR ended_at >= ?)')
       .all(projectId, from)
       .filter((t) => !agents || agents.some((name) => same(name, t.agent)))
       .flatMap((t) => partsOf(t, t.ended_at ? Date.parse(t.ended_at) : at))
-      .reduce((sum, [a, b]) => sum + Math.max(0, Math.min(b, last) - Math.max(a, first)), 0);
+      .map(([a, b]) => [Math.max(a, first), Math.min(b, last)])
+      .filter(([a, b]) => b > a)
+      .reduce((sum, [a, b]) => sum + b - a - without.reduce((n, [c, d]) => n + Math.max(0, Math.min(b, d) - Math.max(a, c)), 0), 0);
     return ms / 60_000;
   }
 

@@ -4,13 +4,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fakeGitHub, hosted } from './fake-git-host.js';
-import { startServer, tempRepo } from './helpers.js';
+import { lacking, startServer, tempRepo } from './helpers.js';
 import { followMain } from '../scripts/deliver.js';
 import { newRounds, ownBranch, whereRoundsGo } from '../scripts/lead.js';
 import { withFolder } from '../scripts/lead-folder.js';
 import { finalReviewers } from '../scripts/loop-bridge.js';
 import { runJob, runnerClient } from '../scripts/runner.js';
 import { createPlaces, createScaler } from '../scripts/runner-scale.js';
+import { buildTextPrompt } from '../scripts/text-protocol.js';
 import { HOME, KEY, roundKit, SETTINGS, TEAM } from './round-kit.js';
 import { borrows, workDir } from './runner-helpers.js';
 import { roundsOf, withoutPrivate } from '../src/rounds.js';
@@ -45,6 +46,8 @@ test('a finished round is checked, reviewed by an agent that built none of it, a
   assert.deepEqual(turn.lead_turn.versions, [{ folder: 'before', commit: repo.git('rev-parse', 'main') }, { folder: 'after', commit: repo.git('rev-parse', 'lead') }]);
   assert.match(turn.guidance, /do the parts work together\? Does it fit the brief.*upgraded to it/);
   assert.equal(turn.tasks[0].task, task);
+  const prompt = buildTextPrompt(turn, { project: key, agent: 'bob', dir: '/tmp/x' });
+  assert.deepEqual(lacking(prompt, turn, ['round', 'tasks', 'checks']), [], 'its text agent knows what is in the round (KB-272)');
   await answer(turn, 'bob', { verdict: 'pass', reason: 'Tried it, and an old board opens.' });
   assert.equal(onMain(repo, 'one.txt'), false, 'not before the runner has merged it');
 
@@ -108,6 +111,7 @@ test('what others put on main is merged and checked first, and a round that fail
   const fix = (await s.call('GET', `/api/tasks?project=${key}&status=todo`)).body;
   const [made] = [fix.tasks ?? fix].flat();
   assert.match(made.title, /Fix what keeps round 1 from main: test fails/);
+  assert.equal((await get(made.key)).caused_by, 'older', 'the main branch fails by itself, so nothing in the round brought it in');
 });
 
 // A check that fails on the runs of a round in `fails`, counted from 1. The merge of a task and a round both run in merge-* folders, so it only counts where
@@ -129,6 +133,7 @@ test('a check that fails on a round and passes when run again makes no fix task,
   assert.deepEqual((await s.call('GET', `/api/tasks?project=${key}&status=todo`)).body, []);
   const turn = await next(key, 'bob');
   assert.match(JSON.stringify(turn), /"failed_first":true,"first_output":"ROUND-1-FAILED/);
+  assert.deepEqual(lacking(buildTextPrompt(turn, { project: key, agent: 'bob', dir: '/tmp/x' }), turn, ['checks']), []);
   await answer(turn, 'bob', { verdict: 'pass', reason: 'Chance.' });
   // And once more when it is merged.
   await run(key);
@@ -141,12 +146,59 @@ test('a check that fails on a round and passes when run again makes no fix task,
 test('a check that fails on a round both times makes the fix task as before', async () => {
   const broken = onRounds([1, 2]);
   const { key, repo } = await local({ checks: broken.checks });
-  await build(key, repo, { 'one.txt': '1\n' });
+  const task = await build(key, repo, { 'one.txt': '1\n' });
   repo.commit({ mark: 'x\n' }, 'by a person');
   assert.equal((await prepare(key)).state, 'changes');
   assert.equal(broken.ran(), 2);
   const [made] = (await s.call('GET', `/api/tasks?project=${key}&status=todo`)).body;
   assert.match(made.title, /Fix what keeps round 1 from main: test fails/);
+  // The main branch passes by itself, and nothing else is in the round.
+  const fix = await get(made.key);
+  assert.deepEqual([fix.caused_by, fix.criteria.map((c) => c.text)], [task, ['test passes']]);
+});
+
+test('where a round has more than one that could have broken a check, whoever fixes it is asked which', async () => {
+  for (const others of ['a second task', 'a commit by hand']) {
+    const { key, repo } = await local({ checks: onRounds([1, 2]).checks });
+    const tasks = [await build(key, repo, { 'one.txt': '1\n' })];
+    if (others === 'a second task') tasks.push(await build(key, repo, { 'two.txt': '2\n' }));
+    else {
+      repo.git('checkout', '-q', 'lead');
+      repo.commit({ 'hand.txt': 'x\n' }, 'By hand');
+      repo.git('checkout', '-q', 'main');
+    }
+    repo.commit({ mark: 'x\n' }, 'by a person');
+    assert.equal((await prepare(key)).state, 'changes', others);
+    const [made] = (await s.call('GET', `/api/tasks?project=${key}&status=todo`)).body;
+    const fix = await get(made.key);
+    assert.equal(fix.caused_by, undefined, others);
+    assert.deepEqual(fix.criteria.map((c) => c.text), ['test passes', 'caused_by names the finished task that brought this in, or says older']);
+    assert.ok(fix.description.includes(`The runner can't tell which task brought this in. The round has ${tasks.join(', ')}. Once you know, say it in \`caused_by\``), fix.description);
+  }
+  // A runner from before this says nothing of what is in the round, and one failure of the main branch leaves it open too.
+  const { rounds } = s.app.kanban;
+  assert.equal(rounds.causeOf({ round: { tasks: [] } }, [{ name: 'test' }]), null);
+  assert.equal(rounds.causeOf({ round: { tasks: ['A-1'] } }, [{ name: 'test', base_failed_first: true }]), null);
+  assert.equal(rounds.causeOf({ round: { tasks: ['A-1'] } }, [{ name: 'test' }, { name: 'ui', fails_on_base: true }]), null);
+});
+
+test('new work that a final review asks for names the finished task that brought it in, or says that it is older', async () => {
+  const { key, repo } = await local();
+  const task = await build(key, repo, { 'one.txt': '1\n' });
+  await prepare(key);
+  const turn = await next(key, 'bob');
+  assert.match(turn.guidance, /Say in caused_by which finished task brought it in, also one of an earlier round: .*git blame in after\/.*older: no finished task did/);
+  const fix = (title, caused_by) => ({ title, description: 'It stops.', criteria: ['It goes on'], ...(caused_by && { caused_by }) });
+  const send = (...fixes) => s.call('POST', `/api/lead/turns/${turn.lead_turn.id}/answer`, { answer: { verdict: 'changes', reason: 'They clash.', fixes } }, 'bob');
+  const open = (await s.call('POST', '/api/tasks', { project: key, title: 'Not begun' }, 'ann')).body.key;
+  for (const [given, why] of [[null, /fixes\[0\]\.caused_by: the finished task that brought it in, older if none did, or unknown/], ['XX-9', /fixes\[0\]\.caused_by: there is no task XX-9/], [open, /isn't finished, so it can't have brought a bug in/]]) {
+    const res = await send(fix('One', given));
+    assert.equal(res.status, 400);
+    assert.match(res.body.error, why);
+  }
+  assert.equal((await send(fix('One', task.toLowerCase()), fix('Two', 'Older'), fix('Three', 'unknown'))).status, 200);
+  const made = (await s.call('GET', `/api/tasks?project=${key}&status=todo`)).body;
+  assert.deepEqual(made.map((t) => [t.title, t.caused_by]).sort(), [['One', task], ['Three', 'unknown'], ['Two', 'older']]);
 });
 
 test('nothing is merged while the lead is paused, and a conflict with main becomes a task', async () => {
@@ -164,6 +216,7 @@ test('nothing is merged while the lead is paused, and a conflict with main becom
   assert.equal(repo.git('show', 'main:a.txt'), 'from a person');
   const { tasks } = (await s.call('GET', `/api/tasks?project=${key}&status=todo`)).body;
   assert.match(tasks?.[0]?.title ?? (await s.call('GET', `/api/tasks?project=${key}&status=todo`)).body[0].title, /conflicts with the main branch in a\.txt/);
+  assert.equal((await s.call('GET', `/api/tasks?project=${key}&status=todo`)).body[0].caused_by, 'older', 'what came from others on the main branch');
 });
 
 test('when every agent built a part, the round waits for one that built none', async () => {
@@ -290,8 +343,9 @@ for (const phase of ['before its review', 'when it is merged']) {
     const main = repo.git('rev-parse', 'main');
     assert.equal((await round(key)).state, early ? 'preparing' : 'merging');
     const log = (await run(key, s, { scaler: roomy() })).join('\n');
-    // Both runs of the round before anything starts beside it: the second one is alone too.
-    assert.deepEqual(ran(), ['merge failed', 'merge failed', 'verify passed'], log);
+    // Both runs of the round before anything starts beside it: the second one is alone too. So is the try of the main branch by itself, and where that
+    // fails too, it is run again.
+    assert.deepEqual(ran(), ['merge failed', 'merge failed', ...(early ? ['base passed'] : ['base failed', 'base failed']), 'verify passed'], log);
     assert.equal((await round(key)).state, 'changes', log);
     assert.equal(repo.git('rev-parse', 'main'), main, 'nothing landed');
     assert.equal((await get(task)).verification.state, 'passed');
@@ -1127,7 +1181,7 @@ test('a name in a commit message, one in an added line that is gone again, and a
   assert.doesNotMatch(`${pull.body}\n${published(host)}`, new RegExp(`Quiet Harbour|${other}|ghp_`));
 
   // Changes, a second push on top of the first, and the merge: the history never goes along.
-  await answer(await next(key, 'bob'), 'bob', { verdict: 'changes', reason: 'More.', fixes: [{ title: 'Add two', description: 'Two.', criteria: ['two.txt is there'] }] });
+  await answer(await next(key, 'bob'), 'bob', { verdict: 'changes', reason: 'More.', fixes: [{ title: 'Add two', description: 'Two.', criteria: ['two.txt is there'], caused_by: 'older' }] });
   await run(key, s, opts);
   const list = (await s.call('GET', `/api/tasks?project=${key}&status=todo`)).body;
   await build(key, repo, { 'two.txt': '2\n' }, { task: [list.tasks ?? list].flat()[0].key, opts });
@@ -1414,7 +1468,7 @@ test('what somebody else pushed to the branch of the rounds is left alone', asyn
   await build(key, repo, { 'one.txt': 'for Quiet Harbour\n' }, { opts });
   await build(key, repo, { 'one.txt': 'clean\n' }, { opts });
   assert.equal((await prepare(key, opts)).state, 'review');
-  await answer(await next(key, 'bob'), 'bob', { verdict: 'changes', reason: 'More.', fixes: [{ title: 'Add two', description: 'Two.', criteria: ['two.txt is there'] }] });
+  await answer(await next(key, 'bob'), 'bob', { verdict: 'changes', reason: 'More.', fixes: [{ title: 'Add two', description: 'Two.', criteria: ['two.txt is there'], caused_by: 'older' }] });
   await run(key, s, opts);
   const branch = host.pulls[0].head.ref;
   const theirs = elsewhere(branch, { 'theirs.txt': 'x\n' });
@@ -1559,5 +1613,6 @@ test('the pull request and the final review name the commits that no task brough
   assert.equal(body.split('Commits that belong to no task')[1].match(/^- /gm).length, 1);
   const turn = await next(key, 'bob');
   assert.match(JSON.stringify(turn), /commits_without_a_task.{0,80}not to be pushed yet/);
+  assert.deepEqual(lacking(buildTextPrompt(turn, { project: key, agent: 'bob', dir: '/tmp/x' }), turn, ['commits_without_a_task']), []);
   assert.equal(turn.history_stays_here, undefined);
 });

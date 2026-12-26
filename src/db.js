@@ -817,6 +817,28 @@ export const MIGRATIONS = [
 
   // KB-222: what the look-through before the push found in the files the last time, until it finds nothing.
   'ALTER TABLE rounds ADD COLUMN found TEXT;',
+
+  // KB-244: what is said of a bug when no finished task is named as its cause (caused_by_id): older (none brought it in) or unknown. And the
+  // results of the exam that compares versions of the lead (src/exams.js), one row for each version. scores: {found, missed, false_alarms}, each
+  // {mean, spread}. tokens: null where the agent's CLI counts none.
+  // against_id: the version that it is compared with.
+  `ALTER TABLE tasks ADD COLUMN no_cause TEXT;
+  CREATE TABLE exam_results (
+    id         INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    commit_sha TEXT NOT NULL,
+    cases      TEXT NOT NULL,
+    scoring    TEXT NOT NULL,
+    runs       INTEGER NOT NULL,
+    scores     TEXT NOT NULL,
+    minutes    REAL NOT NULL,
+    tokens     INTEGER,
+    cost_usd   REAL NOT NULL DEFAULT 0,
+    against_id INTEGER REFERENCES exam_results(id) ON DELETE SET NULL,
+    by         TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX exam_results_project ON exam_results (project_id, id);`,
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

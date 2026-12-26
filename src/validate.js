@@ -129,4 +129,8 @@ export function flag(value, field, fallback) {
   throw new ApiError(400, `${field} must be true or false`);
 }
 
+// What caused_by can say instead of a task. older: no finished task brought it in, as it was there before them or came from elsewhere.
+const NO_CAUSE = ['older', 'unknown'];
+export const noCause = (value) => NO_CAUSE.find((word) => word === String(value ?? '').trim().toLowerCase()) ?? null;
+
 export const same = (a, b) => String(a ?? '').toLowerCase() === String(b ?? '').toLowerCase();

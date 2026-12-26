@@ -4,10 +4,11 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadAgents } from '../scripts/agents.js';
 import { hostFacts, specFor } from '../scripts/lead-team.js';
+import { buildTextPrompt } from '../scripts/text-protocol.js';
 import { TEAM_ACTIVITY, teamHtml } from '../public/lead-team.js';
 import { MEASURES } from '../src/staffing.js';
 import { seatWords } from '../src/team-words.js';
-import { startServer, tempRepo } from './helpers.js';
+import { lacking, startServer, tempRepo } from './helpers.js';
 
 const BRIEF = { users: 'Solo builders with several agents', value: 'They come back to work they can trust', different: 'A second agent checks everything' };
 const CLIS = [
@@ -491,10 +492,11 @@ test('nothing finished for some minutes, or while nobody could work, is held aga
   later(key, 30);
   settle(key);
   assert.equal(result(), null, 'the load is lower, but nothing was finished: too early to say');
-  // An hour more, in which everybody was out of usage.
+  // An hour more, in which everybody was out of usage. The load of now is from after that.
   later(key, 60);
   finish(key, 'Task 0', 100);
-  sql("INSERT INTO lead_rests (project_id, why, note, cycle, in_a_row, started_at, until, ended_at) VALUES (?, 'usage', '', 0, 1, ?, ?, ?)", idOf(key), new Date(Date.now() - 70 * 60_000).toISOString(), new Date().toISOString(), new Date().toISOString());
+  const back = new Date(Date.now() - 60_000).toISOString();
+  sql("INSERT INTO lead_rests (project_id, why, note, cycle, in_a_row, started_at, until, ended_at) VALUES (?, 'usage', '', 0, 1, ?, ?, ?)", idOf(key), new Date(Date.now() - 70 * 60_000).toISOString(), back, back);
   settle(key);
   assert.equal(result(), null);
   finish(key, 'Task 1', 1);
@@ -562,7 +564,7 @@ test('a rest counts once, however many reasons it has, and not while the machine
   const now = Date.now();
   const at = (hours) => new Date(now - hours * 60 * 60_000).toISOString();
   const rest = (why, from, to) => sql('INSERT INTO lead_rests (project_id, why, note, cycle, in_a_row, started_at, until, ended_at) VALUES (?, ?, ?, 0, 1, ?, ?, ?)', idOf(key), why, '', at(from), at(to), at(to));
-  const rested = () => Math.round((staffing.restedSince(idOf(key), at(10), new Date(now).toISOString()) / 3_600_000) * 100) / 100;
+  const rested = () => Math.round(((awake.between(now - 10 * 3_600_000, now) - staffing.worked(idOf(key), at(10), at(0))) / 3_600_000) * 100) / 100;
   rest('usage', 12, 8);
   assert.equal(rested(), 2, 'only what is after the change');
   rest('budget', 9, 6);
@@ -777,4 +779,193 @@ test('what a person changes in the team while the lead decides on it stays', asy
   const told = await answer(turn, 'ann', { ...more(), agents: [{ agent: 'ann', cli: 'claude', model: 'opus' }, { agent: 'bob', cli: 'codex', roles: ['implement', 'review'] }, { agent: 'eve', cli: 'claude', model: 'sonnet', roles: ['review'] }, cy] });
   assert.equal(told.status, 200, JSON.stringify(told.body));
   assert.deepEqual(await names(key), ['ann', 'bob', 'eve', 'cy']);
+});
+
+// ------------------------------------------------------------- time in which the lead couldn't work is in no measure (KB-249)
+
+const ago = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
+const paused = (key, from, to) => {
+  for (const [status, minutes] of [['paused', from], ['running', to]]) sql("INSERT INTO activity (project_id, actor, action, detail, created_at) VALUES (?, 'human', 'loop_updated', ?, ?)", idOf(key), JSON.stringify({ status }), ago(minutes));
+};
+// Its program was heard last so long ago, and reports again now.
+const closed = async (key, minutes, { old = false } = {}) => {
+  const team = teamOf(key);
+  team.heard = team.program.at = ago(minutes);
+  if (old) delete team.heard;
+  s.app.kanban.leadTeam.save(idOf(key), team);
+  await sync(key);
+};
+const asleep = async (from, to, run) => {
+  const { naps } = s.app.kanban.awake;
+  const nap = { from: Date.now() - from * 60_000, to: Date.now() - to * 60_000 };
+  naps.push(nap);
+  try {
+    return await run();
+  } finally {
+    naps.splice(naps.indexOf(nap), 1);
+  }
+};
+
+test('a change is not looked at before the lead has worked for as long as it was given', async () => {
+  for (const [how, stop] of [
+    ['somebody had paused it', (key) => paused(key, 60, 0.01)],
+    ['its window was closed', (key) => closed(key, 60)],
+    ['its window was closed, and the board did not keep that yet', (key) => closed(key, 60, { old: true })],
+  ]) {
+    const key = await project(TEAM, { tasks: 5 });
+    finish(key, 'Task 0', 5);
+    assert.equal((await answer(await staffTurn(key), 'ann', more([cy]))).status, 200);
+    assert.equal(teamOf(key).changes[0].expects.before, 1);
+    // It ran for 5 minutes, and then for an hour it didn't.
+    const team = teamOf(key);
+    team.changes[0].at = ago(65);
+    s.app.kanban.leadTeam.save(idOf(key), team);
+    finish(key, 'Task 0', 70);
+    await stop(key);
+    settle(key);
+    assert.deepEqual([how, teamOf(key).changes[0].result, await names(key)], [how, null, ['ann', 'bob', 'cy']]);
+    // The time in which it does work counts: it is judged by that alone.
+    const worked = s.app.kanban.staffing.worked(idOf(key), teamOf(key).changes[0].at, new Date().toISOString()) / 60_000;
+    assert.ok(worked > 4.9 && worked < 5.5, `${how}: ${worked}`);
+    later(key, 56);
+    settle(key);
+    assert.deepEqual([how, teamOf(key).changes[0].result], [how, 'taken_back']);
+  }
+});
+
+test('rates before and after a change are of the time in which the lead could work', async () => {
+  const key = await project(TEAM, { tasks: 6 });
+  // Before the change: one task in the last hour of work, which a pause of three hours cuts in two.
+  finish(key, 'Task 0', 200);
+  paused(key, 190, 10);
+  assert.equal((await answer(await staffTurn(key), 'ann', more([cy]))).status, 200);
+  assert.equal(teamOf(key).changes[0].expects.before, 1);
+  // After it: two in 61 minutes of work, with two hours without its window in between.
+  sql("DELETE FROM activity WHERE project_id = ? AND action = 'loop_updated'", idOf(key));
+  const team = teamOf(key);
+  team.changes[0].at = ago(181);
+  team.unled = [[ago(150), ago(30)]];
+  s.app.kanban.leadTeam.save(idOf(key), team);
+  finish(key, 'Task 0', 185);
+  finish(key, 'Task 1', 160);
+  finish(key, 'Task 2', 5);
+  settle(key);
+  const [change] = teamOf(key).changes;
+  assert.equal(change.result, 'helped');
+  assert.ok(change.measured > 1.9 && change.measured < 2, String(change.measured));
+});
+
+test('waits, idle time, load and minutes of turns leave out the time in which the lead could not work', async () => {
+  const key = await project(TEAM, { tasks: 2 });
+  const id = idOf(key);
+  const seats = (await loopOf(key)).participants;
+  const measure = (name) => s.app.kanban.staffing.measure(id, name, ago(180), new Date().toISOString(), seats);
+  const [first, second] = s.app.kanban.q('SELECT id FROM tasks WHERE project_id = ? ORDER BY id').all(id).map((t) => t.id);
+  const log = (task, action, minutes) => sql('INSERT INTO activity (project_id, task_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)', id, task, 'ann', action, '{}', ago(minutes));
+  // One was handed in 10 minutes before the two hours of rest, and came through 10 minutes after them. The other waits since 5 minutes before.
+  log(first, 'submitted', 160);
+  log(second, 'submitted', 155);
+  log(first, 'verified', 20);
+  log(first, 'reviewed', 20);
+  sql("UPDATE tasks SET status = 'review' WHERE id = ?", second);
+  finish(key, 'Task 0', 20);
+  // ann's program was killed in the middle of a turn, so nothing ended that until she was back. bob worked all the time that there was.
+  const turn = (agent, from, to) => sql('INSERT INTO lead_clock (project_id, agent, action, started_at, ended_at) VALUES (?, ?, ?, ?, ?)', id, agent, 'implement', ago(from), ago(to));
+  turn('ann', 180, 30);
+  turn('bob', 180, 150);
+  turn('bob', 30, 0);
+  const team = teamOf(key);
+  team.load = [[ago(170), 4], [ago(100), 0.1], [ago(50), 0.1], [ago(10), 6]];
+  s.app.kanban.leadTeam.save(id, team);
+  const all = () => ['review_wait_minutes', 'check_wait_minutes', 'idle_share', 'load_per_cpu', 'agent_minutes_per_done_task'].map((name) => Math.round(measure(name) * 100) / 100);
+  // The first waited 140 minutes and the second 155; of 360 minutes for two agents, 210 had a turn.
+  assert.deepEqual(all(), [147.5, 147.5, 0.42, 2.55, 210], 'without any rest');
+  const without = [27.5, 27.5, 0.25, 5, 90];
+  const rest = (why) => sql('INSERT INTO lead_rests (project_id, why, note, cycle, in_a_row, started_at, until, ended_at) VALUES (?, ?, ?, 0, 1, ?, ?, ?)', id, why, '', ago(150), ago(30), ago(30));
+  for (const why of ['usage', 'budget']) {
+    rest(why);
+    assert.deepEqual(all(), without.with(1, 147.5), `${why}: the runner goes on with its checks then`);
+    sql('DELETE FROM lead_rests WHERE project_id = ?', id);
+  }
+  s.app.kanban.leadTeam.save(id, { ...teamOf(key), unled: [[ago(150), ago(30)]] });
+  assert.deepEqual(all(), without, 'its window was closed');
+  s.app.kanban.leadTeam.save(id, { ...teamOf(key), unled: [] });
+  paused(key, 150, 30);
+  assert.deepEqual(all(), without, 'paused');
+});
+
+test('a turn or a finished task from before a pause counts as if there had been none', async () => {
+  const key = await project(TEAM, { tasks: 5 });
+  // Nothing was finished in the three hours before the change, as somebody had paused the lead.
+  finish(key, 'Task 0', 185);
+  paused(key, 180, 0.5);
+  assert.equal((await answer(await staffTurn(key), 'ann', { ...more([cy]), expects: { measure: 'done_per_hour', check_after_minutes: 7 * 1440 } })).status, 200);
+  const standstill = () => s.app.kanban.staffing.standstill(idOf(key), teamOf(key).changes[0].at, new Date().toISOString());
+  assert.equal(standstill()?.long, false, 'something was finished in the last hour of work before it');
+  // bob began a task five minutes before the window was closed for an hour. That is no long one.
+  sql("DELETE FROM activity WHERE project_id = ? AND action = 'loop_updated'", idOf(key));
+  const team = teamOf(key);
+  team.changes[0].at = ago(135);
+  s.app.kanban.leadTeam.save(idOf(key), team);
+  finish(key, 'Task 0', 140);
+  sql('INSERT INTO lead_clock (project_id, agent, action, started_at) VALUES (?, ?, ?, ?)', idOf(key), 'bob', 'implement', ago(65));
+  assert.equal(standstill().long, false, 'an hour at one task');
+  await closed(key, 60);
+  assert.equal(standstill().long, true);
+});
+
+test('a long time without the program still counts after many short ones', async () => {
+  const key = await project();
+  const { leadTeam, staffing } = s.app.kanban;
+  const rested = () => Math.round(1440 - staffing.worked(idOf(key), ago(1440), new Date().toISOString()) / 60_000);
+  const start = Date.now() - 1440 * 60_000;
+  const at = (minute) => new Date(start + minute * 60_000).toISOString();
+  // 295 minutes, and then 300 times one minute in every three.
+  const gaps = (changes) => {
+    const team = { ...teamOf(key), unled: undefined, changes };
+    team.unled = leadTeam.withGap(team, at(5), at(300));
+    for (let i = 0; i < 300; i++) team.unled = leadTeam.withGap(team, at(310 + 3 * i), at(311 + 3 * i));
+    leadTeam.save(idOf(key), team);
+    return team.unled;
+  };
+  const free = gaps([]);
+  assert.deepEqual([free.length, free[0], free.at(-1)], [200, [at(5), at(300)], [at(1207), at(1208)]]);
+  assert.equal(rested(), 295 + 199);
+  assert.equal(gaps([{ at: at(0), result: null }]).length, 301, 'all of them are in the time of the change that is being tried');
+  assert.equal(rested(), 595);
+  const later_ = gaps([{ at: at(1000), result: null }]);
+  assert.deepEqual([later_.length, later_[0]], [200, [at(5), at(300)]]);
+  assert.equal(later_.filter(([, to]) => to >= at(1000)).length, 70, 'only from before it');
+  // A program that reports once in two minutes has one long gap.
+  let slow = [];
+  for (let i = 0; i < 50; i++) slow = leadTeam.withGap({ unled: slow }, at(2 * i), at(2 * i + 2));
+  assert.deepEqual(slow, [[at(0), at(100)]]);
+});
+
+test('time in which the machine slept is no gap of the program, but what it was awake for is', async () => {
+  const key = await project();
+  await asleep(480, 0.2, () => closed(key, 480.1));
+  assert.equal(teamOf(key).unled, undefined, 'it was awake for some seconds');
+  await asleep(420, 60, async () => {
+    await closed(key, 480);
+    assert.equal(teamOf(key).unled.length, 1);
+    assert.equal(Math.round(s.app.kanban.staffing.worked(idOf(key), ago(500), new Date().toISOString()) / 60_000), 20, 'each minute is taken off once');
+  });
+});
+
+// The first one on a real board was answered with "the data was not included in the request" (KB-272).
+test('the agent that decides sees everything that was measured, also what is new in there', async () => {
+  const key = await project();
+  const turn = await staffTurn(key);
+  const at = { project: key, agent: 'ann', dir: '/tmp/x' };
+  const prompt = buildTextPrompt(turn, at);
+  assert.deepEqual(lacking(prompt, turn, ['why_now', 'team_now', 'measures', 'time', 'record', 'computer', 'usage', 'clis', 'changes']), []);
+  assert.match(prompt, /## clis\n[\s\S]*"codex"[\s\S]*# How to work\n/);
+
+  const later = buildTextPrompt({ ...turn, not_there_yet: { seats: 7 }, words: 'Two\nlines', nothing: [], unknown: undefined, commits: { before: 'abc1234' } }, at);
+  assert.match(later, /## not_there_yet\n\{\n "seats": 7\n\}/);
+  assert.match(later, /## words\nTwo\nlines\n/);
+  assert.match(later, /## nothing\n\[\]\n/);
+  assert.doesNotMatch(later, /## unknown|abc1234/);
+  assert.equal(prompt.includes(turn.repo_path), false, 'it works in a folder of its own');
 });

@@ -63,12 +63,41 @@ export function cleaned(markdown, about) {
 }
 export const forHost = (markdown, about) => quiet(cleaned(markdown, about));
 
-// Without these subjects of commits, where it quotes them. One of a single word, or a short one, says nothing and could be anywhere.
+// Without these subjects of commits, where it quotes them: also with other quotation marks, dashes or line ends in between, and shortened. One of a single
+// word, or a short one, says nothing and could be anywhere. At least half of the words in a row count, and three; before or after "…", two.
 export function withoutSubjects(markdown, subjects) {
-  const quotes = subjects.map((s) => unmarked(s).trim().split(/\s+/)).filter((words) => words.length > 1 && words.join(' ').length >= 8);
+  const words = (text) => [...text.normalize('NFC').matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)];
+  const plain = (match) => match[0].toLowerCase().replaceAll('’', "'");
+  const quotes = subjects.map((s) => words(unmarked(s)).map(plain)).filter((all) => all.length > 1 && all.join(' ').length >= 8);
   if (!quotes.length) return markdown;
-  const any = quotes.sort((a, b) => b.join(' ').length - a.join(' ').length).map((words) => words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+'));
-  return quiet(unmarked(markdown).replace(new RegExp(any.join('|'), 'giu'), '(what a commit says that stays here)'));
+  const text = unmarked(markdown).normalize('NFC');
+  const said = words(text);
+  // What stands between two words of a quote is no word, and no new paragraph.
+  const follows = said.map((word, i) => i > 0 && !/\n\s*\n/.test(text.slice(said[i - 1].index + said[i - 1][0].length, word.index)));
+  const cut = /^[^\p{L}\p{N}\n]{0,3}(?:…|\.{3})/u;
+  const cutBefore = /(?:…|\.{3})[^\p{L}\p{N}\n]{0,3}$/u;
+  const taken = [];
+  for (const quote of quotes) {
+    const at = Map.groupBy(quote.keys(), (i) => quote[i]);
+    for (let i = 0; i < said.length; i++) {
+      let longest = 0;
+      for (const start of at.get(plain(said[i])) ?? []) {
+        let n = 1;
+        while (start + n < quote.length && i + n < said.length && follows[i + n] && plain(said[i + n]) === quote[start + n]) n++;
+        const end = said[i + n - 1].index + said[i + n - 1][0].length;
+        const shortened = (start === 0 && cut.test(text.slice(end, end + 6))) || (start + n === quote.length && cutBefore.test(text.slice(Math.max(0, said[i].index - 6), said[i].index)));
+        if (n === quote.length || n >= Math.max(3, Math.ceil(quote.length / 2)) || (n > 1 && shortened)) longest = Math.max(longest, n);
+      }
+      if (longest) taken.push([said[i].index, said[i + longest - 1].index + said[i + longest - 1][0].length]);
+    }
+  }
+  if (!taken.length) return markdown;
+  let [out, done] = ['', 0];
+  for (const [from, to] of taken.sort((a, b) => a[0] - b[0] || b[1] - a[1])) {
+    if (from >= done) out += `${text.slice(done, from)}(what a commit says that stays here)`;
+    done = Math.max(done, to);
+  }
+  return quiet(out + text.slice(done));
 }
 
 // At most max characters, up to the end of a line, without leaving a code block open.

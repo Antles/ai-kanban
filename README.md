@@ -806,6 +806,7 @@ POST   /api/projects/:key/loop/complete    POST /api/projects/:key/loop/verify
 GET    /api/projects/:key/bets             GET /api/projects/:key/bets/:id     (what the lead builds, and why)
 POST   /api/projects/:key/bets/:id/stop    (people only: work on it stops)
 POST   /api/projects/:key/bets/:id/delivered   (users have it now; "all" for every built one)
+GET    /api/projects/:key/exams            POST /api/projects/:key/exams       (scores of the exam that compares versions of the lead)
 GET    /api/projects/:key/rounds           (which commit on the main branch stands for which finished round of the lead)
 GET    /api/projects/:key/findings         POST /api/projects/:key/findings   (things seen that may matter to users)
 POST   /api/projects/:key/findings/history (looks for trouble that keeps coming back in the board's records)

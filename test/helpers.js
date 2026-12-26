@@ -1,5 +1,6 @@
 // Shared harness for feature test files: an in-memory server plus HTTP and MCP callers.
 import './quick-git.js';
+import './temp-folders.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -150,4 +151,13 @@ export function asBefore(file, words) {
   db.close();
   for (const end of ['', '-wal', '-shm']) fs.rmSync(file + end, { force: true });
   fs.renameSync(before, file);
+}
+
+// The texts, numbers and yes or no in what a turn has under these fields that its prompt lacks. For the prompts of the lead's text agents.
+export function lacking(prompt, turn, fields) {
+  const leaves = (v) => (v !== null && typeof v === 'object' ? Object.values(v).flatMap(leaves) : v === null ? [] : [v]);
+  return fields.flatMap((f) => {
+    if (turn[f] === undefined) return [`${f}: the turn itself has none`];
+    return [...(prompt.includes(`## ${f}\n`) ? [] : [f]), ...leaves(turn[f]).filter((v) => !prompt.includes(typeof v === 'string' ? JSON.stringify(v).slice(1, -1) : String(v))).map((v) => `${f}: ${v}`)];
+  });
 }

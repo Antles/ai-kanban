@@ -1,6 +1,7 @@
 // Pretend `claude`, `codex` and `agy`, found on the PATH like the real ones. They answer whether they are signed in, and take turns: they
 // write a brief, make a first check, accept each other's work, and find nothing when they look for evidence. In the folder above
 // theirs are state.json ({claude: {signed_in, pays, slow (ms for each turn)}}) and calls.jsonl, where each call is written down.
+import './temp-folders.js';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';

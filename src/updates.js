@@ -34,7 +34,7 @@ const MOST_LEARNED = 3;
 // Why the lead is paused, in letters, however full the day is: the board's own reasons end with what to do.
 const LONGEST_REASON = 600;
 // So many lines of each part stay, whatever else there is. What needs a person and what went wrong stay whole: both are a few lines at most.
-const KEEP = { needs: Infinity, changed: 3, results: 2, wrong: Infinity, learned: 1, next: 2, untested: 1 };
+const KEEP = { needs: Infinity, changed: 3, results: 2, wrong: Infinity, learned: 1, next: 2, untested: 1, numbers: Infinity };
 
 const handoffOf = (task) => JSON.parse(task.handoff ?? 'null') ?? {};
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -121,6 +121,15 @@ export class Updates {
     return { from, until: until > from ? until : from };
   }
 
+  // The days to compare with: the last one before on which the lead ran, or for a stretch the same number of days before it. {day, last, says}, or null.
+  before(projectId, day, last) {
+    const ago = (n) => new Date(Date.parse(day) - n * 24 * 3_600_000).toISOString().slice(0, 10);
+    const { day: ran } = this.q('SELECT MAX(day) AS day FROM lead_days WHERE project_id = ? AND day < ?').get(projectId, day);
+    if (day === last) return ran && { day: ran, last: ran, says: ran === ago(1) ? 'The day before' : `On ${ran}` };
+    const days = Math.round((Date.parse(last) - Date.parse(day)) / (24 * 3_600_000)) + 1;
+    return ran >= ago(days) ? { day: ago(days), last: ago(1), says: `The ${days} days before` } : null;
+  }
+
   // The lead ran on this day: an agent asked it for work.
   ran(projectId, at = Date.now()) {
     this.q('INSERT OR IGNORE INTO lead_days (project_id, day) VALUES (?, ?)').run(projectId, this.today(projectId, at));
@@ -136,7 +145,7 @@ export class Updates {
       if (day >= this.today(id, at)) continue;
       const project = this.q('SELECT * FROM projects WHERE id = ?').get(id);
       const span = this.span(id, day);
-      const data = { ...this.build(project, span), until: span.until };
+      const data = { ...this.build(project, { ...span, day, last: day }), until: span.until };
       this.q('UPDATE lead_days SET data = ?, made_at = ? WHERE project_id = ? AND day = ?').run(JSON.stringify(data), now(), id, day);
       this.kanban.emit('lead.updated', project.key, null, { actor: 'system' });
     }
@@ -168,7 +177,7 @@ export class Updates {
   }
 
   read(project, row) {
-    if (!row.data) return this.build(project, this.span(project.id, row.day));
+    if (!row.data) return this.build(project, { ...this.span(project.id, row.day), day: row.day, last: row.day });
     const { until, ...update } = JSON.parse(row.data);
     return update;
   }
@@ -183,7 +192,7 @@ export class Updates {
     const start = from && readDay(from, 'from');
     if (start && start > day) throw new ApiError(400, 'from is after the day it goes up to');
     if (start && start < day) {
-      return { project: project.key, name: project.name, day, from: start, ...this.build(project, { ...this.span(project.id, start, day), max: MAX_WORDS_LONG }) };
+      return { project: project.key, name: project.name, day, from: start, ...this.build(project, { ...this.span(project.id, start, day), day: start, last: day, max: MAX_WORDS_LONG }) };
     }
     const row = this.q('SELECT * FROM lead_days WHERE project_id = ? AND day = ?').get(project.id, day);
     if (!row) throw new ApiError(404, `The lead of ${project.key} didn't run on ${day}`);
@@ -210,10 +219,10 @@ export class Updates {
   }
 
   // Kept to a length: first by leaving out what matters least, and then by saying the rest shorter. A big bet is never left out.
-  fitted(project, { from, until, max = MAX_WORDS }) {
+  fitted(project, { max = MAX_WORDS, ...span }) {
     const scales = [1, 0.8, 0.65, 0.5, 0.35, 0.2, 0.12];
     for (const scale of scales) {
-      const update = this.collect(project, { from, until, scale });
+      const update = this.collect(project, { ...span, scale });
       const long = () => wordsToRead(update) > max;
       const { sections } = update;
       while (long()) {
@@ -226,7 +235,7 @@ export class Updates {
     }
   }
 
-  collect(project, { from, until, scale }) {
+  collect(project, { from, until, day, last, scale }) {
     const at = { project, from, until, cut: (words, n) => clip(words, Math.round(n * scale)), first: (words, n) => first(words, Math.round(n * scale)) };
     const tasks = this.q("SELECT * FROM tasks WHERE project_id = ? AND type <> 'epic' AND status = 'done' AND completed_at >= ? AND completed_at < ? ORDER BY completed_at, id").all(project.id, from, until);
     const now = this.q('SELECT * FROM bets WHERE project_id = ? ORDER BY number').all(project.id);
@@ -237,6 +246,8 @@ export class Updates {
     const told = new Set(); // results that are said where the change itself is
     const changed = this.changed(at, tasks, bets, results, told);
     const next = this.next(at, now);
+    const pace = this.pace(project, { from, until, day, last });
+    const exam = this.kanban.exams.between(project.id, from, until);
     const sections = [
       { id: 'needs', title: 'What needs you', items: this.needs(at, now) },
       { id: 'changed', title: 'What changed', items: changed },
@@ -245,10 +256,11 @@ export class Updates {
       { id: 'learned', title: 'What it learned', items: this.learned(at) },
       { id: 'next', title: "What's next", items: next },
       { id: 'untested', title: 'Not tested', items: this.untested(at, tasks) },
+      { id: 'numbers', title: 'Numbers', items: [...this.paceSaid(pace, scale < 0.5), ...this.examSaid(exam)] },
     ].filter((s) => s.items.length);
     const learned = sections.find((s) => s.id === 'learned');
     if (learned?.items.length > MOST_LEARNED) learned.more = learned.items.splice(MOST_LEARNED).length;
-    return { ...this.headline(at, { changes: tasks.filter((t) => !handoffOf(t).no_code), results, reached: bets.filter((b) => this.reachedIn(at, b)) }), sections, used: this.used(at) };
+    return { ...this.headline(at, { changes: tasks.filter((t) => !handoffOf(t).no_code), results, reached: bets.filter((b) => this.reachedIn(at, b)) }), sections, used: this.used(at), pace, ...(exam && { exam }) };
   }
 
   key(project, number) {
@@ -382,8 +394,7 @@ export class Updates {
   off(projectId, until) {
     const out = [];
     let since = null;
-    for (const { action, detail, created_at: at } of this.q("SELECT action, detail, created_at FROM activity WHERE project_id = ? AND action IN ('loop_started', 'loop_updated', 'loop_paused') AND created_at < ? ORDER BY created_at, id").all(projectId, until)) {
-      const status = { loop_started: 'running', loop_paused: 'paused' }[action] ?? JSON.parse(detail).status;
+    for (const { status, at } of this.statuses(projectId, until)) {
       if (status !== 'running') since ??= Date.parse(at);
       else if (since !== null) {
         out.push([since, Date.parse(at)]);
@@ -391,6 +402,23 @@ export class Updates {
       }
     }
     return since === null ? out : [...out, [since, Infinity]];
+  }
+
+  // What the loop was from when on, up to a time: [{status, at}].
+  statuses(projectId, until) {
+    return this.q("SELECT action, detail, created_at AS at FROM activity WHERE project_id = ? AND action IN ('loop_started', 'loop_updated', 'loop_paused', 'loop_completed') AND created_at < ? ORDER BY created_at, id")
+      .all(projectId, until)
+      .map(({ action, detail, at }) => ({ at, status: { loop_started: 'running', loop_paused: 'paused', loop_completed: 'completed' }[action] ?? JSON.parse(detail).status }));
+  }
+
+  // When the lead was meant to run, from one time to another and up to now, as [from, to] in ms. The time before its first start is none of it.
+  ranIn(projectId, from, until) {
+    const [first, last] = [Date.parse(from), Math.min(Date.parse(until), Date.now())];
+    const all = this.statuses(projectId, until).map(({ status, at }) => ({ status, at: Date.parse(at) }));
+    return all.flatMap(({ status, at }, i) => {
+      const [a, b] = [Math.max(first, at), Math.min(last, all[i + 1]?.at ?? Infinity)];
+      return status === 'running' && b > a ? [[a, b]] : [];
+    });
   }
 
   wrong({ project, from, until, cut }) {
@@ -405,7 +433,7 @@ export class Updates {
     if (warned.length) items.push({ text: `${warned[0].agent} reported a problem with its limits: ${stop(cut(warned[0].note, 160))}`, refs: [board] });
     const kept = this.q("SELECT d.said, t.number, t.status, t.title FROM deliveries d LEFT JOIN tasks t ON t.id = d.task_id WHERE d.project_id = ? AND d.state = 'failed' AND d.ended_at >= ? AND d.ended_at < ? ORDER BY d.id DESC").all(...within);
     if (kept.length) items.push({ text: `Finished work didn't reach your users${kept.length > 1 ? ` (${kept.length} tries)` : ''}: ${stop(cut(flat(this.kanban.deliveries.reason(kept[0].said) || 'the command failed'), 200))}${kept[0].number ? ` ${kept[0].status === 'done' ? 'That is fixed.' : 'That gets fixed first.'}` : ''}`, refs: [kept[0].number ? this.key(project, kept[0].number) : board] });
-    const web = this.q("SELECT COUNT(*) AS looks, SUM(COALESCE(json_extract(answer, '$.offline'), 0)) AS offline FROM lead_turns WHERE project_id = ? AND ended_at >= ? AND ended_at < ? AND status = 'done' AND kind = 'look' AND json_extract(about, '$.look') = 'research'").get(...within);
+    const web = this.q("SELECT COUNT(*) AS looks, SUM(COALESCE(json_extract(answer, '$.offline'), 0)) AS offline FROM lead_turns WHERE project_id = ? AND ended_at >= ? AND ended_at < ? AND status = 'done' AND kind = 'look' AND json_extract(about, '$.look') IN ('research', 'ways')").get(...within);
     if (web.offline) items.push({ text: `No page opened at ${web.offline < web.looks ? `${web.offline} of its ${web.looks} looks` : web.looks > 1 ? `any of its ${web.looks} looks` : 'its look'} on the web.`, refs: [board] });
     for (const [why, says] of [['budget', 'its budget was used up'], ['usage', 'no agent could work']]) {
       // A rest is over at the time it was for. ended_at can be much later: it is when an agent next asked for work, such as after a night asleep.
@@ -483,6 +511,43 @@ export class Updates {
       .map((t) => ({ t, untested: handoffOf(t).untested }))
       .filter((x) => x.untested)
       .map(({ t, untested }) => ({ text: stop(cut(untested, 150)), refs: [this.key(project, t.number)] }));
+  }
+
+  // How much of the finished work repaired the lead's own recent changes, and how fast tasks get finished (Scores.pace), with the same of the
+  // days before in `before`. A time in which nothing was finished and the lead hardly ran is nothing to compare with.
+  pace(project, { from, until, day, last }) {
+    const counted = this.kanban.scores.pace(project.id, from, until);
+    const now = { ...counted, repaired: counted.repaired.map((n) => `${project.key}-${n}`) };
+    const earlier = day && this.before(project.id, day, last);
+    const span = earlier && this.span(project.id, earlier.day, earlier.last);
+    const then = span && this.kanban.scores.pace(project.id, span.from, span.until);
+    if (!then || (!then.finished && then.per_hour === null)) return now;
+    const { repaired: _, ...numbers } = then;
+    return { ...now, before: { says: earlier.says, from: earlier.day, to: earlier.last, ...numbers } };
+  }
+
+  // short: for a day with too much else to say.
+  paceSaid(pace, short) {
+    const { finished, unknown, hours, per_hour: rate, repaired, before } = pace;
+    if (!finished && rate === null) return [];
+    const share = (p) => (p.repairs ? `${p.repairs} of ${p.finished} (${Math.round(p.share * 100)}%)` : `${short || p === before ? 0 : 'None'} of ${p.finished}`);
+    const main = !finished ? `No task was finished in ${plural(hours, 'hour')}.` : short ? `Own changes repaired: ${share(pace)}.` : `${share(pace)} finished ${finished === 1 ? 'task' : 'tasks'} repaired the lead's own changes of the 7 days before.`;
+    const gap = !unknown ? '' : short ? ` Causes missing: ${unknown}.` : ` ${plural(unknown, "bug doesn't", "bugs don't")} say where ${unknown === 1 ? 'it' : 'they'} came from.`;
+    const speed = finished && rate !== null ? ` ${short ? 'Per hour' : 'Tasks finished per hour'}: ${rate}.` : '';
+    const then = before ? ` ${before.says}: ${[before.finished ? share(before) : 'no task finished', before.finished && before.per_hour !== null && `${before.per_hour} per hour`].filter(Boolean).join(', ')}.` : '';
+    return [{ text: `${main}${gap}${speed}${then}`, refs: repaired.length ? repaired.slice(0, 3).map((task) => ({ label: task, task })) : [{ label: 'Lead view', view: 'lead' }] }];
+  }
+
+  // The exam's scores with those of the last version, how far its runs lay apart, and what it cost. Nothing where none came in.
+  examSaid(exam) {
+    if (!exam) return [];
+    const one = (n) => Math.round(n * 10) / 10;
+    const withSpread = ({ mean, spread }) => `${one(mean)} (spread ${one(spread)})`;
+    const said = (e) => `${withSpread(e.found)} of ${one(e.found.mean + e.missed.mean)} faults found, ${withSpread(e.false_alarms)} false alarms`;
+    const { against, cost } = exam;
+    const last = against ? `The last version, ${against.commit.slice(0, 10)}: ${said(against)}.` : 'No earlier version was scored on the same cases.';
+    const uncounted = cost.uncounted ? ` Not in it: the tokens of ${plural(cost.uncounted, 'version')}, which nobody counted.` : '';
+    return [{ text: `Exam of version ${exam.commit.slice(0, 10)}, ${exam.runs} runs: ${said(exam)}. ${last} The exam cost ${usedText(cost) || 'nothing that anybody measured'}.${uncounted}`, refs: [{ label: 'Lead view', view: 'lead' }] }];
   }
 
   used({ project, from, until }) {

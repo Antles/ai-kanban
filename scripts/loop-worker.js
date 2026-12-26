@@ -14,7 +14,7 @@ import { endGroup, killGroup } from './processes.js';
 import { TurnNote } from './turn-note.js';
 import { restAfter } from './loop-agent-runner.js';
 import { forgetWorktree, fromHost, git, sweepCheckouts, withCheckout } from './runner.js';
-import { applyPlan, buildTextPrompt, parseReply, repairPrompt } from './text-protocol.js';
+import { applyPlan, buildTextPrompt, parseReply, repairPrompt, unnamedWords } from './text-protocol.js';
 
 const OUTPUT_KEEP = 4 * 1024 * 1024;
 const BEAT_MS = 60_000;
@@ -328,6 +328,9 @@ export function createWorker(opts, spec, deps = {}) {
       const verdict = reply.verdict === 'reject' ? 'changes' : reply.verdict;
       if (!verdict) return 'it gave no verdict';
       if (verdict === 'changes' && !reply.feedback) return 'it asked for changes without saying which';
+      // Accepting publishes these words, so silence isn't agreement.
+      const unsaid = verdict === 'accept' ? unnamedWords(task.handoff?.ordinary_words, reply) : [];
+      if (unsaid.length) return `it accepted the work without saying that it agrees to these words: ${unsaid.join(', ')}`;
       await api('POST', `${taskUrl(task.key)}/review`, { verdict, feedback: reply.feedback || 'Accepted without comment.', ...(reply.lesson && { lesson: reply.lesson }) });
       return null;
     }

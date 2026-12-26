@@ -75,7 +75,7 @@ export const TEAM_TURNS = {
     guidance: () =>
       'You decide how many agents work, on which CLI and model, and with which roles: more builders while much is ready, a stronger model for a hard task, a cheaper one for small fixes, or another company’s model to challenge and review. ' +
       '"why_now" says what shows that the team may not fit. "team_now", "time", "record", "computer", "usage" and "clis" have what was measured here. Where something says that it isn’t known, don’t assume it. ' +
-      'To change the team, give all the agents that the lead’s program runs in "agents", also those that stay as they are (agents that somebody opens themselves are left alone, and you don’t list them), say in "why" why, and in "expects" what it should bring: one of "measures", and after how many minutes to look. The board measures the same length of time before and after, and takes the change back if the number didn’t get better. ' +
+      'To change the team, give all the agents that the lead’s program runs in "agents", also those that stay as they are (agents that somebody opens themselves are left alone, and you don’t list them), say in "why" why, and in "expects" what it should bring: one of "measures", and after how many minutes to look. The board measures the same length of time before and after, without time in which the lead couldn’t work (asleep, paused, its window closed, out of usage), and takes the change back if the number didn’t get better. ' +
       'To leave the team as it is, say why in "keep" and leave the rest out. Look at "changes" first: don’t try again what was taken back, unless what it was tried on has changed. ' +
       'Take on only a CLI and a model that "clis" lists as ready. One that costs money for each use only works once a person has set a limit, so you can’t add it without one. Keep to what the brief rules out under off_limits. ' +
       'Nobody accepts their own work, so whoever builds needs another agent that reviews. An agent with the role final only reviews finished rounds, as a whole, before they go to the main branch, and is idle in between: list it too, as it takes one that built none of a round. An agent that is there and that you give no roles keeps its own. You can’t change what a CLI is allowed to do on the computer: if "held_back_by_permissions" costs a lot, say so to the person in your "why" or "keep". ' +
@@ -266,34 +266,69 @@ export class Staffing {
     return average((team.load ?? []).filter(([at]) => at >= from).map(([, load]) => load));
   }
 
-  // Where the last `ms` of awake time up to `to` began.
-  awakeBefore(to, ms) {
-    return iso(this.kanban.awake.before(ms, Date.parse(to)));
+  // When the lead couldn't work up to a time, as [from, to] in ms, in order and apart from each other: nobody could (usage), a budget was used up,
+  // somebody had paused it, or its program didn't run, as when its window was closed. No change of the team is to blame for that. Several can be
+  // so at once. runner: only when its runner couldn't work either. That one goes on while the agents are out, and ends with the program, which a
+  // pause ends too.
+  restsOf(projectId, until, { runner = false } = {}) {
+    const rests = runner ? [] : this.q("SELECT started_at, COALESCE(ended_at, until) AS ended FROM lead_rests WHERE project_id = ? AND why IN ('budget', 'usage')").all(projectId).map((r) => [Date.parse(r.started_at), Date.parse(r.ended)]);
+    const unled = (this.of(projectId).unled ?? []).map((gap) => gap.map(Date.parse));
+    const out = [];
+    for (const [from, to] of [...rests, ...unled, ...this.kanban.updates.off(projectId, until)].filter(([a, b]) => b > a).sort((a, b) => a[0] - b[0])) {
+      const last = out.at(-1);
+      if (last && from <= last[1]) last[1] = Math.max(last[1], to);
+      else out.push([from, to]);
+    }
+    return out;
   }
 
-  // One measure over [from, to], or null when there is nothing to measure it on. seats: the team that worked then. Only time awake counts, as rates and waits would else
-  // look worse for every night that the machine slept through.
+  // Milliseconds from one time to another in which the lead could work: the machine was awake, and none of the rests was on.
+  worked(projectId, from, to, rests = this.restsOf(projectId, to)) {
+    const [first, last] = [Date.parse(from), Date.parse(to)];
+    const { awake } = this.kanban;
+    return rests.filter(([a, b]) => a < last && b > first).reduce((ms, [a, b]) => ms - awake.between(Math.max(a, first), Math.min(b, last)), awake.between(first, last));
+  }
+
+  // Where the last `ms` up to `to` began in which the lead could work.
+  workedBefore(projectId, to, ms) {
+    const { awake } = this.kanban;
+    let at = Date.parse(to);
+    let left = ms;
+    for (const [from, end] of this.restsOf(projectId, to).reverse()) {
+      if (from >= at) continue;
+      const between = awake.between(Math.min(end, at), at);
+      if (between >= left) break;
+      left -= between;
+      at = from;
+    }
+    return iso(awake.before(left, at));
+  }
+
+  // One measure over [from, to], or null when there is nothing to measure it on. seats: the team that worked then. Only time in which the lead
+  // could work counts, as rates and waits would else look worse for every night that the machine slept through, and for every pause.
   measure(projectId, name, from, to, seats) {
-    const awake = (a, b) => this.kanban.awake.between(Date.parse(a), Date.parse(b)) / MINUTE;
-    const hours = awake(from, to) / 60;
+    const rests = this.restsOf(projectId, to, { runner: name === 'check_wait_minutes' });
+    const waited = (a, b) => this.worked(projectId, a, b, rests) / MINUTE;
+    const hours = waited(from, to) / 60;
+    const minutesOf = (agents) => this.kanban.rests.minutesOfTurns(projectId, from, to, agents, rests);
     const done = () => this.q("SELECT COUNT(*) AS n FROM tasks WHERE project_id = ? AND type <> 'epic' AND status = 'done' AND completed_at >= ? AND completed_at <= ?").get(projectId, from, to).n;
     if (name === 'done_per_hour') return hours > 0 ? round(done() / hours) : null;
     if (name === 'review_wait_minutes' || name === 'check_wait_minutes') {
       const ends = name === 'review_wait_minutes' ? ['reviewed'] : ['verified', 'verify_failed'];
       const events = this.q(`SELECT task_id, action, created_at FROM activity WHERE project_id = ? AND action IN ('submitted', ${ends.map(() => '?')}) AND created_at <= ? ORDER BY id`).all(projectId, ...ends, to);
       const open = new Map();
-      const waited = [];
+      const waits = [];
       for (const e of events) {
         if (e.action === 'submitted') open.set(e.task_id, e.created_at);
         else if (open.has(e.task_id)) {
-          if (e.created_at >= from) waited.push(awake(open.get(e.task_id), e.created_at));
+          if (e.created_at >= from) waits.push(waited(open.get(e.task_id), e.created_at));
           open.delete(e.task_id);
         }
       }
       // What still waits counts with its age, or a queue that stands still would look like the best one.
       const inReview = new Set(this.q("SELECT id FROM tasks WHERE project_id = ? AND status = 'review'").all(projectId).map((t) => t.id));
-      for (const [task, at] of open) if (inReview.has(task)) waited.push(awake(at, to));
-      return average(waited);
+      for (const [task, at] of open) if (inReview.has(task)) waits.push(waited(at, to));
+      return average(waits);
     }
     if (name === 'accepted_first_round') {
       const settled = this.kanban.scores.submissions(projectId, from).filter((s) => s.first && s.outcome && s.at <= to);
@@ -303,13 +338,14 @@ export class Staffing {
       const turns = this.q('SELECT COUNT(*) AS n FROM lead_clock WHERE project_id = ? AND started_at >= ? AND started_at <= ?').get(projectId, from, to).n;
       return turns ? round(Math.min(1, this.failures(projectId, from, to).filter((f) => !f.tool).length / turns)) : null;
     }
-    const minutes = () => this.kanban.rests.minutesOfTurns(projectId, from, to);
     if (name === 'idle_share') {
       const names = workers(seats).map((p) => p.agent);
-      return names.length && hours > 0 ? round(Math.max(0, 1 - this.kanban.rests.minutesOfTurns(projectId, from, to, names) / (hours * 60 * names.length))) : null;
+      return names.length && hours > 0 ? round(Math.max(0, 1 - minutesOf(names) / (hours * 60 * names.length))) : null;
     }
-    if (name === 'load_per_cpu') return average((this.of(projectId).load ?? []).filter(([at]) => at >= from && at <= to).map(([, load]) => load));
-    if (name === 'agent_minutes_per_done_task') return done() ? round(minutes() / done()) : null;
+    // A computer on which nobody works has little load, whatever the team is.
+    const atRest = (at) => rests.some(([a, b]) => a < Date.parse(at) && Date.parse(at) < b);
+    if (name === 'load_per_cpu') return average((this.of(projectId).load ?? []).filter(([at]) => at >= from && at <= to && !atRest(at)).map(([, load]) => load));
+    if (name === 'agent_minutes_per_done_task') return done() ? round(minutesOf(null) / done()) : null;
     if (name === 'tokens_per_done_task') {
       const { n } = this.q('SELECT SUM(input_tokens + output_tokens) AS n FROM usage_reports WHERE project_id = ? AND created_at >= ? AND created_at <= ?').get(projectId, from, to);
       return n && done() ? Math.round(n / done()) : null;
@@ -341,7 +377,7 @@ export class Staffing {
     const seats = JSON.parse(loop.participants);
     const at = Date.now();
     const [dayAgo, to] = [iso(at - FACTS_WINDOW_MS), iso(at)];
-    const [awakeDay, awakeHour] = [this.awakeBefore(to, FACTS_WINDOW_MS), this.awakeBefore(to, NOW_WINDOW_MS)];
+    const [workedDay, workedHour] = [this.workedBefore(id, to, FACTS_WINDOW_MS), this.workedBefore(id, to, NOW_WINDOW_MS)];
     const failures = this.failures(id, dayAgo, to);
     const clock = this.q('SELECT agent, cli, model, action, started_at, ended_at FROM lead_clock WHERE project_id = ? AND started_at >= ?').all(id, dayAgo);
     const submissions = this.kanban.scores.submissions(id);
@@ -367,7 +403,7 @@ export class Staffing {
     const limited = config.budget_minutes || config.budget_tokens || config.budget_cost_usd;
     const seated = new Map(this.kanban.leadTeam.seats(this.kanban.projectRow(project.key), loop).map((s) => [s.agent.toLowerCase(), s]));
     const others = this.kanban.bets.otherLoops(this.kanban.projectRow(project.key));
-    const measured = Object.fromEntries(Object.entries(MEASURES).map(([name, m]) => [name, { is: m.is, better: m.better, last_hour: this.measure(id, name, awakeHour, to, seats), last_day: this.measure(id, name, awakeDay, to, seats) }]));
+    const measured = Object.fromEntries(Object.entries(MEASURES).map(([name, m]) => [name, { is: m.is, better: m.better, last_hour: this.measure(id, name, workedHour, to, seats), last_day: this.measure(id, name, workedDay, to, seats) }]));
     return {
       why_now: Object.values(about.signals),
       team_now: seats.map((p) => ({ ...p, ...(!p.cli && { opened_by_somebody: true }), state: seated.get(p.agent.toLowerCase())?.state })),
@@ -528,7 +564,7 @@ export class Staffing {
     const tried = !fills && (this.of(project.id).changes ?? []).findLast((c) => c.result === 'taken_back' && kindOf(c.to) === kindOf(next.seats) && signals.every((key) => c.signals.includes(key)) && Date.parse(ts) - Date.parse(c.ended_at) < NOT_AGAIN_MS);
     if (tried) problems.push(`agents: this team was tried for the same reasons and taken back at ${tried.ended_at}${tried.because ? `: ${tried.because}` : `, as ${tried.expects.measure} went from ${tried.expects.before} to ${tried.measured}`}. Choose another one, or say in keep why the team stays as it is`);
     if (problems.length) return {};
-    const baseline = this.measure(project.id, measure, this.awakeBefore(ts, minutes * MINUTE), ts, before);
+    const baseline = this.measure(project.id, measure, this.workedBefore(project.id, ts, minutes * MINUTE), ts, before);
     if (baseline === null) {
       problems.push(`expects.measure: there is nothing to measure ${measure} on in the last ${minutes} minutes, so nothing could be compared. Choose another measure, or a longer time`);
       return {};
@@ -590,35 +626,19 @@ export class Staffing {
     return true;
   }
 
-  // How long the lead stood still since then while the machine was awake, because nobody could work, a budget was used up, somebody had paused it
-  // or its program didn't run, as when its window was closed. No change of the team is to blame for that. Several can be so at once.
-  restedSince(projectId, from, ts) {
-    const rests = this.q("SELECT started_at, COALESCE(ended_at, until) AS ended FROM lead_rests WHERE project_id = ? AND why IN ('budget', 'usage')").all(projectId).map((r) => [Date.parse(r.started_at), Date.parse(r.ended)]);
-    const unled = (this.of(projectId).unled ?? []).map((gap) => gap.map(Date.parse));
-    let rested = 0;
-    let to = Date.parse(from);
-    for (const [began, ended] of [...rests, ...unled, ...this.kanban.updates.off(projectId, ts)].sort((a, b) => a[0] - b[0])) {
-      const [start, end] = [Math.max(began, to), Math.min(ended, Date.parse(ts))];
-      if (end <= start) continue;
-      rested += this.kanban.awake.between(start, end);
-      to = end;
-    }
-    return rested;
-  }
-
   // Whether tasks were finished before a change, none is since, and agents have work: {worked, long}, the time there was for it and whether it is
   // long enough to count, or null. What is blocked, or waits for a person or the runner, says nothing about the team.
   standstill(projectId, since, ts) {
     const finished = (from, to) => this.q("SELECT 1 FROM tasks WHERE project_id = ? AND type <> 'epic' AND status = 'done' AND completed_at >= ? AND completed_at <= ? LIMIT 1").get(projectId, from, to);
     if (finished(since, ts)) return null;
-    const worked = this.kanban.awake.since(since) - this.restedSince(projectId, since, ts);
-    if (!finished(this.awakeBefore(since, Math.max(worked, STILL_MS)), since)) return null;
+    const worked = this.worked(projectId, since, ts);
+    if (!finished(this.workedBefore(projectId, since, Math.max(worked, STILL_MS)), since)) return null;
     const { tasks, waiting_for: waits } = this.kanban.bets.team(projectId);
     if (!(tasks.ready + tasks.being_built + waits.review.tasks > 0)) return null;
     // Also one that was handed in not long ago: it still has to be reviewed and checked.
     const atOne = this.q("SELECT started_at, COALESCE(ended_at, ?) AS ended FROM lead_clock WHERE project_id = ? AND action = 'implement' AND (ended_at IS NULL OR ended_at >= ?)")
-      .all(ts, projectId, this.awakeBefore(ts, STILL_MS))
-      .some((t) => this.kanban.awake.between(Date.parse(t.started_at), Date.parse(t.ended)) >= LONG_TASK_MS);
+      .all(ts, projectId, this.workedBefore(projectId, ts, STILL_MS))
+      .some((t) => this.worked(projectId, t.started_at, t.ended) >= LONG_TASK_MS);
     return { worked, long: worked >= (atOne ? STILL_AT_A_LONG_TASK_MS : STILL_MS) };
   }
 
@@ -632,7 +652,9 @@ export class Staffing {
     const open = changes.find((c) => c.result === null);
     if (!open) return false;
     const { measure, check_after_minutes: minutes, before } = open.expects;
-    const ran = this.kanban.awake.since(open.at);
+    // Asked with every request for a turn. Rests only make it less, so there is mostly no need to look them up.
+    if (this.kanban.awake.since(open.at) < Math.min(minutes * MINUTE, STILL_MS)) return false;
+    const ran = this.worked(project.id, open.at, ts);
     const due = ran >= minutes * MINUTE;
     // The look may be days away. A lead that stands still doesn't wait for it.
     const early = !due && ran >= STILL_MS ? this.standstill(project.id, open.at, ts) : null;

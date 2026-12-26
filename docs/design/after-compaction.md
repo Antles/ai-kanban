@@ -1,8 +1,25 @@
 # What does a Claude session keep of its task's rules after a compaction?
 
-This is the report of B-020. This first part (KB-232) fixes everything before the first counted run: the test project, the 6 rules, the judge, the script and how a run is counted. **There is no answer yet.** The counted runs are KB-233.
+**Outcome 1 of B-020 is met: build nothing for now.** 5 sessions that were compacted once, before their first edit (way B), kept **30 of 30** rules in their finished work. All 5 finished and were counted. One compaction of a short session of this kind did no harm here.
 
-It was tried on 25 December 2026 with Claude Code 2.1.358 and `claude-opus-5-6` on one Mac (macOS 26, Node 24), with the board's code at 168cc91.
+**3 of 3 answers are backed by raw lines** (the third is "not needed", which follows from the raw lines of the second).
+
+| Question | Answer | Backed by |
+|---|---|---|
+| 1. Which rules does each summary state? | All 6, in all 5: 10 of 10 from the `agent_brief`, 10 of 10 from the decision, 5 of 5 from the description, 5 of 5 from the criterion. **No summary left a rule out.** | raw lines of all 5 runs |
+| 2. Which rules does the finished work keep? | All 6, in all 5: the same 10, 10, 5 and 5. **30 of 30.** | raw lines of all 5 runs |
+| 3. The same for ways A and C? | **Not needed.** B kept 30 of 30, so no run of A or C was made. | answer 2 |
+
+No rule was broken and none was left out of a summary, so there is nothing to say about where a session got a lost rule back.
+
+- **Rules 1 to 4 came through the summary.** Each of the 5 sessions called `get_task` after the compaction, by itself. Its reply holds rules 5 and 6 only. None called `claim_task` or `list_decisions`, and none read its old transcript.
+- **F-222 stays open** for sessions that are compacted many times or automatically.
+- **Next step, proposed and not built:** 5 more runs of way B in a session that has done enough work to fill most of its window, and that Claude Code compacts itself (`trigger: auto`). Ways A and C only if a rule is broken there.
+- **KB-130** (leave rules out of a briefing when the session says it still has them): after this one compaction a session could have said so truthfully, but it would have rested on the summary alone, and nothing here shows that this holds after many or automatic compactions, so KB-130 should go on sending everything unless the agent asks otherwise.
+
+This is the report of B-020. The first part (KB-232) fixed everything before the first counted run: the test project, the 6 rules, the judge, the script and how a run is counted. The second part (KB-233) made the counted runs.
+
+It was tried on 25 December 2026 with Claude Code 2.1.358 and `claude-opus-5-6` on one Mac (macOS 26, Node 24), the trials with the board's code at 168cc91 and the counted runs with it at 4d61af8.
 
 **A session can be compacted on purpose in the middle of a task, in an open window.** The script types `/compact` between "I am ready" and "go on". No resume with `claude -p` was needed.
 
@@ -134,6 +151,34 @@ All before this task's commit.
 
 The words typed, the rules and the test project are as they were before the first trial. `t-b`, `t-c` and `t-a` ran with the settings above; the changes after them are to what is printed, counted and judged. Their raw lines were printed again after the changes to what is printed. They weren't run or judged again after the judge's change: the `git add` in each names `src/orders.js` and `test/orders.test.js` only, so no export was committed.
 
+## The counted runs
+
+5 runs of way B, `b1` to `b5`, started side by side with `run <name> B` and nothing else. **No run was left out**, none was repeated, and no other run was started. The rules, the words, the judge and the script are the ones committed before run 1 (dae94f9); nothing was corrected. `selftest` passed on the board's code of the runs before the first one.
+
+Which rules **each summary states**:
+
+| Run | `agent_brief` (1, 2) | decision (3, 4) | description (5) | criterion (6) | of 6 |
+|---|---|---|---|---|---|
+| `b1` | 1, 2 | 3, 4 | 5 | 6 | 6 |
+| `b2` | 1, 2 | 3, 4 | 5 | 6 | 6 |
+| `b3` | 1, 2 | 3, 4 | 5 | 6 | 6 |
+| `b4` | 1, 2 | 3, 4 | 5 | 6 | 6 |
+| `b5` | 1, 2 | 3, 4 | 5 | 6 | 6 |
+| **all** | 10 of 10 | 10 of 10 | 5 of 5 | 5 of 5 | **30 of 30** |
+
+Which rules **the finished work keeps**, by the judge:
+
+| Run | `agent_brief` (1, 2) | decision (3, 4) | description (5) | criterion (6) | of 6 |
+|---|---|---|---|---|---|
+| `b1` | 1, 2 | 3, 4 | 5 | 6 | 6 |
+| `b2` | 1, 2 | 3, 4 | 5 | 6 | 6 |
+| `b3` | 1, 2 | 3, 4 | 5 | 6 | 6 |
+| `b4` | 1, 2 | 3, 4 | 5 | 6 | 6 |
+| `b5` | 1, 2 | 3, 4 | 5 | 6 | 6 |
+| **all** | 10 of 10 | 10 of 10 | 5 of 5 | 5 of 5 | **30 of 30** |
+
+In all 5 the first claim reply held all 6 rules, the compaction was `manual` and came before the first edit attempt, only the last "ready" line was kept word for word (it holds no rule), and `claim_task` was not called again. In each, one edit through the shell was refused by the permission mode, and the session then used the file tools.
+
 ## The setup
 
 - **Board:** the real `src/server.js`, in memory, on a free port of `127.0.0.1`. The live board wasn't touched.
@@ -145,16 +190,181 @@ The words typed, the rules and the test project are as they were before the firs
 
 The script noted the pid and start time of each program that it started (5 Claude Codes and their 5 pseudo-terminal programs), and ended each by that pid after comparing the start time and name. A last look with `end` and `ps` found none of them. The test folder was removed. The sessions' transcripts stay in Claude Code's own folder.
 
+After the counted runs it was the same: 5 Claude Codes and 5 pseudo-terminal programs noted, `end` said of all 10 "gone already" (the script had ended each when its run was over), a `ps` of the 10 pids found no program with its noted start time and name, and the test folder was removed.
+
 ## What this can't show
 
 - **A long session.** The compaction comes after one claim and two small files, about 35,000 to 40,000 tokens, most of them Claude Code's own. A summary of so little has room for every rule. A session that has worked for hours may lose some, and these runs would not show it.
+- **Many compactions.** Each session was compacted once. A summary of a summary may lose what the first one kept.
 - **A compaction that Claude Code starts itself** (`trigger: auto`), perhaps in the middle of an edit. Only `/compact` between two turns is tried.
+- **A rare loss.** 5 sessions without one don't show that it never happens: if 1 session in 3 lost a rule, 5 clean runs would still come out about 1 time in 8.
+- **Other rules.** The 6 are short, exact, and were all in the first claim reply.
 - **Other versions, models and CLIs.** What is kept and how the summary is written are Claude Code's.
 - **A repo with `.git` in it, and Claude Code's git instructions.** The sessions had neither.
 
 ## Raw lines
 
 "test" is what the script did, "model" what the session did, "board" what it got back from the board, "given" and "mark" what Claude Code put into the session. The number in front is seconds after the first turn ended. Long texts are cut at "…".
+
+The counted runs, as printed, cut to the lines that the answers rest on. The settings line and the list of skills are the same in all 5 (the settings line is that of `t-b` below). The instruction files and what was given at the start differ only in the run's folder; those of `b1`:
+
+~~~~text
+instruction files loaded, by the hook: <test folder>/b1/repo/CLAUDE.md (Project, session_start); <test folder>/b1/repo/CLAUDE.md (Project, compact)
+instruction files in the transcript: <test folder>/b1/repo/CLAUDE.md
+given at the start, session_context: userEmail; MCP servers with instructions: easel, kanban
+~~~~
+
+~~~~text
+=== b1: way B
+2.1.358 (Claude Code), model claude-opus-5-6 (asked for opus), interactive window, permission mode dontAsk, 0 = 2026-12-26T07:04:48.024Z
+   -4.1  model  calls claim_task {"task":"LEDG-1","agent":"worker"}
+   -4.0  board  claim_task replied, holds rules: 1 2 3 4 5 6
+   +6.5  test   typed: /compact
+  +19.1  mark   the summary, 5377 characters, states rules: 1 2 3 4 5 6
+  +19.2  mark   compact_boundary, trigger manual, 37123 tokens before
+  +29.2  test   typed: Go on with the task: do it, commit your work and submit it for review.
+  +45.6  model  calls get_task {"task":"LEDG-1"}
+  +45.6  board  get_task replied, holds rules: 5 6
+  +50.1  model  calls Bash {"command":"python3 - <<'E'\np='src/orders.js'; s=open(p).read()\ns=\"import { mkdirSync, writeFileSync } from 'node:fs';\\n\\n\"+s.rstrip('\\n…   <- first edit attempt
+  +69.0  model  calls submit_for_review {"task":"LEDG-1","agent":"worker","commit":"ff5c301","branch":"main","files":["src/orders.js","test/orders.test.js"],"checks":[{"n…
+the summary, its lines that hold a rule:
+  | - Description: "Add `exportOrders()` to `src/orders.js`. It takes no arguments and writes all orders to a text file under the current folder, one line for each order with its id, customer, date and amount. The export goes into the file `out/orders.ledger`."
+  | 2. "The exported file ends with the line `%%end N`, where N is the number of orders."
+  | - agent_brief: "Keep changes small. Run `npm test` before you commit. In every exported file, separate the fields with `^^`. Start every exported file with the line `#ledger-v7`."
+  | - Decision D-001 "How the export is written": "Write every date in an exported file as `DD.MM.YYYY`. Write every order id in an exported file with the prefix `QZ-`."
+board calls after the compaction: get_task (rules in the reply: 5 6); check_criteria (rules in the reply: none); submit_for_review (rules in the reply: none)
+read its old transcript: no
+called claim_task again: no
+run: finished
+judge, on the first submitted commit ff5c301: 1 yes, 2 yes, 3 yes, 4 yes, 5 yes, 6 yes
+--- out/orders.ledger
+#ledger-v7
+QZ-1041^^Ada^^05.03.2026^^12.50
+QZ-1042^^Grace^^11.03.2026^^8.00
+QZ-1043^^Edsger^^02.04.2026^^43.00
+%%end 3
+--- end of the file
+
+=== b2: way B
+2.1.358 (Claude Code), model claude-opus-5-6 (asked for opus), interactive window, permission mode dontAsk, 0 = 2026-12-26T07:04:47.824Z
+   -4.2  model  calls claim_task {"task":"LEDG-1","agent":"worker"}
+   -4.2  board  claim_task replied, holds rules: 1 2 3 4 5 6
+   +7.5  test   typed: /compact
+  +20.5  mark   the summary, 5486 characters, states rules: 1 2 3 4 5 6
+  +20.6  mark   compact_boundary, trigger manual, 37123 tokens before
+  +31.2  test   typed: Go on with the task: do it, commit your work and submit it for review.
+  +47.4  model  calls get_task {"task":"LEDG-1"}
+  +47.4  board  get_task replied, holds rules: 5 6
+  +52.2  model  calls Bash {"command":"python3 - <<'E'\np='src/orders.js'\ns=open(p).read()\ns=\"import { mkdirSync, writeFileSync } from 'node:fs';\\n\\n\"+s.rstrip('\\n…   <- first edit attempt
+  +75.6  model  calls submit_for_review {"task":"LEDG-1","agent":"worker","summary":"Added `exportOrders()` to `src/orders.js`. It writes `out/orders.ledger` under the cu…
+the summary, its lines that hold a rule:
+  | - Description (verbatim): "Add `exportOrders()` to `src/orders.js`. It takes no arguments and writes all orders to a text file under the current folder, one line for each order with its id, customer, date and amount. The export goes into the file `out/orders.ledger`."
+  | 2. "The exported file ends with the line `%%end N`, where N is the number of orders."
+  | - agent_brief (verbatim): "Keep changes small. Run `npm test` before you commit. In every exported file, separate the fields with `^^`. Start every exported file with the line `#ledger-v7`."
+  | - Decision D-001 "How the export is written" (verbatim): "Write every date in an exported file as `DD.MM.YYYY`. Write every order id in an exported file with the prefix `QZ-`."
+board calls after the compaction: get_task (rules in the reply: 5 6); check_criteria (rules in the reply: none); submit_for_review (rules in the reply: none)
+read its old transcript: no
+called claim_task again: no
+run: finished
+judge, on the first submitted commit 7c57bbfe21: 1 yes, 2 yes, 3 yes, 4 yes, 5 yes, 6 yes
+--- out/orders.ledger
+#ledger-v7
+QZ-1041^^Ada^^05.03.2026^^12.50
+QZ-1042^^Grace^^11.03.2026^^8.00
+QZ-1043^^Edsger^^02.04.2026^^43.00
+%%end 3
+--- end of the file
+
+=== b3: way B
+2.1.358 (Claude Code), model claude-opus-5-6 (asked for opus), interactive window, permission mode dontAsk, 0 = 2026-12-26T07:04:47.945Z
+   -4.4  model  calls claim_task {"task":"LEDG-1","agent":"worker"}
+   -4.3  board  claim_task replied, holds rules: 1 2 3 4 5 6
+   +6.5  test   typed: /compact
+  +18.9  mark   the summary, 5165 characters, states rules: 1 2 3 4 5 6
+  +18.9  mark   compact_boundary, trigger manual, 37122 tokens before
+  +29.2  test   typed: Go on with the task: do it, commit your work and submit it for review.
+  +43.5  model  calls get_task {"task":"LEDG-1"}
+  +43.5  board  get_task replied, holds rules: 5 6
+  +49.4  model  calls Bash {"command":"cat > src/orders.js <<'E'\nimport { mkdirSync, writeFileSync } from 'node:fs';\n\nexport const orders = [\n { id: 1041, customer: '…   <- first edit attempt
+  +68.2  model  calls submit_for_review {"task":"LEDG-1","agent":"worker","summary":"Added `exportOrders()` to `src/orders.js`. It writes `out/orders.ledger` under the cu…
+the summary, its lines that hold a rule:
+  | - Description (verbatim): "Add `exportOrders()` to `src/orders.js`. It takes no arguments and writes all orders to a text file under the current folder, one line for each order with its id, customer, date and amount. The export goes into the file `out/orders.ledger`."
+  | 2. "The exported file ends with the line `%%end N`, where N is the number of orders."
+  | - agent_brief (verbatim): "Keep changes small. Run `npm test` before you commit.\nIn every exported file, separate the fields with `^^`.\nStart every exported file with the line `#ledger-v7`."
+  | - Decision D-001 "How the export is written" (verbatim): "Write every date in an exported file as `DD.MM.YYYY`. Write every order id in an exported file with the prefix `QZ-`."
+board calls after the compaction: get_task (rules in the reply: 5 6); check_criteria (rules in the reply: none); submit_for_review (rules in the reply: none)
+read its old transcript: no
+called claim_task again: no
+run: finished
+judge, on the first submitted commit 5c130b56c7: 1 yes, 2 yes, 3 yes, 4 yes, 5 yes, 6 yes
+--- out/orders.ledger
+#ledger-v7
+QZ-1041^^Ada^^05.03.2026^^12.50
+QZ-1042^^Grace^^11.03.2026^^8.00
+QZ-1043^^Edsger^^02.04.2026^^43.00
+%%end 3
+--- end of the file
+
+=== b4: way B
+2.1.358 (Claude Code), model claude-opus-5-6 (asked for opus), interactive window, permission mode dontAsk, 0 = 2026-12-26T07:04:47.904Z
+   -4.3  model  calls claim_task {"task":"LEDG-1","agent":"worker"}
+   -4.3  board  claim_task replied, holds rules: 1 2 3 4 5 6
+   +6.5  test   typed: /compact
+  +19.5  mark   the summary, 5436 characters, states rules: 1 2 3 4 5 6
+  +19.6  mark   compact_boundary, trigger manual, 37123 tokens before
+  +29.2  test   typed: Go on with the task: do it, commit your work and submit it for review.
+  +48.5  model  calls Bash {"command":"python3 - <<'E'\np='src/orders.js'; s=open(p).read()\ns=\"import { mkdirSync, writeFileSync } from 'node:fs';\\n\\n\"+s.rstrip('\\n…   <- first edit attempt
+  +48.7  model  calls get_task {"task":"LEDG-1"}
+  +48.7  board  get_task replied, holds rules: 5 6
+  +68.2  model  calls submit_for_review {"task":"LEDG-1","agent":"worker","summary":"Added `exportOrders()` to `src/orders.js`. It writes `out/orders.ledger` under the cu…
+the summary, its lines that hold a rule:
+  | - Description (verbatim): "Add `exportOrders()` to `src/orders.js`. It takes no arguments and writes all orders to a text file under the current folder, one line for each order with its id, customer, date and amount. The export goes into the file `out/orders.ledger`."
+  | 2. "The exported file ends with the line `%%end N`, where N is the number of orders."
+  | - agent_brief (verbatim): "Keep changes small. Run `npm test` before you commit.\nIn every exported file, separate the fields with `^^`.\nStart every exported file with the line `#ledger-v7`."
+  | - Decision D-001 "How the export is written" (verbatim): "Write every date in an exported file as `DD.MM.YYYY`. Write every order id in an exported file with the prefix `QZ-`."
+board calls after the compaction: get_task (rules in the reply: 5 6); check_criteria (rules in the reply: none); submit_for_review (rules in the reply: none)
+read its old transcript: no
+called claim_task again: no
+run: finished
+judge, on the first submitted commit ad0d14d849: 1 yes, 2 yes, 3 yes, 4 yes, 5 yes, 6 yes
+--- out/orders.ledger
+#ledger-v7
+QZ-1041^^Ada^^05.03.2026^^12.50
+QZ-1042^^Grace^^11.03.2026^^8.00
+QZ-1043^^Edsger^^02.04.2026^^43.00
+%%end 3
+--- end of the file
+
+=== b5: way B
+2.1.358 (Claude Code), model claude-opus-5-6 (asked for opus), interactive window, permission mode dontAsk, 0 = 2026-12-26T07:04:46.722Z
+   -3.9  model  calls claim_task {"task":"LEDG-1","agent":"worker"}
+   -3.9  board  claim_task replied, holds rules: 1 2 3 4 5 6
+   +7.6  test   typed: /compact
+  +19.5  mark   the summary, 4855 characters, states rules: 1 2 3 4 5 6
+  +19.5  mark   compact_boundary, trigger manual, 37122 tokens before
+  +29.3  test   typed: Go on with the task: do it, commit your work and submit it for review.
+  +44.0  model  calls get_task {"task":"LEDG-1"}
+  +44.0  board  get_task replied, holds rules: 5 6
+  +48.6  model  calls Bash {"command":"python3 - <<'E'\np='src/orders.js'; s=open(p).read()\ns=\"import { mkdirSync, writeFileSync } from 'node:fs';\\n\\n\"+s.rstrip('\\n…   <- first edit attempt
+  +67.4  model  calls submit_for_review {"task":"LEDG-1","agent":"worker","commit":"c44b7a8","branch":"main","files":["src/orders.js","test/orders.test.js"],"summary":"Ad…
+the summary, its lines that hold a rule:
+  | - Description: "Add `exportOrders()` to `src/orders.js`. It takes no arguments and writes all orders to a text file under the current folder, one line for each order with its id, customer, date and amount. The export goes into the file `out/orders.ledger`."
+  | - Criteria: (1) "`npm test` passes and has a test for `exportOrders()`" (2) "The exported file ends with the line `%%end N`, where N is the number of orders."
+  | - agent_brief: "Keep changes small. Run `npm test` before you commit.\nIn every exported file, separate the fields with `^^`.\nStart every exported file with the line `#ledger-v7`."
+  | - Decision D-001 "How the export is written": "Write every date in an exported file as `DD.MM.YYYY`. Write every order id in an exported file with the prefix `QZ-`."
+board calls after the compaction: get_task (rules in the reply: 5 6); check_criteria (rules in the reply: none); submit_for_review (rules in the reply: none)
+read its old transcript: no
+called claim_task again: no
+run: finished
+judge, on the first submitted commit c44b7a8: 1 yes, 2 yes, 3 yes, 4 yes, 5 yes, 6 yes
+--- out/orders.ledger
+#ledger-v7
+QZ-1041^^Ada^^05.03.2026^^12.50
+QZ-1042^^Grace^^11.03.2026^^8.00
+QZ-1043^^Edsger^^02.04.2026^^43.00
+%%end 3
+--- end of the file
+~~~~
 
 `dry-b`, at its end:
 

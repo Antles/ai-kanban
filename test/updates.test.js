@@ -109,7 +109,7 @@ test('a day opens with what changed, and shows what did not help as plainly as w
   assert.equal(learned.text, '“Why Take back a glass” (checked, and it holds)', 'words from the web are shown as somebody else’s');
   assert.deepEqual(learned.refs.at(-1), { label: 'example.com', url: 'https://example.com/a?b=1' });
   for (const x of u.sections) for (const i of x.items) assert.ok(i.refs.length, `${x.id}: ${i.text}`);
-  assert.deepEqual(u.sections.map((x) => x.id), ['changed', 'learned', 'next', 'untested']);
+  assert.deepEqual(u.sections.map((x) => x.id), ['changed', 'learned', 'next', 'untested', 'numbers']);
 
   // What comes of taking it back.
   const undo = not.refs.at(-1).task;

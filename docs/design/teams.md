@@ -334,6 +334,8 @@ compares it with this section.
 | `GET /api/projects/:key/lead` | viewer | yes | no | |
 | `PATCH /api/projects/:key/brief` | member | yes | no | An agent never replaces a person's words |
 | `GET /api/projects/:key/rounds` | viewer | yes | no | |
+| `GET /api/projects/:key/exams` | viewer | yes | no | |
+| `POST /api/projects/:key/exams` | member | yes | no | For whoever ran the exam |
 | `GET /api/projects/:key/bets` | viewer | yes | no | |
 | `GET /api/projects/:key/bets/:id` | viewer | yes | no | |
 | `POST /api/projects/:key/bets/:id/stop` | member | no | no | Agents propose and challenge bets only in lead turns |

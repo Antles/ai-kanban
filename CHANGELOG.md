@@ -7,6 +7,17 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### New
 
+- **The lead also looks for better ways of working.** Beside what your users need, it now asks what has been measured to work better than how the project
+  is built and tested, and which method from somewhere else could solve what keeps going wrong. These looks take turns with the ones inside the project, so
+  research about users keeps two of three looks. A bet on how the work is done names the number it should move, such as minutes of agents for each
+  finished task, and is only accepted once somebody has measured that number. Nothing for you to do.
+- **Each daily update says how well the lead itself works.** A new last part, "Numbers", says how many of the finished tasks repaired something that the lead
+  had finished in the seven days before, and how many tasks it finished per hour, with the day before beside it. Time in which the lead was paused or the
+  computer slept doesn't count. If somebody ran the exam that compares versions of the lead and sent in its scores (`POST /api/projects/:key/exams`), the
+  update of that day has them too, with those of the last version, the spread and what it cost. For the first number, a bug has to say where it came from:
+  `caused_by` now also takes `older` (no finished task brought it in) and `unknown`. A final review of a round has to say it for new work that it asks for,
+  the board fills it in when a round fails its checks and it can tell, and an agent that makes a bug without it in a project with a lead gets a warning.
+  Update the runner with the board: an older one doesn't try the main branch by itself, so the board can tell less often. Nothing else for you to do.
 - **An exam for the project lead,** for whoever works on AI Kanban itself: `npm run exam` lets two versions of the lead review the same frozen cases, several
   times each, and says how many real faults each one found, its false alarms, minutes and tokens, and whether they differ by more than chance. It needs cases of your
   own and agents on a plan. [How it works](docs/design/lead.md#15-the-exam-is-this-version-of-the-lead-better-than-the-last-one). Nothing for you to do.
@@ -45,7 +56,8 @@ Each version says what changed and whether you need to do anything when you upgr
   or can't work, a budget that is nearly used up). It gets what was measured: what waits and how long, how each agent and model has done, what is refused for
   want of a permission, the CLIs and models on your computer and how you pay for them. It says what a change should bring, the board looks afterwards, and takes
   back one that didn't help. A change that leaves nobody who can build, review or plan, for one because an agent is out of usage, is taken back after ten
-  minutes, and one after which nothing gets finished any more after an hour (four while an agent is at a long task). An agent that stands in for one who is out of usage
+  minutes, and one after which nothing gets finished any more after an hour (four while an agent is at a long task). Time in which the lead couldn't work, for one because you
+  paused it or closed its window, counts neither for a change nor against it. An agent that stands in for one who is out of usage
   stays as long as that one is out, and what you change in the team while the lead decides on it stays too. The Lead view shows each change with its reason. It can't add a CLI that costs
   money without a limit of yours, can't leave work without somebody else to review it, and can't change what a CLI may do. `--agents` now means "start with
   these". To rule out a CLI, say so under "Off limits" in the brief. Start the lead again after the update, so that your computer reports what it has.
@@ -66,11 +78,12 @@ Each version says what changed and whether you need to do anything when you upgr
   A round waits and says why when its pull request was pointed at another branch, when somebody else pushed to the round's branch, and when the
   machine that took it lacks work that another one merged: then the other machine gets it. Update the runner on every machine with the board.
   Before a push it looks for names of the other projects on your board, your home folder and keys: found in the files, they stop it, and found only in
-  the history, that stays on your machine. **It can miss some**, so where others can read the repo, don't rely on it alone
+  the history, that stays on your machine. Names count in most spellings (`QuietHarbour`, `quiet-harbour`, `com.quiet.harbour.app`), inside a Japanese or
+  Korean sentence, and also those that a project had before. **It can miss some**, so where others can read the repo, don't rely on it alone
   ([what it doesn't catch](docs/design/lead.md#what-isnt-caught-before-a-push)). A project with an ordinary word as its name, such as Calendar, doesn't
   block rounds for good: a word that your main branch shows already is no finding, and for others an agent can say that it is only a word here, which another
-  agent has to agree to. You see those words in the project's settings (`ordinary_words`) and can take them out. What is found twice in a row holds the round and
-  says what to do. Commits that no task brought are named to the final review, and in the pull request unless their history stays here: then
+  agent has to agree to, or you, by moving that task to Done. You see those words in the project's settings (`ordinary_words`) and can take them out.
+  What is found twice in a row holds the round and says what to do. Commits that no task brought are named to the final review, and in the pull request unless their history stays here: then
   it says only how many there are. A lead that is running already needs a restart to get its `final-review` agent; until then its rounds
   wait and say so. That agent is in the Team card. Taken out there, it comes back at the lead's next start, unless `merge_rounds` is off.
 - **Testing several accepted merges together.** A project with `merge_queue` can set `merge_batch_size` (default `1`, off; up to `20`) so
@@ -214,6 +227,10 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### Fixed
 
+- **The agents of `npm run lead` see the numbers for a decision about the team, and what is in a round that they review.** The board gathered both, but
+  the text that the agent got left them out: the first team decisions rested on nothing, and the last review before the main branch didn't know the
+  round's tasks, the commits that no task brought, or the checks that passed only when they ran again. What the board gives a turn is now always in
+  the text, also when it is new. Nothing for you to do.
 - An urgent task no longer waits for its check behind every ordinary one that was handed in before it. The runner still takes merges and a lead's
   finished rounds first. Then it goes by the priority of the task, and the older one goes first among equals. Each level of priority counts as an
   hour of waiting (time asleep doesn't count), so work of low priority still gets its turn when more urgent work keeps coming. Nothing for you to do.
