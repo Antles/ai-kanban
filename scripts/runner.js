@@ -40,6 +40,7 @@ import { createPlaces, createScaler } from './runner-scale.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUTPUT_KEEP = 64 * 1024;
+const OUTPUT_SENT = 4000;
 // Names of failed tests that the board gets for one check.
 const NAMES_SENT = 20;
 const HEARTBEAT_MS = 20_000;
@@ -467,9 +468,9 @@ async function checksAlone(job, dir, opts, log) {
   return runChecks(job, dir, opts, log);
 }
 
-// Which of the failed checks also fail on the base branch, so this work isn't to blame for them. The same check is not enough: where the output
-// names the failed tests, all that fail with this work have to fail there too (compareFailures). One failure there may be chance, so it runs
-// there once more. Notes on each check how it went there (`on_base`), and that it is the base's own failure (`fails_on_base`), or passed there when
+// Which of the failed checks also fail on the base branch, so the work waits until that is repaired. The same check is not enough: where the output
+// names the failed tests, one that fails with this work has to fail there too (compareFailures). What this work breaks itself shows once the base
+// branch is good again. One failure there may be chance, so it runs there once more. Notes on each check how it went there (`on_base`), and that it is the base's own failure (`fails_on_base`), or passed there when
 // run again (`base_failed_first`), or fails there on something else, with the tests that only fail with this work (`only_here`).
 async function brokenOnBase(job, baseSha, failed, opts, log) {
   if (!job.compare_base || !failed.length) return [];
@@ -497,12 +498,14 @@ async function brokenOnBase(job, baseSha, failed, opts, log) {
   return broken;
 }
 
-// What the board gets of a check: not every failed test, which can be thousands.
+// What the board gets of a check: not every failed test, which can be thousands, and no more output than it keeps. It refuses a result that is
+// too large, and then nobody would learn how the checks went.
 const forBoard = ({ failed_tests: _, ...run }) => ({
   ...run,
+  ...(run.output_tail && { output_tail: run.output_tail.slice(-OUTPUT_SENT) }),
   ...(run.rerun && { rerun: forBoard(run.rerun) }),
   ...(run.beside_others && { beside_others: forBoard(run.beside_others) }),
-  ...(run.on_base?.rerun && { on_base: { ...run.on_base, rerun: forBoard(run.on_base.rerun) } }),
+  ...(run.on_base && { on_base: { ...forBoard(run.on_base), failed_tests: run.on_base.failed_tests } }),
 });
 
 // ------------------------------------------------------------------ jobs

@@ -219,8 +219,8 @@ Each version says what changed and whether you need to do anything when you upgr
   hour of waiting (time asleep doesn't count), so work of low priority still gets its turn when more urgent work keeps coming. Nothing for you to do.
 - **Work that breaks a test itself is no longer taken for a broken base branch** because the base branch happens to fail something else at that moment. When a
   check fails on both, the runner now compares the tests that failed, where the output names them (Node's own runner, TAP, Jest, Vitest, pytest, unittest, Go,
-  Cargo and .NET). A test that only fails with the work sends it back to its author, and the message names it. The rest waits for the base branch only
-  when the same tests fail there, both times. The task "Fix the base branch" now quotes what the check printed on the base branch, not on the work, and
+  Cargo and .NET). Work whose failed tests all pass there goes back to its author, and the message names them. It waits for the base branch only
+  when at least one of them fails there too, both times. The task "Fix the base branch" now quotes what the check printed on the base branch, not on the work, and
   the job keeps both. Any other output is compared as a whole, as before. Update the runner with the board.
 - An agent with board tools that `npm run loop` or `npm run lead` starts is told how to get its briefing: `claim_task` for building, `claim_review` for
   a review. Its prompt said to read the briefing and the decisions, but had neither, and `get_task`, which most agents called, leaves out the project's

@@ -13,6 +13,7 @@ const NODE = ['--disable-warning=ExperimentalWarning'];
 const START_MS = 30_000;
 // A worker that is told to stop ends its agent and hands back first (HAND_BACK_MS in loop-bridge.js).
 const STOP_MS = 10_000;
+const PORTS = 5;
 const OUTPUT_KEEP = 256 * 1024;
 
 // What may be shown to whoever runs the exam, and saved. Any other error can quote a case, so the exam doesn't show its words.
@@ -70,18 +71,29 @@ function start(code, args, { env = {}, note, output = false }) {
   return program;
 }
 
-// The board of a version, with nothing on it. Never the live one: it gets a free port and a new file for its data.
-export async function openBoard(code, { data, note }) {
-  const port = await freePort();
-  const url = `http://127.0.0.1:${port}`;
+// Starts the board on a port. Null if somebody took the port in the meantime. It is up once it says so itself: whatever answers on the port could
+// be another exam's board, or a real one.
+async function startOn(port, code, { data, note }) {
   const env = { HOST: '127.0.0.1', PORT: String(port), DB_PATH: path.join(data, 'kanban.db'), BACKUP_DIR: path.join(data, 'backups'), BACKUP_HOURS: '0' };
-  const program = start(code, ['src/index.js'], { env, note });
-  const healthy = () => fetch(`${url}/api/health`, { signal: AbortSignal.timeout(2000) }).then((res) => res.ok, () => false);
-  for (const until = Date.now() + START_MS; !(await healthy()); await new Promise((r) => setTimeout(r, 50))) {
+  const program = start(code, ['src/index.js'], { env, note, output: true });
+  for (const until = Date.now() + START_MS; !program.said.includes(`AI Kanban listening on http://localhost:${port}\n`); await new Promise((r) => setTimeout(r, 50))) {
     if (!program.over && Date.now() < until) continue;
     await program.stop();
+    if (/EADDRINUSE|Port \d+ is taken/.test(program.said)) return null;
     throw new Shown("the board of this version didn't start");
   }
+  return program;
+}
+
+// The board of a version, with nothing on it. Never the live one: it gets a free port and a new file for its data.
+export async function openBoard(code, { data, note, port: pick = freePort }) {
+  let port, program;
+  for (let left = PORTS; left && !program; left--) {
+    port = await pick();
+    program = await startOn(port, code, { data, note });
+  }
+  if (!program) throw new Shown(`the board of this version found no free port in ${PORTS} tries`);
+  const url = `http://127.0.0.1:${port}`;
   // person: as somebody at the page. What the board answers to a refused call can quote the case, so only the call is named.
   const ask = async (method, at, body, { agent = BUILDER, person = false } = {}) => {
     const res = await fetch(`${url}${at}`, { method, headers: { 'content-type': 'application/json', 'x-agent': agent, ...(person && { 'x-role': 'director' }) }, ...(body && { body: JSON.stringify(body) }) });

@@ -127,8 +127,9 @@ export function failedForGood(check) {
   return both.length ? both : [...new Set([...first, ...second])];
 }
 
-// Compares a check that failed with how the same check failed elsewhere, in one or two runs. same: everything that failed here failed there too,
-// every time. only_here: the tests that didn't. What names no test is only the same as what names none either.
+// Compares a check that failed with how the same check failed elsewhere, in one or two runs. same: at least one test that failed here failed there
+// too, every time. Not all of them: work often brings tests of its own, and what breaks the other place breaks those as well. only_here: the
+// tests that didn't fail there each time. What names no test is only the same as what names none either.
 export function compareFailures(here, there) {
   const mine = failedForGood(here);
   const runs = [there, there.rerun].filter(Boolean).map((run) => ({ ...run, names: new Set(namesOf(run)) }));
@@ -136,7 +137,7 @@ export function compareFailures(here, there) {
   const same = runs.every((r) => {
     // It hangs only here.
     if (here.timed_out && !r.timed_out) return false;
-    return mine.length ? !onlyHere.length : here.timed_out || !r.names.size;
+    return mine.length ? onlyHere.length < mine.length : here.timed_out || !r.names.size;
   });
   return { same, only_here: onlyHere };
 }

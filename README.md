@@ -445,7 +445,7 @@ finished goal. The run stops when a *different* agent than the one proposing it 
   exactly the ones that passed on submission, they aren't tested twice: the task names the run it rests on. That takes the
   same checks, setup command, time limit, runner and machine, with no failure on record for that commit or for another one of the task with the same files, or everything runs again. If the base branch
   itself breaks, the runner files an urgent fix, with what the check printed there, and holds the rest until it's in. Where the output names the
-  failed tests, work is only held for tests that fail on the base branch too: a test that only fails with the work sends it back.
+  failed tests, work is only held if at least one of its failed tests fails on the base branch too. Work that fails only on others is sent back.
 - **Failures change something.** Work that keeps being sent back goes to a planner, who rewrites or splits it, and then to
   an agent that hasn't failed it. After two new plans it's shelved and the loop carries on.
 - **Limits.** `--max-cost`, `--max-tokens` and `--max-minutes` pause the run; `--task-max-cost` and `--task-max-tokens`

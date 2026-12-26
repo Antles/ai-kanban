@@ -206,7 +206,7 @@ Base URL: `{{BASE_URL}}` · OpenAPI: `{{BASE_URL}}/api/openapi.json` · MCP: `{{
    that fails there is run once more on the same merged files. If it passes then, the work lands, and the board says so: `failed_first` in `merge.checks`,
    the activity, and a comment with the output of the failure. If you find the cause, or see it again, make it a bug. If it fails both times, the task comes back. A lead's finished round and the base
    branch are run once more in the same way before a failure makes a task, and the activity names what failed first. When a check fails with your work,
-   the runner also runs it on the base branch. If the same tests fail there, both times, your work waits in `review` for the task "Fix the base branch", which
+   the runner also runs it on the base branch. If at least one of the tests that failed with your work fails there too, both times, your work waits in `review` for the task "Fix the base branch", which
    quotes what the check printed there. If the base branch fails on something else, the task comes back, and the message names the tests that
    only fail with your work: those are yours to fix, not the others. The checks are
    skipped only when the merged files are exactly those of your commit, and the same checks passed on it with nothing beside them, on the same

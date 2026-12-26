@@ -1,4 +1,4 @@
-// A check that fails with a task's change and on the base branch is only the base's fault when the same tests fail there (KB-236).
+// A check that fails with a task's change and on the base branch only waits for the base when a test fails in both places (KB-236, KB-262).
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -78,7 +78,7 @@ for (const reporter of ['spec', 'tap']) {
   });
 }
 
-test('a failure is the same only when all that fails here fails there too, every time', () => {
+test('a failure is the same when a test that fails here fails there too, every time', () => {
   const failed = (names, more = {}) => ({ passed: false, ...(names && { failed_tests: names }), ...more });
   const twice = (first, second) => failed(first, { rerun: failed(second) });
   const says = (here, there) => {
@@ -87,7 +87,9 @@ test('a failure is the same only when all that fails here fails there too, every
   };
   assert.deepEqual(says(twice(['a'], ['a']), twice(['a', 'b'], ['a'])), [true, []]);
   assert.deepEqual(says(twice(['a'], ['a']), twice(['b'], ['b'])), [false, ['a']]);
-  assert.deepEqual(says(twice(['a', 'b'], ['a', 'b']), twice(['b'], ['b'])), [false, ['a']]);
+  // "a" may be a test that only this work has.
+  assert.deepEqual(says(twice(['a', 'b'], ['a', 'b']), twice(['b'], ['b'])), [true, ['a']]);
+  assert.deepEqual(says(twice(['a', 'b'], ['a', 'b']), twice(['b'], ['c'])), [false, ['a', 'b']]);
   // There it failed once and passed once: other tests failed the second time.
   assert.deepEqual(says(twice(['a'], ['a']), twice(['a'], ['b'])), [false, ['a']]);
   // Here only "a" failed both times, so "c" was chance.
@@ -121,6 +123,15 @@ test ! -f own.txt || no "own test"; grep -qx ok ok.txt || no "shared test"; exit
   await run(key);
   assert.equal((await get(good)).status, 'done');
   return { repo, runsOnBase: () => (fs.existsSync(ran) ? fs.readFileSync(ran, 'utf8').split('\n').length - 1 : 0) };
+}
+
+const checkOf = (key) => s.app.kanban.settingsFor(s.app.kanban.projectRow(key).id).checks[0].command;
+
+// Somebody repairs what was broken and closes the task for it.
+async function repaired(key) {
+  const [fix] = await fixTasks(key);
+  assert.equal((await s.director('PATCH', `/api/tasks/${fix.key}`, { status: 'done' })).status, 200);
+  await run(key);
 }
 
 test('the task for the base branch quotes what the base branch printed, and the job keeps both outputs', async () => {
@@ -178,7 +189,7 @@ test('the same with Node’s own runner, as npm test prints it', async () => {
   assert.match(await comments(key), /Only with this work it fails `sum\.test\.mjs > adds`\..* there it fails `busy\.test\.mjs > answers in time`\./);
 });
 
-test('accepted work waits when its merge fails only what the base branch fails, and goes back when it also fails something of its own', async () => {
+test('accepted work waits when its merge fails what the base branch fails, and goes back for what it fails itself once that is repaired', async () => {
   const { repo } = await goodOnce('MERGE', ':');
   const { key } = await work(repo, 'MERGE', { 'c.txt': 'c\n' });
   await run('MERGE');
@@ -190,16 +201,61 @@ test('accepted work waits when its merge fails only what the base branch fails, 
 
   // This work passes when it is submitted, and fails "own test" once it is merged.
   const { repo: other } = await goodOnce('MERGE2', ':');
-  const command = s.app.kanban.settingsFor(s.app.kanban.projectRow('MERGE2').id).checks[0].command.replace('test ! -f own.txt ||', 'test ! -f late.txt || [ "$k" = verify ] ||');
+  const command = checkOf('MERGE2').replace('test ! -f own.txt ||', 'test ! -f late.txt || [ "$k" = verify ] ||');
   assert.equal((await s.director('PATCH', '/api/projects/MERGE2', { checks: [{ name: 'test', command, required: true }] })).status, 200);
   const late = await work(other, 'MERGE2', { 'late.txt': 'x\n' });
   await run('MERGE2');
   other.commit({ 'ok.txt': 'someone broke main\n' }, 'break it');
   await review(late.key, 'accept');
   await run('MERGE2');
+  assert.equal((await get(late.key)).status, 'review');
+  assert.equal((await fixTasks('MERGE2')).length, 1);
+  other.commit({ 'ok.txt': 'ok\n' }, 'repair it');
+  await repaired('MERGE2');
   assert.equal((await get(late.key)).status, 'todo');
-  assert.deepEqual(await fixTasks('MERGE2'), []);
-  assert.deepEqual(resultOf(late.key, 'merge').only_here, ['own test']);
+  assert.match(await comments(late.key), /own test/);
+});
+
+test('work with a new test of its own waits when something is down that all tests need, also when several merges are tested together', async () => {
+  const service = path.join(fs.mkdtempSync(path.join(workDir, 'service-')), 'up');
+  fs.writeFileSync(service, '');
+  const { repo } = await goodOnce('ALL', ':', { merge_batch_size: 4 });
+  // The base branch doesn't have the new tests, so there only the shared one can fail.
+  const command = checkOf('ALL').replace('grep -qx ok ok.txt ||', `if ! test -f '${service}'; then no "shared test"; for t in new-*.txt; do ! test -f $t || no "$t"; done; fi; grep -qx ok ok.txt ||`);
+  assert.equal((await s.director('PATCH', '/api/projects/ALL', { checks: [{ name: 'test', command, required: true }] })).status, 200);
+  const accepted = [await work(repo, 'ALL', { 'new-1.txt': '1\n' }), await work(repo, 'ALL', { 'new-2.txt': '2\n' })];
+  await run('ALL');
+  fs.rmSync(service);
+  for (const { key } of accepted) await review(key, 'accept');
+  const fine = await work(repo, 'ALL', { 'new-3.txt': '3\n' });
+  const wrong = await work(repo, 'ALL', { 'new-4.txt': '4\n', 'own.txt': 'x\n' });
+  await run('ALL');
+  // Those that were tested together with the first one are tried again a little later.
+  s.app.kanban.db.exec('UPDATE runner_jobs SET not_before = NULL');
+  await run('ALL');
+  for (const { key } of [...accepted, fine, wrong]) assert.equal((await get(key)).status, 'review', key);
+  assert.equal((await fixTasks('ALL')).length, 1);
+  assert.deepEqual(resultOf(fine.key, 'verify').on_base.failed_tests, ['shared test']);
+
+  fs.writeFileSync(service, '');
+  await repaired('ALL');
+  assert.deepEqual(await Promise.all(accepted.map(async ({ key }) => (await get(key)).status)), ['done', 'done']);
+  assert.equal((await get(fine.key)).verification.state, 'passed');
+  assert.equal((await get(wrong.key)).status, 'todo');
+  assert.match(await comments(wrong.key), /not ok 1 - own test/);
+  assert.equal((await fixTasks('ALL')).length, 1);
+});
+
+test('the board takes the result of many failed checks with long output', async () => {
+  // Also what each of them prints on the base branch, which was good once.
+  const { repo } = await goodOnce('LONG', ':');
+  const checks = Array.from({ length: 20 }, (_, i) => ({ name: `check ${i}`, command: "head -c 63000 /dev/zero | tr '\\0' x; echo; echo the end; exit 1", required: true }));
+  assert.equal((await s.director('PATCH', '/api/projects/LONG', { checks })).status, 200);
+  const { key } = await work(repo, 'LONG', { 'f.txt': 'f\n' });
+  const log = await run('LONG');
+  assert.doesNotMatch(log.join('\n'), /couldn't report/);
+  const check = resultOf(key, 'verify');
+  for (const output of [check.output_tail, check.on_base.output_tail]) assert.match(output, /^x+\nthe end\n?$/);
 });
 
 test('what fails on the base branch once and passes when it is run again holds up nothing, also when a task’s check led there', async () => {

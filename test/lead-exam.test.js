@@ -3,10 +3,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { compare, differences, parseExamArgs, scoringOf, shown, spreadOf } from '../scripts/lead-exam.js';
+import { openBoard } from '../scripts/exam-board.js';
 import * as review from '../scripts/exam-review.js';
 import { installExaminees } from './fake-examinee.js';
 import { tempRepo } from './helpers.js';
@@ -241,6 +243,31 @@ describe('an exam', { concurrency: 8 }, () => {
     assertScoresOnly(at, await killed.ended, end, last);
     const pretend = execFileSync('ps', ['-A', '-o', 'args='], { encoding: 'utf8' }).split('\n').filter((l) => l.includes(at.dir));
     assert.deepEqual(pretend, [], 'something still runs');
+  });
+
+  test('whatever else answers on the port is not taken for its board', async () => {
+    const asked = [];
+    const other = http.createServer((req, res) => (asked.push(req.url), res.setHeader('content-type', 'application/json').end('{"ok":true}')));
+    await new Promise((resolve) => other.listen(0, '127.0.0.1', resolve));
+    const taken = other.address().port;
+    const free = await new Promise((resolve) => {
+      const probe = http.createServer().listen(0, '127.0.0.1', () => {
+        const { port } = probe.address();
+        probe.close(() => resolve(port));
+      });
+    });
+    const running = new Set();
+    const open = (ports, data) => openBoard(HERE, { data: path.join(top, data), note: { started: (pid) => running.add(pid), ended: (pid) => running.delete(pid) }, port: async () => ports.shift() ?? taken });
+    try {
+      const board = await open([taken, free], 'ports-1');
+      assert.equal(board.url, `http://127.0.0.1:${free}`);
+      assert.deepEqual(await board.ask('GET', '/api/projects'), []);
+      await board.close();
+      await assert.rejects(open([], 'ports-2'), /found no free port in 5 tries/);
+      assert.deepEqual([asked, running.size], [[], 0]);
+    } finally {
+      other.close();
+    }
   });
 
   test('the limit in minutes is kept, also over several starts and in the middle of a turn', async () => {
