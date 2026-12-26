@@ -8,7 +8,8 @@
 //   secrets                               what must never show up in a message
 //   refuses                               matches what it says about commits that it won't have, whoever pushes them
 //   about()                               {base, canPush, private}: its default branch, whether this login may push, and whether only some can read it
-//   find(branch)                          its newest pull requests: [{number, url, state: "open"|"closed"|"merged", body}]
+//   find(branch)                          its newest pull requests: [{number, url, state: "open"|"closed"|"merged", base, body}]. base: the branch
+//                                         that it goes to, which people can change there
 //   create({branch, base, title, body})   {number, url}
 //   update(number, {body, reopen})        {number, url}
 //   merge(number, sha)                    merges it, if its head is still sha
@@ -322,7 +323,7 @@ const github = {
     const call = (method, route, body) =>
       request('GitHub', method, `${root}/repos/${at.repo}${route}`, { body, ca, told, heard, headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`, 'X-GitHub-Api-Version': '2022-11-28' } });
     const stateOf = (p) => (p.merged_at ? 'merged' : p.state);
-    const brief = (p) => ({ number: p.number, url: p.html_url, state: stateOf(p), body: p.body ?? '' });
+    const brief = (p) => ({ number: p.number, url: p.html_url, state: stateOf(p), base: p.base?.ref, body: p.body ?? '' });
     const checks = async (sha) => {
       try {
         const runs = await pages((q) => call('GET', `/commits/${sha}/check-runs?${q}`), (page) => page.check_runs);
@@ -465,7 +466,7 @@ const gitlab = {
         return p;
       }));
     const pulls = async (method, rest = '', body) => call(method, `/projects/${(await project()).id}/merge_requests${rest}`, body);
-    const brief = (m) => ({ number: m.iid, url: m.web_url, state: LAB_STATES[m.state] ?? 'open', body: m.description ?? '' });
+    const brief = (m) => ({ number: m.iid, url: m.web_url, state: LAB_STATES[m.state] ?? 'open', base: m.target_branch, body: m.description ?? '' });
     const checks = async (p, run) => {
       if (!run) return checksOf(0, [], false);
       if (!['failed', 'canceled'].includes(run.status)) return checksOf(1, [], !['success', 'skipped'].includes(run.status));

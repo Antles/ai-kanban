@@ -11,6 +11,7 @@ import { DockerBoard, Later } from '../scripts/board-docker.js';
 import { thisProcess } from '../scripts/processes.js';
 import { differences, doneSince, unexplained } from '../scripts/update-board.js';
 import { afterUpdate, askedToFinish, readNote, writeNote } from '../scripts/update-note.js';
+import { tempRepo } from './helpers.js';
 import { NEXT, failure, updateKit } from './update-kit.js';
 
 const { test, run, versions, ready, leadOf, untouched, worksOnNew, dir } = updateKit('updating a board');
@@ -233,6 +234,31 @@ test('leads are asked to finish, wait for the end, and go on: by themselves, or 
   assert.equal(elsewhere.exitCode, null, "another board's lead isn't asked");
   assert.match(b.said(), /the lead of NEW goes on by itself/);
   assert.match(b.said(), /the lead of OLD goes on in the background\. What it says is in \/log/);
+});
+
+test('where the next start of a lead brings its finished rounds to the main branch for the first time, it says so', { timeout: 60_000 }, async (t) => {
+  const b = await ready({ to: 'same-schema' });
+  const leads = [['BEFORE', 'develop', null], ['ONMAIN', 'main', null], ['KNOWN', 'develop', 'main']];
+  for (const [key, base, main] of leads) {
+    const repo = tempRepo({ named: true });
+    t.after(() => repo.remove());
+    repo.commit({ 'a.txt': 'a\n' }, 'start');
+    repo.git('branch', 'develop');
+    await b.call('POST', '/api/projects', { key, name: `${key} here`, repo_path: repo.dir, hands_off: true, merge_queue: true, base_branch: base, main_branch: main });
+    await leadOf(b, key, key === 'ONMAIN', { at: { repo: repo.dir, base } });
+  }
+  // It is asked before that start, which sets the main branch.
+  const startLead = async (l) => {
+    await b.call('PATCH', `/api/projects/${l.key}`, { main_branch: 'main' });
+    return '/log';
+  };
+  assert.equal((await b.update({}, { startLead })).done, true);
+  const said = b.said().split('\n').map((l) => l.trim());
+  const after = (line) => said[said.findIndex((l) => l.startsWith(line)) + 1];
+  const news = /^new from its next start on: Finished rounds go to the branch main here \(nothing is pushed, so nobody else sees it\), after a final review by another agent\. To turn that off: npm run lead -- \S+ --rounds off$/;
+  assert.match(after('the lead of BEFORE goes on in the background'), news);
+  assert.match(after('the lead of ONMAIN goes on by itself'), news);
+  assert.doesNotMatch(after('the lead of KNOWN goes on in the background'), /Finished rounds/);
 });
 
 test('whoever stops it before the exchange keeps the version that runs, also when the lead makes room at that very moment', { timeout: 60_000 }, async () => {

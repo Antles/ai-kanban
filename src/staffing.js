@@ -28,6 +28,16 @@ const KEEP_LOAD = 600;
 const LOAD_EVERY_MS = MINUTE;
 const FACTS_WINDOW_MS = 24 * 60 * MINUTE;
 const NOW_WINDOW_MS = 60 * MINUTE;
+// Nothing finished for a few minutes may be chance. After so much time to work, it counts against a change.
+const STILL_MS = 60 * MINUTE;
+// While an agent has been building one task for so long, that may be why nothing else is finished: then it takes longer to count.
+const LONG_TASK_MS = 30 * MINUTE;
+const STILL_AT_A_LONG_TASK_MS = 4 * 60 * MINUTE;
+// How long the same team isn't tried again for the same reasons.
+const NOT_AGAIN_MS = 24 * 60 * MINUTE;
+// A signal of this kind says that nobody who can work now has a role: the lead stands still, or soon will.
+const NOBODY = 'nobody:';
+const WHY_ANOTHER = '. Nobody accepts their own work, so it takes another agent that reviews';
 const RESERVED = ['director', 'human', 'system', 'runner', 'anonymous'];
 // What an agent's worker says when a tool was refused (deniedIn in scripts/agents.js). That is about the CLI's permissions on the computer,
 // and says nothing about the model.
@@ -36,6 +46,9 @@ const REFUSED = /it stopped because (.+?) (?:was|were) refused|as happens when a
 const round = (n, places = 2) => Math.round(n * 10 ** places) / 10 ** places;
 const average = (list) => (list.length ? round(list.reduce((a, b) => a + b, 0) / list.length) : null);
 const iso = (ms) => new Date(ms).toISOString();
+const seatsInWords = (list) => list.map(seatWords).sort().join(', ');
+// The same agents under other names are the same team.
+const kindOf = (list) => list.map((p) => `${p.cli}:${p.model ?? ''}:${[...p.roles].sort()}`).sort().join();
 // The seats of the program that are there to work all the time. One that only does the final review of a round waits for the next one.
 const workers = (seats) => seats.filter((p) => p.cli && p.roles.join() !== 'final');
 
@@ -146,7 +159,8 @@ export class Staffing {
     if (perCpu !== null && perCpu > LOAD_PER_CPU) out.set('overloaded', `the computer is overloaded: a load of ${perCpu} per CPU`);
     for (const o of this.kanban.rests.outOfUsage(this.kanban.loopRow(id))) out.set(`cant:${o.agent.toLowerCase()}`, `${o.agent} can't work now (${o.why})`);
     const submissions = this.kanban.scores.submissions(id);
-    for (const p of seats) if (this.failingInARow(id, p.agent, submissions)) out.set(`fails:${p.agent.toLowerCase()}`, `the last ${FAILS} turns or submissions of ${p.agent} came to nothing`);
+    for (const [role, words] of Object.entries(this.stuck(project))) out.set(`${NOBODY}${role}`, words);
+    for (const p of seats) if (this.failingInARow(id, p, submissions)) out.set(`fails:${p.agent.toLowerCase()}`, `the last ${FAILS} turns or submissions of ${p.agent} came to nothing`);
     const config = this.kanban.loopConfig(this.kanban.loopRow(id));
     if (config.budget_minutes || config.budget_tokens || config.budget_cost_usd) {
       const spent = this.kanban.rests.spent(id, config);
@@ -158,9 +172,12 @@ export class Staffing {
 
   // Whether the last turns and submissions of an agent all came to nothing. A verdict counts for the submission of its own task, whatever
   // others did in between. Work that isn't judged yet says nothing, and neither does a return for a conflict with what landed meanwhile.
-  failingInARow(projectId, agent, submissions) {
-    const judged = submissions.filter((s) => same(s.agent, agent) && s.outcome && !s.conflict).map((s) => ({ id: s.id, failed: s.outcome === 'returned' }));
-    const stopped = this.q("SELECT id, detail FROM activity WHERE project_id = ? AND action = 'released' AND LOWER(actor) = LOWER(?) ORDER BY id DESC LIMIT 50").all(projectId, agent)
+  // What the agent did on another CLI or model says nothing about the one that it has now.
+  failingInARow(projectId, { agent, cli, model }, submissions) {
+    const other = cli && this.q('SELECT MAX(COALESCE(ended_at, started_at)) AS at FROM lead_clock WHERE project_id = ? AND LOWER(agent) = LOWER(?) AND cli IS NOT NULL AND (cli <> ? OR model IS NOT ?)').get(projectId, agent, cli, model ?? null).at;
+    const since = other || '';
+    const judged = submissions.filter((s) => same(s.agent, agent) && s.at > since && s.outcome && !s.conflict).map((s) => ({ id: s.id, failed: s.outcome === 'returned' }));
+    const stopped = this.q("SELECT id, detail FROM activity WHERE project_id = ? AND action = 'released' AND LOWER(actor) = LOWER(?) AND created_at > ? ORDER BY id DESC LIMIT 50").all(projectId, agent, since)
       .filter((e) => {
         const detail = JSON.parse(e.detail);
         return !detail.interrupted && /stopped without submitting/.test(detail.checkpoint ?? '') && !REFUSED.test(detail.checkpoint);
@@ -181,25 +198,66 @@ export class Staffing {
     return new Map([...found].filter(([key]) => this.kanban.awake.since(since[key]) >= SETTLE_MS));
   }
 
+  // What nobody of these could do: [{role, words}]. The rules of any team, also of the part of one that can work now.
+  gaps(projectId, all) {
+    const vendors = this.vendorsOf(projectId, all);
+    const has = (role) => all.some((p) => p.roles.includes(role));
+    return [
+      ...(has('implement') ? [] : [{ role: 'implement', words: 'nobody would build' }]),
+      ...all
+        .filter((p) => p.roles.includes('implement') || p.roles.includes('plan'))
+        .filter((author) => !all.some((r) => r.roles.includes('review') && this.kanban.reviewers.may(projectId, author.agent, r.agent, vendors)))
+        .map((author) => ({ role: 'review', words: `nobody could review the work of ${author.agent}` })),
+      ...(has('plan') ? [] : [{ role: 'plan', words: 'nobody would plan' }]),
+    ];
+  }
+
+  // What nobody who can work now could do, with this team or another one: {role: words}. Empty while all of them can work: how the team is
+  // put together is then what somebody wanted.
+  // out: [{agent, until}] of those who couldn't work when they were last in the team, for seats that aren't in it now.
+  stuck(project, seats = this.seatsOf(project.id), out = []) {
+    const loop = this.kanban.loopRow(project.id);
+    const now = this.kanban.leadTeam.seats(project, loop);
+    // What is known of an agent is known of the CLI and model that it has.
+    const known = (p) => now.find((s) => same(s.agent, p.agent) && s.cli === p.cli && s.model === p.model);
+    const away = (p) => (known(p) ? ['cant', 'away'].includes(known(p).state) : out.some((o) => same(o.agent, p.agent) && Date.parse(o.until) > Date.now()));
+    const here = seats.filter((p) => !away(p));
+    if (here.length === seats.length) return {};
+    return Object.fromEntries(this.gaps(project.id, here).map(({ role, words }) => [role, `of those who can work now, ${words}`]));
+  }
+
+  // The roles that nobody who can work now has had for long enough to count. Also keeps since when, as watch() does, but looks at nothing
+  // else, so that every request for a turn can ask it. In a tx.
+  stuckFor(project, ts) {
+    const team = this.of(project.id);
+    const now = Object.keys(this.stuck(project)).map((role) => NOBODY + role);
+    const over = (key) => key.startsWith(NOBODY) && !now.includes(key);
+    const signals = Object.fromEntries(Object.entries(team.signals ?? {}).filter(([key]) => !over(key)));
+    for (const key of now) signals[key] ??= ts;
+    if (Object.keys(signals).join() !== Object.keys(team.signals ?? {}).join()) this.save(project.id, { signals, asked: (team.asked ?? []).filter((key) => !over(key)) });
+    return now.filter((key) => this.kanban.awake.since(signals[key]) >= SETTLE_MS).map((key) => key.slice(NOBODY.length));
+  }
+
   // ------------------------------------------------------------- the turn
 
   // The step for a turn that decides on the team, or null. Only while a program runs the agents: without one, nothing would change.
-  step(project, ts) {
+  // needs: the signals of which one has to be there, if it isn't handed out for any.
+  step(project, ts, needs = null) {
     const team = this.of(project.id);
     if (!this.kanban.leadTeam.followed(team)) return null;
-    this.settle(project, ts);
     const settled = this.watch(project, ts);
+    if (needs && !needs.some((key) => settled.has(key))) return null;
     const { asked = [], changes = [] } = this.of(project.id);
     const turns = this.q("SELECT id, status, ended_at FROM lead_turns WHERE project_id = ? AND kind = 'staff' AND status <> 'released' ORDER BY id").all(project.id);
     if (turns.some((t) => t.status === 'running')) return null;
     const failed = turns.slice(turns.findLastIndex((t) => t.status === 'done') + 1);
     if (failed.length >= MAX_FAILURES && Date.parse(failed.at(-1).ended_at) + TRY_AGAIN_MS > Date.parse(ts)) return null;
     let news = [...settled.keys()].filter((key) => !asked.includes(key));
-    // While a change is being tried, only an overloaded computer can't wait for its result.
+    // While a change is being tried, an overloaded computer can't wait for its result, and neither can work that nobody can do now.
     const open = changes.find((c) => c.result === null);
-    if (open) news = news.filter((key) => key === 'overloaded' && !open.signals.includes(key));
+    if (open) news = news.filter((key) => (key === 'overloaded' && !open.signals.includes(key)) || key.startsWith(NOBODY));
     if (!news.length) return null;
-    return { kind: 'staff', about: { signals: Object.fromEntries(settled) } };
+    return { kind: 'staff', about: { signals: Object.fromEntries(settled), team: this.seatsOf(project.id).filter((p) => p.cli).map((p) => [p.agent, seatWords(p)]) } };
   }
 
   // ------------------------------------------------------------- the facts
@@ -339,7 +397,7 @@ export class Staffing {
       },
       clis: team.inventory ?? { note: 'the program that runs the agents hasn’t said which there are', known: team.program?.clis ?? [] },
       ...(others.length && { other_loops: others }),
-      changes: (team.changes ?? []).slice(-6).map(({ at: when, why, to: after, expects, result, measured: m }) => ({ at: when, why, team: after.map(seatWords), expected: expects.measure, result: result ?? 'being tried', ...(m && { measured: m }) })),
+      changes: (team.changes ?? []).slice(-6).map(({ at: when, why, to: after, expects, result, because, measured: m }) => ({ at: when, why, team: after.map(seatWords), expected: expects.measure, result: result ?? 'being tried', ...(because && { because }), ...(m && { measured: m }) })),
     };
   }
 
@@ -368,15 +426,10 @@ export class Staffing {
 
   // Which of the team's rules a list of seats would break.
   unsafe(project, sessions, seats) {
-    const vendors = this.vendorsOf(project.id, seats);
     const problems = [];
     const all = [...sessions, ...seats];
     if (all.length > MOST_SEATS) problems.push(`agents: at most ${MOST_SEATS}`);
-    if (!all.some((p) => p.roles.includes('implement'))) problems.push('agents: nobody would build');
-    for (const author of all.filter((p) => p.roles.includes('implement') || p.roles.includes('plan'))) {
-      if (!all.some((r) => r.roles.includes('review') && this.kanban.reviewers.may(project.id, author.agent, r.agent, vendors))) problems.push(`agents: nobody could review the work of ${author.agent}. Nobody accepts their own work, so it takes another agent that reviews`);
-    }
-    if (!all.some((p) => p.roles.includes('plan'))) problems.push('agents: nobody would plan');
+    for (const { role, words } of this.gaps(project.id, all)) problems.push(`agents: ${words}${role === 'review' ? WHY_ANOTHER : ''}`);
     if (this.passesRounds(project.id, this.seatsOf(project.id)) && !this.passesRounds(project.id, all)) problems.push('agents: nobody could review a finished round before it goes to the main branch. It takes an agent that builds nothing, with the role final (or review)');
     return [...new Set(problems)];
   }
@@ -429,6 +482,15 @@ export class Staffing {
     if (!PAYS_NOTHING_MORE.includes(cli.pays) && !team.limits) throw new ApiError(400, `${field}.cli: ${seat.cli} ${cli.pays === 'use' ? 'costs money for each use' : 'may cost money for each use (nobody can tell how it pays)'}, and no person has set a limit. Spending money needs their yes: leave it out, and say in why what it would bring`);
   }
 
+  // What somebody else changed in the team while an agent was deciding on it, and its answer would undo: in words. It can't have meant that, as it
+  // was never told.
+  overlooked(projectId, was, seats) {
+    const byName = (pairs) => new Map(pairs.map(([name, words]) => [name.toLowerCase(), words]));
+    const words = (list) => byName(list.map((p) => [p.agent, seatWords(p)]));
+    const [before, now, then] = [byName(was), words(this.seatsOf(projectId).filter((p) => p.cli)), words(seats)];
+    return [...new Set([...before.keys(), ...now.keys()])].filter((name) => before.get(name) !== now.get(name) && then.get(name) !== now.get(name)).map((name) => (now.has(name) ? `${now.get(name)} is in it now` : `${before.get(name)} was taken out`));
+  }
+
   // The answer of the turn. In a tx.
   staff(row, about, answer, problems, ts) {
     const project = this.kanban.lead.projectById(row.project_id);
@@ -448,16 +510,22 @@ export class Staffing {
     if (!Object.hasOwn(MEASURES, measure)) problems.push(`expects.measure must be one of ${Object.keys(MEASURES).join(', ')}`);
     if (!(minutes >= LEAST_CHECK && minutes <= MOST_CHECK)) problems.push(`expects.check_after_minutes must be a number from ${LEAST_CHECK} to ${MOST_CHECK}`);
     const next = this.read(project, answer, problems);
+    const others = next && about.team ? this.overlooked(project.id, about.team, next.seats) : [];
+    if (others.length) problems.push(`agents: somebody changed the team while you were deciding: ${others.join(', and ')}. Leave that as it is, and decide on the rest`);
     if (problems.length) return {};
     // With their vendors, so that taking the change back is judged and saved the same way.
     const had = this.seatsOf(project.id).filter((p) => p.cli);
     const vendors = this.vendorsOf(project.id, had);
     const before = had.map((p) => ({ ...p, ...(vendors.get(p.agent.toLowerCase()) && { provider: vendors.get(p.agent.toLowerCase()) }) }));
-    const words = (list) => list.map(seatWords).sort().join(', ');
-    if (words(before) === words(next.seats)) {
+    if (seatsInWords(before) === seatsInWords(next.seats)) {
       problems.push('agents: that is the team as it is. To leave it, say why in keep');
       return {};
     }
+    const left = this.stuck(project, [...next.sessions, ...next.seats]);
+    for (const [role, words] of Object.entries(left)) if (signals.includes(NOBODY + role)) problems.push(`agents: ${words}, and that is why you are asked. Give it to an agent that can work now, or say in keep why it waits`);
+    const tried = (this.of(project.id).changes ?? []).findLast((c) => c.result === 'taken_back' && kindOf(c.to) === kindOf(next.seats) && signals.every((key) => c.signals.includes(key)) && Date.parse(ts) - Date.parse(c.ended_at) < NOT_AGAIN_MS);
+    if (tried) problems.push(`agents: this team was tried for the same reasons and taken back at ${tried.ended_at}${tried.because ? `: ${tried.because}` : `, as ${tried.expects.measure} went from ${tried.expects.before} to ${tried.measured}`}. Choose another one, or say in keep why the team stays as it is`);
+    if (problems.length) return {};
     const baseline = this.measure(project.id, measure, this.awakeBefore(ts, minutes * MINUTE), ts, before);
     if (baseline === null) {
       problems.push(`expects.measure: there is nothing to measure ${measure} on in the last ${minutes} minutes, so nothing could be compared. Choose another measure, or a longer time`);
@@ -465,8 +533,10 @@ export class Staffing {
     }
     // One that is still being tried was overtaken by this.
     const changes = (this.of(project.id).changes ?? []).map((c) => (c.result === null ? { ...c, result: 'overtaken', ended_at: ts } : c));
+    // Who couldn't work with the team before. Nothing more is known of them once they are out of it, or have another CLI.
+    const out = this.kanban.rests.outOfUsage(this.kanban.loopRow(project.id)).filter((o) => before.some((p) => same(p.agent, o.agent))).map(({ agent, until }) => ({ agent, until }));
     this.kanban.setTeam(project, [...next.sessions, ...next.seats], row.agent, ts);
-    changes.push({ at: ts, by: row.agent, why, signals, from: before, to: next.seats, expects: { measure, check_after_minutes: minutes, before: baseline }, result: null });
+    changes.push({ at: ts, by: row.agent, why, signals, from: before, to: next.seats, expects: { measure, check_after_minutes: minutes, before: baseline }, ...(out.length && { out }), result: null });
     this.save(project.id, { changes: changes.slice(-KEEP_CHANGES), asked: signals, kept: undefined });
     this.kanban.log(project.id, null, null, row.agent, 'team_decided', { why: why.slice(0, 300), team: next.seats.map(seatWords), expects: `${measure}, ${MEASURES[measure].better} than ${baseline} after ${minutes} minutes` });
     return { team: next.seats.map(seatWords), expects: { measure, before: baseline, check_after_minutes: minutes }, events: [['loop.updated', null]] };
@@ -474,35 +544,114 @@ export class Staffing {
 
   // ------------------------------------------------------------- did it help
 
-  // Looks at a change whose time has come, and takes back one that didn't help. In a tx.
-  settle(project, ts) {
-    const changes = this.of(project.id).changes ?? [];
+  // Ends a change that is being tried. In a tx.
+  close(project, changes, open, result, ts, { measured, because } = {}) {
+    const found = { result, ...(measured !== undefined && measured !== null && { measured }), ...(because && { because }) };
+    Object.assign(open, found, { ended_at: ts });
+    // What still doesn't fit is looked at again, with what was tried.
+    this.save(project.id, { changes, asked: [] });
+    this.kanban.log(project.id, null, null, 'system', 'team_change_checked', { expected: open.expects.measure, before: open.expects.before, ...found });
+    this.kanban.emit('lead.updated', project.key, null, { actor: 'system' });
+  }
+
+  // Puts the team back that was there before a change, and says why. In a tx.
+  takeBack(project, changes, open, ts, found) {
+    const sessions = this.seatsOf(project.id).filter((p) => !p.cli);
+    this.kanban.setTeam(project, [...sessions, ...open.from], 'system', ts);
+    this.close(project, changes, open, 'taken_back', ts, found);
+    this.kanban.emit('loop.updated', project.key, null, { actor: 'system' });
+  }
+
+  // The roles that the team can fill now, and couldn't with the one before a change, since agents of that one are still out: in words.
+  neededNow(project, open) {
+    const sessions = this.seatsOf(project.id).filter((p) => !p.cli);
+    const now = this.stuck(project);
+    return Object.entries(this.stuck(project, [...sessions, ...open.from], open.out)).filter(([role]) => !now[role]).map(([, words]) => words);
+  }
+
+  // Since a change is being tried, nobody who can work now could build, review or plan, and with the team before it somebody could. That
+  // doesn't wait until the change is looked at, and needs no agent that plans: maybe there is none. Returns whether it was taken back. In a tx.
+  rescue(project, ts) {
+    const team = this.of(project.id);
+    const { changes = [] } = team;
     const open = changes.find((c) => c.result === null);
-    if (!open) return;
+    if (!open || !this.kanban.leadTeam.followed(team) || this.kanban.loopRow(project.id).status !== 'running') return false;
+    const lasting = this.stuckFor(project, ts);
+    if (!lasting.length) return false;
+    const current = this.seatsOf(project.id);
+    const sessions = current.filter((p) => !p.cli);
+    if (seatsInWords(current.filter((p) => p.cli)) !== seatsInWords(open.to) || this.unsafe(project, sessions, open.from).length) return false;
+    const now = this.stuck(project);
+    const then = this.stuck(project, [...sessions, ...open.from], open.out);
+    if (!lasting.some((role) => !then[role]) || this.neededNow(project, open).length) return false;
+    this.takeBack(project, changes, open, ts, { because: lasting.map((role) => now[role]).join(', and ') });
+    return true;
+  }
+
+  // How long the lead rested since then while the machine was awake, because nobody could work or a budget was used up. No change of the team is
+  // to blame for that. Both can be so at once.
+  restedSince(projectId, from, ts) {
+    const rests = this.q("SELECT started_at, COALESCE(ended_at, until) AS ended FROM lead_rests WHERE project_id = ? AND why IN ('budget', 'usage') ORDER BY started_at").all(projectId);
+    let rested = 0;
+    let to = Date.parse(from);
+    for (const r of rests) {
+      const [start, end] = [Math.max(Date.parse(r.started_at), to), Math.min(Date.parse(r.ended), Date.parse(ts))];
+      if (end <= start) continue;
+      rested += this.kanban.awake.between(start, end);
+      to = end;
+    }
+    return rested;
+  }
+
+  // Whether tasks were finished before a change, none is since, and agents have work: {worked, long}, the time there was for it and whether it is
+  // long enough to count, or null. What is blocked, or waits for a person or the runner, says nothing about the team.
+  standstill(projectId, since, ts) {
+    const finished = (from, to) => this.q("SELECT 1 FROM tasks WHERE project_id = ? AND type <> 'epic' AND status = 'done' AND completed_at >= ? AND completed_at <= ? LIMIT 1").get(projectId, from, to);
+    if (finished(since, ts)) return null;
+    const worked = this.kanban.awake.since(since) - this.restedSince(projectId, since, ts);
+    if (!finished(this.awakeBefore(since, Math.max(worked, STILL_MS)), since)) return null;
+    const { tasks, waiting_for: waits } = this.kanban.bets.team(projectId);
+    if (!(tasks.ready + tasks.being_built + waits.review.tasks > 0)) return null;
+    const atOne = this.q("SELECT 1 FROM lead_clock WHERE project_id = ? AND action = 'implement' AND ended_at IS NULL AND started_at <= ? LIMIT 1").get(projectId, this.awakeBefore(ts, LONG_TASK_MS));
+    return { worked, long: worked >= (atOne ? STILL_AT_A_LONG_TASK_MS : STILL_MS) };
+  }
+
+  // Looks at a change whose time has come, or after which nothing gets finished, and takes back one that didn't help. Returns whether the team changed. Only while a program runs
+  // the agents: without one, nothing gets done with any team. In a tx.
+  settle(project, ts) {
+    if (this.rescue(project, ts)) return true;
+    const team = this.of(project.id);
+    if (!this.kanban.leadTeam.followed(team)) return false;
+    const { changes = [] } = team;
+    const open = changes.find((c) => c.result === null);
+    if (!open) return false;
     const { measure, check_after_minutes: minutes, before } = open.expects;
     const ran = this.kanban.awake.since(open.at);
-    if (ran < minutes * MINUTE) return;
+    const due = ran >= minutes * MINUTE;
+    // The look may be days away. A lead that stands still doesn't wait for it.
+    const early = !due && ran >= STILL_MS ? this.standstill(project.id, open.at, ts) : null;
+    if (!due && !early?.long) return false;
     const current = this.seatsOf(project.id);
-    const words = (list) => list.map(seatWords).sort().join(', ');
-    const end = (result, measured) => {
-      Object.assign(open, { result, ended_at: ts, ...(measured !== undefined && { measured }) });
-      // What still doesn't fit is looked at again, with what was tried.
-      this.save(project.id, { changes, asked: [] });
-      this.kanban.log(project.id, null, null, 'system', 'team_change_checked', { result, expected: measure, before, ...(measured !== undefined && { measured }) });
-      this.kanban.emit('lead.updated', project.key, null, { actor: 'system' });
+    const end = (result, found) => {
+      this.close(project, changes, open, result, ts, found);
+      return false;
     };
     // Somebody else changed the team meanwhile: theirs stands.
-    if (words(current.filter((p) => p.cli)) !== words(open.to)) return end('overtaken');
-    const after = this.measure(project.id, measure, open.at, ts, open.to);
-    if (after === null) {
-      if (ran >= 4 * minutes * MINUTE) end('cant_tell');
-      return;
-    }
-    if (MEASURES[measure].better === 'higher' ? after > before : after < before) return end('helped', after);
-    const sessions = current.filter((p) => !p.cli);
-    if (this.unsafe(project, sessions, open.from).length) return end('no_help_kept', after);
-    this.kanban.setTeam(project, [...sessions, ...open.from], 'system', ts);
-    end('taken_back', after);
+    if (seatsInWords(current.filter((p) => p.cli)) !== seatsInWords(open.to)) return end('overtaken');
+    const measured = this.measure(project.id, measure, open.at, ts, open.to);
+    const better = measured !== null && (MEASURES[measure].better === 'higher' ? measured > before : measured < before);
+    // Some measures say nothing when nothing gets finished any more, and others look better then.
+    const still = early ?? (measured === null || better ? this.standstill(project.id, open.at, ts) : null);
+    if (still && !still.long) return false;
+    if (measured === null && !still) return ran >= 4 * minutes * MINUTE && end('cant_tell');
+    if (better && !still) return end('helped', { measured });
+    const found = { measured, ...(still && { because: 'nothing was finished any more' }) };
+    if (this.unsafe(project, current.filter((p) => !p.cli), open.from).length) return end('no_help_kept', found);
+    // One that stands in for an agent who is out stays, however much more the team did before that.
+    const needed = this.neededNow(project, open);
+    if (needed.length) return end('stands_in', { ...found, because: needed.join(', and ') });
+    this.takeBack(project, changes, open, ts, found);
+    return true;
   }
 
   // ------------------------------------------------------------- what people see
@@ -510,7 +659,7 @@ export class Staffing {
   view(loop) {
     const { changes = [], kept } = this.kanban.leadTeam.of(loop);
     return {
-      changes: changes.slice(-5).reverse().map(({ at, by, why, from, to, expects, result, measured }) => ({ at, by, why, from: from.map(seatWords), to: to.map(seatWords), expects, result: result ?? 'being_tried', ...(measured !== undefined && { measured }) })),
+      changes: changes.slice(-5).reverse().map(({ at, by, why, from, to, expects, result, because, measured }) => ({ at, by, why, from: from.map(seatWords), to: to.map(seatWords), expects, result: result ?? 'being_tried', ...(because && { because }), ...(measured !== undefined && { measured }) })),
       ...(kept && { kept }),
     };
   }

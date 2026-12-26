@@ -220,6 +220,7 @@ function skeleton(view) {
 }
 
 const splitList = (value) => value.split(',').map((s) => s.trim()).filter(Boolean);
+const splitLines = (value) => value.split('\n').map((s) => s.trim()).filter(Boolean);
 
 // ---------------------------------------------------------------------- api
 
@@ -697,7 +698,12 @@ ${['github', 'gitlab']
     </div>
     <div class="setting-row" ${after('merge')}>
       <label class="field check"><input type="checkbox" name="merge_rounds" ${project.merge_rounds !== false ? 'checked' : ''}><span>A project lead brings finished rounds from the base branch to the main branch by itself, after a final review</span></label>
-      <label class="field"><span>Main branch</span><input name="main_branch" value="${esc(project.main_branch ?? '')}" placeholder="main" spellcheck="false"></label>
+      <label class="field"><span>Main branch (without one, rounds go nowhere)</span><input name="main_branch" value="${esc(project.main_branch ?? '')}" spellcheck="false"></label>
+    </div>
+    <div class="setting-row" ${after('merge')}>
+      <label class="field"><span>Words that name no other project here (one per line)</span><textarea name="ordinary_words" rows="${Math.min(8, Math.max(2, (project.ordinary_words ?? []).length))}" placeholder="calendar" spellcheck="false">${esc((project.ordinary_words ?? []).join('\n'))}</textarea>
+        <small>A finished round isn’t pushed with the name or key of another project in it. These are only words here, so they stop nothing: an agent said so, and another one agreed. Take a
+          word out, and it stops a round again. Keys, tokens and your home folder always do.</small></label>
     </div>
     <div class="setting-row">
       <label class="field check"><input type="checkbox" name="verification" ${project.verification ? 'checked' : ''}><span>Prove work with the runner</span></label>
@@ -836,6 +842,8 @@ function openProjectModal(project) {
               ...((data.base_branch.trim() || null) !== project.base_branch && { base_branch: data.base_branch.trim() || null }),
               ...(form.elements.merge_rounds.checked !== (project.merge_rounds !== false) && { merge_rounds: form.elements.merge_rounds.checked }),
               ...((data.main_branch.trim() || null) !== (project.main_branch ?? null) && { main_branch: data.main_branch.trim() || null }),
+              // Only when changed: agents can have agreed on a word while this form was open.
+              ...(splitLines(data.ordinary_words).join('\n') !== (project.ordinary_words ?? []).join('\n') && { ordinary_words: splitLines(data.ordinary_words) }),
             },
           }),
         )
@@ -1740,6 +1748,8 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       }`;
     case 'check_added':
       return `made <code>${esc(a.detail.command)}</code> a check that all work has to pass${task ? `, from${task}` : ''}`;
+    case 'ordinary_words_agreed':
+      return `agreed that ${a.detail.words.map((w) => `<code>${esc(w)}</code>`).join(', ')} ${a.detail.words.length === 1 ? 'names' : 'name'} no other project here${task ? `, in${task}` : ''}`;
     case 'verified': {
       const alone = (a.detail.checks ?? []).filter((c) => c.failed_beside_others).map((c) => esc(c.name));
       return `ran the checks on ${copyCode(a.detail.commit, a.detail.commit.slice(0, 8))}${task ? ` for${task}` : ''}${on(a.detail)}: all passed${alone.length ? ` (${alone.join(', ')} only when run alone)` : ''}`;
@@ -2224,7 +2234,7 @@ function handoffHtml(t, { skipLead = false } = {}) {
     <div class="handoff">
       <div class="markdown">${markdown(skipLead ? h.summary.split(/\n\s*\n/).slice(1).join('\n\n') : h.summary)}</div>
       ${
-        h.branch || h.commit || h.files.length || h.first_check
+        h.branch || h.commit || h.files.length || h.first_check || h.ordinary_words
           ? `<dl class="handoff-meta">
               ${h.branch ? `<dt>Branch</dt><dd>${copyCode(h.branch)}</dd>` : ''}
               ${h.commit ? `<dt>Commit</dt><dd>${copyCode(h.commit, h.commit.slice(0, 10))}</dd>` : ''}
@@ -2233,6 +2243,7 @@ function handoffHtml(t, { skipLead = false } = {}) {
               ${h.merged?.proven_by ? `<dt>Checks</dt><dd>Not run again: the same files passed them in runner job ${h.merged.proven_by.job_id} <span class="muted">on ${esc(h.merged.proven_by.commit.slice(0, 10))}</span></dd>` : ''}
               ${h.merged && failedFirst(h.merged).length ? `<dt>Checks</dt><dd><span class="warn">${failedFirst(h.merged).map(esc).join(', ')} failed first on the merge, and passed when run again</span></dd>` : ''}
               ${h.first_check ? `<dt>New check</dt><dd>${copyCode(h.first_check.command)}${h.first_check.setup ? ` <span class="muted">after</span> ${copyCode(h.first_check.setup)}` : ''}</dd>` : ''}
+              ${h.ordinary_words ? `<dt>Only words here</dt><dd>${h.ordinary_words.map((w) => copyCode(w)).join(' ')} <span class="muted">Once accepted, finished rounds are pushed with ${h.ordinary_words.length === 1 ? 'it' : 'them'}, though another project has that name</span></dd>` : ''}
               ${h.test_changes?.length ? `<dt>Tests changed</dt><dd>${h.test_changes.map((c) => copyCode(c.file)).join(' ')}${h.test_changes.some((c) => c.deleted || c.removed > c.added) ? ' <span class="warn">fewer tests than before</span>' : ''}</dd>` : ''}
               ${files}
             </dl>`
@@ -4491,19 +4502,19 @@ function renderLoop() {
               : ''
           }
         </div>
-        ${l.config.mode === 'lead' ? leadBudgetHtml(l.config) : ''}
+        ${l.config.mode === 'lead' ? leadBudgetHtml(l) : ''}
         <div class="loop-checks">
           <label class="field check" ${leads ? 'hidden' : ''}><input type="checkbox" name="auto_triage_backlog" ${l.config.auto_triage_backlog ? 'checked' : ''} /><span>Auto-triage backlog</span></label>
           <label class="field check" ${leads ? 'hidden' : ''}><input type="checkbox" name="allow_task_generation" ${l.config.allow_task_generation ? 'checked' : ''} /><span>Generate new tasks toward goal</span></label>
           <label class="field check" ${leads ? 'hidden' : ''}><input type="checkbox" name="require_completion_signoff" ${l.config.require_completion_signoff ? 'checked' : ''} /><span>Require peer sign-off to complete</span></label>
           <label class="field check" title="Once agents have a record here, offer each kind of task to whoever does it best"><input type="checkbox" name="routing" ${l.config.routing ? 'checked' : ''} /><span>Give work to the agent with the best record</span></label>
         </div>
-        <details class="settings-group" data-open-id="loop-limits"${state.changesOpen.has('loop-limits') || BUDGETS.some(([k]) => l.config[k] && k !== 'stuck_minutes') ? ' open' : ''}>
+        <details class="settings-group" data-open-id="loop-limits"${state.changesOpen.has('loop-limits') || BUDGETS.some(([k]) => (l.config[k] || l.person_limits?.[k]) && k !== 'stuck_minutes') ? ' open' : ''}>
           <summary>Limits</summary>
           <p class="muted small">The loop pauses when it reaches one, or when nothing moves for a while. 0 means no limit. Token and cost
             limits count what agents report: the ones started with <code>npm run loop</code> do, if their CLI says what a turn used.</p>
           <div class="loop-grid">
-            ${BUDGETS.map(([k, label, step]) => `<label class="field"><span>${label}</span><input name="${k}" type="number" min="0" step="${step}" value="${l.config[k]}" /></label>`).join('')}
+            ${BUDGETS.map(([k, label, step]) => limitField(k, label, step, l)).join('')}
           </div>
         </details>
         <div class="actions">
@@ -4550,18 +4561,39 @@ const PERIODS = [
   ['week', 'Per week, from Monday'],
 ];
 
-function leadBudgetHtml(config) {
+// The limits that the board holds apart as a person's (person_limits). Only those let an agent CLI that pays per use work, and an agent can set
+// the others. So the form shows where one isn't a person's, and sends a limit only when it was changed here or ticked (collectLoopForm).
+const LIMITS = ['max_minutes', 'max_tokens', 'max_cost_usd', 'budget_minutes', 'budget_tokens', 'budget_cost_usd'];
+
+function mineHtml(name, yours) {
+  return `<small class="limit-theirs">Not a limit that you gave (yours: ${yours}), so no agent that pays per use goes by it.</small>
+    <span class="limit-mine"><input type="checkbox" name="mine_${name}" id="mine_${name}" /><label for="mine_${name}">Make it mine when I save</label></span>`;
+}
+
+function limitField(k, label, step, l) {
+  const theirs = l.person_limits?.[k] ?? 0;
+  const earlier = k.startsWith('max_') && theirs > 0 && l.person_limits.run !== l.started_at;
+  const other = LIMITS.includes(k) && l.config.mode === 'lead' && (l.config[k] !== theirs || earlier);
+  return `<div class="field"><label for="limit_${k}">${label}</label><input id="limit_${k}" name="${k}" type="number" min="0" step="${step}" value="${l.config[k]}" />${
+    other ? mineHtml(k, earlier && l.config[k] === theirs ? `${theirs}, for an earlier run` : theirs || 'none') : ''
+  }</div>`;
+}
+
+function leadBudgetHtml(l) {
+  const { config, person_limits: theirs } = l;
+  const otherDays = LIMITS.some((f) => f.startsWith('budget_') && theirs?.[f]) && (theirs.budget_period !== config.budget_period || theirs.time_zone !== config.time_zone);
   return `<h4>What the lead may use</h4>
     <p class="muted small">It rests when it has used this much, and goes on when the next day or week starts. 0 means no limit: then it works until the
       agents' own usage limits are reached, and waits for those.</p>
     <div class="loop-grid">
-      ${LEAD_BUDGETS.map(([k, label, step]) => `<label class="field"><span>${label}</span><input name="${k}" type="number" min="0" step="${step}" value="${config[k]}" /></label>`).join('')}
+      ${LEAD_BUDGETS.map(([k, label, step]) => limitField(k, label, step, l)).join('')}
     </div>
     <div class="loop-checks" role="radiogroup" aria-label="Counted per">
       ${PERIODS.map(([v, label]) => `<label class="field check"><input type="radio" name="budget_period" value="${v}" ${config.budget_period === v ? 'checked' : ''} /><span>${label}</span></label>`).join('')}
     </div>
     <div class="loop-grid"><label class="field"><span>Time zone</span><input name="time_zone" maxlength="60" value="${esc(config.time_zone)}" placeholder="${esc(hereZone())}" />
-      <small>When its days begin and end, also in the daily update. Empty: that of the machine the board runs on</small></label></div>`;
+      <small>When its days begin and end, also in the daily update. Empty: that of the machine the board runs on</small></label></div>
+    ${otherDays ? mineHtml('days', `per ${theirs.budget_period}, ${esc(theirs.time_zone) || 'in the board’s time zone'}`) : ''}`;
 }
 
 const compact = (n) => Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(n);
@@ -4688,15 +4720,30 @@ function promptBoxHtml(id, title, text, note) {
   </div>`;
 }
 
+// A limit that was changed in the form, or ticked. What else stands there may be an agent's, and saving doesn't make it a person's.
+function givenLimits(form, fields) {
+  const given = (k) => form.elements[k].value !== form.elements[k].defaultValue || form.elements[`mine_${k}`]?.checked;
+  return Object.fromEntries(fields.filter(([k]) => !LIMITS.includes(k) || given(k)).map(([k]) => [k, Number(form.elements[k].value || 0)]));
+}
+
+function givenDays(form) {
+  const mine = form.elements.mine_days?.checked;
+  const period = [...form.elements.budget_period].find((r) => r.checked);
+  const zone = form.elements.time_zone;
+  return {
+    ...((mine || !period?.defaultChecked) && { budget_period: period?.value }),
+    ...((mine || zone.value !== zone.defaultValue) && { time_zone: zone.value.trim() }),
+  };
+}
+
 function collectLoopForm(form) {
   return {
-    ...Object.fromEntries(BUDGETS.map(([k]) => [k, Number(form.elements[k].value || 0)])),
+    ...givenLimits(form, BUDGETS),
     routing: form.elements.routing.checked,
     ...(form.elements.look_turns && {
       look_turns: Number(form.elements.look_turns.value || 0),
-      budget_period: form.elements.budget_period.value,
-      time_zone: form.elements.time_zone.value.trim(),
-      ...Object.fromEntries(LEAD_BUDGETS.map(([k]) => [k, Number(form.elements[k].value || 0)])),
+      ...givenDays(form),
+      ...givenLimits(form, LEAD_BUDGETS),
     }),
     goal: form.elements.goal.value,
     participants: parseParticipantsInput(form.elements.participants.value),

@@ -548,8 +548,11 @@ export class DockerBoard extends Board {
        if (fs.existsSync(aside) && !fs.existsSync(fresh)) process.exit(0);
        fs.copyFileSync(from, fresh + '.partial'); fs.chmodSync(fresh + '.partial', 0o600); flush(fresh + '.partial'); fs.renameSync(fresh + '.partial', fresh);
        if (fs.existsSync(db)) {
-         // What is still in its log goes into the file. Left there, it would be taken for the other's.
-         try { const it = new DatabaseSync(db); it.exec('PRAGMA busy_timeout = 10000; PRAGMA journal_mode = DELETE'); it.close(); } catch {}
+         // What is still in its log goes into the file. Left there, it would be taken for the other's. That is refused while somebody has it open: a
+         // board that was started by hand meanwhile, and that would go on writing into a file that is no longer its own.
+         try { const it = new DatabaseSync(db); it.exec('PRAGMA busy_timeout = 10000; PRAGMA journal_mode = DELETE'); it.close(); } catch (err) {
+           if (/locked|busy/i.test(err.message)) { console.error('Somebody has started the board meanwhile, so its data stays as it is.'); process.exit(1); }
+         }
          // Two names for one file, so that nothing has to be copied. Where a disk can't do that, a copy.
          fs.rmSync(aside, { force: true });
          try { fs.linkSync(db, aside); } catch { fs.copyFileSync(db, aside + '.partial'); flush(aside + '.partial'); fs.renameSync(aside + '.partial', aside); }

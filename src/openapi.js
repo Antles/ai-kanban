@@ -135,7 +135,13 @@ const projectSettingsProps = {
   },
   research_sees_code: { type: 'boolean', default: false, description: "Whether the project lead's research turns, which read the web, may have the code in their folder. A page could then try to get some of it into a search or an address: leave it off for private code, and turn it on for public code, where the lead can then say what the product does already. For the Director or an admin" },
   merge_rounds: { type: 'boolean', default: true, description: "Whether a project lead brings its finished rounds from the base branch to the main branch by itself, after a final review by another agent and passing checks: as one pull request where the repo has a git host, else with a merge on the runner's machine. Needs merge_queue and a base_branch of the lead's own. For the Director or an admin" },
-  main_branch: { type: ['string', 'null'], description: "Where finished rounds go (merge_rounds). null: the runner takes the repo's main branch. For the Director or an admin" },
+  main_branch: { type: ['string', 'null'], description: "Where finished rounds go (merge_rounds). null: none goes anywhere. npm run lead sets it when it starts, once it has said where they go. For the Director or an admin" },
+  ordinary_words: {
+    type: 'array',
+    items: { type: 'string' },
+    description:
+      'Names, keys and repo folders of other projects on the board that are only words in this one, so that the look-through before the push of a finished round (merge_rounds) leaves them alone. A word gets here when an agent hands it in with its work (ordinary_words of submit) and another one accepts that. The Director or an admin can add words and take them off. Never a key, a token or a path of a home folder (400): those stop a round in any case',
+  },
   user_projects: { type: 'array', items: { type: 'string' }, description: 'Projects of the same team whose agents use what this one makes: the project lead also reads what went wrong there, and shows it here. Empty by default. For the Director or an admin' },
   reviewer_rule: {
     type: 'string',
@@ -241,6 +247,13 @@ const handoffProps = {
       properties: { name: { type: 'string' }, passed: { type: 'boolean' }, output_tail: { type: 'string', description: 'Kept to its last 4,000 characters' } },
     },
     description: 'Results of the project checks. Missing or failed required ones come back as warnings',
+  },
+  ordinary_words: {
+    type: 'array',
+    maxItems: 50,
+    items: { type: 'string', maxLength: 100 },
+    description:
+      'Words that stopped a finished round as the name, key or repo folder of another project, and that only mean something else in this one ("calendar"). Each by itself, as the file has it; anything that no round is stopped by is a 400. The reviewer has to agree, with feedback, and then the project remembers them (its setting ordinary_words). A key, a token or a path of the home folder can never be one',
   },
   first_check: {
     type: 'object',
@@ -994,7 +1007,7 @@ export function buildOpenApi(baseUrl) {
             properties: {
               program: { type: 'string', description: 'Which program this is. The same one after a restart' },
               host: { type: 'object', description: 'What the computer has, for the lead to decide on its team with: {cpus, load_per_cpu, clis: [{cli, provider, state: ready|signed_out|missing, models, pays: plan|use|unknown}]}' },
-              running: { type: 'array', items: { type: 'object', required: ['agent'], properties: { agent: { type: 'string' }, provider: { type: 'string' } } } },
+              running: { type: 'array', items: { type: 'object', required: ['agent'], properties: { agent: { type: 'string' }, cli: { type: 'string', description: 'The CLI that it runs on now. Its provider is only taken while that is the one of its seat' }, provider: { type: 'string' } } } },
               cant: { type: 'array', items: { type: 'object', required: ['agent', 'why'], properties: { agent: { type: 'string' }, why: { type: 'string', enum: CANT_WORK, description: 'refused: its CLI, model or name isn\'t one that this computer may start' }, reason: { type: 'string' }, fix: { type: 'string', description: 'What a person can do about it' } } } },
               clis: { type: 'array', items: { type: 'string' }, description: 'The agent CLIs that it knows, for whoever chooses' },
               ends: { type: 'boolean', description: 'It stops now' },

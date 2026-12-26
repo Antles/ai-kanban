@@ -64,7 +64,7 @@ function timeGoesBy(key, hrs) {
     }
   }
   const out = JSON.parse(s.app.kanban.loopRow(idOf(key)).out_of_usage);
-  for (const o of Object.values(out)) o.until = back(o.until);
+  for (const o of Object.values(out)) for (const at of ['until', 'since']) if (o[at]) o[at] = back(o[at]);
   s.app.kanban.q('UPDATE project_loops SET out_of_usage = ? WHERE project_id = ?').run(JSON.stringify(out), idOf(key));
 }
 const report = (key, extra = {}) => ok(s.director('POST', `/api/projects/${key}/findings`, { title: `It stops halfway ${n++}`, claim: 'The export stops halfway with large files', affects: 'Everyone with large files', kind: 'report', command: 'npm run export', quote: 'stopped at 50%', ...extra }));
@@ -699,6 +699,16 @@ test('without a budget nothing is counted against it, and a loop with a goal has
 });
 
 // ------------------------------------------------------------------- usage limits
+
+test('a look for evidence names every agent that it waits for, and none that is away while another could take it', async () => {
+  const key = await lead({ participants: [{ agent: 'ann', roles: ['plan'] }, { agent: 'cat', roles: ['plan'] }, { agent: 'bob', roles: ['review'] }], config: { look_turns: 1 } });
+  await ask(key, 'bob');
+  assert.match((await leadOf(key)).now, /The next look for evidence waits for ann or cat\./);
+  await goesOut(key, 'ann', 3);
+  assert.match((await leadOf(key)).now, /The next look for evidence waits for cat\./);
+  await goesOut(key, 'cat', 3);
+  assert.match((await ask(key, 'bob')).reason, /The next look for evidence waits for ann or cat\./);
+});
 
 test('when every agent is out of usage the lead rests until the first is back, and goes on by itself', async () => {
   const key = await lead({ config: { look_turns: 1 } });

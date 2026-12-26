@@ -48,6 +48,8 @@ const INSIDE = ['use', 'code', 'history'];
 // Findings are checked with the means they were found with. One turn never needs two kinds of means.
 const GROUPS = { research: ['research'], inside: ['use', 'code', 'report'], history: ['history'] };
 const groupOf = (kind) => Object.keys(GROUPS).find((g) => GROUPS[g].includes(kind));
+// How many of a round's looks are research: two of three (D-018).
+const shareOf = (looks) => Math.ceil((looks * 2) / 3);
 
 const HOW = {
   research: ({ sees_code: code }) =>
@@ -201,6 +203,32 @@ export class Looks {
     return participants.filter((p) => p.roles.includes('review') && this.kanban.bets.mayJudge(project, [author], p.agent) && Looks.mayCheck(this.known(project.id, p.agent), group));
   }
 
+  // The participants that a look or a check is worth waiting for: not one that is away for long, or the others would stand still for days with
+  // evidence that is checked already (KB-207). But all of them if nobody is left who could choose and somebody else who could judge that: nothing can
+  // go on without the one that is away then, so what can be prepared is.
+  soon(project, participants) {
+    const loop = this.kanban.loopRow(project.id);
+    const here = participants.filter((p) => !this.kanban.awayLong(project, loop, p.agent));
+    const can = (p, role, needs) => p.roles.includes(role) && Looks.may(this.known(project.id, p.agent), needs);
+    return here.some((p) => can(p, 'plan', 'read') && here.some((r) => can(r, 'review', 'run') && this.kanban.bets.mayJudge(project, [p.agent], r.agent))) ? here : participants;
+  }
+
+  // Those of `among` that can look on the web and have it checked by another one of them.
+  researchers(project, among) {
+    return among.filter((p) => p.roles.includes('plan') && Looks.may(this.known(project.id, p.agent), 'web') && this.checkers(project, among, p.agent, 'research').length);
+  }
+
+  // Why there is no research now although there are agents for it: those that it takes are away for long. In words, or ''.
+  researchAway(project, participants) {
+    const here = this.soon(project, participants);
+    const able = this.researchers(project, participants);
+    if (!able.length || this.researchers(project, here).length) return '';
+    const looking = able.filter((p) => here.includes(p));
+    const missing = looking.length ? looking.flatMap((p) => this.checkers(project, participants, p.agent, 'research')) : able;
+    const names = [...new Set(missing.map((p) => p.agent))].join(' or ');
+    return `It waits until ${names} is back${looking.length ? ' to check what is found' : ''}. The others go on with the evidence that is checked.`;
+  }
+
   // Whether anybody here can research, and have it checked: {ok}, or {ok: false, why}.
   research(project, participants, round = this.round(project.id)) {
     const looking = participants.filter((p) => p.roles.includes('plan') && Looks.may(this.known(project.id, p.agent), 'web'));
@@ -220,7 +248,7 @@ export class Looks {
     return { ok: true };
   }
 
-  // The kind of look inside the project that `limits` allow and that was asked longest ago.
+  // The kind of look inside the project that `limits` allow, that one of `participants` could check, and that was asked longest ago.
   insideFor(project, limits, name, participants) {
     const all = this.turns(project.id, 'look');
     const at = (kind) => all.findLastIndex((t) => t.about.look === kind);
@@ -235,18 +263,23 @@ export class Looks {
     return { look, ask, ...(look === 'research' && this.seesCode(project.id) && { sees_code: true }) };
   }
 
-  // The look that `name` takes now, or null: two of three are research (D-018), as long as there is somebody for it.
-  lookFor(project, { name, limits, participants, looks }) {
+  // The look that `name` takes now, or null: two of three are research (D-018), as long as there is somebody for it. here: who counts as there to
+  // check it. instead: nobody who is there can do the research that is left, so looks inside take its place. What a round went without because
+  // somebody was away (research_away) is made up for once that is possible, also while the lead rests.
+  lookFor(project, { name, limits, participants, looks }, { here = this.soon(project, participants), instead = false } = {}) {
     const round = this.round(project.id);
+    const choice = !round.rested && round.choice;
     // Nothing was worth building at the last look, so a rest comes before the next one.
-    if (!looks || round.done.length >= looks || this.kanban.rests.active(project.id, 'nothing') || (!round.rested && round.choice && JSON.parse(round.choice.answer).nothing)) return null;
+    const resting = Boolean(this.kanban.rests.active(project.id, 'nothing') || (choice && JSON.parse(choice.answer).nothing));
+    const lacked = () => (choice && JSON.parse(choice.about).research_away) || round.done.some((t) => t.about.research_away);
+    if (!looks || (resting ? !lacked() : round.done.length >= looks)) return null;
     // There is something to choose from, and it only waits for less to be under way.
     if (this.kanban.bets.putOff(project.id)) return null;
     const researched = round.done.filter((t) => t.about.look === 'research').length;
-    const research = this.research(project, participants, round).ok ? Math.ceil((looks * 2) / 3) : researched;
-    if (researched < research && Looks.may(limits, 'web') && this.checkers(project, participants, name, 'research').length) return { kind: 'look', about: this.about(project, 'research') };
-    if (round.done.length - researched >= looks - research || round.failed(false).length >= MAX_FAILURES) return null;
-    const inside = this.insideFor(project, limits, name, participants);
+    const research = !instead && this.research(project, participants, round).ok ? shareOf(looks) : researched;
+    if (researched < research && Looks.may(limits, 'web') && this.checkers(project, here, name, 'research').length) return { kind: 'look', about: this.about(project, 'research') };
+    if (resting || round.done.length - researched >= looks - research || round.failed(false).length >= MAX_FAILURES) return null;
+    const inside = this.insideFor(project, limits, name, here);
     return inside ? { kind: 'look', about: this.about(project, inside) } : null;
   }
 
@@ -285,17 +318,45 @@ export class Looks {
     return { kind: 'look_up', about: { web: true } };
   }
 
-  // What the lead waits for before it can choose, in words, or null: a look or a check that is under way or that somebody could take.
+  // What the lead waits for before it can choose, in words, or null: a look or a check that is under way, or that somebody could take who isn't away
+  // for long.
   waiting(project, participants, looks) {
     const round = this.round(project.id);
     if (round.running) return `Waiting for ${round.running.agent}, who is looking for evidence.`;
     const checking = this.turns(project.id, 'check_findings').find((t) => t.status === 'running');
     if (checking) return `Waiting for ${checking.agent}, who is checking ${plural(checking.about.findings.length, 'finding')}.`;
-    const next = participants.filter((p) => p.roles.includes('plan')).find((p) => this.lookFor(project, { name: p.agent, limits: this.known(project.id, p.agent), participants, looks }));
-    if (next) return `The next look for evidence waits for ${next.agent}.`;
-    const open = this.unchecked(project.id).filter((f) => this.checkers(project, participants, f.by, groupOf(f.kind)).length);
-    if (open.length) return `${plural(open.length, 'finding')} ${open.length === 1 ? 'waits' : 'wait'} for another agent than ${[...new Set(open.map((f) => f.by))].join(' and ')} to check ${open.length === 1 ? 'it' : 'them'}.`;
-    return null;
+    const here = this.soon(project, participants);
+    return this.sayNext(project, this.lookers(project, participants, looks, here, { here })) || this.sayUnchecked(this.unchecked(project.id).filter((f) => this.checkers(project, here, f.by, groupOf(f.kind)).length)) || null;
+  }
+
+  // What is left to wait for when there is nothing to choose from either, in words, or '': a look inside in place of research, then a look or a check
+  // that only agents who are away for long could take.
+  waitingLong(project, participants, looks) {
+    return this.sayNext(project, this.instead(project, participants, looks)) || this.sayNext(project, this.lookers(project, participants, looks, participants, { here: participants })) || this.uncheckedFor(project, participants);
+  }
+
+  // Who could look inside in place of the research that nobody can do for now.
+  instead(project, participants, looks) {
+    const here = this.soon(project, participants);
+    return this.lookers(project, participants, looks, here, { here, instead: true });
+  }
+
+  // Those of `among` that plan and could take the next look.
+  lookers(project, participants, looks, among, options) {
+    return among.filter((p) => p.roles.includes('plan') && this.lookFor(project, { name: p.agent, limits: this.known(project.id, p.agent), participants, looks }, options)).map((p) => p.agent);
+  }
+
+  sayNext(project, agents) {
+    return agents.length ? `The next look for evidence waits for ${this.kanban.whoCan(project, this.kanban.loopRow(project.id), agents).join(' or ')}.` : '';
+  }
+
+  // The findings that one of the participants could check, in words, or ''.
+  uncheckedFor(project, participants) {
+    return this.sayUnchecked(this.unchecked(project.id).filter((f) => this.checkers(project, participants, f.by, groupOf(f.kind)).length));
+  }
+
+  sayUnchecked(open) {
+    return open.length ? `${plural(open.length, 'finding')} ${open.length === 1 ? 'waits' : 'wait'} for another agent than ${[...new Set(open.map((f) => f.by))].join(' and ')} to check ${open.length === 1 ? 'it' : 'them'}.` : '';
   }
 
   // ------------------------------------------------------------- what the turns get

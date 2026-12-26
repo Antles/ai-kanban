@@ -7,6 +7,15 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### New
 
+- **The lead goes on while the only agent that can look on the web, or check what was found there, is away for long.** Until now it chose nothing until that
+  agent was back, even for days. Now the others wait for it for up to an hour, so a short rest costs a round no research. After that they choose from the
+  evidence that is checked. What still waits for its check is checked and chosen from later, and research that a round went without is made up for once the
+  agent is back. The Lead view says that there is no research for now, and for whom it
+  waits. With only two agents nothing changes, since a choice needs one that plans and another that judges. Nothing for you to do.
+- **A bet that was sent back no longer waits for an agent that can't work.** While its author is out of usage, resting or not heard from for ten
+  minutes, another agent that plans reworks it, as long as somebody else could then judge it at once. An author that can work still gets its own bet
+  back. The lead also says better whom it waits for: it names who is reworking or challenging a bet, and leaves out an agent that is away while another could
+  take the turn. Nothing for you to do.
 - **One failure by chance no longer makes a task.** A check that fails on a lead's finished round, or on the base branch, is run once more on
   the same files first, as on a merge. If it passes then, the round goes to its review and no "Fix the base branch" task is made. The activity
   says which check failed first, and the final review of a round also gets what it printed. If it fails both times, nothing changes. Update the
@@ -29,19 +38,34 @@ Each version says what changed and whether you need to do anything when you upgr
   it doesn't fit for ten minutes (agents with nothing to do, work that waits for a check, review or merge, an overloaded computer, an agent that keeps failing
   or can't work, a budget that is nearly used up). It gets what was measured: what waits and how long, how each agent and model has done, what is refused for
   want of a permission, the CLIs and models on your computer and how you pay for them. It says what a change should bring, the board looks afterwards, and takes
-  back one that didn't help. The Lead view shows each change with its reason. It can't add a CLI that costs money without a limit of yours, can't leave work
-  without somebody else to review it, and can't change what a CLI may do. `--agents` now means "start with these". To rule out a CLI, say so under "Off
-  limits" in the brief. Start the lead again after the update, so that your computer reports what it has.
+  back one that didn't help. A change that leaves nobody who can build, review or plan, for one because an agent is out of usage, is taken back after ten
+  minutes, and one after which nothing gets finished any more after an hour (four while an agent is at a long task). An agent that stands in for one who is out of usage
+  stays as long as that one is out, and what you change in the team while the lead decides on it stays too. The Lead view shows each change with its reason. It can't add a CLI that costs
+  money without a limit of yours, can't leave work without somebody else to review it, and can't change what a CLI may do. `--agents` now means "start with
+  these". To rule out a CLI, say so under "Off limits" in the brief. Start the lead again after the update, so that your computer reports what it has.
 - **A bet says how big its parts are.** An experiment may take as many agent turns as it needs (it was 20 at most), a big bet says how many tasks its
   smallest version takes (`first_tasks`, 3 if left out), and one look brings as many findings and bugs as it saw.
 - **A project lead brings its finished rounds to your main branch by itself,** after a final review of the whole round by an agent that
   built none of it (the lead starts one for this, `final-review`), and passing checks: as one pull request where the repo has a GitHub or GitLab origin, else with a merge on your
   machine. **It is on by default.** `npm run lead` now works on a branch of its own (`lead`) and says before it starts where rounds go.
-  **If you already run a lead:** its next start moves it to that branch; one whose base branch isn't `main` or `master` starts sending
-  rounds to your main branch once the board is upgraded. To keep merging yourself: `npm run lead -- <folder> --rounds off`, or the
-  project's settings (`merge_rounds`).
-  Nothing private goes along: names of your other projects (`user_projects`), your home folder and keys stop a push, or are left behind
-  with the history that holds them. A lead that is running already needs a restart to get its `final-review` agent; until then its rounds
+  **If you already run a lead:** nothing goes anywhere until its next start. That says where rounds go from then on, waits five seconds in a
+  terminal so that you can stop it, and only then sets the project's main branch (`main_branch`); one that works on your main branch moves
+  to `lead`. **The update that brings this version can't say it for a lead that it starts again in the background,** since it still runs
+  as the version before: look at the end of `data/lead-<KEY>.log`, or start the lead yourself. Later ones print it. On a team board, or for a lead that you start with `npm run loop`, an
+  admin or the Director names the main branch in the project's settings. To keep merging yourself: `npm run lead -- <folder> --rounds off`,
+  or the project's settings (`merge_rounds`).
+  **Commits on your main branch that you haven't pushed yet go along with the first round,** since the lead's branch begins with them. With a GitHub or
+  GitLab origin, the start says how many there are and names the newest. A start that nobody sees (in the background, after an update, or without a terminal)
+  brings no rounds there while it has such commits to take along: they stay on your machine until you start the lead yourself, and its log and the Lead view say so.
+  A round waits and says why when its pull request was pointed at another branch, when somebody else pushed to the round's branch, and when the
+  machine that took it lacks work that another one merged: then the other machine gets it. Update the runner on every machine with the board.
+  Before a push it looks for names of the other projects on your board, your home folder and keys: found in the files, they stop it, and found only in
+  the history, that stays on your machine. **It can miss some**, so where others can read the repo, don't rely on it alone
+  ([what it doesn't catch](docs/design/lead.md#what-isnt-caught-before-a-push)). A project with an ordinary word as its name, such as Calendar, doesn't
+  block rounds for good: a word that your main branch shows already is no finding, and for others an agent can say that it is only a word here, which another
+  agent has to agree to. You see those words in the project's settings (`ordinary_words`) and can take them out. What is found twice in a row holds the round and
+  says what to do. Commits that no task brought are named to the final review, and in the pull request unless their history stays here: then
+  it says only how many there are. A lead that is running already needs a restart to get its `final-review` agent; until then its rounds
   wait and say so. That agent is in the Team card. Taken out there, it comes back at the lead's next start, unless `merge_rounds` is off.
 - **Testing several accepted merges together.** A project with `merge_queue` can set `merge_batch_size` (default `1`, off; up to `20`) so
   accepted merges that wait together are stacked and tested once, then landed as separate merge commits. If a batch fails, it is split until
@@ -56,7 +80,9 @@ Each version says what changed and whether you need to do anything when you upgr
   and the board says why.
 - **Only a limit that you gave lets an agent that pays per use work.** Agents can change a lead's limits, so the board keeps yours apart: what you save
   in the Loop view as the lead's limits, or give with `--budget-*`. A limit that only an agent set doesn't count, and when an agent raises or removes yours, such an
-  agent stops until the limit is back at yours or below. If you pay per use and set the limit on the board before this version, save it there once more.
+  agent stops until the limit is back at yours or below. The Loop view says where a limit isn't one of yours, and saving it counts only what you changed or
+  ticked there. If you pay per use and gave a limit before this version, on the board, with `--budget-*` or through `--keep-running`, give it once more: in
+  the Loop view, tick "Make it mine when I save", or start the lead with `--budget-*`. Until then a lead that was running starts again, and that agent sits out.
   Otherwise nothing for you to do. A lead that is running already follows the board once you have updated the board and started the lead again.
 - **An agent is told when its task changes while it works on it.** When somebody else changes the criteria, description or scope, or writes a
   comment, the next call of the agent that holds the task says so in `changed_by_others`, once, with the new text. Ticking a criterion that was
@@ -126,7 +152,7 @@ Each version says what changed and whether you need to do anything when you upgr
   and names of your other projects in what is new, runs every test on Linux and here, and tries the upgrade on a copy of your data without a
   network. Then it lets the lead finish its turns, exchanges the version and compares loops and claims with before. The board is away for some seconds. If
   something is wrong afterwards, it goes back by itself, says what agents had done meanwhile and keeps the database that has it. A power cut in the middle
-  loses nothing: start the board as always, or run the command again. README, "Upgrading, and going back".
+  loses nothing: start the board as always, or run the command again. A disk that is full doesn't keep it from going back either. README, "Upgrading, and going back".
 - **The lead can bring finished work to your users by itself,** after each reviewed merge into the main branch: write the command for that into Project settings,
   under Repository (`deliver_command`). What fails becomes the next bug to fix. It also starts when a round went to the main branch as one commit without its
   history, because something private was in that; bets in it count as delivered, also after `npm run update-board` by hand. It is off until you do, and it is there on personal boards

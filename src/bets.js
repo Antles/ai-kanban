@@ -3,6 +3,7 @@
 // tasks, only once it is accepted. Its state follows from its tasks, so a restart changes nothing.
 import { findingRef, line } from './findings.js';
 import { wordsOf } from './lessons.js';
+import { Looks } from './looks.js';
 import { quoted, visible } from './pull-request.js';
 import { clock } from './rests.js';
 import { RESULTS } from './results.js';
@@ -229,7 +230,7 @@ export class Bets {
   }
 
   nowOf(row, authors, tasks) {
-    if (row.state === 'proposed') return row.awaits === 'revise' ? `Sent back. It waits for ${authors.at(-1)} to rework it.` : `It waits for another agent than ${authors.join(' and ')} to challenge it.`;
+    if (row.state === 'proposed') return row.awaits === 'revise' ? `Sent back. ${this.sayRework(row)}` : this.sayChallenge(row, authors);
     const stage = { follow_up: 'It helped, but not enough. Its follow-up is', rest: 'Its smallest version helped. The rest is' }[row.stage];
     if (this.unannounced(row)) return `Its smallest version helped. The rest is planned once a daily update has named it, ${this.kanban.updates.goesOut(row.project_id)}, so that you can object first.`;
     // All of its tasks may be finished before anybody asks for work again, which is when it counts as built.
@@ -349,16 +350,58 @@ export class Bets {
     return this.open(projectId).filter((b) => !this.unannounced(b));
   }
 
-  // The bet that `name` reworks: its author does, or anyone that plans once its author has left, as long as somebody else can judge it.
-  reviseFor(project, name, participants) {
-    const plans = (agent) => participants.some((p) => p.roles.includes('plan') && this.kanban.oneAgent(p.agent, agent));
-    const bet = this.open(project.id).find((b) => {
-      if (b.awaits !== 'revise' || this.running(project.id, b.id)) return false;
-      const authors = JSON.parse(b.authors);
-      if (authors.some((a) => this.kanban.oneAgent(a, name))) return true;
-      return !authors.some(plans) && this.canBeJudged(project, [...authors, name], participants);
-    });
+  // The bet that `name` reworks, as a lead turn.
+  reviseFor(project, name) {
+    const bet = this.open(project.id).find((b) => b.awaits === 'revise' && !this.running(project.id, b.id) && this.reworkers(b).now.some((agent) => same(agent, name)));
     return bet ? { kind: 'choose', about: { revise: true, bet: bet.id, ref: betRef(bet.number) } } : null;
+  }
+
+  // Who reworks a bet that was sent back. now: whoever gets it when it asks. Its author does, as long as one that plans here can work. While none
+  // can, anyone else that plans gets it, if somebody could then judge it at once: an author that is back within the hour is better than a judge that
+  // is out for days. Once every author has left, any judge will do. Without anybody now, later is who gets it once it is back, and blocked an
+  // agent that could begin, with the judges that it waits for.
+  reworkers(bet) {
+    const project = { id: bet.project_id };
+    const loop = this.kanban.loopRow(bet.project_id);
+    const participants = JSON.parse(loop?.participants ?? '[]');
+    const authors = JSON.parse(bet.authors);
+    const here = (agent) => !this.kanban.away(project, loop, agent);
+    const planners = participants.filter((p) => p.roles.includes('plan') && Looks.may(this.kanban.looks.known(project.id, p.agent), BET_TURNS.choose.needs())).map((p) => p.agent);
+    const own = planners.filter((agent) => authors.some((a) => this.kanban.oneAgent(a, agent)));
+    if (own.some(here)) return { now: own.filter(here), own };
+    const others = planners.filter((agent) => !own.includes(agent)).map((agent) => ({ agent, judges: this.judges(bet, [...authors, agent], participants) })).filter((o) => o.judges.length);
+    const ready = others.filter((o) => !own.length || o.judges.some(here)).map((o) => o.agent);
+    if (ready.some(here)) return { now: ready.filter(here), own };
+    return { now: [], own, later: [...own, ...ready], blocked: others.find((o) => here(o.agent)) };
+  }
+
+  sayRework(bet) {
+    const running = this.running(bet.project_id, bet.id);
+    if (running) return `${running.agent} is reworking it.`;
+    const { now: able, own, later, blocked } = this.reworkers(bet);
+    if (able.length && able.every((agent) => own.includes(agent))) return `It waits for ${able.join(' or ')} to rework it.`;
+    if (able.length) {
+      const loop = this.kanban.loopRow(bet.project_id);
+      const why = own.map((agent) => `${agent} ${this.kanban.away({ id: bet.project_id }, loop, agent)}`).join(' and ');
+      return `It waits for ${able.join(' or ')} to rework it, as ${why || `${JSON.parse(bet.authors).at(-1)} doesn't plan here any more`}.`;
+    }
+    if (!later.length) return 'It waits for an agent that may plan to rework it, and for one more that can judge it then.';
+    return `It waits until ${later.join(' or ')} is back to rework it.${blocked ? ` ${blocked.agent} can do that once ${blocked.judges.join(' or ')} is back to judge it.` : ''}`;
+  }
+
+  sayChallenge(bet, authors) {
+    const running = this.running(bet.project_id, bet.id);
+    if (running) return `${running.agent} is challenging it.`;
+    const loop = this.kanban.loopRow(bet.project_id);
+    const judges = this.judges(bet, authors, JSON.parse(loop?.participants ?? '[]'));
+    if (judges.length && judges.every((agent) => this.kanban.away({ id: bet.project_id }, loop, agent))) return `It waits until ${judges.join(' or ')} is back to challenge it.`;
+    return `It waits for another agent than ${authors.join(' and ')} to challenge it.`;
+  }
+
+  // The participants that may challenge a bet by `authors`, and whose turns can be held to what that takes.
+  judges(bet, authors, participants) {
+    const needs = BET_TURNS.challenge.needs(JSON.parse(bet.terms));
+    return participants.filter((p) => p.roles.includes('review') && this.mayJudge({ id: bet.project_id }, authors, p.agent) && Looks.may(this.kanban.looks.known(bet.project_id, p.agent), needs)).map((p) => p.agent);
   }
 
   canBeJudged(project, authors, participants) {
@@ -442,7 +485,7 @@ export class Bets {
   sayPutOff(projectId) {
     const later = this.putOff(projectId);
     if (!later || this.unfinished(projectId) <= later.at_most_unfinished) return '';
-    return `${later.by} chooses again once ${later.at_most_unfinished ? `at most ${plural(later.at_most_unfinished, 'task')} ${later.at_most_unfinished === 1 ? 'is' : 'are'} unfinished` : 'every task is finished'}: ${line(later.why, 300).replace(/([^.!?…])$/, '$1.')}`;
+    return `The lead chooses again once ${later.at_most_unfinished ? `at most ${plural(later.at_most_unfinished, 'task')} ${later.at_most_unfinished === 1 ? 'is' : 'are'} unfinished` : 'every task is finished'}: ${line(later.why, 300).replace(/([^.!?…])$/, '$1.')}`;
   }
 
   // Whether to choose now: {kind, about}, {wait} or null. There has to be checked evidence that no choice has settled, or that the last one left for
@@ -655,7 +698,9 @@ export class Bets {
       decisions: decisions.slice(0, MOST.decisions).map((d) => ({ id: d.id, title: line(d.title, 160), decision: line(d.decision, 240) })),
     };
     const track = this.kanban.results.track(id);
-    const rest = { ...(goal && { goal: goal.length > 2000 ? `${goal.slice(0, 1999)}…` : goal }), team: this.team(id), ...(underWay && { under_way: underWay }), ...(track.length && { results_by_evidence: track }), ...shares };
+    // So that whoever chooses can say why no bet rests on research.
+    const away = this.kanban.looks.researchAway({ id }, JSON.parse(this.kanban.loopRow(id)?.participants ?? '[]'));
+    const rest = { ...(away && { research: away }), ...(goal && { goal: goal.length > 2000 ? `${goal.slice(0, 1999)}…` : goal }), team: this.team(id), ...(underWay && { under_way: underWay }), ...(track.length && { results_by_evidence: track }), ...shares };
     const size = (x) => JSON.stringify(x).length;
     const sizes = Object.fromEntries(Object.entries(lists).map(([k, v]) => [k, size(v)]));
     const beside = () => used + size(rest) + ROOM_FOR_NAMES;

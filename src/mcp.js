@@ -32,7 +32,7 @@ const taskFields = {
     type: 'string',
     enum: STATUSES,
     description:
-      'Agents change status only through its door: in_progress by claiming (409), review by submit_for_review (409), done by the holder (see move_task). Never on a task another agent holds (403). New tasks start in backlog or todo.',
+      'Agents: in_progress only by claiming, review by submit_for_review, done by the holder (see move_task). Never on a task another agent holds. New tasks start in backlog or todo.',
   },
   priority: {
     type: 'string',
@@ -538,7 +538,7 @@ const TOOLS = [
         untested: str("What you didn't test"),
         branch: str('Git branch with the work'),
         commit: str('Commit SHA. Working in a clone the board can\'t see, leave it out.'),
-        files: strList('Files you changed. With repo_path and a commit/branch, leave it out to take it from the git diff; if you list them, the diff is compared.'),
+        files: strList('Files you changed. With repo_path and a commit/branch, leave it out: the git diff has them. Listed ones are compared with it.'),
         verify: str('Markdown: exact steps to see it working (page, command, what to look for)'),
         media: strList(
           'Screenshots, clips or logs. "repo:<path>" attaches a file from the project repo (needs repo_path; path relative to its top; images, video, .txt/.log/.json up to 20 MB). ' +
@@ -552,13 +552,14 @@ const TOOLS = [
             properties: {
               name: { type: 'string', description: 'As in your briefing' },
               passed: { type: 'boolean' },
-              output_tail: { type: 'string', description: 'Its last lines (kept to 4,000 characters)' },
+              output_tail: { type: 'string', description: 'Its last lines (4,000 characters)' },
             },
             required: ['name', 'passed'],
           },
           description: 'Results of the checks you ran.',
         },
         first_check: { type: 'object', description: 'Only if the task asks for it: {command, setup}' },
+        ordinary_words: strList('Only if the task asks for it'),
         verbose,
       },
       ['task', 'summary'],

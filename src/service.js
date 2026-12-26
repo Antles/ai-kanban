@@ -25,6 +25,8 @@ import { Updates } from './updates.js';
 import { Results } from './results.js';
 import { Rounds, roundsOf } from './rounds.js';
 import { FirstCheck } from './first-check.js';
+import { OrdinaryWords, readWords, wordsNote } from './ordinary-words.js';
+import { isSecret } from './private.js';
 import { Lead, LOOP_MODES } from './lead.js';
 import { LeadTeam, normSeat } from './lead-team.js';
 import { Staffing } from './staffing.js';
@@ -587,9 +589,20 @@ SETTINGS.merge_rounds = {
 };
 
 SETTINGS.main_branch = {
-  // Where finished rounds go. null: the runner looks which one the repo's main branch is.
+  // Where finished rounds go. null: nowhere. npm run lead sets it once it has told the person where that is (roundsOf in rounds.js).
   default: null,
   norm: (value) => text(value, 'main_branch', { max: 200 }) || null,
+};
+
+SETTINGS.ordinary_words = {
+  // Names and keys of other projects of the board that are only words in this one, so that they stop no round (ordinary-words.js). An agent
+  // can't set it: a word gets here once another agent has accepted the work that says so.
+  default: [],
+  norm(value) {
+    const words = readWords(value);
+    if (words.some(isSecret)) throw new ApiError(400, "ordinary_words is for words. Keys, tokens and paths of a home folder stop a round in any case, so don't write them here");
+    return words;
+  },
 };
 
 SETTINGS.setup_command = {
@@ -967,6 +980,7 @@ function handoffFlags(row) {
     ...(handoff.violations ?? []).map((v) => v.message),
     ...failed.map((name) => `Check "${name}" failed.`),
     ...(handoff.no_code ? ['It says it changed no files, so nothing was verified or merged.'] : []),
+    ...(handoff.ordinary_words ? [wordsNote(handoff.ordinary_words)] : []),
   ];
 }
 
@@ -1139,6 +1153,9 @@ const MAX_IDLE_PLANS = 3;
 const PREFERENCE_MS = 10 * 60_000;
 // An agent that nobody has heard from for so long is gone, as far as rework is concerned. Its program sends a sign of life a minute.
 const GONE_MS = 10 * 60_000;
+// How long a lead's others wait for a look or a check that only an agent that is away could take. The first tries of an agent that doesn't know
+// when it can work again fit in (30 minutes at most). A usage limit of five hours doesn't, nor one of a week.
+const LONG_AWAY_MS = 60 * 60_000;
 // The comment that sendBack writes: its heading, the round and the feedback.
 const SENT_BACK = /^\*\*((?:Changes requested|Sent back by the runner|Sent back by the review of round |Closed on )[^*\n]*)\*\* \(review round (\d+)\)\n\n([\s\S]*)$/;
 // How much of it a turn that takes over rework repeats. The task has all of it.
@@ -1321,6 +1338,7 @@ function reviewInstructions(task) {
       ? `${unsteady.join(', ')} failed first, while other checks ran beside it, and passed alone. Mostly two of them wanted the same port or the computer was busy, but look whether something in this change can race. `
       : '') +
     (h.no_code ? 'It says no files changed, so nothing was checked: make sure that is right for this task. ' : '') +
+    (h.ordinary_words ? `${wordsNote(h.ordinary_words)} Look at each place in the files and commit messages. Accept it only if none of them means that project, and say in the feedback that you looked. ` : '') +
     (thinner.length ? `It removes more test code than it adds (${thinner.slice(0, 5).join(', ')}): make sure no check was weakened to pass. ` : '') +
     ((h.files ?? []).some(isPageFile)
       ? "If this changes what people see, open the submitter's images (get_attachment) and judge the look from them, or say in the feedback that there is none. "
@@ -1360,6 +1378,7 @@ export class Kanban {
     this.mails = new Mails(this);
     this.deliveries = new Deliveries(this);
     this.firstCheck = new FirstCheck(this);
+    this.ordinaryWords = new OrdinaryWords(this);
     this.runs = new LoopRuns(this);
     this.teams = new Teams(this);
     this.tokens = new Tokens(this);
@@ -1509,7 +1528,11 @@ export class Kanban {
   // On a team board input.team says which team will own it, if the caller is an admin of several. `team` is for callers inside
   // the board; a personal board's input doesn't get to pick.
   async createProject(input, actor, { team, role = 'agent' } = {}) {
-    if (input.deliver_command && role !== 'director') throw directorOnly('let a project bring its work to users by itself (deliver_command)');
+    if (role !== 'director') {
+      if (input.deliver_command) throw directorOnly('let a project bring its work to users by itself (deliver_command)');
+      if (input.main_branch) throw directorOnly('say which branch finished rounds go to (main_branch)');
+      if (input.ordinary_words?.length) throw directorOnly('say which names of other projects are only words here (ordinary_words)');
+    }
     const teamId = this.access.limited ? this.access.teamForNewProject(input.team) : this.teams.forNewProject(team);
     if (input.repo_path) await this.assertRepoPath(input.repo_path);
     const key = String(input.key ?? '').trim().toUpperCase();
@@ -3679,6 +3702,8 @@ export class Kanban {
     if (results.length) handoff.checks = results;
     const firstCheck = this.firstCheck.read(before, input);
     if (firstCheck) handoff.first_check = firstCheck;
+    const words = this.ordinaryWords.read(before, input);
+    if (words) handoff.ordinary_words = words;
     const { files: repoMedia, warnings: mediaWarnings } = await this.readRepoMedia(before, handoff.media);
     // Git runs before the transaction (it's asynchronous); the task is re-checked inside it.
     const repoWarnings = [...mediaWarnings, ...(await this.checkHandoff(before, handoff))];
@@ -3987,6 +4012,8 @@ export class Kanban {
       const round = Math.max(1, this.reviewRound(fresh.id));
       const handoff = fresh.handoff ? JSON.parse(fresh.handoff) : {};
       let changes = {};
+      // It takes nothing but this verdict, so it holds whatever becomes of the merge.
+      if (verdict === 'accept') this.ordinaryWords.agreed(fresh, handoff, actor);
       if (verdict === 'accept' && landsLater(settings) && handoff.commit_sha) {
         // Accepted, but not done: it still has to land (see finishMerged). With its pull request open already, that is up to the git host.
         const note = role === 'director' && this.jobs.mergeOf(fresh)?.state === 'open' && this.jobs.landingNote(fresh, key);
@@ -5508,7 +5535,7 @@ export class Kanban {
         ).run(project.id, goal, JSON.stringify(participants), JSON.stringify(config), iteration, startedAt, ts);
       }
       this.assertLeadMode(project, existing, 'running', config, participants);
-      if (role === 'director') this.leadTeam.gave(project.id, mergedInput, config, startedAt);
+      if (role === 'director') this.leadTeam.gave(project.id, mergedInput, config, startedAt, { starts: resetIterations });
       this.leadTeam.changed(project, existing, participants, actor, ts, { startedWith: text(input.started_with, 'started_with', { max: 4000 }) });
       // A worker that sat out left when its loop did, so what it said then says nothing about a fresh run. In one that is running, it still waits.
       if (resetIterations && existing && existing.status !== 'running') this.q("UPDATE project_loops SET out_of_usage = '{}' WHERE project_id = ?").run(project.id);
@@ -6118,9 +6145,36 @@ export class Kanban {
   // For how long an author has been gone (ms), or 0 while it isn't. A loop that has just started or gone on gives everybody the time to ask.
   goneFor(project, loop, agent) {
     const silent = this.silentFor(project, loop, agent);
-    if (silent < GONE_MS) return 0;
+    return silent < GONE_MS || this.sinceBegun(project) < GONE_MS ? 0 : silent;
+  }
+
+  // For how long (awake, in ms) the loop has run since it was started or changed.
+  sinceBegun(project) {
     const began = this.q("SELECT created_at AS at FROM activity WHERE project_id = ? AND action IN ('loop_started', 'loop_updated') ORDER BY id DESC LIMIT 1").get(project.id)?.at;
-    return began && this.awake.since(began) < GONE_MS ? 0 : silent;
+    return began ? this.awake.since(began) : Infinity;
+  }
+
+  // Why `agent` can take nothing in a running loop now, in words that follow its name, or '': it said so (rests.js), or it is gone.
+  away(project, loop, agent) {
+    if (loop?.status !== 'running') return '';
+    if (this.rests.outOfUsage(loop).some((o) => same(o.agent, agent))) return "can't work now";
+    const gone = this.goneFor(project, loop, agent);
+    if (!gone) return '';
+    return Number.isFinite(gone) ? `hasn't been heard from for ${idleFor(gone)}` : 'was never heard from';
+  }
+
+  // Whether `agent` is away for so long that the others go on without it: from when it couldn't work any more until it is due back, or for as long as
+  // nobody has heard from it.
+  awayLong(project, loop, agent) {
+    if (loop?.status !== 'running') return false;
+    const out = this.rests.outFor(loop, agent);
+    return (out || Math.min(this.goneFor(project, loop, agent), this.sinceBegun(project))) > LONG_AWAY_MS;
+  }
+
+  // Those of `agents` that can work now, or all of them if none can: whom it really waits for when each of them could do it.
+  whoCan(project, loop, agents) {
+    const here = agents.filter((agent) => !this.away(project, loop, agent));
+    return here.length ? here : agents;
   }
 
   // When a rework task was last sent back to To Do.
@@ -6310,6 +6364,8 @@ export class Kanban {
           this.rests.settle(project, fresh, ts);
           const spent = this.rests.forBudget(project, config, ts);
           if (spent) return { _kind: 'wait', projectKey: project.key, reason: this.rests.say(spent), rest: spent };
+          // Whoever asks, so that a change of the team is looked at also when none that plans can work. Then all of the above is read again.
+          if (this.staffing.settle(project, ts)) return { _kind: 'wait', projectKey: project.key, reason: 'The team has just changed. Ask again.' };
         }
         // Without a check that has to pass, making one comes before all other work.
         const first = leading ? this.firstCheck.settle(project) : null;

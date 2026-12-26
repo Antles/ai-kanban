@@ -205,6 +205,13 @@ function normRound(value) {
     pushed: sha(r.pushed),
     ...(r.already_merged === true && { already_merged: true }),
     ...(r.left_out && { left_out: list(r.left_out, 'round.left_out', 10).map((v) => text(v, 'round.left_out', { max: 300 })) }),
+    ...(r.found && { found: list(r.found, 'round.found', 500).map((v) => text(v, 'round.found', { max: 300 })) }),
+    ...(r.loose && {
+      loose: list(r.loose, 'round.loose', 30).map((v) => {
+        const c = obj(v, 'round.loose');
+        return { sha: text(c.sha, 'round.loose.sha', { max: 64 }), subject: text(c.subject, 'round.loose.subject', { max: 1000 }) };
+      }),
+    }),
     main: text(r.main, 'round.main', { max: 200 }) || null,
     merged_sha: sha(r.merged_sha),
     nothing: r.nothing === true,
@@ -749,7 +756,7 @@ export class RunnerJobs {
       // Failures are only blamed on the base branch if its checks have passed before. A merge that fails may also count towards a lesson
       // (bounce), and then the board has to know about the base branch in any case.
       compare_base: job.kind !== 'base' && (this.baseWasGood(job.project_id) || (job.kind === 'merge' && !this.kanban.lessons.leavesChecksToRunner(task))),
-      ...(job.kind === 'round' && { round: this.kanban.rounds.payload(job.project_id, job.id) }),
+      ...(job.kind === 'round' && { round: this.kanban.rounds.payload(job.project_id, job.id, { runner: job.runner, identity }) }),
       ...(ON_HOST.includes(job.kind) && { pull_request: this.pullPayload(job, settings, task) }),
     };
   }
@@ -874,6 +881,7 @@ export class RunnerJobs {
       const message = asked.length > 1 ? `No machine has commit ${job.commit_sha}. Asked: ${asked.map((p) => p.name).join(', ')}.` : result.message;
       return this.settle(job, 'failed', { ...result, message });
     }
+    if (job.kind === 'round') return this.holdRound(job, asked, passed, result);
     const sha = short(job.commit_sha);
     const say = { commit: `doesn't have commit ${sha}`, base: "doesn't have the last merge on its base branch" };
     const held = {
@@ -889,6 +897,16 @@ export class RunnerJobs {
     }
     this.requeue(job, { attempts, notBefore: new Date(Date.now() + PASS_MS).toISOString(), result: JSON.stringify(held), passedOn: JSON.stringify(passed) });
     return { status: 'queued', task, next: 'no machine can do it now' };
+  }
+
+  // A round that no machine that is connected can go on with: each lacks something of it, and says what (runner.js). It is asked again later, since
+  // the machine that has it may be back then. In a tx.
+  holdRound(job, asked, passed, result) {
+    const lacks = { commit: 'what was reviewed', base: "all finished work on its copy of the lead's branch" };
+    const held = { ...result, held: true, ...(asked.length > 1 && { message: `No machine can go on with this round: ${asked.map((p) => `${p.name} doesn't have ${lacks[p.lacks]}`).join(', ')}` }) };
+    this.requeue(job, { attempts: job.attempts - 1, notBefore: new Date(Date.now() + PASS_MS).toISOString(), result: JSON.stringify(held), passedOn: JSON.stringify(passed) });
+    this.kanban.rounds.finished(job, 'retry', held);
+    return { status: 'queued', task: null, next: 'no machine can do it now' };
   }
 
   // Jobs whose runner died. In a tx; returns the tasks that moved.

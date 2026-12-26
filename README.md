@@ -487,7 +487,7 @@ address where you can watch: `http://localhost:8080`, or the next free port. Fro
 > folder of its own, so your files, and what you haven't committed, stay as they are. Finished work is merged into a branch of the lead's own
 > (`lead`), once the tests pass and a second agent has accepted it. **A finished round then goes to your main branch by itself**, after a
 > final review of it as a whole: as a pull request that the lead merges, if the repo has a GitHub or GitLab origin, else with a merge on your
-> machine. The review is by an agent that built none of the round, which the lead starts for it, and nothing private is pushed (names of your other projects, your home folder, keys). The command says which, and whether others can read it, before it starts. To merge it yourself instead: `--rounds off`.
+> machine. The review is by an agent that built none of the round, which the lead starts for it, and before a push it looks for names of the other projects on your board, your home folder and keys, and keeps back what it finds. **It can miss some** ([what it doesn't catch](docs/design/lead.md#what-isnt-caught-before-a-push)), so where others can read the repo, don't rely on it alone. The command says which branch, and whether others can read it, before it starts. Without that start nothing goes there. **Commits on your main branch that you haven't pushed yet go along with the first round**: the command says how many there are, and a start in the background takes none along that you weren't told of. To merge it yourself instead: `--rounds off`.
 > Nothing is released.
 
 | To | |
@@ -538,7 +538,8 @@ What a page says must not be able to do anything. So these turns run in a copy t
 A turn that reads the web can't run commands, and a turn that runs commands has no internet. Claude Code, Codex and Antigravity can be held
 to that (Antigravity without the web), other CLIs [if you say how](agents.example.json). An agent in a session that you opened yourself can't
 be, so it does no research. Research doesn't see your code either, unless you allow it in the project's settings. Do that for public code:
-the lead can then tell what the product does already. Without internet, research is skipped and the rest goes on.
+the lead can then tell what the product does already. Without internet, research is skipped and the rest goes on. The same goes for when the
+only agent that can do or check it is away for more than an hour, as long as the others can go on without it.
 
 From findings that hold, the lead picks one or more **bets**, or none.
 A bet says who it helps, what should change, how anyone can see that, and what would make us stop. Another agent then tries to show that
@@ -617,7 +618,8 @@ that is signed out, or that costs money with each use while there is no limit of
 with the same `--agents`; `npm run lead -- --agents ...` replaces it.
 
 **The lead also changes its team by itself,** when something shows that it doesn't fit: agents wait, work waits, the computer is overloaded, an agent
-keeps failing. `--agents` means "start with these". It says what a change should bring, and takes back one that didn't. It can't spend money without a
+keeps failing. `--agents` means "start with these". It says what a change should bring, and takes back one that didn't, after ten minutes if it
+leaves nobody who can build, review or plan, and after an hour if nothing gets finished any more. What you change in the team yourself stays. It can't spend money without a
 limit of yours, or change what a CLI may do on your computer. To rule out a CLI, say so under "Off limits" in the brief.
 
 In the implement and review turns of a headless Claude started with `--agents`, `BASH_DEFAULT_TIMEOUT_MS` is set to
@@ -878,7 +880,8 @@ It brings what is on the main branch (of `origin`, if there is one) to the board
 7. It asks a lead that runs from here to finish its turns, and exchanges the version. The board is stopped, and the new one opens a copy of what it has then,
    where nobody can reach it, and is compared with before. Only then it gets your data and is there for everybody. The board is away for some seconds, or
    longer if it has gigabytes.
-8. It watches the loops and claims for another 80 seconds. Then the lead goes on, in the same window.
+8. It watches the loops and claims for another 80 seconds. Then the lead goes on, in the same window. If finished rounds go to your main branch from
+   that start on, and didn't before, it says where.
 
 The first thing that is wrong ends it, and up to step 6 nothing on your board has changed. If something is wrong after that, the board goes back to
 the version and the data from before by itself. If agents had already done something on the new one, it says what, and keeps all of it: the database as it was
@@ -888,6 +891,9 @@ it too, until the exchange begins in step 7. From there it goes on to the new ve
 **If it is cut off,** by a power cut for example, start the board with `docker compose up -d`, or run the command again. It leaves a board alone that runs and
 answers, whichever version that is, so nothing that you did meanwhile is taken away. Two updates at the same time don't get in each other's way: the second
 one says so and ends.
+
+**On a full disk** it doesn't begin the exchange. If the disk fills up in the middle of it, the board still comes back, with the new version or the old
+one. Where that can't be done, the last lines are the commands that do it by hand, and running it again goes on from there.
 
 It asks a person in a terminal nothing. An agent or a script can only start it if you put it into the project's settings (`deliver_command`), and then
 the lead does it by itself after each reviewed merge. It needs room on the disk for three copies of the database for a while.

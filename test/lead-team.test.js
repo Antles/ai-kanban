@@ -7,6 +7,8 @@ import path from 'node:path';
 import { loadAgents } from '../scripts/agents.js';
 import { changedOnBoard, inWords, seatsOf, specFor, teamAtStart } from '../scripts/lead-team.js';
 import { keptTo, parseBridgeArgs, runAgents } from '../scripts/loop-bridge.js';
+import { MIGRATIONS, openDb } from '../src/db.js';
+import { personLimits } from '../src/rests.js';
 import { listWith, seatFrom, teamHtml } from '../public/lead-team.js';
 import { startServer, tempRepo } from './helpers.js';
 
@@ -63,7 +65,7 @@ async function project() {
 }
 
 // Runs a lead with pretend CLIs. turns: what was started, {agent, task, args, signal, end()}, and each goes on until the test ends it.
-function run(key, list, { signedOut = new Set(), args = [], opts = {} } = {}) {
+function run(key, list, { signedOut = new Set(), args = [], opts = {}, board = s } = {}) {
   const state = {};
   const log = [];
   const turns = [];
@@ -78,7 +80,7 @@ function run(key, list, { signedOut = new Set(), args = [], opts = {} } = {}) {
         turns.push({ bin, agent, task: /ACTION: \w+ ([A-Z]+-\d+)/.exec(given[0])?.[1], args: given.slice(1), signal, end: () => resolve({ stdout: '', stderr: '', timedOut: false, slept: 0, code: 0 }) });
       }),
   };
-  const all = runAgents({ ...parseBridgeArgs([key, '--agents', list, '--no-runner', '--lead', ...args], {}), url: s.base, waitSeconds: 0, notesDir: tmp, team: { every: 30, again: 100 }, ...opts }, { agents, exec, state, deps, log: (tag, m) => log.push(`${tag}: ${m}`) });
+  const all = runAgents({ ...parseBridgeArgs([key, '--agents', list, '--no-runner', '--lead', ...args], {}), url: board.base, waitSeconds: 0, notesDir: tmp, team: { every: 30, again: 100 }, ...opts }, { agents, exec, state, deps, log: (tag, m) => log.push(`${tag}: ${m}`) });
   let ended = false;
   all.then(() => (ended = true), () => (ended = true));
   const stop = async () => {
@@ -87,7 +89,7 @@ function run(key, list, { signedOut = new Set(), args = [], opts = {} } = {}) {
     return all;
   };
   const said = () => log.join('\n');
-  const joined = () => until(async () => (await loopOf(key)).team?.followed, said);
+  const joined = () => until(async () => (await ok(board.call('GET', `/api/projects/${key}/loop`))).team?.followed, said);
   return { all, log, turns, stop, ended: () => ended, said, joined };
 }
 const submit = (t) => ok(s.call('POST', `/api/tasks/${t.task}/submit`, { summary: 'Built it', no_code: true }, t.agent));
@@ -348,7 +350,7 @@ suite('a lead that runs', { concurrency: 4 }, () => {
   test('where finished rounds go to the main branch, the program brings an agent for their final review, and that is no change of the team', async () => {
     const key = await project();
     repos.at(-1).git('branch', 'lead', 'main');
-    await ok(s.director('PATCH', `/api/projects/${key}`, { base_branch: 'lead' }));
+    await ok(s.director('PATCH', `/api/projects/${key}`, { base_branch: 'lead', main_branch: 'main' }));
     const names = async () => (await loopOf(key)).participants.map((p) => [p.agent, p.cli, p.model, p.roles.join()]);
     const all = 'plan,implement,review';
     const team = [['ann', 'held', 'small', all], ['bob', 'held', undefined, all]];
@@ -528,7 +530,7 @@ test('a turn of the lead goes on when its agent is taken out, and what else it h
 test('one program at a time runs the team, and another one may once nothing is heard of the first', async () => {
   const key = await project();
   await ok(s.director('POST', `/api/projects/${key}/loop/start`, { mode: 'lead', participants: [{ agent: 'ann', cli: 'one' }, { agent: 'bob', cli: 'one' }] }));
-  const said = await ok(sync(key, { program: 'first', running: [{ agent: 'ann', provider: 'acme' }], clis: ['one', 'two'] }));
+  const said = await ok(sync(key, { program: 'first', running: [{ agent: 'ann', cli: 'one', provider: 'acme' }], clis: ['one', 'two'] }));
   assert.deepEqual([said.follows, said.status, said.participants.map((p) => p.provider)], [true, 'running', ['acme', undefined]]);
   assert.deepEqual([(await stateOf(key, 'ann')).state, (await stateOf(key, 'bob')).state], ['ready', 'starting']);
   assert.deepEqual((await loopOf(key)).team.clis, ['one', 'two']);
@@ -604,4 +606,128 @@ test('the Lead view shows the team, what each agent does, and why one is not sta
   assert.deepEqual(listWith(list, { was: 'gone', seat }).length, 3, 'one that somebody else took out meanwhile');
   const open = teamHtml({ followed: true, clis: ['x"y'], agents: list.map((a) => ({ ...a, state: 'ready' })) }, { ...view, seat: { was: 'ann', seat: { agent: 'ann', cli: 'claude', model: 'opus', roles: ['plan'] } } });
   assert.match(open, /value="ann"[^>]*readonly[\s\S]*value="opus"[\s\S]*<option value="x&quot;y">[\s\S]*value="plan" checked[\s\S]*value="implement"  \/>/);
+});
+
+// ------------------------------------------------------------------ whose a limit is (KB-214)
+
+test('a lead that ran before the update starts again: who costs nothing extra goes on, and the board says what the other needs', async () => {
+  const file = path.join(tmp, 'old.db');
+  const repo = tempRepo();
+  repos.push(repo);
+  repo.commit({ 'a.txt': 'a' }, 'Start');
+  // The board as it was before it kept a team or anybody's limits, with a lead running under the limit of its flags.
+  const old = openDb(file, { migrations: MIGRATIONS.slice(0, MIGRATIONS.findIndex((sql) => sql.includes('ALTER TABLE project_loops ADD COLUMN team '))) });
+  const ts = new Date().toISOString();
+  old.prepare("INSERT INTO projects (id, key, name, settings, next_number, created_at, updated_at, team_id) VALUES (1, 'OLD', 'Old', ?, 1, ?, ?, (SELECT MIN(id) FROM teams))").run(JSON.stringify({ hands_off: true, merge_queue: true, repo_path: repo.dir, checks: [{ name: 't', command: 'true', required: true }] }), ts, ts);
+  for (const [part, words] of Object.entries(BRIEF)) old.prepare("INSERT INTO briefs (project_id, part, text, source, written_by, by_person, updated_at) VALUES (1, ?, ?, 'person', 'human', 1, ?)").run(part, words, ts);
+  old.prepare("INSERT INTO project_loops (project_id, status, goal, participants, config, iteration, started_at, updated_at) VALUES (1, 'running', '', ?, ?, 0, ?, ?)").run(
+    JSON.stringify(['ann', 'cash'].map((agent) => ({ agent, roles: ['plan', 'implement', 'review'] }))),
+    JSON.stringify({ mode: 'lead', look_turns: 0, budget_minutes: 240, budget_period: 'day', time_zone: 'UTC' }),
+    ts,
+    ts,
+  );
+  old.close();
+
+  const board = await startServer({ dbPath: file });
+  const read = async (what) => ok(board.call('GET', `/api/projects/OLD/${what}`));
+  const lead = run('OLD', 'ann=one,cash=paid', { board });
+  try {
+    const task = (await ok(board.director('POST', '/api/tasks', { project: 'OLD', title: 'One', status: 'todo' }))).key;
+    await until(() => lead.turns.some((t) => t.agent === 'ann' && t.task === task), lead.said);
+    const no = await until(async () => (await read('lead')).team.agents.find((a) => a.agent === 'cash' && a.state === 'cant'), lead.said);
+    assert.equal(no.why, 'uncapped');
+    assert.match(no.fix, /start the lead again with a limit.*or give one in the Loop view/);
+    assert.equal((await read('loop')).person_limits, undefined);
+    assert.equal(lead.ended(), false);
+    assert.ok(!lead.turns.some((t) => t.agent === 'cash'), lead.said());
+
+    // Ticked as theirs in the Loop view: the number that stands there already.
+    await ok(board.director('PATCH', '/api/projects/OLD/loop', { budget_minutes: 240 }));
+    await ok(board.director('POST', '/api/tasks', { project: 'OLD', title: 'Two', status: 'todo' }));
+    await until(() => lead.turns.some((t) => t.agent === 'cash'), lead.said);
+  } finally {
+    await lead.stop();
+    await board.close();
+  }
+});
+
+test('a lead that isn’t running yet is refused as a whole without a limit', async () => {
+  const key = await project();
+  const lead = run(key, 'ann=one,cash=paid');
+  await assert.rejects(lead.all, /cash pays for each use.*needs a cap before it starts/);
+  assert.equal(lead.turns.length, 0);
+});
+
+test('with a turn in hand and no word from the board, nothing that pays per use runs', async () => {
+  const key = await project();
+  await ok(s.call('POST', `/api/projects/${key}/loop/start`, { mode: 'lead', participants: [{ agent: 'ann', roles: ['plan', 'review'] }, { agent: 'cash', roles: ['implement', 'review'] }], config: { look_turns: 0 } }, 'ann'));
+  const task = await addTask(key, 'One');
+  // The board no longer answers for the loop once the workers begin, so what an agent looks at between its turns says nothing.
+  const real = globalThis.fetch;
+  let away = false;
+  let asked = false;
+  globalThis.fetch = (url, init) => {
+    const at = String(url);
+    if (at.endsWith(`/api/projects/${key}/loop/team`) && JSON.parse(init.body).running) away = true;
+    if (at.endsWith(`/api/projects/${key}/loop/next`) && JSON.parse(init.body).agent === 'cash') asked = true;
+    if (away && at.endsWith(`/api/projects/${key}/loop`) && (init?.method ?? 'GET') === 'GET') return Promise.reject(new Error('the board is away'));
+    return real(url, init);
+  };
+  let lead;
+  try {
+    lead = run(key, 'ann=one,cash=paid');
+    await until(async () => asked && (await taskOf(task)).checkpoint, lead.said);
+    assert.ok(!lead.turns.some((t) => t.agent === 'cash'), lead.said());
+    assert.match((await taskOf(task)).checkpoint.body, /no limit from a person/);
+  } finally {
+    globalThis.fetch = real;
+    await lead.stop();
+  }
+});
+
+test('only what a person’s request names becomes theirs, and no other limit of theirs gets looser with it', () => {
+  const config = (more) => ({ budget_minutes: 9998, budget_tokens: 0, budget_cost_usd: 0, max_minutes: 0, budget_period: 'day', time_zone: 'UTC', ...more });
+  assert.equal(personLimits(undefined, { look_turns: 1 }, config(), 'a'), undefined);
+  const had = { budget_minutes: 5, budget_tokens: 100, max_minutes: 30, budget_period: 'week', time_zone: 'UTC', run: 'a' };
+  assert.deepEqual(personLimits(had, { look_turns: 1 }, config(), 'b'), had, 'not the days of the loop, and not its new run');
+  assert.deepEqual(personLimits(had, { budget_minutes: 9998 }, config(), 'b'), { budget_minutes: 9998, max_minutes: 30, budget_period: 'day', time_zone: 'UTC', run: 'a' }, 'tokens per week don’t become tokens per day');
+  assert.deepEqual(personLimits({ ...had, budget_period: 'day' }, { budget_minutes: 9 }, config({ budget_minutes: 9, budget_period: 'week' }), 'a').budget_tokens, 100, 'per week is less');
+  assert.equal(personLimits(had, { time_zone: 'UTC' }, config(), 'a').budget_period, 'week');
+  assert.equal(personLimits(had, {}, config(), 'b', { starts: true }).run, 'b', 'a run that a person starts');
+});
+
+test('the Loop view sends a limit only when it was changed there or ticked, and says whose it is', () => {
+  const page = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  const cut = (from, to) => page.slice(page.indexOf(from), page.indexOf(to, page.indexOf(from)));
+  const { limitField, givenLimits, givenDays } = new Function(`const esc = String;\n${cut('const LIMITS = [', 'function leadBudgetHtml')}\n${cut('function givenLimits', 'function collectLoopForm')}\nreturn { limitField, givenLimits, givenDays };`)();
+  const l = { config: { mode: 'lead', budget_minutes: 9998 }, person_limits: { budget_minutes: 5 }, started_at: 'a' };
+  assert.match(limitField('budget_minutes', 'Minutes', 1, l), /Not a limit that you gave \(yours: 5\)[\s\S]*name="mine_budget_minutes"/);
+  assert.doesNotMatch(limitField('budget_minutes', 'Minutes', 1, { ...l, person_limits: { budget_minutes: 9998 } }), /mine_/);
+  assert.match(limitField('max_minutes', 'Minutes', 1, { config: { mode: 'lead', max_minutes: 60 }, person_limits: { max_minutes: 60, run: 'a' }, started_at: 'b' }), /yours: 60, for an earlier run/);
+
+  const input = (value, defaultValue = value) => ({ value, defaultValue });
+  const radios = (now, before = now) => ['day', 'week'].map((value) => ({ value, checked: value === now, defaultChecked: value === before }));
+  const form = (more) => ({ elements: { budget_minutes: input('9998'), stuck_minutes: input('30'), budget_period: radios('day'), time_zone: input('UTC'), ...more } });
+  const fields = [['budget_minutes'], ['stuck_minutes']];
+  assert.deepEqual([givenLimits(form(), fields), givenDays(form())], [{ stuck_minutes: 30 }, {}]);
+  assert.deepEqual(givenLimits(form({ budget_minutes: input('7', '9998') }), fields).budget_minutes, 7);
+  assert.deepEqual(givenLimits(form({ mine_budget_minutes: { checked: true } }), fields).budget_minutes, 9998);
+  assert.deepEqual(givenDays(form({ budget_period: radios('week', 'day') })), { budget_period: 'week' });
+  assert.deepEqual(givenDays(form({ mine_days: { checked: true } })), { budget_period: 'day', time_zone: 'UTC' });
+});
+
+test('an agent that moved to another CLI during a turn has the new vendor afterwards, and reviewer_rule goes by it', async () => {
+  const key = await project();
+  await ok(s.director('PATCH', `/api/projects/${key}`, { reviewer_rule: 'different_vendor' }));
+  await ok(s.call('POST', `/api/projects/${key}/loop/start`, { mode: 'lead', participants: [{ agent: 'ann', cli: 'one', provider: 'acme' }, { agent: 'bob', cli: 'two' }, { agent: 'dan', cli: 'two', provider: 'other' }] }, 'ann'));
+  const says = (bob) => ok(sync(key, { program: 'here', running: [{ agent: 'ann', cli: 'one', provider: 'acme' }, { agent: 'bob', ...bob }, { agent: 'dan', cli: 'two', provider: 'other' }] }));
+  const bob = async () => (await loopOf(key)).participants.find((p) => p.agent === 'bob').provider;
+  const mayReview = () => s.app.kanban.reviewers.may(s.app.kanban.projectRow(key).id, 'ann', 'bob');
+  await says({ cli: 'two', provider: 'other' });
+  assert.deepEqual([await bob(), mayReview()], ['other', true]);
+  await ok(want(key, [{ agent: 'ann' }, { agent: 'bob', cli: 'one' }, { agent: 'dan' }]));
+  await says({ cli: 'two', provider: 'other' }); // The old one, until its turn is over.
+  assert.equal(await bob(), undefined);
+  await says({ cli: 'one', provider: 'acme' });
+  assert.deepEqual([await bob(), mayReview()], ['acme', false]);
 });

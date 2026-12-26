@@ -743,8 +743,10 @@ button.chip-setup, button.chip-blocked { border: 0; font-family: inherit; cursor
 .gate-error { color: var(--danger-text); }
 .account { border: 0; background: transparent; font: inherit; text-align: left; cursor: pointer; }
 .field { display: flex; flex-direction: column; gap: var(--space-1); }
-.field > span { font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--text-2); }
+.field > span, div.field > label { font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--text-2); }
 .field small { color: var(--text-3); font-size: var(--text-xs); }
+.field small.limit-theirs, .limit-theirs { color: var(--warning-text); }
+.limit-mine { display: flex; align-items: center; gap: var(--space-2); font-size: var(--text-sm); }
 .actions { display: flex; gap: var(--space-2); justify-content: flex-end; align-items: center; }
 .actions .left { margin-right: auto; }
 

@@ -811,6 +811,12 @@ export const MIGRATIONS = [
   // there already wasn't written down, but who wrote it was.
   `ALTER TABLE lessons ADD COLUMN by_person TEXT;
   UPDATE lessons SET by_person = created_by WHERE lower(created_by) IN ('director', 'human') OR created_by COLLATE NOCASE IN (SELECT username FROM users);`,
+
+  // KB-209: the commits of a round that no task brought, as the runner found them.
+  'ALTER TABLE rounds ADD COLUMN loose TEXT;',
+
+  // KB-222: what the look-through before the push found in the files the last time, until it finds nothing.
+  'ALTER TABLE rounds ADD COLUMN found TEXT;',
 ];
 
 // The database version of a board file, read without changing a byte of it. 0 for one with nothing in it yet.

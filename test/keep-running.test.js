@@ -1,6 +1,6 @@
 // The lead in the background, day after day (KB-112): started at login, waiting for its board, shown and stopped by one command each.
 // launchctl and caffeinate are pretend ones. What they are given is run for real, from a copy of this repo.
-import { test, after } from 'node:test';
+import { describe, test as single, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -20,6 +20,11 @@ const mac = process.platform === 'darwin';
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'keep-running-')));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ends = [];
+// Each test that starts leads has a Mac of its own, and most of the time they wait. So they run side by side.
+const tests = [];
+const test = (...args) => tests.push(args);
+// How long an agent waits for the board to have something, and between two tries: with the usual 25 seconds that is most of what a test takes.
+const QUICK = ['--wait', '1', '--poll', '1'];
 after(async () => {
   for (const end of ends) await end();
   fs.rmSync(tmp, { recursive: true, force: true });
@@ -171,7 +176,7 @@ const looks = (m) => m.fakes.calls().filter((c) => c.kind === 'look').length;
 
 test('it goes on without a window, after a crash and after a restart, and one command shows it and one stops it for good', { skip: !mac && 'launchd is only on a Mac', timeout: 240_000 }, async () => {
   const m = await machine();
-  const started = await m.lead(m.repo.dir, '--keep-running', '--stay-awake', '--wait', '1', '--poll', '1');
+  const started = await m.lead(m.repo.dir, '--keep-running', '--stay-awake', ...QUICK);
   assert.equal(started.code, 0, started.out);
   assert.match(started.out, /runs in the background now, and starts again when you log in\. You can close this window/);
   assert.match(started.out, /ANTHROPIC_API_KEY is set in this window, and not written down for the background/);
@@ -180,7 +185,7 @@ test('it goes on without a window, after a crash and after a restart, and one co
   assert.equal(job.env.KANBAN_MAIL_FILE, path.join(m.home, 'mail.json'), 'it looks for the email account in the same place');
   assert.equal(fs.statSync(m.plist()).mode & 0o077, 0);
   assert.ok(job.args.includes('--background'));
-  assert.deepEqual(job.args.slice(job.args.indexOf('--wait')), ['--wait', '1', '--poll', '1']);
+  assert.deepEqual(job.args.slice(job.args.indexOf('--wait')), QUICK);
 
   await until('the first look, without a window', () => looks(m) > 0);
   const shown = await until('a status that says it runs', async () => { const s = await m.lead('--status'); return s.code === 0 && s; });
@@ -280,7 +285,7 @@ test('one Ctrl-C through npm finishes the turns that run, and another one ends t
   const finished = () => m.fakes.calls().filter((c) => c.finished).length;
   const begun = () => m.fakes.calls().filter((c) => c.kind).length;
   for (const name of ['claude', 'codex']) m.fakes.set(name, { slow: 2500 });
-  const first = m.openWithNpm(m.repo.dir);
+  const first = m.openWithNpm(m.repo.dir, ...QUICK);
   await until('a turn', () => begun() > 0);
   endGroup(first.child, 'SIGINT');
   await first.done;
@@ -289,7 +294,7 @@ test('one Ctrl-C through npm finishes the turns that run, and another one ends t
 
   for (const name of ['claude', 'codex']) m.fakes.set(name, { slow: 60_000 });
   const before = [begun(), finished()];
-  const second = m.openWithNpm(m.repo.dir);
+  const second = m.openWithNpm(m.repo.dir, ...QUICK);
   await until('another turn', () => begun() > before[0]);
   endGroup(second.child, 'SIGINT');
   await sleep(800);
@@ -305,7 +310,7 @@ test('a lead in a window makes room for an update of the board, and goes on ther
   const begun = () => m.fakes.calls().filter((c) => c.kind).length;
   const finished = () => m.fakes.calls().filter((c) => c.finished).length;
   for (const name of ['claude', 'codex']) m.fakes.set(name, { slow: 1200 });
-  const w = m.openWithNpm(m.repo.dir);
+  const w = m.openWithNpm(m.repo.dir, ...QUICK);
   await until('a turn', () => begun() > 0);
   const note = path.join(m.data, 'update.json');
   const versions = [];
@@ -350,7 +355,7 @@ test('after a restart it waits until the board is there, as with Docker, and sta
   };
   let board = await up();
   ends.push(() => board.kill());
-  const started = await m.lead(m.repo.dir, '--keep-running', '--url', url, '--wait', '1', '--poll', '1');
+  const started = await m.lead(m.repo.dir, '--keep-running', '--url', url, ...QUICK);
   assert.equal(started.code, 0, started.out);
   await until('the first look', () => looks(m) > 0);
   m.crash();
@@ -367,3 +372,5 @@ test('after a restart it waits until the board is there, as with Docker, and sta
   board = await up();
   await until('that it goes on by itself', () => looks(m) > seen, 90_000);
 });
+
+describe('the lead in the background', { concurrency: 3 }, () => tests.forEach((args) => single(...args)));

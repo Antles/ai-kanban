@@ -6,8 +6,8 @@
 // A round: preparing (the runner checks it) → review → merging → merged. From preparing, review or merging it can go to changes, and from
 // there to preparing again. nothing: there turned out to be nothing to merge. dropped: switched off.
 import { line } from './findings.js';
-import { withoutPrivate } from './private.js';
-import { quiet } from './pull-request.js';
+import { namedIn, OTHER_PROJECT, withoutPrivate } from './private.js';
+import { cleaned, forHost, quiet } from './pull-request.js';
 import { asProof, failedLine } from './runner-jobs.js';
 import { now, same, text } from './validate.js';
 
@@ -19,6 +19,11 @@ const MAX_FAILED = 2;
 const MAX_COMMITS = 50;
 const AGAIN_MS = 60 * 60_000;
 const UNFINISHED = ['todo', 'in_progress', 'review'];
+// External id of the task that takes out what the look-through before a push found. What it is about isn't for the public: nothing there says where to look.
+const LOOK_THROUGH = 'lead:look-through:';
+// The same for tasks and reviews from before KB-222, which only their words tell.
+const WOULD_PUBLISH = 'it would publish what must not be';
+const aboutPrivate = (row) => String(row.external_id ?? '').startsWith(LOOK_THROUGH) || (row.title.startsWith('Fix what keeps round') && row.title.includes(WOULD_PUBLISH));
 
 const read = (value, fallback) => (value ? JSON.parse(value) : fallback);
 const keyOf = (row) => `${row.project_key}-${row.number}`;
@@ -31,11 +36,12 @@ function failedFirstOf(checks) {
 }
 const branchName = (name) => String(name ?? '').replace(/^origin\//, '');
 
-// Whether finished rounds of this project go to a main branch: {lead, main}, or null. main null: the runner looks which one it is.
+// Whether finished rounds of this project go to a main branch: {lead, main}, or null. Never without a main_branch: npm run lead sets it, once it
+// has told the person where they go. What merge_rounds says by itself, being on by default, starts nothing that nobody has heard of (KB-210).
 export function roundsOf(settings) {
   const lead = branchName(settings.base_branch);
-  const main = branchName(settings.main_branch) || null;
-  if (!settings.merge_rounds || !settings.merge_queue || !lead || lead === main || (!main && ['main', 'master'].includes(lead))) return null;
+  const main = branchName(settings.main_branch);
+  if (!settings.merge_rounds || !settings.merge_queue || !lead || !main || lead === main) return null;
   return { lead, main };
 }
 
@@ -160,7 +166,8 @@ export class Rounds {
 
   // What the runner needs for the round's job. action: check (merge main in, run the checks, open or update the pull request), merge, or
   // note (put why it didn't pass on the pull request).
-  payload(projectId, jobId) {
+  // runner and identity: of the machine that asks.
+  payload(projectId, jobId, { runner = null, identity = null } = {}) {
     const round = this.q('SELECT * FROM rounds WHERE project_id = ? AND job_id = ?').get(projectId, jobId);
     if (!round) return null;
     const rounds = roundsOf(this.kanban.settingsFor(projectId));
@@ -169,6 +176,8 @@ export class Rounds {
     const pull = read(round.pull, null);
     // It takes in what has landed by now, and not only what had when it was queued.
     if (round.state === 'preparing') this.update(round.id, { upto: now() });
+    const { tasks, ...said } = this.text(projectId, round);
+    const elsewhere = round.state === 'preparing' ? this.elsewhere(projectId, runner, identity) : new Set();
     return {
       id: round.id,
       number: round.number,
@@ -180,39 +189,82 @@ export class Rounds {
       ...(round.pushed_sha && { pushed: round.pushed_sha }),
       ...(pull && { pull }),
       private: this.others(projectId),
-      ...this.text(projectId, round),
+      ...this.history(projectId),
+      loose: read(round.loose, []),
+      found: read(round.found, []),
+      ...said,
+      tasks: tasks.map((t) => (elsewhere.has(t.sha) ? { ...t, elsewhere: true } : t)),
     };
   }
 
-  // The other projects of the same person, whose names stay off the git host: {keys, names (their names and folders)}.
+  // What another machine than this one landed on the lead's branch: the commits. Each machine has a branch of its own by that name, so this one may
+  // not have them, and a round without them would be over before that work is on the main branch. What this machine landed itself and has no more,
+  // somebody took out on purpose. By the runner's name and by the machine, as far as both said which it is: runners on two machines can have the same name.
+  elsewhere(projectId, runner, identity) {
+    const landed = this.q(
+      `SELECT json_extract(result, '$.merged_sha') AS sha, json_extract(result, '$.machine') AS name, json_extract(result, '$.identity.machine') AS machine
+       FROM runner_jobs WHERE project_id = ? AND kind = 'merge' AND json_extract(result, '$.merged_sha') IS NOT NULL`,
+    ).all(projectId);
+    return new Set(landed.filter((l) => l.name !== runner || (l.machine && identity && l.machine !== identity.machine)).map((l) => l.sha));
+  }
+
+  // The other projects of the same team, whose names stay off the git host: {keys, names (their names and folders), ordinary (words that were
+  // agreed to mean none of them here)}. The team is what its people can see. Those that the setting user_projects doesn't name are left out
+  // where they can't be told from this project itself.
   others(projectId) {
-    const keys = this.kanban.settingsFor(projectId).user_projects;
-    const names = keys.flatMap((key) => {
-      const other = this.q('SELECT name, settings FROM projects WHERE key = ?').get(key);
-      const folder = other && read(other.settings, {}).repo_path?.split(/[/\\]/).filter(Boolean).at(-1);
-      return [other?.name, folder].filter((n) => n && n.length > 1);
-    });
-    return { keys, names };
+    const { user_projects: listed, ordinary_words: ordinary } = this.kanban.settingsFor(projectId);
+    const described = (row) => {
+      const repo = read(row.settings, {}).repo_path;
+      const folder = repo?.split(/[/\\]/).filter(Boolean).at(-1);
+      return { key: row.key, repo, names: [row.name, folder].filter((n) => n && n.length > 1) };
+    };
+    const own = described(this.q('SELECT key, name, settings FROM projects WHERE id = ?').get(projectId));
+    const mine = [own.key, ...own.names];
+    const others = this.q('SELECT key, name, settings FROM projects WHERE id <> ? AND team_id IS (SELECT team_id FROM projects WHERE id = ?)')
+      .all(projectId, projectId)
+      .map(described)
+      .flatMap((other) => {
+        if (listed.includes(other.key)) return [other];
+        // A second project on the same folder is about the same code.
+        if (own.repo && other.repo === own.repo) return [];
+        return [{ key: namedIn(other.key, mine) ? null : other.key, names: other.names.filter((n) => !namedIn(n, mine)) }];
+      });
+    return { keys: others.flatMap((o) => o.key ?? []), names: [...new Set(others.flatMap((o) => o.names))], ordinary };
+  }
+
+  // What the runner needs to know of earlier rounds. held: heads whose history didn't go to the git host. done: heads of rounds that are
+  // over. landed: what accepted work ever landed as, also work that was sent back since.
+  history(projectId) {
+    const heads = (where) => this.q(`SELECT head_sha AS sha FROM rounds WHERE project_id = ? AND head_sha IS NOT NULL AND ${where} ORDER BY id DESC LIMIT ?`).all(projectId, MAX_COMMITS).map((r) => r.sha);
+    return {
+      held: heads('pushed_sha <> head_sha'),
+      done: heads("state IN ('merged', 'nothing')"),
+      landed: this.q("SELECT DISTINCT json_extract(detail, '$.sha') AS sha FROM activity WHERE project_id = ? AND action = 'merged'").all(projectId).flatMap((r) => r.sha ?? []),
+    };
   }
 
   // The text of the round's pull request, in parts that roundBody (pull-request.js) puts together: {title, intro, tasks: [{task, text}],
   // review}. While the round is being checked, tasks are all that landed since the last one, each with its sha: the runner leaves out those
-  // that the main branch has already.
+  // that the main branch has already, and takes out what only it knows of, such as its home folder (roundText in scripts/runner.js).
   text(projectId, round) {
     const others = this.others(projectId);
-    const safe = (value) => withoutPrivate(value, [...others.keys, ...others.names]);
+    const short = (value, max) => quiet(line(cleaned(value, others), max));
     const landed = round.state === 'preparing' ? this.landed(projectId) : read(round.tasks, []).map((key) => ({ row: this.kanban.taskRow(key) }));
     const last = read(round.reviews, []).at(-1);
-    const said = last && [quiet(last.reason), ...(last.tasks ?? []).map((t) => `- **${t.task}**: ${quiet(t.reason)}`)].join('\n');
+    const why = (t) => (aboutPrivate(this.kanban.taskRow(t.task)) ? 'it is not done yet' : forHost(t.reason, others));
+    const reason = last && (last.look_through || last.reason.startsWith(WOULD_PUBLISH) ? 'Something in it has to change before it can go on.' : forHost(last.reason, others));
+    const said = last && [reason, ...(last.tasks ?? []).map((t) => `- **${t.task}**: ${why(t)}`)].join('\n');
     return {
       title: `Lead round ${round.number}`,
       intro: `Finished work of the lead's branch, round ${round.number}. It is merged once it passes a final review by an agent that built none of it, and the checks pass.`,
       tasks: landed.map(({ row, sha }) => ({
         task: keyOf(row),
         ...(sha && { sha }),
-        text: safe(`- **${keyOf(row)}: ${quiet(line(row.title, 200))}**\n  ${quiet(line(read(row.handoff, {}).summary, 700))}`.trimEnd()),
+        text: aboutPrivate(row)
+          ? `- **${keyOf(row)}: Get the round ready for the main branch**`
+          : `- **${keyOf(row)}: ${short(row.title, 200)}**\n  ${short(read(row.handoff, {}).summary, 700)}`.trimEnd(),
       })),
-      ...(last && { review: safe(`### ${round.state === 'preparing' ? 'Earlier review' : 'Final review'}: ${last.verdict === 'pass' ? 'passed' : 'changes needed'}\n\n${said}`) }),
+      ...(last && { review: `### ${round.state === 'preparing' ? 'Earlier review' : 'Final review'}: ${last.verdict === 'pass' ? 'passed' : 'changes needed'}\n\n${said}` }),
     };
   }
 
@@ -224,8 +276,9 @@ export class Rounds {
     return state !== 'merging' || Boolean(seen?.already_merged);
   }
 
-  // What the runner found: {status, round: {head, base, tasks, pull, pushed, nothing, already_merged, merged_sha, left_out}} and the usual checks, conflicts and
-  // message. In a tx. retry: trouble that says nothing about the work.
+  // What the runner found: {status, round: {head, base, tasks, pull, pushed, nothing, already_merged, merged_sha, left_out, found}} and the usual checks,
+  // conflicts and message. In a tx. found: what the look-through before the push found in the files. The next check gets it, to see whether anything of it
+  // is gone. retry: trouble that says nothing about the work.
   finished(job, status, result) {
     const round = this.q('SELECT * FROM rounds WHERE project_id = ? AND job_id = ?').get(job.project_id, job.id);
     if (!round || DONE.includes(round.state)) return;
@@ -246,7 +299,7 @@ export class Rounds {
     if (status === 'failed') return this.broke(project, round, result, fields);
     if (seen.nothing) return this.update(round.id, { ...fields, state: 'nothing' });
     if (round.state === 'preparing') {
-      this.update(round.id, { ...fields, state: 'review', head_sha: seen.head, base_sha: seen.base, tasks: seen.tasks ?? [], checks: keptChecks(result.checks) });
+      this.update(round.id, { ...fields, state: 'review', head_sha: seen.head, base_sha: seen.base, tasks: seen.tasks ?? [], loose: seen.loose ?? [], found: null, checks: keptChecks(result.checks) });
       this.kanban.log(project.id, null, null, 'runner', 'round_ready', { round: round.number, tasks: seen.tasks, ...failedFirstOf(result.checks), ...(seen.pull && { number: seen.pull.number, url: seen.pull.url }) });
     } else if (round.state === 'merging') {
       // What failed first while it was checked before the review stays beside what did now.
@@ -258,8 +311,9 @@ export class Rounds {
     }
   }
 
-  // The checks fail on the round, or it doesn't merge: that is new work. In a tx.
+  // The checks fail on the round, it doesn't merge, or it holds what must not be published: that is new work. In a tx.
   broke(project, round, result, fields) {
+    if (result.round?.found?.length) return this.wouldPublish(project, round, result.round.found, fields);
     // One that passed when run again didn't keep the round back, but its output is there to read.
     const failed = result.checks.filter((c) => !c.passed && !c.rerun?.passed);
     const what = result.conflicts?.length ? `conflicts with the main branch in ${result.conflicts.join(', ')}` : failed.length ? `${failed.map((c) => c.name).join(', ')} fail${failed.length === 1 ? 's' : ''}` : (result.message ?? 'it could not be checked');
@@ -277,18 +331,52 @@ export class Rounds {
     this.sendBack(project, round, { by: 'runner', reason: `${what}.`, tasks: [], fixes: [fix] }, fields);
   }
 
-  newTask(project, { title, description, criteria }, by = 'runner') {
-    return this.kanban.insertTask({ project: project.key, title, type: 'bug', priority: 'high', status: 'todo', description, criteria: criteria.length ? criteria : [title] }, by, undefined, { role: 'director' });
+  // The look-through before the push found something in the files: ["what in where"]. The places are only in the description. The title gets into
+  // the message of the commit that merges the task, and with that it can get to the git host. In a tx.
+  wouldPublish(project, round, found, fields) {
+    const main = fields.main ?? round.main ?? 'the main branch';
+    const words = found.some((f) => f.startsWith(OTHER_PROJECT));
+    const only = found.every((f) => f.startsWith(OTHER_PROJECT));
+    const shown = found.slice(0, 100);
+    const fix = this.newTask(project, {
+      title: `Fix what keeps round ${round.number} from ${main}: see what the look-through before the push found`,
+      description: [
+        `Round ${round.number} can't go to ${main}: ${WOULD_PUBLISH}. The runner found this in the files:`,
+        [...shown.map((f) => `- ${f}`), ...(found.length > shown.length ? [`- and ${found.length - shown.length} more`] : [])].join('\n'),
+        ...(only ? [] : ['Take it out of the files. That is the only way for a key, a token, a path in the home folder and a file that is too large to look through. A key that was in there is known to others: say so, so that it gets replaced.']),
+        ...(words
+          ? [
+              'For the name of another project (its name, its key or the folder of its repo, see list_projects) there are two ways:\n\n' +
+                '- The text means that project: take the name out.\n' +
+                '- It is only a word there, such as `const calendar` where another project is called Calendar: leave it, and hand the word in with your work, `ordinary_words: ["calendar"]` in submit_for_review. Pass `no_code: true` if you changed no file. Another agent has to agree in its review. After that, rounds of this project leave the word alone.',
+            ]
+          : []),
+        "Don't write in a commit message or in your summary what it was: both can become public. The work that is merged already stays, so put the fix on top of it. If this is finished and nothing of the list is gone, the round waits, and the task isn't made again.",
+      ].join('\n\n'),
+      criteria: [words ? 'What the list names is out of the files, or handed in as ordinary_words where it is only a word' : 'What the list names is out of the files'],
+      external_id: `${LOOK_THROUGH}${round.id}.${read(round.reviews, []).length + 1}`,
+    });
+    const reason = `${WOULD_PUBLISH}: ${found.slice(0, 8).join('; ')}${found.length > 8 ? ` and ${found.length - 8} more` : ''}.`;
+    this.sendBack(project, round, { by: 'runner', reason, tasks: [], fixes: [fix], lookThrough: true }, { ...fields, found });
   }
 
-  // In a tx. tasks: [{task, reason, row}] that are done and go back; fixes: ids of new ones.
-  sendBack(project, round, { by, reason, tasks, fixes }, fields = {}) {
+  newTask(project, { title, description, criteria, external_id: externalId }, by = 'runner') {
+    return this.kanban.insertTask(
+      { project: project.key, title, type: 'bug', priority: 'high', status: 'todo', description, criteria: criteria.length ? criteria : [title], ...(externalId && { external_id: externalId }) },
+      by,
+      undefined,
+      { role: 'director' },
+    );
+  }
+
+  // In a tx. tasks: [{task, reason, row}] that are done and go back; fixes: ids of new ones. lookThrough: the reason isn't for the public.
+  sendBack(project, round, { by, reason, tasks, fixes, lookThrough = false }, fields = {}) {
     for (const t of tasks) {
       if (t.row.status !== 'done') continue;
       const { changes } = this.kanban.sendBack(t.row, { actor: by, heading: `Sent back by the review of round ${round.number}`, feedback: t.reason });
       this.kanban.log(project.id, t.row.id, t.task, by, 'round_sent_back', { round: round.number, changes });
     }
-    const reviews = [...read(round.reviews, []), { by, at: now(), head: round.head_sha, verdict: 'changes', reason, tasks: tasks.map(({ task, reason: why }) => ({ task, reason: why })) }];
+    const reviews = [...read(round.reviews, []), { by, at: now(), head: round.head_sha, verdict: 'changes', reason, tasks: tasks.map(({ task, reason: why }) => ({ task, reason: why })), ...(lookThrough && { look_through: true }) }];
     this.update(round.id, { ...fields, state: 'changes', reviews, waits: [...tasks.map((t) => t.row.id), ...fixes] });
     this.kanban.log(project.id, null, null, by, 'round_changes', { round: round.number, reason });
     // The reasons go on the pull request too.
@@ -373,6 +461,8 @@ export class Rounds {
         return { task: key, title: task.title, built_by: handoff.submitted_by, summary: line(handoff.summary, 1200), criteria: read(task.criteria, []).map((c) => line(c.text, 200)), ...(handoff.untested && { untested: line(handoff.untested, 400) }) };
       }),
       checks: read(round.checks, []),
+      ...(read(round.loose, []).length && { commits_without_a_task: read(round.loose, []) }),
+      ...(round.pushed_sha && round.pushed_sha !== round.head_sha && { history_stays_here: true }),
       earlier_reviews: read(round.reviews, []).slice(-3),
     };
   }
@@ -433,7 +523,9 @@ export class Rounds {
     const problem = row && !DONE.includes(row.state) ? (read(row.problem, null) ?? (row.state === 'review' ? this.unreviewable(projectId, row) : null)) : null;
     return {
       on: Boolean(to),
-      ...(to && { from: to.lead, to: to.main ?? row?.main ?? null }),
+      ...(to && { from: to.lead, to: to.main }),
+      // They would go somewhere, but npm run lead hasn't said where yet: a lead from before that still runs, or one that was started another way.
+      ...(!to && settings.merge_rounds && settings.merge_queue && !settings.main_branch && { needs_main_branch: true }),
       ...(row && {
         latest: {
           ...failedFirstOf(read(row.checks, [])),
@@ -474,6 +566,8 @@ export const ROUND_TURNS = {
       'Can a board or an installation that is in use be upgraded to it (start the version before with some data, then the one after on the same data)? ' +
       'The checks have passed already. One with failed_first did so only when it was run again on the same files, and first_output is what it printed when it failed: that can be chance, or two things that race, so look into it. ' +
       'pass: it goes to the main branch. changes: say why, and name under "tasks" those of its tasks that are wrong, each with what is wrong. They go back to To Do, and the fix goes on top of what is merged. ' +
+      'commits_without_a_task are commits that no task brought, such as one that a person made by hand: nobody has reviewed them, and they go along. Ask for changes if one says, or looks like, it shouldn\'t go yet. ' +
+      'Your reasons go on the pull request, which others may read: name nothing private in them. With history_stays_here, only the files go there and not the commits, so don\'t repeat what a commit says either. ' +
       'What no single task did wrong goes under "fixes", as new work. Only ask for changes that are worth holding up the whole round for. You change no files.',
     format: () => ({
       verdict: 'pass or changes',

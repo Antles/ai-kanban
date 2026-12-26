@@ -46,6 +46,20 @@ test('the same on a team board', async (t) => {
   assert.deepEqual(declared(tools), expected);
 });
 
+// Some clients refuse a schema without it, and with it every tool of the server.
+test('every array that a tool takes says what is in it', async () => {
+  const without = [];
+  let arrays = 0;
+  const look = (schema, at) => {
+    if (!schema || typeof schema !== 'object') return;
+    if ([schema.type].flat().includes('array') && ++arrays && !schema.items) without.push(at);
+    for (const [name, inside] of Object.entries(schema)) look(inside, `${at}.${name}`);
+  };
+  for (const tool of (await s.mcp('tools/list')).tools) look(tool.inputSchema, tool.name);
+  assert.ok(arrays > 40, `${arrays} arrays`);
+  assert.deepEqual(without, []);
+});
+
 test("create_epic's shortened fields are still said in full by create_task", async () => {
   const tools = byName((await s.mcp('tools/list')).tools);
   const prop = (tool, name) => tools[tool].inputSchema.properties[name];

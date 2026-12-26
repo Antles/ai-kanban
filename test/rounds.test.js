@@ -2,23 +2,23 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fakeGitHub, hosted } from './fake-git-host.js';
 import { startServer, tempRepo } from './helpers.js';
 import { followMain } from '../scripts/deliver.js';
-import { ownBranch, whereRoundsGo } from '../scripts/lead.js';
+import { newRounds, ownBranch, whereRoundsGo } from '../scripts/lead.js';
 import { withFolder } from '../scripts/lead-folder.js';
 import { finalReviewers } from '../scripts/loop-bridge.js';
-import { runnerClient } from '../scripts/runner.js';
+import { runJob, runnerClient } from '../scripts/runner.js';
 import { createPlaces, createScaler } from '../scripts/runner-scale.js';
-import { borrows, runnerKit, workDir } from './runner-helpers.js';
+import { HOME, KEY, roundKit, SETTINGS, TEAM } from './round-kit.js';
+import { borrows, workDir } from './runner-helpers.js';
 import { roundsOf, withoutPrivate } from '../src/rounds.js';
 import { leadHtml } from '../public/lead.js';
 
 let s;
 let n = 0;
-const { project, run, get, comments, commitOn, review, keepsGoing } = runnerKit(() => s);
+const { project, run, get, comments, commitOn, review, keepsGoing, next, answer, lead, round, start, local, build, prepare, withHost, fixesOf, publicRound, neighbour, everything, passed, fixText, byHand } = roundKit(() => s);
 before(async () => {
   s = await startServer();
 });
@@ -27,52 +27,6 @@ after(async () => {
   fs.rmSync(workDir, { recursive: true, force: true });
 });
 
-const TEAM = [{ agent: 'ann', roles: ['plan', 'implement'] }, { agent: 'bob', roles: ['review'] }];
-const PARTS = ['users', 'value', 'different', 'signals', 'off_limits', 'in_hands_when'];
-const BRIEF = Object.fromEntries([...PARTS, 'alternatives'].map((p) => [p, { text: p === 'in_hands_when' ? 'merged' : `About ${p}`, source: 'README.md' }]));
-const SETTINGS = { merge_queue: true, verification: false, base_branch: 'lead' };
-
-const next = async (key, agent) => (await s.call('POST', `/api/projects/${key}/loop/next`, { agent, isolated: true }, agent)).body;
-const answer = async (turn, agent, body) => {
-  const res = await s.call('POST', `/api/lead/turns/${turn.lead_turn.id}/answer`, { answer: body }, agent);
-  assert.equal(res.status, 200, JSON.stringify(res.body));
-  return res.body;
-};
-const lead = async (key) => (await s.call('GET', `/api/projects/${key}/lead`)).body;
-const round = async (key) => (await lead(key)).rounds.latest;
-
-// A lead on the project, with a brief that needs no more turns.
-async function start(key, repo, participants = TEAM) {
-  repo.git('branch', 'lead', 'main');
-  const res = await s.director('POST', `/api/projects/${key}/loop/start`, { mode: 'lead', participants, config: { look_turns: 0 } });
-  assert.equal(res.status, 200, JSON.stringify(res.body));
-  await answer(await next(key, 'ann'), 'ann', { parts: BRIEF });
-  await answer(await next(key, 'bob'), 'bob', { parts: Object.fromEntries(PARTS.map((p) => [p, { verdict: 'holds' }])), none_found: 'x' });
-}
-async function local(settings = {}, participants) {
-  const key = `RD${n++}`;
-  const repo = await project(key, { ...SETTINGS, ...settings });
-  await start(key, repo, participants);
-  return { key, repo };
-}
-
-// Work on the lead's branch: built by ann (or `agent`), accepted by another, and merged by the runner.
-async function build(key, repo, files, { agent = 'ann', title = 'Work', task = null, summary = 'did it', opts = {} } = {}) {
-  const made = task ?? (await s.call('POST', '/api/tasks', { project: key, title, status: 'todo', criteria: [] }, agent)).body.key;
-  assert.equal((await s.call('POST', `/api/tasks/${made}/claim`, {}, agent)).status, 200);
-  const commit = commitOn(repo, `kanban/${made.toLowerCase()}`, files, 'lead');
-  assert.equal((await s.call('POST', `/api/tasks/${made}/submit`, { summary, commit, checks: [{ name: 'test', passed: true }] }, agent)).status, 200);
-  assert.equal((await review(made, 'accept', agent === 'bob' ? 'carl' : 'bob')).status, 200);
-  await run(key, s, opts);
-  assert.equal((await get(made)).status, 'done');
-  return made;
-}
-// The board sees that something is finished, and the runner checks the round.
-async function prepare(key, opts) {
-  await next(key, 'ann');
-  await run(key, s, opts);
-  return round(key);
-}
 const onMain = (repo, file) => repo.git('ls-tree', '--name-only', 'main', file) === file;
 
 test('a finished round is checked, reviewed by an agent that built none of it, and only then merged', async () => {
@@ -319,7 +273,6 @@ async function submitted(key, repo, files, checks) {
 
 // A computer with room for more at once.
 const roomy = () => createScaler({ cpus: 10, max: 3, loadavg: () => 5 });
-const fixesOf = async (key) => (await s.call('GET', `/api/tasks?project=${key}`)).body.filter((t) => /^Fix what keeps round/.test(t.title));
 
 for (const phase of ['before its review', 'when it is merged']) {
   test(`a round that would pass only because of what another job has started does not pass ${phase}`, async () => {
@@ -471,18 +424,132 @@ test('only the Director switches it off, and then finished work stays on the lea
   assert.equal((await lead(key)).rounds.on, false);
   assert.equal(onMain(repo, 'one.txt'), false);
   // Without a branch of its own there is nothing to bring anywhere.
-  assert.equal(roundsOf({ merge_rounds: true, merge_queue: true, base_branch: 'main' }), null);
-  assert.equal(roundsOf({ merge_rounds: true, merge_queue: false, base_branch: 'lead' }), null);
+  assert.equal(roundsOf({ merge_rounds: true, merge_queue: true, base_branch: 'main', main_branch: 'main' }), null);
+  assert.equal(roundsOf({ merge_rounds: true, merge_queue: false, base_branch: 'lead', main_branch: 'main' }), null);
 });
 
-// With a git host: one pull request, from the pushed copy of the lead's branch.
-async function withHost(t, settings = {}) {
-  const key = `RH${n++}`;
-  const kit = await hosted(t, s, key, { ...SETTINGS, pull_requests: null, ...settings });
-  await start(key, kit.repo);
-  const opts = { hosts: kit.host.hosts };
-  return { key, ...kit, opts };
+for (const [was, base] of [['on develop', 'develop'], ['on main, on a board that was updated', 'main']]) {
+  test(`no round starts for a lead ${was} until npm run lead has set the main branch`, async () => {
+    const { key, repo } = await local({ base_branch: base, main_branch: null });
+    if (base === 'main') repo.git('branch', '-D', 'lead');
+    else repo.git('branch', base, 'main');
+    const project = async () => (await s.call('GET', `/api/projects/${key}`)).body;
+    assert.deepEqual([(await project()).merge_rounds, (await project()).main_branch], [true, null], 'on by default, as after an update');
+    const task = await build(key, repo, { 'one.txt': '1\n' }, { from: base });
+    const main = repo.git('rev-parse', 'main');
+    assert.equal(await prepare(key), undefined, 'there is no round');
+    assert.equal(s.app.kanban.q("SELECT COUNT(*) AS n FROM runner_jobs WHERE kind = 'round' AND project_id = ?").get(s.app.kanban.projectRow(key).id).n, 0);
+    assert.equal(repo.git('rev-parse', 'main'), main);
+    // The Lead view says why.
+    const page = leadHtml(await lead(key), { participants: '', ago: () => '', fullDate: () => '', taskLink: () => '', findings: null });
+    assert.match(page, /They stay on the lead’s branch until it is said where they go: start the lead again/);
+    assert.doesNotMatch(page, /Switched off/);
+
+    // What the next start does, once it has said where they go.
+    const direct = async (...args) => (await s.director(...args)).body;
+    const ready = await ownBranch(direct, { dir: repo.dir, base }, await project());
+    assert.equal(ready.main_branch, 'main');
+    if (base === 'main') {
+      assert.equal(ready.base_branch, 'lead');
+      // It is there already: that work was merged into main itself.
+      await prepare(key);
+      assert.equal((await round(key)).state, 'nothing');
+      return;
+    }
+    assert.equal(ready.base_branch, base);
+    const now = await prepare(key);
+    assert.deepEqual([now.state, now.tasks], ['review', [task]]);
+  });
 }
+
+test('a round that is under way ends when the project has no main branch any more, and a runner does not guess one', async () => {
+  const { key, repo } = await local();
+  await build(key, repo, { 'one.txt': '1\n' });
+  assert.equal((await prepare(key)).state, 'review');
+  assert.equal((await s.director('PATCH', `/api/projects/${key}`, { main_branch: null })).status, 200);
+  assert.equal((await round(key)).state, 'dropped');
+  // A board from before asks a newer runner to find it out.
+  const job = { id: 1, kind: 'round', project: key, repo_path: repo.dir, base_branch: 'lead', checks: [], round: { number: 1, action: 'check', lead: 'lead', main: null, tasks: [] } };
+  const out = await runJob(job, { workDir });
+  assert.deepEqual([out.status, out.held], ['retry', true]);
+  assert.match(out.message, /Nobody has said which branch finished rounds go to from lead/);
+});
+
+// The repo on another machine, as it is now, with the same git host.
+function clone(t, repo, host) {
+  const dir = fs.mkdtempSync(path.join(workDir, 'second-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  repo.git('clone', '-q', repo.dir, dir);
+  const git = (...args) => repo.git('-C', dir, ...args);
+  git('branch', 'lead', 'origin/lead');
+  git('config', 'user.name', 'second');
+  git('config', 'user.email', 'second@t');
+  if (host) git('remote', 'set-url', 'origin', host.origin);
+  else git('remote', 'remove', 'origin');
+  return { dir, git };
+}
+// Two machines with a clone each. The first one has merged a task, and the second one doesn't have that. more: of each one's runner.
+async function twoMachines(t, ...more) {
+  const { key, repo, host, opts } = await withHost(t);
+  const second = clone(t, repo, host);
+  const [one, two] = [repo.dir, second.dir].map((dir, i) => ({ ...opts, repos: { [key]: dir }, ...more[i] }));
+  const task = await build(key, repo, { 'one.txt': '1\n' }, { opts: one });
+  assert.equal((await s.director('PATCH', `/api/projects/${key}`, { repo_source: 'runner' })).status, 200);
+  return { key, repo, host, task, one, two };
+}
+const roundsNow = () => s.app.kanban.q("UPDATE runner_jobs SET not_before = NULL, passed_on = NULL WHERE kind = 'round' AND status = 'queued'").run();
+
+for (const same of [false, true]) {
+  test(`a runner whose clone lacks the newest work leaves the round to the one that has it, ${same ? 'also when both have the same name' : 'by its name'}`, async (t) => {
+    const { key, host, task, one, two } = await twoMachines(t, ...(same ? [{ machineId: 'one' }, { machineId: 'two' }] : [{ name: 'first' }, { name: 'second' }]));
+    // The first one is switched off.
+    await runnerClient({ ...one, url: s.base, projects: [key] }).leave();
+    const held = await prepare(key, two);
+    assert.deepEqual([held.state, host.pushes().length, host.pulls.length], ['preparing', 0, 0], 'it is not over');
+    assert.match(held.problem, new RegExp(`lead on this machine doesn't have the finished work of ${task}, which another machine merged`));
+    assert.match(held.fix, /Run the lead or the runner on the machine that merged it/);
+
+    roundsNow();
+    await run(key, s, one);
+    const ready = await round(key);
+    assert.deepEqual([ready.number, ready.state, ready.tasks, ready.problem], [1, 'review', [task], undefined]);
+    // What was reviewed is only there, too.
+    await answer(await next(key, 'bob'), 'bob', { verdict: 'pass', reason: 'Good.' });
+    await runnerClient({ ...one, url: s.base, projects: [key] }).leave();
+    await run(key, s, two);
+    const waits = await round(key);
+    assert.equal(waits.state, 'merging');
+    assert.match(waits.problem, /This machine doesn't have [0-9a-f]{10}, which was reviewed/);
+    roundsNow();
+    await run(key, s, one);
+    assert.equal((await round(key)).state, 'merged');
+    assert.equal(host.git('show', 'main:one.txt'), '1');
+  });
+}
+
+test('while both machines are there, the round goes on to the other one at once', async (t) => {
+  const { key, one, two } = await twoMachines(t, { name: 'first' }, { name: 'second' });
+  await next(key, 'ann');
+  // The first one is connected, and busy.
+  const first = runnerClient({ ...one, url: s.base, projects: [key] });
+  await first.claim(0, undefined).then((job) => first.finish(job.id, { status: 'retry', busy: true, lease: job.lease, checks: [], message: 'Busy.' }));
+  roundsNow();
+  const log = (await run(key, s, two)).join('\n');
+  assert.match(log, /not_here \(left for first\)/);
+  assert.equal((await round(key)).problem, undefined, 'nobody has to do anything');
+  await run(key, s, one);
+  assert.equal((await round(key)).state, 'review');
+});
+
+test('work that somebody took off the lead branch on the machine that merged it does not hold the round', async () => {
+  const { key, repo } = await local();
+  const before = repo.git('rev-parse', 'lead');
+  await build(key, repo, { 'one.txt': '1\n' });
+  repo.git('update-ref', 'refs/heads/lead', before);
+  const two = await build(key, repo, { 'two.txt': '2\n' });
+  const ready = await prepare(key);
+  assert.deepEqual([ready.state, ready.tasks], ['review', [two]]);
+});
 
 test('a GitLab project gets a merge request for the round, merged there', async (t) => {
   const key = `RL${n++}`;
@@ -522,6 +589,43 @@ test('the start says in one line where rounds go, and the lead takes a branch th
   const made = await ownBranch(api, { dir: repo.dir, base: 'main' }, { key: 'X', merge_queue: true, base_branch: 'main' });
   assert.deepEqual([made.base_branch, made.main_branch], ['kanban-lead', 'main']);
   assert.equal(repo.git('rev-parse', 'kanban-lead'), repo.git('rev-parse', 'main'));
+});
+
+test('whoever updates the board hears what the person never pushed, and that it stays here until they start the lead', async (t) => {
+  const host = await fakeGitHub();
+  t.after(() => host.close());
+  const repo = tempRepo({ named: true });
+  t.after(() => repo.remove());
+  repo.commit({ 'a.txt': 'a\n' }, 'start');
+  repo.git('remote', 'add', 'origin', host.origin);
+  repo.git('update-ref', 'refs/remotes/origin/main', 'main');
+  const before = { key: 'X', merge_queue: true, merge_rounds: true, base_branch: 'main', main_branch: null };
+  const at = { dir: repo.dir, base: 'main' };
+  assert.match(await newRounds(at, before, host.hosts), /^Finished rounds go to 127\.0\.0\.1:\d+\/acme\/app, branch main \(not public\), as a pull request, after a final review by another agent\. To turn that off: /);
+  repo.commit({ 'b.txt': 'b\n' }, 'Merge KB-7');
+  repo.commit({ 'c.txt': 'c\n' }, 'My own idea');
+  assert.match(await newRounds(at, before, host.hosts), /^Finished rounds can go to .*They stay here until you start the lead yourself in a terminal, because the first one would take along 2 commits that 127\.0\.0\.1:\d+ doesn't have yet \(the newest: "My own idea"\): npm run lead -- --stop /);
+  // On another branch of the host already, so no news to it.
+  repo.git('update-ref', 'refs/remotes/origin/idea', 'main');
+  assert.match(await newRounds(at, before, host.hosts), /^Finished rounds go to /);
+  repo.git('update-ref', '-d', 'refs/remotes/origin/idea');
+  // Nothing leaves the machine without a host, so nothing holds it.
+  repo.git('remote', 'remove', 'origin');
+  assert.match(await newRounds(at, before, host.hosts), /^Finished rounds go to the branch main here/);
+  assert.equal(await newRounds(at, { ...before, merge_rounds: false }, host.hosts), null);
+});
+
+test('only a person can say where rounds go, and which names are only words, also for a new project', async () => {
+  for (const more of [{ main_branch: 'main' }, { ordinary_words: ['calendar'] }]) {
+    const body = { key: `NEW${Object.keys(more)[0][0].toUpperCase()}`, name: 'New', hands_off: true, base_branch: 'lead', ...more };
+    const refused = await s.call('POST', '/api/projects', body, 'ann');
+    assert.equal(refused.status, 403, JSON.stringify(refused.body));
+    assert.match(refused.body.error, new RegExp(`Only the Director can say .*${Object.keys(more)[0]}`));
+    const made = await s.director('POST', '/api/projects', body);
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+    assert.deepEqual(made.body[Object.keys(more)[0]], Object.values(more)[0]);
+  }
+  assert.equal((await s.call('POST', '/api/projects', { key: 'NEWX', name: 'New', main_branch: null, ordinary_words: [] }, 'ann')).status, 201, 'left empty, it says nothing');
 });
 
 test('with a git host, the round is one pull request that is updated until it passes, and then merged there', async (t) => {
@@ -757,6 +861,95 @@ test('what only the git host can refuse, after the checks have run, is not asked
   assert.deepEqual([(await round(key)).state, host.pulls.length], ['review', 1]);
 });
 
+// Does something once the checks of a merge have run: the runner looks at the pull request twice before them, and then once more.
+function beforeMerge(host, change) {
+  let looks = 0;
+  const look = () => (++looks === 3 ? change() : (host.asked = look));
+  host.asked = look;
+}
+
+for (const kind of ['github', 'gitlab']) {
+  test(`a round whose request on ${kind} was pointed at another branch waits, and brings nothing there`, async (t) => {
+    const lab = kind === 'gitlab';
+    const { checks, times } = counted();
+    const { key, repo, host, opts } = await withHost(t, { checks, ...(lab && { merge_queue: false, pull_requests: 'gitlab' }) }, lab && { pull_requests: null, merge_queue: true });
+    await build(key, repo, { 'one.txt': '1\n' }, { opts });
+    assert.equal((await prepare(key, opts)).state, 'review');
+    host.git('branch', 'release', 'main');
+    const goesTo = (branch) => (lab ? (host.pulls[0].target_branch = branch) : (host.pulls[0].base.ref = branch));
+    goesTo('release');
+    await answer(await next(key, 'bob'), 'bob', { verdict: 'pass', reason: 'Good.' });
+    assert.deepEqual(await tryAgain(key, opts, times, 2), [0, 0], 'known before the checks');
+    const held = await round(key);
+    assert.equal(held.state, 'merging');
+    assert.match(held.problem, lab ? /^Merge request 11 goes to release, and finished rounds go to main$/ : /^Pull request 11 goes to release, and finished rounds go to main$/);
+    assert.match(held.fix, /^Point it at main again there \(http\S+\), and the round goes on by itself\./);
+    const has = (branch) => host.git('ls-tree', '--name-only', branch, 'one.txt') === 'one.txt';
+    assert.deepEqual([has('release'), has('main'), host.pulls.length], [false, false, 1]);
+
+    // Changed while the checks run, right before the merge: nor then.
+    goesTo('main');
+    beforeMerge(host, () => goesTo('release'));
+    assert.deepEqual(await tryAgain(key, opts, times, 1), [1]);
+    assert.match((await round(key)).problem, /goes to release/);
+    assert.deepEqual([has('release'), has('main')], [false, false]);
+
+    goesTo('main');
+    assert.deepEqual(await tryAgain(key, opts, times, 1), [1]);
+    assert.equal((await round(key)).state, 'merged');
+    assert.equal(has('main'), true);
+  });
+
+  test(`after a push by somebody else to the branch of the round on ${kind}, it says so and how to go on, and not to merge that`, async (t) => {
+    const lab = kind === 'gitlab';
+    const { checks, times } = counted();
+    const { key, repo, host, elsewhere, opts } = await withHost(t, { checks, ...(lab && { merge_queue: false, pull_requests: 'gitlab' }) }, lab && { pull_requests: null, merge_queue: true });
+    await build(key, repo, { 'one.txt': '1\n' }, { opts });
+    await prepare(key, opts);
+    const turn = await next(key, 'bob');
+    const branch = `kanban/${key.toLowerCase()}-lead`;
+    elsewhere(branch, { 'theirs.txt': 'x\n' });
+    await answer(turn, 'bob', { verdict: 'pass', reason: 'Good.' });
+    assert.deepEqual(await tryAgain(key, opts, times, 2), [0, 0], 'known before the checks');
+    const says = (held) => {
+      assert.equal(held.state, 'merging');
+      assert.match(held.problem, new RegExp(`^Somebody pushed to ${branch} on Git(Hub|Lab), and nobody has reviewed that, so the round doesn't go on$`));
+      assert.doesNotMatch(held.problem + held.fix, /merge it|merge (this|that)|by hand|yourself/i);
+      assert.match(held.fix, /^See what was pushed \(http\S+\), and keep what you want of it on a branch of its own, or as a task\. Then put the branch back/);
+    };
+    const held = await round(key);
+    says(held);
+    assert.equal(host.git('ls-tree', '--name-only', 'main', 'theirs.txt'), '');
+
+    // Done as it says, the round goes on. Then somebody pushes in the moment before the merge, so that only the git host notices.
+    // "origin" by its folder: the server is in this process, which waits for git here.
+    const [, back] = held.fix.match(/`git (push --force origin [^`]+)`/);
+    const putBack = () => repo.git(...back.split(' ').map((arg) => (arg === 'origin' ? host.dir : arg)));
+    putBack();
+    beforeMerge(host, () => elsewhere(branch, { 'more.txt': 'x\n' }));
+    assert.deepEqual(await tryAgain(key, opts, times, 1), [1]);
+    says(await round(key));
+    putBack();
+    await tryAgain(key, opts, times, 1);
+    assert.equal((await round(key)).state, 'merged');
+    assert.deepEqual(['one.txt', 'theirs.txt', 'more.txt'].map((f) => host.git('ls-tree', '--name-only', 'main', f)), ['one.txt', '', '']);
+  });
+}
+
+test('a pull request of somebody else from the same branch is left alone, and the round gets its own', async (t) => {
+  const { key, repo, host, opts } = await withHost(t);
+  await build(key, repo, { 'one.txt': '1\n' }, { opts });
+  await prepare(key, opts);
+  await answer(await next(key, 'bob'), 'bob', { verdict: 'pass', reason: 'Good.' });
+  await run(key, s, opts);
+  assert.equal((await round(key)).state, 'merged');
+  host.git('branch', 'release', 'main');
+  host.pulls.push({ number: 12, state: 'open', merged_at: null, title: 'Release', body: 'Mine', head: { ref: host.pulls[0].head.ref }, base: { ref: 'release' }, wrote: [], checks: {} });
+  await build(key, repo, { 'two.txt': '2\n' }, { opts });
+  const ready = await prepare(key, opts);
+  assert.deepEqual([ready.state, ready.pull_request.number, host.pulls[1].body, host.pulls[2].base.ref], ['review', 13, 'Mine', 'main']);
+});
+
 test('the first pull request on a board in use brings only what the main branch lacks', async (t) => {
   const { key, repo, host, opts } = await withHost(t);
   const old = [];
@@ -795,17 +988,6 @@ test('on a public repository, the pull request names no other project of the sam
   assert.match(body, /\(a local path\)/);
 });
 
-const HOME = os.homedir();
-// Put together here, so that this file holds nothing that looks like a key.
-const KEY = `ghp_${'a1B2'.repeat(9)}`;
-
-async function publicRound(t) {
-  const other = `OTHER${n++}`;
-  assert.equal((await s.director('POST', '/api/projects', { key: other, name: 'Quiet Harbour' })).status, 201);
-  const kit = await withHost(t, { user_projects: [other] });
-  kit.host.roles = {};
-  return { ...kit, other };
-}
 // Everything that the git host has of a branch: messages, and every line of every commit.
 const published = (host) => host.git('log', '--all', '-p', '--cc', '--format=%B');
 
@@ -1143,15 +1325,140 @@ test('what somebody else pushed to the branch of the rounds is left alone', asyn
   await build(key, repo, { 'two.txt': '2\n' }, { task: [list.tasks ?? list].flat()[0].key, opts });
   const held = await prepare(key, opts);
   assert.equal(held.state, 'preparing');
-  assert.match(held.problem, /git push was refused by GitHub/);
+  assert.match(held.problem, /^Somebody pushed to \S+ on GitHub, and nobody has reviewed that, so the round doesn't go on$/);
+  assert.match(held.fix, new RegExp(`git push --force origin [0-9a-f]{40}:refs/heads/${branch}`));
   assert.equal(host.git('rev-parse', branch), theirs);
 });
 
 test('paths with spaces are taken out whole', () => {
-  assert.equal(withoutPrivate('in /Users/ann/My Projects/thing/a.txt and `/home/ann/a b.txt` now', []), 'in (a local path) and `(a local path)` now');
+  assert.equal(withoutPrivate('in /Users/ann/My Projects/thing/a.txt and `/home/ann/a b.txt` now'), 'in (a local path) and `(a local path)` now');
 });
 
 test('names and paths are taken out whole, and nothing else', () => {
-  assert.equal(withoutPrivate('See /Users/ann and /root/x.js, not /usr/lib or application', ['APP']), 'See (a local path) and (a local path), not /usr/lib or application');
-  assert.equal(withoutPrivate('my_app, My App and APP-7', ['My-App', 'APP']), 'another project, another project and another project');
+  assert.equal(withoutPrivate('See /Users/ann and /root/x.js, not /usr/lib or application', { keys: ['APP'] }), 'See (a local path) and (a local path), not /usr/lib or application');
+  assert.equal(withoutPrivate('my_app, My App and APP-7', { keys: ['APP'], names: ['My-App'] }), 'another project, another project and another project');
+});
+
+// ---------------------------------------------------------------- KB-209
+
+test('a history that was held back stays private in later rounds, also once the other project is gone from the settings and renamed', async (t) => {
+  const { key, repo, host, other, opts } = await publicRound(t);
+  await build(key, repo, { 'one.txt': 'for Quiet Harbour\n' }, { opts });
+  await build(key, repo, { 'one.txt': 'clean\n' }, { opts });
+  assert.equal((await prepare(key, opts)).state, 'review');
+  await passed(key, opts);
+  assert.equal((await s.director('PATCH', `/api/projects/${key}`, { settings: { user_projects: [] } })).status, 200);
+  assert.equal((await s.director('PATCH', `/api/projects/${other}`, { name: 'Something Else' })).status, 200);
+  for (const file of ['two.txt', 'three.txt']) {
+    await build(key, repo, { [file]: 'x\n' }, { opts });
+    assert.equal((await prepare(key, opts)).state, 'review');
+    await passed(key, opts);
+    assert.equal(host.git('show', `main:${file}`), 'x');
+    assert.doesNotMatch(everything(host), /Quiet Harbour/);
+  }
+});
+
+test('history that went to the main branch by hand, as one commit, is not published by a later round', async (t) => {
+  const { key, repo, host, opts } = await publicRound(t);
+  // Nothing in these commits is found: what holds them back is only that somebody left them behind.
+  await build(key, repo, { 'one.txt': 'left-behind-words\n' }, { opts });
+  await build(key, repo, { 'one.txt': 'clean\n' }, { opts });
+  const cut = repo.git('rev-parse', 'lead');
+  const squash = repo.git('commit-tree', `${cut}^{tree}`, '-p', 'main', '-m', 'As one commit');
+  repo.git('update-ref', 'refs/heads/main', squash);
+  repo.git('reset', '-q', '--hard');
+  host.git('fetch', '-q', repo.dir, 'main:main');
+  repo.git('update-ref', 'refs/remotes/origin/main', squash);
+  repo.git('update-ref', 'refs/heads/lead', repo.git('commit-tree', `${cut}^{tree}`, '-p', cut, '-p', squash, '-m', 'Take in what went to the main branch'));
+  for (const file of ['two.txt', 'three.txt']) {
+    await build(key, repo, { [file]: 'x\n' }, { opts });
+    assert.equal((await prepare(key, opts)).state, 'review');
+    await passed(key, opts);
+    assert.equal(host.git('show', `main:${file}`), 'x');
+    assert.doesNotMatch(everything(host), /left-behind-words/);
+  }
+});
+
+const PRIVATE = 'Quiet Harbour';
+const HIDDEN = {
+  'a renamed file': { base: { 'plain.txt': 'the same words in both places\n' }, move: ['plain.txt', 'quiet-harbour.txt'] },
+  'an empty file': { files: { 'quiet-harbour.md': '' } },
+  'a binary file named after it': { files: { 'quiet-harbour.png': '\x89PNG\0\0\0' } },
+  'a binary file that holds it': { files: { 'logo.png': `\x89PNG\0\r${PRIVATE}\0` } },
+  'a binary file that holds a key': { files: { 'blob.bin': `\0\0\r ${KEY} \0` } },
+  'a text file with -diff': { files: { '.gitattributes': '*.dat -diff\n', 'notes.dat': `for ${PRIVATE}\n` } },
+};
+for (const [what, { base, move, files }] of Object.entries(HIDDEN)) {
+  test(`${what} stops the push, in the files and in the history`, async (t) => {
+    const { key, repo, host, opts } = await publicRound(t);
+    if (base) {
+      // On the main branch already, so that the rename is all the round does.
+      byHand(repo, base, 'A plain file');
+      repo.git('update-ref', 'refs/heads/main', 'lead');
+      repo.git('reset', '-q', '--hard');
+      host.git('fetch', '-q', repo.dir, 'main:main');
+      repo.git('update-ref', 'refs/remotes/origin/main', 'main');
+      repo.git('checkout', '-q', 'lead');
+      repo.git('mv', ...move);
+      repo.git('commit', '-q', '-m', 'Rename');
+      repo.git('checkout', '-q', 'main');
+    } else byHand(repo, files, 'Add files');
+    await build(key, repo, { 'work.txt': 'w\n' }, { opts });
+    assert.equal((await prepare(key, opts)).state, 'changes');
+    assert.equal(host.pushes().length, 0);
+    assert.match(await fixText(key), /another project|key or token/);
+
+    // Gone from the files, and still in the history.
+    repo.git('checkout', '-q', 'lead');
+    for (const file of move ? [move[1]] : Object.keys(files)) repo.git('rm', '-q', file);
+    repo.git('commit', '-q', '-m', 'Taken out');
+    repo.git('checkout', '-q', 'main');
+    const [fix] = await fixesOf(key);
+    await build(key, repo, { 'fixed.txt': 'f\n' }, { task: fix.key, opts });
+    assert.equal((await prepare(key, opts)).state, 'review');
+    assert.equal(host.pushes().length, 1);
+    assert.equal(host.git('rev-list', '--count', `main..${host.pulls[0].head.ref}`), '1');
+    assert.doesNotMatch(everything(host), /quiet.harbour|ghp_/i);
+  });
+}
+
+test('what is too large to look through is not pushed, and the reason names the file', async (t) => {
+  const { key, repo, host, opts } = await publicRound(t);
+  const small = { ...opts, lookBytes: 1000 };
+  await build(key, repo, { 'big.bin': `\0${'x'.repeat(5000)}` }, { opts: small });
+  assert.equal((await prepare(key, small)).state, 'changes');
+  assert.equal(host.pushes().length, 0);
+  assert.match(await fixText(key), /too large to look through[^.]* in big\.bin/);
+});
+
+test('a key in small letters and the other projects of the board are found, and everyday words are not', async (t) => {
+  const listed = await publicRound(t);
+  const { key, repo, host, opts } = listed;
+  await neighbour('ZEBRA', 'Paper Lantern');
+  await neighbour('LEAD', 'Test');
+  await neighbour('DOCS', 'lead');
+  // Words only: none of these names a project.
+  await build(key, repo, { 'docs/test.txt': 'a test of the lead, at 10 kb/s, in docs/ and test/\n' }, { title: 'Test the lead', opts });
+  assert.equal((await prepare(key, opts)).state, 'review', JSON.stringify(await fixesOf(key)));
+  await passed(key, opts);
+  assert.equal(host.pushes().length, 1);
+
+  await build(key, repo, { 'a.txt': 'see zebra/notes\n', 'b.txt': 'as zebra-12 did\n', 'c.txt': 'like paper-lantern\n', 'd.txt': 'LEAD-3 and Zebra/x\n' }, { opts });
+  assert.equal((await prepare(key, opts)).state, 'changes');
+  const told = await fixText(key);
+  for (const file of ['a', 'b', 'c', 'd']) assert.match(told, new RegExp(`name of another project in ${file}\\.txt:1`));
+});
+
+test('the pull request and the final review name the commits that no task brought', async (t) => {
+  const { key, repo, host, opts } = await publicRound(t);
+  await build(key, repo, { 'one.txt': '1\n' }, { opts });
+  byHand(repo, { 'draft.txt': 'd\n' }, 'Draft of the front page, not to be pushed yet');
+  await build(key, repo, { 'two.txt': '2\n' }, { opts });
+  assert.equal((await prepare(key, opts)).state, 'review');
+  const [{ body }] = host.pulls;
+  assert.match(body, /Commits that belong to no task\n\n- `[0-9a-f]{10}` Draft of the front page, not to be pushed yet\n/);
+  assert.equal(body.split('Commits that belong to no task')[1].match(/^- /gm).length, 1);
+  const turn = await next(key, 'bob');
+  assert.match(JSON.stringify(turn), /commits_without_a_task.{0,80}not to be pushed yet/);
+  assert.equal(turn.history_stays_here, undefined);
 });

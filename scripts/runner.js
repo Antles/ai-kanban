@@ -24,8 +24,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { GitReader } from '../src/git.js';
 import { withoutKeys } from '../src/keys.js';
 import { ReadRefused, answerRead } from '../src/repo-reads.js';
-import { findInPatch, privateFinder } from '../src/private.js';
-import { gitHost, roundBody } from '../src/pull-request.js';
+import { nameReader, OTHER_PROJECT, patchReader, privateFinder } from '../src/private.js';
+import { cleaned, forHost, gitHost, quiet, roundBody } from '../src/pull-request.js';
 import { signedHeaders } from '../src/runner-auth.js';
 import { afterAwake } from './awake.js';
 import { boardFetch, boardIsAway, rest } from './board-fetch.js';
@@ -164,18 +164,44 @@ export function identityOf(opts) {
 export class GitFailure extends Error {}
 
 // Runs git without hooks, signing or prompts, so nothing in the repo's config runs or waits for a person.
-export function git(cwd, args, { allowFail = false, env = {}, timeout = 0 } = {}) {
+const gitArgs = (cwd, args) => ['-C', cwd, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args];
+const gitEnv = (env) => ({ ...withoutKeys(), GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', ...env });
+
+export function git(cwd, args, { allowFail = false, env = {}, timeout = 0, input } = {}) {
   return new Promise((resolve, reject) => {
-    execFile(
-      'git',
-      ['-C', cwd, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args],
-      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout, env: { ...withoutKeys(), GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', ...env } },
-      (err, stdout, stderr) => {
-        const out = { ok: !err, code: err ? err.code : 0, stdout: stdout.trimEnd(), stderr: `${String(stderr).trim()}${err?.killed ? `\nIt took longer than ${timeout / 1000} seconds.` : ''}`.trim() };
-        if (err && !allowFail) reject(new GitFailure(`git ${args[0]} failed: ${out.stderr || out.stdout || err.message}`));
-        else resolve(out);
-      },
-    );
+    const child = execFile('git', gitArgs(cwd, args), { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout, env: gitEnv(env) }, (err, stdout, stderr) => {
+      const out = { ok: !err, code: err ? err.code : 0, stdout: stdout.trimEnd(), stderr: `${String(stderr).trim()}${err?.killed ? `\nIt took longer than ${timeout / 1000} seconds.` : ''}`.trim() };
+      if (err && !allowFail) reject(new GitFailure(`git ${args[0]} failed: ${out.stderr || out.stdout || err.message}`));
+      else resolve(out);
+    });
+    if (input !== undefined) child.stdin.end(input);
+  });
+}
+
+// The same for output of any size, handed on line by line. Only "\n" ends a line: a binary file holds lone "\r" too. none: the exit code that says
+// there was nothing to find.
+function gitLines(cwd, args, onLine, { none = 0 } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', gitArgs(cwd, args), { env: gitEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+    let parts = [];
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      const [first, ...more] = chunk.split('\n');
+      parts.push(first);
+      for (const next of more) {
+        onLine(parts.join(''));
+        parts = [next];
+      }
+    });
+    child.stderr.on('data', (chunk) => (stderr = `${stderr}${chunk}`.slice(-4000)));
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0 && code !== none) return reject(new GitFailure(`git failed: ${stderr.trim() || `exit ${code}`}`));
+      if (parts.join('')) onLine(parts.join(''));
+      resolve();
+    });
   });
 }
 
@@ -1365,11 +1391,8 @@ const ROUND_BRANCH = /^kanban\/[a-z][a-z0-9]*-lead$/;
 export async function roundTarget(repo, { lead, main = null }, opts) {
   const remote = await git(repo, ['remote', 'get-url', '--push', 'origin'], { allowFail: true });
   const kind = remote.ok ? await hostKind(remote.stdout, opts.hosts) : null;
-  if (!main) {
-    const usual = (await git(repo, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], { allowFail: true })).stdout.replace(/^origin\//, '');
-    for (const name of [usual, 'main', 'master']) if (!main && name && name !== lead && (await revParse(repo, `refs/heads/${name}`))) main = name;
-  }
-  if (!main || main === lead) throw new HostTrouble(`Nobody can tell which branch finished rounds go to from ${lead}`, 'Set main_branch in the project settings.');
+  // A board from before KB-210 asks for one that nobody named. It isn't guessed: the person hasn't been told of it.
+  if (!main || main === lead) throw new HostTrouble(`Nobody has said which branch finished rounds go to from ${lead}`, 'Start the lead again (npm run lead), which says it first. Or set main_branch in the project settings.');
   if (!kind) {
     const mainSha = await revParse(repo, `refs/heads/${main}`);
     if (!mainSha) throw new HostTrouble(`The repo has no branch ${main}`, 'Make it, or set main_branch in the project settings.');
@@ -1421,20 +1444,59 @@ async function mergedAndChecked(job, { onto, commit, message, into }, opts, log)
   });
 }
 
-// The round's pull request if it is open, or null. One that somebody closed holds the round.
-async function openPull({ host }, { branch, pull: before }) {
+// The round's pull request if it is open, or null. One that somebody closed holds the round, and so does one that goes to another branch: merged
+// there, the round would be over, and the main branch had none of it. People may have opened others from this branch, which are theirs.
+async function openPull({ host, main }, { branch, pull: before }) {
   const known = await host.find(branch);
-  const there = known.find((p) => p.state === 'open');
-  const closed = !there && before && known.find((p) => p.number === before.number && p.state === 'closed');
-  if (closed) throw new HostTrouble(`Somebody closed ${host.pull} ${closed.number} without merging it`, `Open it again there (${closed.url}) to go on, or switch merge_rounds off in the project settings.`);
+  const there = known.find((p) => p.state === 'open' && p.base === main);
+  const ours = !there && before && known.find((p) => p.number === before.number);
+  if (ours?.state === 'closed') throw new HostTrouble(`Somebody closed ${host.pull} ${ours.number} without merging it`, `Open it again there (${ours.url}) to go on, or switch merge_rounds off in the project settings.`);
+  if (ours?.state === 'open') {
+    throw new HostTrouble(`${host.pull} ${ours.number} goes to ${ours.base}, and finished rounds go to ${main}`.replace(/^./, (c) => c.toUpperCase()), `Point it at ${main} again there (${ours.url}), and the round goes on by itself. If rounds are to go to ${ours.base} from now on, set main_branch in the project settings.`);
+  }
   return there ?? null;
 }
 
-// Puts what the board wrote on the round's pull request, opening it if there is none: {number, url, host}. tasks: those it is about.
+// Somebody else pushed to the branch of the rounds. Nobody has reviewed that, so it isn't merged, and it isn't overwritten either. ours: what the
+// branch had from here.
+const pushedByOthers = ({ host }, { branch, pull }, ours) =>
+  new HostTrouble(
+    `Somebody pushed to ${branch} on ${host.label}, and nobody has reviewed that, so the round doesn't go on`,
+    `See what was pushed${pull ? ` (${pull.url})` : ''}, and keep what you want of it on a branch of its own, or as a task. Then ${
+      ours ? `put the branch back, in the repo's folder on the machine that runs the runner: \`git push --force origin ${ours}:refs/heads/${branch}\`` : `delete ${branch} there`
+    }. The round goes on by itself after that.`,
+  );
+
+// The last commit of the round's branch on the git host, or ''.
+const roundTip = async ({ net }, { branch }) => (await net(['ls-remote', 'origin', `refs/heads/${branch}`])).stdout.split(/\s/)[0];
+
+// Makes sure that the git host's branch still ends with what was reviewed.
+async function asReviewed(target, round, pushed) {
+  const tip = await roundTip(target, round);
+  if (tip && tip !== pushed) throw pushedByOthers(target, round, pushed);
+}
+
+// What the board wrote for the round's pull request, fit to be read by anybody. The board has taken out what it knows of, but only this machine knows
+// its home folder. The fixed words around it are the same everywhere, and name nobody. What stands for head on the git host (round.pushed) isn't head
+// itself when its history stays here (publishable).
+function roundText(round, tasks) {
+  const safe = (text) => forHost(text, { ...round.private, home: os.homedir() });
+  return roundBody(
+    {
+      intro: round.intro,
+      review: round.review && safe(round.review),
+      loose: (round.loose ?? []).map((c) => ({ ...c, subject: safe(c.subject) })),
+      held: Boolean(round.pushed && round.head && round.pushed !== round.head),
+    },
+    tasks.map((t) => ({ text: safe(t.text) })),
+  );
+}
+
+// Puts that on the round's pull request, opening it if there is none: {number, url, host}. tasks: those it is about.
 async function roundPull(target, round, tasks, { open = true } = {}) {
   const { host, kind, main } = target;
   const { branch, title } = round;
-  const body = roundBody(round, tasks);
+  const body = roundText(round, tasks);
   const there = await openPull(target, round);
   if (there) {
     const text = updatedBody(there.body, body);
@@ -1446,14 +1508,165 @@ async function roundPull(target, round, tasks, { open = true } = {}) {
   return { number: made.number, url: made.url, host: kind };
 }
 
-// What a push of head would publish that must not be: {files: in what it changes, history: only in commits on the way there}.
-async function unpublishable(repo, from, head, about) {
-  const find = privateFinder({ ...about, home: os.homedir() });
-  const flags = ['--unified=0', '--no-color', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/'];
-  const read = async (args) => findInPatch((await git(repo, ['-c', 'core.quotePath=false', ...args])).stdout, find).map(({ what, at }) => `${what} in ${at}`);
-  const files = await read(['diff', ...flags, from, head]);
-  const history = await read(['log', '--format=%x01%H%n%B%n%x02', '-p', '--cc', ...flags, `${from}..${head}`]);
-  return { files, history };
+// A file that is larger than this isn't looked through, and so isn't pushed.
+const LOOK_BYTES = 32 * 1024 * 1024;
+
+// The files that `git diff` or `git log` with --raw -z puts in place: [{commit, sha, path}]. Those that are gone are left out. A patch
+// doesn't name a file that was renamed, is empty or is binary; this does.
+function rawEntries(out) {
+  const entries = [];
+  const tokens = out.split('\0');
+  let commit = null;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i].replace(/^\n+/, '');
+    if (token.startsWith('\x01')) commit = token.slice(1, 11);
+    else if (token.startsWith(':')) {
+      const parents = /^:+/.exec(token)[0].length;
+      const sha = token.slice(parents).split(' ')[2 * parents + 1];
+      const file = tokens[++i];
+      if (!/^0+$/.test(sha)) entries.push({ commit, sha, path: file });
+    }
+  }
+  return entries;
+}
+
+// The names and keys of other projects that a commit shows already, in its files or in their names. Files that git takes for binary aren't read:
+// a few letters by chance in one of them would say nothing.
+async function shownIn(repo, commit, about) {
+  const names = nameReader(about);
+  if (!names.starts.length) return [];
+  (await git(repo, ['ls-tree', '-r', '-z', '--name-only', commit])).stdout.split('\0').forEach(names.read);
+  const grep = ['grep', '-I', '-h', '-i', '-F', '--no-color', '--no-line-number', '--no-column', '--no-textconv', '--no-recurse-submodules'];
+  await gitLines(repo, [...grep, ...names.starts.flatMap((word) => ['-e', word]), commit, '--'], names.read, { none: 1 });
+  return names.found();
+}
+
+// What a push of head would publish that must not be: {files: in what it changes, history: only in commits on the way there}. from: the main branch
+// as the git host has it. Whoever can read that knows the names in it, so they are no finding.
+// held: heads whose history was held back before; that stays so, whatever is found in it now.
+async function unpublishable(repo, from, head, about, { held = [], lookBytes = LOOK_BYTES } = {}) {
+  const find = privateFinder({ ...about, ordinary: [...(about?.ordinary ?? []), ...(await shownIn(repo, from, about ?? {}))], home: os.homedir() });
+  const flags = ['--unified=0', '--no-color', '--no-ext-diff', '--no-textconv', '--text', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/'];
+  const raw = ['--raw', '-z', '--no-renames', '--no-abbrev'];
+  const range = `${from}..${head}`;
+  const look = async (listed, patch) => {
+    const entries = rawEntries((await git(repo, listed)).stdout);
+    const sizes = (await git(repo, ['cat-file', '--batch-check=%(objectsize)'], { input: entries.map((e) => `${e.sha}\n`).join('') })).stdout.split('\n');
+    const found = [];
+    let large = false;
+    for (const [i, { commit, path: file }] of entries.entries()) {
+      const where = commit ? ` in commit ${commit}` : '';
+      const named = find(file);
+      if (named) found.push(`${named} in the name of a file${where}`);
+      if (Number(sizes[i]) > lookBytes) {
+        large = true;
+        found.push(`what is too large to look through (over ${Math.round(lookBytes / 1024 / 1024)} MB) in ${named ? 'a file' : file}${where}`);
+      }
+    }
+    // With such a file, it isn't pushed whatever else is in there.
+    if (!large) {
+      const reader = patchReader(find);
+      await gitLines(repo, ['-c', 'core.quotePath=false', '-c', 'log.showroot=true', ...patch], reader.read);
+      found.push(...reader.found().map(({ what, at }) => `${what} in ${at}`));
+    }
+    return [...new Set(found.map((f) => f.slice(0, 300)))]; // What the board takes.
+  };
+  const files = await look(['diff', ...raw, from, head], ['diff', ...flags, from, head]);
+  const history = await look(['-c', 'log.showroot=true', 'log', '--format=%x01%H', ...raw, '--cc', range], ['log', '--format=%x01%H%n%B%n%x02', '-p', '--cc', ...flags, range]);
+  return { files, history: history.length ? history : await heldBack(repo, from, head, held) };
+}
+
+// Whether nothing of what was found before is gone: the same things in the same files. The lines can have moved.
+function noneGone(before, now) {
+  const place = (found) => found.replace(/:\d+$/, '');
+  const left = now.map(place);
+  return before.every((found) => {
+    const i = left.indexOf(place(found));
+    if (i !== -1) left.splice(i, 1);
+    return i !== -1;
+  });
+}
+
+const FOUND_MAX = 500;
+const listed = (places) => `${places.slice(0, 8).join('; ')}${places.length > 8 ? ` and ${places.length - 8} more` : ''}`;
+
+// The task that was made for these places is done, and they are as they were. The same task again would end the same way, so the round waits.
+// took: how long it took to look, in ms. A look that takes long isn't repeated every minute.
+function stillThere(places, main, took) {
+  const words = places.some((p) => p.startsWith(OTHER_PROJECT));
+  return {
+    status: 'retry',
+    held: true,
+    checks: [],
+    message: `It would still publish what must not be: ${listed(places)}. The task that was made for this is done, and nothing of it is gone, so the same task isn't made again`,
+    fix:
+      'Make a task that takes it out of the files. ' +
+      (words ? "Where the word doesn't mean the other project, hand in that task with it instead (ordinary_words in submit_for_review): once another agent has agreed, rounds leave it alone. A person can also add it in the project settings. " : '') +
+      'The round goes on by itself after that.',
+    wait_seconds: Math.min(3600, Math.round((20 * took) / 1000)),
+    round: { main },
+  };
+}
+
+// History that stays here although nothing is found in it now: it was held back before (held, which the board remembers), or it went to
+// the main branch as one commit by hand or by a runner: a merge then has the very files of a parent that is on the main branch and of one
+// that isn't. That merge never gets to the main branch itself, so this holds for every later round.
+async function heldBack(repo, from, head, held) {
+  for (const sha of held) {
+    if ((await revParse(repo, sha)) && (await isAncestor(repo, sha, head)) && !(await isAncestor(repo, sha, from))) return [`history that was held back before, up to ${sha.slice(0, 10)}`];
+  }
+  const { stdout } = await git(repo, ['log', '--merges', '--format=%H %T %P', `${from}..${head}`]);
+  for (const line of stdout.split('\n').filter(Boolean)) {
+    const [sha, tree, ...parents] = line.split(' ');
+    const there = [];
+    for (const parent of parents) if ((await treeOf(repo, parent)) === tree) there.push(await isAncestor(repo, parent, from));
+    if (there.includes(true) && there.includes(false)) return [`history that went to the main branch as one commit, before ${sha.slice(0, 10)}`];
+  }
+  return [];
+}
+
+// The commits on the way from the main branch to head that no task brought, the newest first: [{sha, subject}]. landed: the commits that
+// accepted work landed as. done: the heads of rounds that are over. A merge counts if somebody changed something in it.
+async function withoutTask(repo, from, head, { landed = [], done = [] }, about) {
+  const not = [from];
+  for (const sha of done) if (await revParse(repo, sha)) not.push(sha);
+  const range = [head, ...not.map((sha) => `^${sha}`)];
+  const commits = new Map(
+    (await git(repo, ['log', '--format=%H%x00%P%x00%s', ...range])).stdout
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => line.split('\0'))
+      .map(([sha, parents, subject]) => [sha, { parents: parents.split(' '), subject }]),
+  );
+  const reach = (start, stop = new Set()) => {
+    const seen = new Set();
+    const stack = [start];
+    while (stack.length) {
+      const sha = stack.pop();
+      if (seen.has(sha) || stop.has(sha) || !commits.has(sha)) continue;
+      seen.add(sha);
+      stack.push(...commits.get(sha).parents);
+    }
+    return seen;
+  };
+  const brought = new Set();
+  for (const sha of landed) {
+    if (!commits.has(sha)) continue;
+    brought.add(sha);
+    const [first, ...others] = commits.get(sha).parents;
+    if (!others.length) continue;
+    const before = reach(first);
+    for (const parent of others) for (const c of reach(parent, before)) brought.add(c);
+  }
+  const changed = new Set();
+  let merge = null;
+  await gitLines(repo, ['log', '--merges', '--format=%x01%H', '-p', '--cc', '--no-color', '--no-ext-diff', '--no-textconv', ...range], (line) => {
+    if (line.startsWith('\x01')) merge = line.slice(1);
+    else if (line.startsWith('@@@')) changed.add(merge);
+  });
+  const loose = [...commits].filter(([sha, c]) => !brought.has(sha) && (c.parents.length < 2 || changed.has(sha)));
+  const shown = loose.slice(0, 20).map(([sha, c]) => ({ sha: sha.slice(0, 10), subject: quiet(cleaned(c.subject, about).slice(0, 200)) }));
+  return loose.length > shown.length ? [...shown, { sha: '', subject: `and ${loose.length - shown.length} more` }] : shown;
 }
 
 // A commit with the files of `commit` and the given parents, and none of its history.
@@ -1509,6 +1722,18 @@ async function roundSteps(job, opts, log) {
 
   return withRepoLock(repo, async () => {
     if (round.action === 'check') {
+      const away = [];
+      for (const t of round.tasks) if (t.elsewhere && !(await isAncestor(repo, t.sha, leadSha)) && !(await isAncestor(repo, t.sha, mainSha))) away.push(t.task);
+      if (away.length) {
+        const named = `${away.slice(0, 5).join(', ')}${away.length > 5 ? ` and ${away.length - 5} more` : ''}`;
+        return {
+          status: 'not_here',
+          lacks: 'base',
+          checks: [],
+          message: `${lead} on this machine doesn't have the finished work of ${named}, which another machine merged`,
+          fix: `Run the lead or the runner on the machine that merged it, or bring its branch ${lead} into the one here with \`git fetch\` and \`git merge\`. If that work is gone for good, move ${away.length > 1 ? 'those tasks' : 'the task'} out of Done.`,
+        };
+      }
       if (await isIn(repo, leadSha, mainSha)) return { status: 'passed', checks: [], round: { nothing: true, main } };
       if (!job.checks.length) throw new HostTrouble('The project has no check that has to pass, and nothing goes to the main branch without one', 'Add a required check in the project settings.');
       if (host) {
@@ -1517,6 +1742,15 @@ async function roundSteps(job, opts, log) {
       }
       // What others put on the main branch meanwhile comes onto the lead's branch first, so that what is reviewed is what gets merged.
       const behind = !(await isAncestor(repo, mainSha, leadSha));
+      const look = async (sha) => {
+        const began = Date.now();
+        const found = await unpublishable(repo, mainSha, sha, round.private, { held: round.held, lookBytes: opts.lookBytes });
+        const same = Boolean(round.found?.length) && noneGone(round.found, found.files);
+        return { sha, ...found, hold: same ? stillThere(found.files, main, Date.now() - began) : null };
+      };
+      // What was found the last time is looked for before the checks: they would run in vain for as long as it is there.
+      const early = host && round.found?.length && !behind ? await look(leadSha) : null;
+      if (early?.hold) return early.hold;
       const made = await mergedAndChecked(job, { onto: leadSha, commit: behind ? mainSha : null, message: `Merge ${main} into ${lead}`, into: onLead }, opts, log);
       if (made.report) return { ...made.report, round: { main } };
       const head = made.sha;
@@ -1526,21 +1760,25 @@ async function roundSteps(job, opts, log) {
       }
       const tasks = [];
       for (const t of round.tasks) if ((await revParse(repo, t.sha)) && (await isAncestor(repo, t.sha, head)) && !(await isAncestor(repo, t.sha, mainSha))) tasks.push(t);
-      const ready = { status: 'passed', checks: made.checks, round: { main, head, base: mainSha, tasks: tasks.map((t) => t.task) } };
+      const loose = await withoutTask(repo, mainSha, head, round, { ...round.private, home: os.homedir() });
+      const ready = { status: 'passed', checks: made.checks, round: { main, head, base: mainSha, tasks: tasks.map((t) => t.task), loose } };
       if (!host) return ready;
       return afterChecks(async () => {
-        const found = await unpublishable(repo, mainSha, head, round.private);
-        const inText = privateFinder({ ...round.private, home: os.homedir() });
-        const places = [...(`${round.title}\n${roundBody(round, tasks)}`.split('\n').some((l) => inText(l)) ? ['the text of the pull request'] : []), ...found.files];
-        if (places.length) {
-          return { status: 'failed', checks: made.checks, message: `it would publish what must not be: ${places.slice(0, 8).join('; ')}${places.length > 8 ? ` and ${places.length - 8} more` : ''}. Take it out of the files`, round: { main } };
+        const found = early?.sha === head ? early : await look(head);
+        if (found.hold) return { ...found.hold, checks: made.checks };
+        if (found.files.length) {
+          return { status: 'failed', checks: made.checks, message: `it would publish what must not be: ${listed(found.files)}. Take it out of the files`, round: { main, found: found.files.slice(0, FOUND_MAX) } };
         }
         const pushed = await publishable(repo, target, round, head, found.history.length > 0);
         if (opts.confirm && !(await opts.confirm())) return { status: 'retry', busy: true, checks: [], message: "The board didn't say that this push is still wanted." };
         if (opts.signal?.aborted) return { status: 'retry', busy: true, checks: [], message: 'The runner was stopped.' };
         await pushLargeFiles(repo, pushed, target.net);
-        await target.net(['push', '--porcelain', '--no-verify', '--no-follow-tags', '--no-signed', '--recurse-submodules=no', 'origin', `${pushed}:refs/heads/${round.branch}`]);
-        const pull = await roundPull(target, round, tasks);
+        await target.net(['push', '--porcelain', '--no-verify', '--no-follow-tags', '--no-signed', '--recurse-submodules=no', 'origin', `${pushed}:refs/heads/${round.branch}`]).catch(async (err) => {
+          // What is pushed has everything of ours in it (publishable), and no force is used.
+          const tip = await roundTip(target, round).catch(() => '');
+          throw tip && !(await isAncestor(repo, tip, pushed)) ? pushedByOthers(target, round, round.pushed) : err;
+        });
+        const pull = await roundPull(target, { ...round, head, pushed, loose }, tasks);
         log(`${host.pull} ${pull.number} is ready for its review`);
         return { ...ready, round: { ...ready.round, pull, pushed, ...(found.history.length && { left_out: found.history.slice(0, 10) }) } };
       });
@@ -1548,16 +1786,21 @@ async function roundSteps(job, opts, log) {
 
     // Merging. round.head is what was reviewed: nothing newer goes with it.
     const { head } = round;
-    if (!head || !(await revParse(repo, head))) throw new HostTrouble(`This machine doesn't have ${String(head).slice(0, 10)}, which was reviewed`, 'Run the runner that checked the round.');
     // What the git host has of it: head itself, or one commit with its files (publishable).
     const pushed = (host && round.pushed) || head;
-    if (!(await revParse(repo, pushed))) throw new HostTrouble(`This machine doesn't have ${pushed.slice(0, 10)}, which was pushed`, 'Run the runner that checked the round.');
+    for (const [sha, what] of [[head, 'reviewed'], [pushed, 'pushed']]) {
+      if (!sha || !(await revParse(repo, sha))) return { status: 'not_here', lacks: 'commit', checks: [], message: `This machine doesn't have ${String(sha).slice(0, 10)}, which was ${what}`, fix: 'Run the lead or the runner on the machine that checked the round.' };
+    }
     let merged = mainSha;
     let checks = [];
     const already = (await isIn(repo, head, mainSha)) || (pushed !== head && (await isIn(repo, pushed, mainSha)));
     if (!already) {
       // Checked again as it would be now: the main branch can have moved.
-      if (host) mayPush(target, round);
+      if (host) {
+        mayPush(target, round);
+        await openPull(target, round);
+        await asReviewed(target, round, pushed);
+      }
       const pull = host ? await roundPull(target, round, round.tasks) : null;
       const onMain = { ...onLead, base_branch: main };
       const made = await mergedAndChecked(job, { onto: mainSha, commit: pushed, message: `Merge round ${round.number} of ${lead}`, into: host ? null : onMain }, opts, log);
@@ -1568,11 +1811,14 @@ async function roundSteps(job, opts, log) {
           // The git host merges into whatever is there by now. Somebody may have changed that while the round waited for its turn and ran its checks.
           await fetchBase(target.net, main);
           if ((await revParse(repo, `refs/remotes/origin/${main}`)) !== mainSha) return { status: 'retry', busy: true, checks: [], message: `${main} moved while the round was being checked.` };
+          // So can they have changed where the pull request goes, which the git host doesn't look at.
+          await openPull(target, { ...round, pull });
           if (opts.confirm && !(await opts.confirm())) return { status: 'retry', busy: true, checks: [], message: "The board didn't say that this merge is still wanted." };
           try {
             await host.merge(pull.number, pushed);
           } catch (err) {
             if (err.wait) throw err;
+            await asReviewed(target, { ...round, pull }, pushed);
             const fix = `If ${main} is protected there, merge it yourself (${pull.url}) or let this login do it. ${err.fix ?? ''}`.trim();
             throw new HostTrouble(`${host.label} didn't merge ${host.pull} ${pull.number}: ${err.message}`, fix);
           }

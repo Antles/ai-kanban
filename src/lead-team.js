@@ -54,9 +54,9 @@ export class LeadTeam {
   }
 
   // A person named limits, or started the loop. In a tx.
-  gave(projectId, said, config, run) {
+  gave(projectId, said, config, run, how) {
     const team = this.of(this.kanban.loopRow(projectId));
-    team.limits = personLimits(team.limits, said, config, run);
+    team.limits = personLimits(team.limits, said, config, run, how);
     this.save(projectId, team);
   }
 
@@ -146,7 +146,7 @@ export class LeadTeam {
     const id = text(input.program, 'program', { max: 100, required: true });
     const running = list(input.running, 'running', 50).map((r, i) => {
       const seat = typeof r === 'string' ? { agent: r } : obj(r, `running[${i}]`);
-      return { agent: requireAgent(seat.agent), provider: normProvider(seat.provider, `running[${i}].provider`) };
+      return { agent: requireAgent(seat.agent), cli: text(seat.cli, `running[${i}].cli`, { max: 64 }), provider: normProvider(seat.provider, `running[${i}].provider`) };
     });
     const cant = list(input.cant, 'cant', 50).map((c, i) => {
       const said = obj(c, `cant[${i}]`);
@@ -171,6 +171,8 @@ export class LeadTeam {
           this.nameProviders(project, loop, running);
           this.kanban.staffing.heard(project.id, input.host, ts);
           for (const c of cant) news = this.cant(project, c, ts) || news;
+          // When nobody can work, nobody asks for a turn either.
+          this.kanban.staffing.rescue(project, ts);
         }
       }
       const fresh = this.kanban.loopRow(project.id);
@@ -185,7 +187,8 @@ export class LeadTeam {
     const participants = JSON.parse(loop.participants);
     let any = false;
     for (const p of participants) {
-      const provider = p.cli && !p.provider && running.find((r) => same(r.agent, p.agent))?.provider;
+      // One that moved to another CLI still runs on the old one until its turn is over, and that one's vendor isn't the new one's.
+      const provider = p.cli && !p.provider && running.find((r) => same(r.agent, p.agent) && r.cli === p.cli)?.provider;
       if (provider) any = Boolean((p.provider = provider));
     }
     if (any) this.q('UPDATE project_loops SET participants = ? WHERE project_id = ?').run(JSON.stringify(participants), project.id);

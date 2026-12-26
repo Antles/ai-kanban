@@ -123,11 +123,11 @@ export function updateKit(title) {
     return { place, call, git, update, merge, files, said: () => lines.join('\n'), dir: mine.dir, next: versions[to] };
   }
   // A lead of this board that ends its turns 700 ms after it was asked to, or, if it has a long one, once finish() was called. waits: it knows of
-  // updates, and otherwise it just ends. finish() returns when it has made room.
-  async function leadOf(b, key, waits, { url = b.place.url, long = false } = {}) {
+  // updates, and otherwise it just ends. finish() returns when it has made room. at: the repo that it works on, {repo, base}.
+  async function leadOf(b, key, waits, { url = b.place.url, long = false, at = { repo: `/code/${key}` } } = {}) {
     const file = path.join(b.files.data, 'leads', `ai-kanban.lead.${key.toLowerCase()}.${new URL(url).port}.json`);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({ url, key, repo: `/code/${key}`, chosen: 'claude' }));
+    fs.writeFileSync(file, JSON.stringify({ url, key, ...at, chosen: 'claude' }));
     const program = `
       const fs = require('node:fs'); const file = ${JSON.stringify(file)};
       fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), pid: process.pid, started: Math.round(performance.timeOrigin) }));

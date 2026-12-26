@@ -231,6 +231,321 @@ test('every finding is checked by an agent that did not write it before a choice
   assert.deepEqual([choice.lead_turn.limits, choice.lead_turn.folder], ['read', ['code']]);
 });
 
+// ------------------------------------------------------------------- when the one that it takes is away
+
+const ALL = ['web', 'read', 'run'];
+const INSIDE_ONLY = ['read', 'run'];
+// ann plans and can research, cat plans and can't. Only bob can check what comes from the web, while dan judges bets.
+const FOUR = [{ agent: 'ann', roles: ['plan'] }, { agent: 'cat', roles: ['plan'] }, { agent: 'bob', roles: ['review'] }, { agent: 'dan', roles: ['review'] }];
+const LIMITS_OF = { ann: ALL, cat: INSIDE_ONLY, bob: ALL, dan: ['run'] };
+const turnOf = (key, agent) => next(key, agent, LIMITS_OF[agent]);
+async function team(options = {}) {
+  const key = await lead({ participants: FOUR, ...options });
+  const { id } = s.app.kanban.projectRow(key);
+  for (const { agent } of options.participants ?? FOUR) s.app.kanban.looks.heard(id, agent, LIMITS_OF[agent]);
+  return key;
+}
+const HOUR = 3_600_000;
+const out = async (key, agent, hours) => {
+  const until = new Date(Date.now() + hours * HOUR).toISOString();
+  const res = await s.call('POST', `/api/projects/${key}/loop/resting`, { agent, until, reason: 'usage limit reached' }, agent);
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  return until;
+};
+const change = (q, ...args) => s.app.kanban.q(q).run(...args);
+// Nobody has heard from `agent` for so many minutes, in a loop that has run for `ran`.
+const silent = (key, agent, minutes, ran = 24 * 60) => {
+  const { id } = s.app.kanban.projectRow(key);
+  const at = (m) => new Date(Date.now() - m * 60_000).toISOString();
+  change("UPDATE activity SET created_at = ? WHERE project_id = ? AND action IN ('loop_started', 'loop_updated')", at(ran), id);
+  change('UPDATE activity SET created_at = ? WHERE project_id = ? AND actor = ?', at(minutes), id, agent);
+  change('UPDATE lead_turns SET seen_at = ? WHERE project_id = ? AND agent = ?', at(minutes), id, agent);
+  change('UPDATE project_loops SET seen = json_set(seen, ?, ?) WHERE project_id = ?', `$.${agent}`, at(minutes), id);
+};
+const checkedOne = async (key, { state = 'holds', kind = 'report', ...where } = { command: 'npm start' }) => {
+  const res = await s.director('POST', `/api/projects/${key}/findings`, { ...seen(), command: undefined, kind, ...where });
+  assert.equal(res.status, 201, JSON.stringify(res.body));
+  const { ref } = res.body.finding;
+  if (state !== 'new') assert.equal((await s.director('PATCH', `/api/projects/${key}/findings/${ref}`, { state, reason: 'Seen' })).status, 200);
+  return ref;
+};
+const nothing = { ranking: 'It is slow', bets: [], not_picked: ['Speed'], nothing: 'It helps too few people' };
+
+test('while the only agent that can look on the web is out for days, the others choose from what is checked, and the next round has its research', async () => {
+  const key = await team();
+  const ref = await checkedOne(key);
+  await out(key, 'ann', 72);
+  const inside = await turnOf(key, 'cat');
+  assert.deepEqual([inside.action, inside.lead_turn.limits], ['look', 'run']);
+  await answer(inside, 'cat', look());
+  assert.match((await leadOf(key)).now, /There is checked evidence that no choice has seen yet\./);
+  const { research } = await leadOf(key);
+  assert.deepEqual([research.ok, research.why], [false, 'It waits until ann is back. The others go on with the evidence that is checked.']);
+  const choice = await turnOf(key, 'cat');
+  assert.equal(choice.action, 'choose', choice.reason);
+  assert.deepEqual(choice.findings.map((f) => f.ref), [ref]);
+  assert.equal(choice.research, research.why, 'whoever chooses has to say why no bet rests on research');
+  await answer(choice, 'cat', { ranking: 'It is slow', how_much: 'One', bets: [], fixes: [{ finding: ref, caused_by: 'unknown', title: 'Start faster', description: 'It takes nine seconds', criteria: ['It starts in one'], context: ['src/app.js'] }], not_picked: ['Colours'], nothing: 'The rest is thin' });
+
+  // Once the fix is built she is back. Nothing was worth a bet, but nobody had looked on the web by then, so she does before the lead rests.
+  const [fix] = (await s.call('GET', `/api/tasks?project=${key}`)).body;
+  assert.equal((await s.director('POST', `/api/tasks/${fix.key}/move`, { status: 'done' })).status, 200);
+  const back = await turnOf(key, 'ann');
+  assert.deepEqual([back.action, back.lead_turn?.limits], ['look', 'web'], back.reason);
+  assert.equal((await leadOf(key)).research.ok, true);
+});
+
+test('with nothing checked to choose from, looks inside take the place of research, which is made up for during the rest', async () => {
+  const key = await team();
+  await out(key, 'ann', 72);
+  for (let i = 0; i < 3; i++) {
+    const turn = await turnOf(key, 'cat');
+    assert.deepEqual([turn.action, turn.lead_turn?.limits], ['look', 'run'], `look ${i}: ${turn.reason}`);
+    await answer(turn, 'cat', look());
+    if (!i) assert.match((await leadOf(key)).now, /The next look for evidence waits for cat\./);
+  }
+  assert.equal((await turnOf(key, 'cat')).action, 'wait');
+  assert.match((await leadOf(key)).now, /^Resting until .* It looked 3 times and found nothing new that holds up\./);
+  // She only tries: that starts no round for the others.
+  assert.equal((await send(await turnOf(key, 'ann'), 'ann', { failed: 'usage limit reached', out_of_usage: true })).status, 200);
+  await out(key, 'ann', 72);
+  assert.equal((await turnOf(key, 'cat')).action, 'wait');
+  assert.match((await leadOf(key)).now, /^Resting until /);
+  for (let i = 0; i < 2; i++) {
+    const turn = await turnOf(key, 'ann');
+    assert.deepEqual([turn.action, turn.lead_turn?.limits], ['look', 'web'], turn.reason);
+    await answer(turn, 'ann', look());
+  }
+  assert.match((await turnOf(key, 'ann')).reason, /^Resting until /, 'that was its share');
+
+  // One that is back sooner still gets the looks that are left.
+  const sooner = await team();
+  await out(sooner, 'ann', 72);
+  for (let i = 0; i < 2; i++) await answer(await turnOf(sooner, 'cat'), 'cat', look());
+  assert.equal((await turnOf(sooner, 'ann')).lead_turn.limits, 'web');
+  assert.match((await turnOf(sooner, 'cat')).reason, /Waiting for ann, who is looking for evidence/);
+
+  // A round that had its research gets no more of it before the rest is over.
+  const had = await team();
+  for (let i = 0; i < 2; i++) await answer(await turnOf(had, 'ann'), 'ann', look());
+  await answer(await turnOf(had, 'cat'), 'cat', look());
+  await out(had, 'ann', 72);
+  assert.match((await turnOf(had, 'cat')).reason, /^Resting until /);
+  assert.match((await turnOf(had, 'ann')).reason, /^Resting until /);
+});
+
+test('while the only agent that may check a finding is out for days, the others choose from the rest, and it is checked and chosen from later', async () => {
+  const key = await team();
+  const other = await checkedOne(key);
+  const fromWeb = (await answer(await turnOf(key, 'ann'), 'ann', look(web()))).findings[0];
+  await out(key, 'bob', 72);
+  assert.equal((await turnOf(key, 'dan')).action, 'wait', 'dan could not open the page');
+  // More from the web would only pile up for bob.
+  const inside = await turnOf(key, 'ann');
+  assert.deepEqual([inside.action, inside.lead_turn.limits], ['look', 'run']);
+  await answer(inside, 'ann', look());
+  assert.equal((await leadOf(key)).research.why, 'It waits until bob is back to check what is found. The others go on with the evidence that is checked.');
+  const choice = await turnOf(key, 'ann');
+  assert.equal(choice.action, 'choose', choice.reason);
+  assert.deepEqual(choice.findings.map((f) => f.ref), [other]);
+  await answer(choice, 'ann', nothing);
+  assert.equal((await findingOf(key, fromWeb)).state, 'new');
+
+  const check = await turnOf(key, 'bob');
+  assert.equal(check.action, 'check_findings');
+  assert.deepEqual(check.findings.map((f) => f.ref), [fromWeb]);
+  await answer(check, 'bob', { checks: [{ finding: fromWeb, verdict: 'holds', found: 'The thread says it' }] });
+  // Now the research that this round went without can be checked too, so it comes before the next choice.
+  for (let i = 0; i < 2; i++) {
+    const turn = await turnOf(key, 'ann');
+    assert.deepEqual([turn.action, turn.lead_turn?.limits], ['look', 'web'], turn.reason);
+    await answer(turn, 'ann', look());
+  }
+  const again = await turnOf(key, 'ann');
+  assert.equal(again.action, 'choose');
+  assert.ok(again.findings.some((f) => f.ref === fromWeb));
+});
+
+test('a finding that waits for an agent that is out for days is named in the rest, when there is nothing else', async () => {
+  const key = await team({ config: { look_turns: 1 } });
+  await answer(await turnOf(key, 'ann'), 'ann', look(web()));
+  await out(key, 'bob', 72);
+  assert.equal((await turnOf(key, 'ann')).action, 'wait');
+  assert.match((await leadOf(key)).now, /^Resting until .* found nothing new that holds up\. 1 finding waits for another agent than ann to check it\./);
+  assert.equal((await turnOf(key, 'bob')).action, 'check_findings', 'the rest holds up no check');
+});
+
+test('a round keeps its research while the agent for it rests for a short time', async () => {
+  const waits = async (key, away, reason = /The next look for evidence waits for ann\./) => {
+    await checkedOne(key);
+    await away(key);
+    await answer(await turnOf(key, 'cat'), 'cat', look());
+    const wait = await turnOf(key, 'cat');
+    assert.equal(wait.action, 'wait');
+    assert.match((await leadOf(key)).now, reason);
+    return key;
+  };
+  const rested = await waits(await team(), (key) => out(key, 'ann', 0.5));
+  assert.equal((await turnOf(rested, 'ann')).lead_turn.limits, 'web', 'she is back, and looks before anybody chooses');
+  const quiet = await waits(await team(), (key) => silent(key, 'ann', 45));
+  silent(quiet, 'ann', 75);
+  assert.equal((await turnOf(quiet, 'cat')).action, 'wait', 'nobody was heard from in a day who could judge what cat chooses');
+  await turnOf(quiet, 'dan');
+  const goesOn = await turnOf(quiet, 'cat');
+  assert.equal(goesOn.action, 'choose', goesOn.reason);
+  // A loop that has just gone on gives everybody that hour.
+  await waits(await team(), (key) => silent(key, 'ann', 600, 30));
+
+  // The same for the one that checks.
+  const key = await team({ config: { look_turns: 1 } });
+  await checkedOne(key);
+  await answer(await turnOf(key, 'ann'), 'ann', look(web()));
+  await out(key, 'bob', 0.5);
+  assert.equal((await turnOf(key, 'ann')).action, 'wait');
+  assert.match((await leadOf(key)).now, /1 finding waits for another agent than ann to check it/);
+});
+
+test('short rests one after another, with nothing done between them, are one long one', async () => {
+  const key = await team();
+  await checkedOne(key);
+  await out(key, 'ann', 0.5);
+  await answer(await turnOf(key, 'cat'), 'cat', look());
+  const { id } = s.app.kanban.projectRow(key);
+  const earlier = (minutes) => {
+    const all = JSON.parse(s.app.kanban.loopRow(id).out_of_usage);
+    for (const at of ['since', 'until']) if (all.ann[at]) all.ann[at] = new Date(Date.parse(all.ann[at]) - minutes * 60_000).toISOString();
+    change('UPDATE project_loops SET out_of_usage = ? WHERE project_id = ?', JSON.stringify(all), id);
+  };
+  const triesInVain = async () => {
+    const turn = await turnOf(key, 'ann');
+    assert.equal(turn.lead_turn.limits, 'web');
+    assert.deepEqual((await leadOf(key)).out_of_usage, [], 'as far as anybody knows, she can work');
+    assert.equal((await send(turn, 'ann', { failed: 'usage limit reached', out_of_usage: true })).status, 200);
+    await out(key, 'ann', 0.5);
+  };
+  earlier(25);
+  await triesInVain();
+  assert.equal((await turnOf(key, 'cat')).action, 'wait', '55 minutes altogether');
+  earlier(25);
+  await triesInVain();
+  assert.equal((await turnOf(key, 'cat')).action, 'choose', '80 minutes altogether');
+  assert.deepEqual(Object.keys((await leadOf(key)).out_of_usage[0]).sort(), ['agent', 'reason', 'until', 'why']);
+
+  // Once it took part again, the next rest is a new one.
+  await turnOf(key, 'ann');
+  await turnOf(key, 'ann');
+  assert.equal(JSON.parse(s.app.kanban.loopRow(id).out_of_usage).ann, undefined);
+});
+
+// As if `agent` had rested and then worked on its turn for so long: what is on the record until now happened that much earlier.
+const turnTook = (key, agent, minutes) => {
+  const { id } = s.app.kanban.projectRow(key);
+  const back = (at) => new Date(Date.parse(at) - minutes * 60_000).toISOString();
+  const all = JSON.parse(s.app.kanban.loopRow(id).out_of_usage);
+  all[agent].since = back(all[agent].since);
+  change('UPDATE project_loops SET out_of_usage = ? WHERE project_id = ?', JSON.stringify(all), id);
+  for (const [table, who, at] of [['lead_clock', 'agent', 'started_at'], ['lead_turns', 'agent', 'started_at'], ['activity', 'actor', 'created_at']]) {
+    for (const row of s.app.kanban.q(`SELECT id, ${at} AS at FROM ${table} WHERE project_id = ? AND ${who} = ?`).all(id, agent)) change(`UPDATE ${table} SET ${at} = ? WHERE id = ?`, back(row.at), row.id);
+  }
+};
+const sinceOf = (key, agent) => JSON.parse(s.app.kanban.loopRow(s.app.kanban.projectRow(key).id).out_of_usage)[agent].since;
+
+test('time in which an agent was at work is no time away, so a short rest after it costs a round no research', async () => {
+  // It rests, does a look that takes two hours, and rests again before it asks for its next turn.
+  const answered = await team();
+  await checkedOne(answered);
+  await out(answered, 'ann', 0.1);
+  const turn = await turnOf(answered, 'ann');
+  assert.equal(turn.lead_turn.limits, 'web');
+  turnTook(answered, 'ann', 120);
+  await answer(turn, 'ann', look());
+  // Also if the board has no record of how long its turn took: what it got done is enough.
+  change('DELETE FROM lead_clock WHERE project_id = ?', s.app.kanban.projectRow(answered).id);
+  const before = sinceOf(answered, 'ann');
+  await out(answered, 'ann', 0.9);
+  assert.ok(sinceOf(answered, 'ann') > before, 'this is a new absence');
+  await answer(await turnOf(answered, 'cat'), 'cat', look());
+  assert.equal((await turnOf(answered, 'cat')).action, 'wait');
+  assert.match((await leadOf(answered)).now, /The next look for evidence waits for ann\./);
+
+  // Two hours of work that a limit cut short aren't time away either. But nothing came of them, so the rests on both sides count as one.
+  const cut = await team();
+  await checkedOne(cut);
+  await out(cut, 'ann', 0.1);
+  const lost = await turnOf(cut, 'ann');
+  turnTook(cut, 'ann', 120);
+  assert.equal((await send(lost, 'ann', { failed: 'usage limit reached', out_of_usage: true })).status, 200);
+  const first = sinceOf(cut, 'ann');
+  await out(cut, 'ann', 0.5);
+  assert.equal(sinceOf(cut, 'ann'), first);
+  await answer(await turnOf(cut, 'cat'), 'cat', look());
+  assert.equal((await turnOf(cut, 'cat')).action, 'wait', 'half an hour, and not two and a half');
+});
+
+test('a task that was submitted, or a review, ends an absence, and a claim that was given back does not', async () => {
+  const key = await team({ participants: FOUR.map((p) => ({ ...p, roles: [...p.roles, 'implement', 'review'] })) });
+  const { id } = s.app.kanban.projectRow(key);
+  const made = async (title) => {
+    const res = await s.director('POST', '/api/tasks', { project: key, title, status: 'todo', description: 'It takes nine seconds', criteria: ['It starts in one'], context: ['src/app.js'] });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    return res.body.key;
+  };
+  const did = async (agent, at, body) => {
+    const res = await s.call('POST', `/api/tasks/${at}`, body, agent);
+    assert.ok(res.status < 300, JSON.stringify(res.body));
+  };
+  // Whether a rest is a new absence after `act`, which came after another rest.
+  const anew = async (agent, act) => {
+    const all = JSON.parse(s.app.kanban.loopRow(id).out_of_usage);
+    const before = new Date(Date.now() - 10 * 60_000).toISOString();
+    change('UPDATE project_loops SET out_of_usage = ? WHERE project_id = ?', JSON.stringify({ ...all, [agent]: { since: before } }), id);
+    change('UPDATE activity SET created_at = ? WHERE project_id = ? AND actor = ?', new Date(Date.now() - 20 * 60_000).toISOString(), id, agent);
+    await act();
+    await out(key, agent, 0.1);
+    return sinceOf(key, agent) !== before;
+  };
+  const task = await made('Start faster');
+  assert.equal(await anew('ann', async () => {
+    await did('ann', `${task}/claim`, {});
+    await did('ann', `${task}/comments`, { body: 'I start with the first page' });
+    await did('ann', `${task}/release`, { checkpoint: 'It ran out of usage', interrupted: 'usage' });
+  }), false);
+  assert.equal(await anew('ann', async () => {
+    await did('ann', `${task}/claim`, {});
+    await did('ann', `${task}/submit`, { summary: 'It starts in one second', no_code: true });
+  }), true);
+  assert.equal(await anew('bob', () => did('bob', `${task}/claim-review`, {})), false);
+  assert.equal(await anew('bob', () => did('bob', `${task}/review`, { verdict: 'changes_requested', feedback: 'It takes two' })), true);
+});
+
+test('where nobody could go on without the agent that is away, the lead waits for it as before, and prepares what it can', async () => {
+  // Nobody else could judge what ann chooses, so choosing sooner would gain nothing and cost the research.
+  const key = await team({ participants: [FOUR[0], FOUR[2]] });
+  await checkedOne(key);
+  await out(key, 'bob', 72);
+  for (const limits of ['web', 'web', 'run']) {
+    const turn = await turnOf(key, 'ann');
+    assert.equal(turn.lead_turn?.limits, limits, turn.reason);
+    await answer(turn, 'ann', look(limits === 'web' ? web() : seen()));
+  }
+  assert.match((await turnOf(key, 'ann')).reason, /3 findings wait for another agent than ann to check them/);
+  assert.equal((await leadOf(key)).rest, null);
+  assert.equal((await leadOf(key)).research.ok, true);
+
+  // The only one that plans is away.
+  const planner = await team({ participants: [FOUR[0], FOUR[2], FOUR[3]] });
+  await checkedOne(planner);
+  await out(planner, 'ann', 72);
+  assert.match((await turnOf(planner, 'bob')).reason, /The next look for evidence waits for ann\. ann is out of usage until/);
+
+  // dan's turns can't be held to what a challenge takes.
+  const held = await team();
+  s.app.kanban.looks.heard(s.app.kanban.projectRow(held).id, 'dan', ['read']);
+  await checkedOne(held);
+  await out(held, 'bob', 72);
+  assert.equal((await turnOf(held, 'ann')).lead_turn.limits, 'web');
+});
+
 test('a turn that needs to be kept apart never goes to another session of the same name, in whatever order they ask', async () => {
   const OPEN = undefined;
   // The worker asks first and gets a look on the web.

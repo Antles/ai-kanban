@@ -25,7 +25,12 @@ export const readJson = (file) => {
 export function writeWhole(file, text, { mode, flush = false } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const fresh = `${file}.${process.pid}`;
-  fs.writeFileSync(fresh, text, { mode, flush });
-  fs.renameSync(fresh, file);
+  try {
+    fs.writeFileSync(fresh, text, { mode, flush });
+    fs.renameSync(fresh, file);
+  } catch (err) {
+    fs.rmSync(fresh, { force: true }); // On a full disk a part of it is there.
+    throw err;
+  }
 }
 export const writeJson = (file, value, options) => writeWhole(file, `${JSON.stringify(value, null, 2)}\n`, options);

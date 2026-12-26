@@ -555,12 +555,14 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
   if (rounds && !joined) specs.push(...finalReviewers(specs));
   // One that is signed out can't spend anything, and doesn't say how it pays. It is asked again once it is back.
   const signedIn = isLead ? await Promise.all(specs.map(async (s) => (await askSignIn(s, exec)) === 'ready')) : [];
-  // An agent can set a limit too, so what counts here is what a person gave: on the board, or with the flags of this program.
-  if (isLead) await assertCapped(leads ? specs.filter((s, i) => signedIn[i]) : specs, { ...now.person_limits, ...opts.budgets }, exec);
   // A lead works for weeks next to somebody who works in the same repo, so its agents stay out of that folder also when they plan.
   opts.aside ??= isLead;
   // And nobody watches it, so an agent that can't work for now stays and tries again, instead of leaving for good.
   opts.keep ??= opts.aside && !opts.once;
+  // An agent can set a limit too, so what counts here is what a person gave: on the board, or with the flags of this program. A lead that runs
+  // already isn't refused as a whole, as nobody may be there to read why: its agents start, and one without a limit sits out (noCap below).
+  const goesOn = leads && now.status === 'running' && opts.keep && !opts.once;
+  if (isLead && !goesOn) await assertCapped(leads ? specs.filter((s, i) => signedIn[i]) : specs, { ...now.person_limits, ...opts.budgets }, exec);
   // Another program that runs the lead has brought those for the final review.
   const participants = team || [...participantsOf(specs), ...(joined ? broughtSeats(now.participants ?? []) : [])];
   const startedWith = follows && { started_with: inWords(asked) };
@@ -621,14 +623,15 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
   // Whether an agent that pays for each use has nothing that stops the bill (any more): somebody can take a limit away while it runs.
   const plans = new Map(); // agent → when it was last seen to have a plan
   const clock = deps.now ?? Date.now;
-  const noCap = async (s) => {
+  // turnInHand: the next thing that happens is that its CLI runs, so no word from the board is no limit.
+  const noCap = async (s, turnInHand = false) => {
     if (!opts.keep || clock() - (plans.get(s.agent) ?? -Infinity) < PAYS_MS) return false;
     const { config, status, started_at: run, person_limits: said } = await board('GET', `${at}/loop`).catch(() => ({}));
     // With the board away, no turn comes from it before it is back, and then this is asked again.
-    if (!config || status !== 'running' || (config.mode !== 'lead' && !isLead)) return false;
+    if (config ? (status !== 'running' && !turnInHand) || (config.mode !== 'lead' && !isLead) : !(turnInHand && isLead)) return false;
     const theirs = flags && JSON.stringify(said) === boardSaid ? flags : said;
     // A loop with a goal has no budget per day, so there a lead's agent has nothing to keep to.
-    if (config.mode === 'lead' && keptTo(s, theirs, config, run)) return false;
+    if (config?.mode === 'lead' && keptTo(s, theirs, config, run)) return false;
     const open = (await uncapped([s], {}, exec)).length > 0;
     if (open) plans.delete(s.agent);
     else plans.set(s.agent, clock());
@@ -674,7 +677,7 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
     return { why: 'refused', reason: `${spec.label} can only build in a folder of its own, which needs the merge queue on ${opts.project}`, fix: `switch the merge queue on in the project's settings` };
   };
   const ended = follows
-    ? await followTeam({ specs, seats: team, team: await board('POST', `${at}/loop/team`, { ...program, running: specs.map((s) => ({ agent: s.agent, ...(s.provider && { provider: s.provider }) })) }), open, work, sync: (said) => board('POST', `${at}/loop/team`, { ...program, ...said }), state, signal, log, host: hostFacts({ agents: () => ({ ...agents }), exec }), ...opts.team })
+    ? await followTeam({ specs, seats: team, team: await board('POST', `${at}/loop/team`, { ...program, running: specs.map((s) => ({ agent: s.agent, cli: s.kind, ...(s.provider && { provider: s.provider }) })) }), open, work, sync: (said) => board('POST', `${at}/loop/team`, { ...program, ...said }), state, signal, log, host: hostFacts({ agents: () => ({ ...agents }), exec }), ...opts.team })
     : await Promise.all(specs.map((spec) => work(spec, state)));
   stop.abort();
   await runner;

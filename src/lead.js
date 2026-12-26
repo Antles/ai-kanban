@@ -328,8 +328,15 @@ export class Lead {
 
   // Before the work of the board: whether the team still fits it (staffing.js). In a tx.
   staffing(project, asked) {
-    if (!asked.roles.includes('plan') || this.briefStep(project.id)) return null;
-    return this.hand(project, this.kanban.staffing.step(project, asked.ts), asked);
+    const { roles } = asked;
+    const stuck = Object.keys(this.kanban.staffing.stuck(project));
+    // When nobody who plans can work, somebody else decides who does.
+    const standsIn = !roles.includes('plan') && stuck.includes('plan') && roles.join() !== 'final';
+    if (!roles.includes('plan') && !standsIn) return null;
+    const brief = Boolean(this.briefStep(project.id));
+    if (brief && !stuck.length) return null;
+    const needs = standsIn ? ['nobody:plan'] : brief ? stuck.map((role) => `nobody:${role}`) : null;
+    return this.hand(project, this.kanban.staffing.step(project, asked.ts, needs), asked);
   }
 
   // After the reviews: what another agent proposed is challenged, whether a bet helped is checked, and what others found too, before more is
@@ -342,18 +349,24 @@ export class Lead {
   }
 
   // After building: rework what was sent back. With less ready than the agents could build (wanting), look for evidence, and once that is
-  // checked, choose what comes next, also while the last work is still being checked. With nothing to choose from, rest, once nothing on the
-  // board can move by itself either (idle). In a tx.
+  // checked, choose what comes next, also while the last work is still being checked. A look or a check that only an agent who is away for long
+  // could take holds up no choice. With nothing to choose from, look inside instead, and then rest, once nothing on the board can move by itself
+  // either (idle). In a tx.
   decide(project, asked) {
     const { name, roles, participants, idle, wanting, looks } = asked;
     if (!roles.includes('plan') || this.briefStep(project.id)) return null;
-    const revise = this.hand(project, this.kanban.bets.reviseFor(project, name, participants), asked);
-    if (revise || !wanting || this.kanban.bets.unsettled(project.id).length || !this.kanban.bets.canBeJudged(project, [name], participants)) return revise;
+    const revise = this.hand(project, this.kanban.bets.reviseFor(project, name), asked);
+    if (revise || !wanting || this.kanban.bets.unsettled(project.id).length || !this.kanban.bets.canBeJudged(project, [name], this.kanban.looks.soon(project, participants))) return revise;
     this.kanban.rests.afterFruitless(project, asked.ts);
-    const look = this.hand(project, this.kanban.looks.lookFor(project, asked), asked);
+    // Kept with the turn, so that the research that a round goes without can be made up for.
+    const away = Boolean(this.kanban.looks.researchAway(project, participants));
+    const hand = (step) => this.hand(project, away && step?.kind ? { ...step, about: { ...step.about, research_away: true } } : step, asked);
+    const look = hand(this.kanban.looks.lookFor(project, asked));
     if (look || this.kanban.looks.waiting(project, participants, looks)) return look;
     const choose = this.kanban.bets.chooseStep(project.id, { idle });
-    if (choose) return this.hand(project, choose, asked);
+    if (choose) return hand(choose);
+    const instead = hand(this.kanban.looks.lookFor(project, asked, { instead: true }));
+    if (instead || this.kanban.looks.instead(project, participants, looks).length) return instead;
     if (idle) this.kanban.rests.forWantOfIdeas(project, looks, asked.ts);
     return null;
   }
@@ -636,6 +649,8 @@ export class Lead {
     const rest = this.kanban.rests.active(projectId, 'nothing');
     if (rest && Date.parse(rest.until) <= Date.now()) return `Its rest is over. The next round starts when an agent asks for its next turn (npm run loop -- ${project.key}).`;
     if (rest) return null;
+    const long = this.kanban.looks.waitingLong(project, participants, looks);
+    if (long) return long;
     const round = this.kanban.looks.round(projectId);
     if (looks && !round.done.length && !round.failed(true).length && !round.failed(false).length && !round.offline && (round.rested || !round.choice || !JSON.parse(round.choice.answer).nothing)) {
       return `Nobody here can look for evidence. ${this.kanban.looks.research(project, participants, round).why ?? ''} You can also add a finding, or put work in To Do.`;
@@ -678,7 +693,7 @@ export class Lead {
       ...(loop?.stop_reason && { stop_reason: loop.stop_reason }),
       // settled: nothing is left to draft or check in it.
       brief: { ready: !this.lacksBrief(rows), settled: !this.lacksBrief(rows) && !this.briefStep(project.id), parts: PARTS.map((p) => this.formatPart(p, rows[p])) },
-      ...(mode === 'lead' && { research: { ...this.kanban.looks.research(project, JSON.parse(loop.participants)), sees_code: this.kanban.looks.seesCode(project.id) }, looks: this.kanban.loopConfig(loop).look_turns }),
+      ...(mode === 'lead' && { research: { ...this.researchFor(project, JSON.parse(loop.participants)), sees_code: this.kanban.looks.seesCode(project.id) }, looks: this.kanban.loopConfig(loop).look_turns }),
       findings: { counts: this.kanban.findings.counts(project.id), latest: this.kanban.findings.list(project.key, { limit: 10 }).findings.map(({ sightings, ...f }) => ({ ...f, sightings: sightings.slice(0, 1) })) },
       ...(mode === 'lead' && { team: { ...this.kanban.leadTeam.summary(loop), agents: this.kanban.leadTeam.seats(project, loop), ...this.kanban.staffing.view(loop) } }),
       bets: this.kanban.bets.overview(project.id),
@@ -688,6 +703,13 @@ export class Lead {
       delivery: this.kanban.deliveries.view(project.id),
       turns: turns.map((t) => this.formatTurn(t)),
     };
+  }
+
+  // Whether there can be research now: {ok}, or {ok: false, why}.
+  researchFor(project, participants) {
+    const able = this.kanban.looks.research(project, participants);
+    const away = able.ok && this.kanban.looks.researchAway(project, participants);
+    return away ? { ok: false, why: away } : able;
   }
 
   now(projectId) {

@@ -14,19 +14,32 @@ const FAILED_REST_MS = HOUR;
 const MAX_TURN_MS = 4 * HOUR;
 // An agent can't be out of usage for longer than this: a time beyond it was read wrongly.
 const MAX_OUT_MS = 14 * 24 * HOUR;
+// What is on the record of an agent that got a turn and gave it back, without anything done.
+const NOTHING_DONE = ['claimed', 'review_claimed', 'resumed', 'commented', 'checkpoint_set', 'released', 'review_released', 'plan_released', 'loop_out_of_usage'];
 
 export const PERIODS = ['day', 'week'];
 export const BUDGET_FIELDS = ['budget_minutes', 'budget_tokens', 'budget_cost_usd', 'budget_period', 'time_zone'];
 // The limits that a person gave a loop. An agent can change a loop's limits too, so the board keeps these apart: an agent CLI that pays per use
-// only works while the lead keeps to one of them (loop-bridge.js). said: what this request of theirs names. run: the run that max_* were for.
+// only works while the lead keeps to one of them (loop-bridge.js). said: what this request of theirs names, and only that becomes theirs.
+// run: the run that the loop is in. starts: their request began it, so their limits for a whole run are for this one.
 const LIMIT_FIELDS = ['budget_minutes', 'budget_tokens', 'budget_cost_usd', 'max_minutes', 'max_tokens', 'max_cost_usd'];
-export function personLimits(had, said, config, run) {
+export function personLimits(had, said, config, run, { starts = false } = {}) {
   const named = LIMIT_FIELDS.filter((f) => said[f] !== undefined);
   const next = { ...had };
   for (const f of named) config[f] > 0 ? (next[f] = config[f]) : delete next[f];
+  // A new number for a day or week counts per the days that the loop has now, which is what whoever gave it saw.
+  const budget = named.some((f) => f.startsWith('budget_'));
+  const day = (f) => (!had?.budget_period || budget || said[f] !== undefined ? config[f] : had[f]);
+  const days = { budget_period: day('budget_period'), time_zone: day('time_zone') };
+  // Where an agent changed those days, another limit of theirs doesn't move along if that would let more be used: per day instead of per week,
+  // or days that begin elsewhere.
+  const moved = (f) => had?.budget_period && said[f] === undefined && had[f] !== days[f];
+  if (budget && (moved('time_zone') || (moved('budget_period') && days.budget_period !== 'week'))) {
+    for (const f of LIMIT_FIELDS) if (f.startsWith('budget_') && !named.includes(f)) delete next[f];
+  }
   if (!LIMIT_FIELDS.some((f) => next[f])) return undefined;
-  const days = named.length || said.budget_period !== undefined || said.time_zone !== undefined ? config : next;
-  return { ...next, budget_period: days.budget_period, time_zone: days.time_zone, run };
+  const anew = starts || !had || named.some((f) => f.startsWith('max_'));
+  return { ...next, ...days, run: anew ? run : had.run };
 }
 export const clock = (value) => `${new Date(value).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 // The parts of a turn that count, as [from, to] in ms: while the machine was awake, up to the most that one turn can count for. A turn
@@ -186,7 +199,8 @@ export class Rests {
       return;
     }
     const failed = [...round.failed(true), ...round.failed(false)];
-    if (round.done.length) this.rest(project, { note: `It looked ${plural(round.done.length, 'time')} and found nothing new that holds up.`, cycle: closed + 1 }, ts);
+    const late = this.kanban.looks.uncheckedFor(project, JSON.parse(this.kanban.loopRow(project.id).participants));
+    if (round.done.length) this.rest(project, { note: `It looked ${plural(round.done.length, 'time')} and found nothing new that holds up.${late && ` ${late}`}`, cycle: closed + 1 }, ts);
     else if (failed.length || round.offline) this.rest(project, { note: `Looking for evidence came to nothing: ${failed.at(-1)?.note ?? 'no page opened'}.`, cycle: closed + 1, base: FAILED_REST_MS }, ts);
     else if (!looks) this.rest(project, { note: "The brief is ready, and there is no checked finding that it hasn't chosen from yet. It is set to look for none itself.", cycle: closed + 1 }, ts);
     // Otherwise nobody here can look, and that isn't a rest: lead.waiting says what is missing.
@@ -234,8 +248,11 @@ export class Rests {
   // An agent asks for its next turn: its last one is over, and it isn't out of usage. In a tx.
   asks(project, loop, name, ts) {
     const out = JSON.parse(loop.out_of_usage);
-    if (out[name.toLowerCase()]) {
-      delete out[name.toLowerCase()];
+    const mine = out[name.toLowerCase()];
+    if (mine) {
+      // Whether it can work shows in the turn that it gets now. If that comes to nothing again, it was away all the time (since, see cantWork).
+      if (mine.until && mine.since) out[name.toLowerCase()] = { since: mine.since };
+      else delete out[name.toLowerCase()];
       this.q('UPDATE project_loops SET out_of_usage = ? WHERE project_id = ?').run(JSON.stringify(out), project.id);
     }
     const rest = this.active(project.id, 'usage');
@@ -277,7 +294,25 @@ export class Rests {
     const out = JSON.parse(loop?.out_of_usage ?? '{}');
     return JSON.parse(loop?.participants ?? '[]')
       .map((p) => ({ agent: p.agent, why: 'usage', ...out[p.agent.toLowerCase()] }))
-      .filter((o) => o.until && Date.parse(o.until) > Date.now());
+      .filter((o) => o.until && Date.parse(o.until) > Date.now())
+      .map(({ since, ...o }) => o);
+  }
+
+  // For how long (ms) `agent` can't work altogether: from when it said so first, however often it tried in vain since, until it is due back. The
+  // machine's sleep doesn't count, nor do its turns: one that ran for an hour and then hit a limit was at work. 0 when it isn't out.
+  outFor(loop, agent) {
+    const { until, since } = JSON.parse(loop.out_of_usage)[agent.toLowerCase()] ?? {};
+    const left = until ? Date.parse(until) - Date.now() : 0;
+    if (left <= 0 || !since) return Math.max(0, left);
+    return left + Math.max(0, this.kanban.awake.since(since) - this.minutesOfTurns(loop.project_id, since, null, [agent]) * 60_000);
+  }
+
+  // Whether `agent` got anything done after a time: it answered a turn of the lead, or did something on the board, like submitting a task.
+  didAnything(projectId, agent, after) {
+    return Boolean(
+      this.q("SELECT 1 FROM lead_turns WHERE project_id = ? AND LOWER(agent) = LOWER(?) AND status = 'done' AND ended_at > ? LIMIT 1").get(projectId, agent, after) ??
+        this.q('SELECT 1 FROM activity WHERE project_id = ? AND LOWER(actor) = LOWER(?) AND created_at > ? AND action NOT IN (SELECT value FROM json_each(?)) LIMIT 1').get(projectId, agent, after, JSON.stringify(NOTHING_DONE)),
+    );
   }
 
   sayOut(loop) {
@@ -288,7 +323,9 @@ export class Rests {
   // Keeps why an agent can't work now, and lets the lead rest when none can. Returns all that can't. In a tx.
   cantWork(project, loop, name, { until, why, reason, fix }, ts) {
     const known = JSON.parse(loop.out_of_usage)[name.toLowerCase()];
-    this.q('UPDATE project_loops SET out_of_usage = ? WHERE project_id = ?').run(JSON.stringify({ ...JSON.parse(loop.out_of_usage), [name.toLowerCase()]: { until, why, reason, ...(fix && { fix }) } }), project.id);
+    // Tries that came to nothing are part of one long absence. Once it got something done in between, this is a new one.
+    const since = known?.since && !this.didAnything(project.id, name, known.since) ? known.since : ts;
+    this.q('UPDATE project_loops SET out_of_usage = ? WHERE project_id = ?').run(JSON.stringify({ ...JSON.parse(loop.out_of_usage), [name.toLowerCase()]: { until, why, reason, ...(fix && { fix }), since } }), project.id);
     // Tried again and still the same: said once.
     if ((known?.why ?? 'usage') !== why || (why === 'usage' && known?.until !== until) || (why === 'refused' && known?.reason !== reason)) {
       this.kanban.log(project.id, null, null, name, 'loop_out_of_usage', { until, ...(why !== 'usage' && { why }), ...(reason && { reason }), ...(fix && { fix }) });

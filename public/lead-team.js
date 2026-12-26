@@ -71,15 +71,18 @@ const RESULTS = {
   helped: 'helped',
   taken_back: 'didn’t help, taken back',
   no_help_kept: 'didn’t help, kept: the team before it would break a rule now',
+  stands_in: 'didn’t help, kept: the team before it can’t do the work now',
   cant_tell: 'can’t tell',
   overtaken: 'changed again before it could be judged',
 };
+// How a change ended, and what showed it where no number does. Escaped.
+const resultHtml = ({ result, because }) => `${RESULTS[result] ?? esc(result)}${because ? `: ${esc(because)}` : ''}`;
 
 // The same in the activity list: what an entry of that kind says after the name of whoever did it.
 export const TEAM_ACTIVITY = {
   team_decided: (d) => `changed the team to ${esc(d.team.join(', '))}: ${esc(d.why)}`,
   team_kept: (d) => `left the team as it is: ${esc(d.why)}`,
-  team_change_checked: (d) => `looked whether the lead’s last change of the team helped: ${RESULTS[d.result] ?? esc(d.result)}`,
+  team_change_checked: (d) => `looked whether the lead’s last change of the team helped: ${resultHtml(d)}`,
 };
 
 // What the lead decided about its team, and why. An agent wrote the words, so all of it is escaped.
@@ -88,7 +91,7 @@ function decidedHtml({ changes = [], kept }, { ago }) {
   if (!changes.length) return keeps;
   const item = (c) => `<li><span class="lesson-text"><strong>${esc(c.to.join(', '))}</strong> <span class="muted small">by ${esc(c.by)}, ${esc(ago(c.at))}, before: ${esc(c.from.join(', '))}</span>
     <br><span class="small">${esc(c.why)}</span>
-    <br><span class="muted small">Expected: ${esc(c.expects.measure.replaceAll('_', ' '))} better than ${esc(c.expects.before)} after ${esc(c.expects.check_after_minutes)} minutes. ${esc(sentence(RESULTS[c.result] ?? c.result))}${c.measured === undefined ? '' : ` (${esc(c.measured)})`}.</span></span></li>`;
+    <br><span class="muted small">Expected: ${esc(c.expects.measure.replaceAll('_', ' '))} better than ${esc(c.expects.before)} after ${esc(c.expects.check_after_minutes)} minutes. ${sentence(resultHtml(c))}${c.measured === undefined ? '' : ` (${esc(c.measured)})`}.</span></span></li>`;
   return `<h3>What the lead changed</h3>${keeps}<ul class="run-list">${changes.map(item).join('')}</ul>`;
 }
 

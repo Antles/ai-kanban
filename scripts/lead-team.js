@@ -205,7 +205,7 @@ export async function followTeam({ specs, seats: entries, team, open, work, sync
   }
 
   const report = () => ({
-    running: [...seats.values()].filter((s) => !s.out).map((s) => ({ agent: s.agent, ...(s.spec.provider && { provider: s.spec.provider }) })),
+    running: [...seats.values()].filter((s) => !s.out).map((s) => ({ agent: s.agent, cli: s.spec.kind, ...(s.spec.provider && { provider: s.spec.provider }) })),
     cant: [
       ...[...cant.values()].map(({ agent, why, reason, fix }) => ({ agent, why, reason: reason.slice(0, 600), ...(fix && { fix: fix.slice(0, 300) }) })),
       ...[...seats.values()].filter((s) => FAILED.includes(s.out?.ended)).map((s) => ({ agent: s.agent, why: s.out.ended === 'limit' ? 'usage' : s.out.ended, reason: String(s.out.reason ?? '').slice(0, 600) })),

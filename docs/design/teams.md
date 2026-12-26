@@ -267,7 +267,8 @@ thing team mode exists to stop.
   one machine and the base branch on another, the work stays accepted, and the task and the Inbox say what to do.
 - **One exception, decided by the Director on 25 December 2026:** a project lead's finished rounds (`merge_rounds`, KB-149) are on by
   default. In a project with a lead that has a branch of its own, the runner pushes that branch to `kanban/<key>-lead`, opens one pull request
-  into the main branch and merges it after a review. What an admin has set still counts: with `merge_rounds` off, nothing of this happens.
+  into the main branch and merges it after a review. What an admin has set still counts: with `merge_rounds` off, nothing of this happens, and
+  nothing does before the project has a main branch (`main_branch`), which an admin names in its settings (KB-210).
 - **Pushing is off** until an admin turns it on for a project (`pull_requests`), apart from that exception. The board says whether; the machine says where: the
   runner pushes to the `origin` its owner set, to the task's own branch only (`kanban/app-12`), never with force. The git host's
   login stays on the runner's machine and is sent to that host only. On a team board the push is before the review, once the checks have passed

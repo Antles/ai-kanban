@@ -415,7 +415,7 @@ export class Results {
     const again = this.again(bet);
     if (again?.at > now()) return `${has} It could not be checked: ${stop(line(again.note, 300))} The next try is at about ${clock(again.at)}.`;
     const loop = this.kanban.loopRow(bet.project_id);
-    const names = this.checkers({ id: bet.project_id }, bet, loop).map((c) => c.agent);
+    const names = this.kanban.whoCan({ id: bet.project_id }, loop, this.checkers({ id: bet.project_id }, bet, loop).map((c) => c.agent));
     return `${has} ${names.length ? `It waits for ${names.join(' or ')} to check whether it helped.` : 'It waits for an agent that reviews to check whether it helped.'}`;
   }
 

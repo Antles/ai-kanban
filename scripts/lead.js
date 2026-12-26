@@ -16,6 +16,7 @@ import { Writable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { withoutKeys } from '../src/keys.js';
+import { roundsOf } from '../src/rounds.js';
 import { mailOf as mailText } from '../src/update-page.js';
 import { askSignIn, loadAgents, parseAgentList, twoModels } from './agents.js';
 import { Login, labelOf, nodePath } from './at-login.js';
@@ -370,12 +371,14 @@ export async function ensureProject(api, repo, { key: wanted, base: asked, repos
 // The branches a lead may make for itself: not one that is there with other work on it.
 const LEAD_BRANCHES = ['lead', 'kanban-lead', 'kanban-lead-2', 'kanban-lead-3'];
 
-// Gives the lead a branch of its own, so that finished rounds can be reviewed as a whole before they go to the main branch (src/rounds.js).
-// wanted: --base, where they go. Returns the project as it is then.
-export async function ownBranch(api, repo, project, { wanted = '' } = {}) {
+const tipOf = async (dir, name) => (await git(dir, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}^{commit}`], { allowFail: true })).stdout;
+
+// The project as it is to be when the lead starts: with a branch for the lead alone (base_branch), so that finished rounds can be reviewed as a
+// whole before they go to the main one (main_branch, src/rounds.js). wanted: --base, where they go. Changes nothing yet.
+async function withBranches(repo, project, { wanted = '' } = {}) {
   // With pull requests, each task goes to the main branch by itself.
   if (!project.merge_queue || project.pull_requests) return project;
-  const tip = async (name) => (await git(repo.dir, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}^{commit}`], { allowFail: true })).stdout;
+  const tip = (name) => tipOf(repo.dir, name);
   const usual = await lookAtRepo(repo.dir).then((r) => r.base, () => repo.base);
   const main = wanted || project.main_branch || usual;
   const current = project.base_branch?.replace(/^origin\//, '');
@@ -385,18 +388,53 @@ export async function ownBranch(api, repo, project, { wanted = '' } = {}) {
     for (const name of LEAD_BRANCHES.filter((n) => n !== main)) {
       const there = await tip(name);
       if (there && there !== start) continue;
-      if (!there) await git(repo.dir, ['branch', name, start]);
       lead = name;
       break;
     }
     if (!lead) throw new Stop(`The lead needs a branch of its own, and ${and(LEAD_BRANCHES)} all have work on them. Set base_branch in the project's settings to the one it may use.`);
   }
+  return { ...project, base_branch: lead, main_branch: main };
+}
+
+// Gives the lead its branch, and tells the board where rounds go. From then on they go there (roundsOf in src/rounds.js), so the person hears of it
+// first. Returns the project as it is then.
+export async function ownBranch(api, repo, project, opts) {
+  const { base_branch: lead, main_branch: main } = await withBranches(repo, project, opts);
   if (project.base_branch === lead && project.main_branch === main) return project;
+  if (!(await tipOf(repo.dir, lead))) await git(repo.dir, ['branch', lead, await tipOf(repo.dir, main)]);
   return api('PATCH', `/api/projects/${project.key}`, { base_branch: lead, main_branch: main });
 }
 
-// Where finished rounds go, in one line, or null for a project that has none. hosts: the runner's logins, to ask who can read there.
-export async function whereRoundsGo(repo, project, hosts = {}) {
+// Whether the next start of a lead is the first that brings its finished rounds to the main branch. planned: the project as it is to be then.
+const roundsAreNew = (project, planned) => !roundsOf(project) && Boolean(roundsOf(planned));
+
+// What goes to the git host with the first round though the host doesn't have it yet: {count, newest, host}, or null. The lead's branch begins with
+// what the person has on their main branch, also what they never pushed (KB-234), and a lead from before there were rounds merged its work there.
+// It goes by what was fetched last, so it may count some that are there by now, but leaves none out.
+async function notPushed(repo, { base_branch: lead, main_branch: main }, hosts = {}) {
+  const remote = await git(repo.dir, ['remote', 'get-url', '--push', 'origin'], { allowFail: true });
+  if (!remote.ok || !(await hostKind(remote.stdout, hosts))) return null;
+  const from = (await tipOf(repo.dir, lead)) || (await tipOf(repo.dir, main));
+  if (!from) return null;
+  const missing = (...args) => git(repo.dir, [...args, from, '--not', '--remotes=origin']).then((out) => out.stdout.trim());
+  const count = Number(await missing('rev-list', '--count'));
+  if (!count) return null;
+  const subject = stripVTControlCharacters(await missing('log', '-1', '--format=%s')).replace(/\p{Cc}+/gu, ' ');
+  return { count, newest: subject.length > 80 ? `${subject.slice(0, 79)}…` : subject, host: parseRemote(remote.stdout).host };
+}
+const inCommits = ({ count, newest, host }) => `${count} ${count === 1 ? 'commit' : 'commits'} that ${host} doesn't have yet (${count === 1 ? '' : 'the newest: '}"${newest}")`;
+
+// For whoever starts a lead where nobody sees what it says (update-board.js): where its rounds go from that start on, in one line, or null if that
+// is no news. repo: {dir, base}, as the lead was started with last.
+export async function newRounds(repo, project, hosts) {
+  const planned = await withBranches(repo, project);
+  if (!roundsAreNew(project, planned)) return null;
+  return whereRoundsGo(repo, planned, hosts, { along: await notPushed(repo, planned, hosts), unseen: true });
+}
+
+// Where finished rounds go, in one line, or null for a project that has none. hosts: the runner's logins, to ask who can read there. along: what
+// goes there with the first one (notPushed). unseen: nobody watches this start, so with something along they go nowhere yet.
+export async function whereRoundsGo(repo, project, hosts = {}, { along = null, unseen = false } = {}) {
   if (!project.merge_queue || project.pull_requests || !project.main_branch) return null;
   const again = `npm run lead -- ${typed(repo.dir)} --rounds`;
   const main = project.main_branch;
@@ -415,7 +453,11 @@ export async function whereRoundsGo(repo, project, hosts = {}) {
       );
     where = `${at.host}/${at.repo}, branch ${main} (${readers}), as a pull request`;
   }
-  return `Finished rounds go to ${where}, after a final review by another agent. To turn that off: ${again} off`;
+  if (along && unseen) {
+    const start = `npm run lead -- ${typed(repo.dir)}`;
+    return `Finished rounds can go to ${where}. They stay here until you start the lead yourself in a terminal, because the first one would take along ${inCommits(along)}: npm run lead -- --stop ${typed(repo.dir)}, and then ${start} (with --keep-running to have it in the background again)`;
+  }
+  return `Finished rounds go to ${where}, after a final review by another agent.${along ? ` The first one takes along ${inCommits(along)}.` : ''} To turn that off: ${again} off`;
 }
 
 // ------------------------------------------------------------------ the tests
@@ -548,7 +590,7 @@ export async function startLead(opts, deps = {}) {
   }
 }
 
-async function begin(opts, { say = console.log, ask = null, exec = execChild, files = FILES, env = process.env, agentsFile, run = runAgents, state = {}, pause = 0, signal, server, login = new Login({ exec }), boardEvery }, undo) {
+async function begin(opts, { say = console.log, ask = null, exec = execChild, files = FILES, env = process.env, agentsFile, run = runAgents, state = {}, pause = 0, watched = !opts.background, signal, server, login = new Login({ exec }), boardEvery }, undo) {
   if ((opts.keepRunning || opts.stayAwake) && !login.works) throw new Stop(`${opts.keepRunning ? '--keep-running' : '--stay-awake'} is for a Mac. Elsewhere, run this in tmux, or as a service of your system with the option --background.`);
   // Named once, it stays: a repo on another branch, or on none, doesn't have to be told each time.
   const inside = real(opts.folder) ?? opts.folder;
@@ -602,8 +644,12 @@ async function begin(opts, { say = console.log, ask = null, exec = execChild, fi
   const atLogin = !opts.background && login.isOn(label);
   const stopIt = `npm run lead -- --stop ${typed(repo.dir)}, and then this again.`;
   if (opts.rounds) {
-    await api('PATCH', path_, { merge_rounds: opts.rounds === 'on' });
-    say(`Finished rounds of ${key} are ${opts.rounds === 'on' ? 'brought to the main branch by the lead' : 'left on its branch for you to merge'} from now on.`);
+    const { merge_queue: queue, main_branch: main } = await api('PATCH', path_, { merge_rounds: opts.rounds === 'on' });
+    // One that runs since before there were rounds hasn't said yet where they go.
+    const from = opts.rounds === 'on' && queue && !main && (running || (atLogin && !opts.keepRunning)) ? `once it is started again: ${stopIt}` : 'from now on.';
+    say(`Finished rounds of ${key} are ${opts.rounds === 'on' ? 'brought to the main branch by the lead' : 'left on its branch for you to merge'} ${from}`);
+    const along = opts.rounds === 'on' && queue && main && first.merge_rounds === false ? await notPushed(repo, first, saved.hosts) : null;
+    if (along) say(`The next one takes along ${inCommits(along)}.`);
   }
   if (running && !opts.background) {
     say(`The lead of ${key} is running already (process ${mine.pid}${atLogin ? ', in the background' : ''}). Watch it at ${board.url}/#/${key}, under Lead`);
@@ -650,13 +696,21 @@ AI Kanban lead for ${short(repo.dir)}
   const open = opts.background ? [] : await uncapped(specs.filter((s) => !led || found.find((f) => f.name === s.kind)?.state === 'ready'), given, (bin, args, o) => exec(bin, args, { ...o, timeout: 30_000 }));
   if (open.length) Object.assign(bridge.budgets, await askForCap(open, ask));
   const limited = Object.entries(capOf).filter(([, [field]]) => (bridge.budgets[field] ?? caps[field]) > 0).map(([, [field, unit]]) => `${bridge.budgets[field] ?? caps[field]} ${unit}`);
-  const ready = await ownBranch(api, repo, await api('GET', path_), { wanted: opts.base });
-  if (ready.merge_queue && !ready.pull_requests) repo.base = ready.base_branch;
-  const rounds = await whereRoundsGo(repo, ready, saved.hosts);
-  // In the background nobody watches, so the log has at least this.
+  const current = await api('GET', path_);
+  const planned = await withBranches(repo, current, { wanted: opts.base });
+  const firstRounds = roundsAreNew(current, planned);
+  const along = firstRounds ? await notPushed(repo, planned, saved.hosts) : null;
+  // Nobody sees this start (watched), so nobody could stop it: what the person hasn't pushed stays here. The lead works all the same, and names no
+  // main branch. An update starts leads this way too (goOnWith in update-board.js).
+  const held = Boolean(!watched && along);
+  if (planned.merge_queue && !planned.pull_requests && !held) repo.base = planned.base_branch;
+  const rounds = await whereRoundsGo(repo, planned, saved.hosts, { along, unseen: held });
+  const news = led && firstRounds;
+  // In the background nobody watches, so the log has at least this. Whoever updated the board has seen it there (newRounds).
   if (opts.background && rounds) say(rounds);
-  tell(introduction({ repo, agents, project: ready, rounds, waits: limited.length ? `You limited it to ${and(limited)} a ${bridge.budgets.budget_period ?? caps.budget_period ?? 'day'}.` : undefined }));
-  if (pause && !led) {
+  tell(introduction({ repo, agents, project: planned, rounds, waits: limited.length ? `You limited it to ${and(limited)} a ${bridge.budgets.budget_period ?? caps.budget_period ?? 'day'}.` : undefined }));
+  if (news) tell(`\nNew from this start on: the lead brings finished rounds to ${planned.main_branch} by itself, as it says above. Until now it didn't.`);
+  if (pause && (!led || news)) {
     say(`\nStarting in ${pause} seconds. Ctrl-C to stop.`);
     await rest(pause * 1000, signal);
   }
@@ -664,6 +718,8 @@ AI Kanban lead for ${short(repo.dir)}
     if (signal?.aborted) throw new Stop('Stopped before it began.');
   };
   goOn();
+  // Not before the person had the time to stop it: this is what makes rounds go to the main branch.
+  const ready = held ? current : await ownBranch(api, repo, current, { wanted: planned.main_branch });
   tell('');
 
   // Its tests: the check that all work has to pass.
@@ -1004,7 +1060,8 @@ async function main() {
   let at = opts;
   if (opts.background) code = await keepLead(opts, deps);
   else {
-    const out = await startLead(opts, { ...deps, ask: terminal ? askFor(false) : null, pause: terminal ? 5 : 0 });
+    // One that goes on in its window after an update wasn't started by anybody who watches (goOn).
+    const out = await startLead(opts, { ...deps, ask: terminal ? askFor(false) : null, pause: terminal ? 5 : 0, watched: Boolean(terminal && !wentOn()) });
     if (out.already || out.kept) return out.undone ? 1 : 0;
     code = out.ended.every((e) => ['missing', 'refused', 'broken'].includes(e.ended)) ? 1 : 0;
     at = out;
@@ -1025,8 +1082,9 @@ export function outOfTheWay({ key, url }, files = FILES) {
 // Goes on in the same window as the version that is there now. This program still has the old one in memory, so it only stays to wait for the
 // other, and starts it once more after the next update.
 const START_AGAIN = 79;
+const wentOn = () => process.env.KANBAN_LEAD_IN === String(process.ppid);
 async function goOn(started) {
-  if (process.env.KANBAN_LEAD_IN === String(process.ppid)) return START_AGAIN;
+  if (wentOn()) return START_AGAIN;
   for (;;) {
     const child = spawn(process.execPath, [...process.execArgv, ...process.argv.slice(1)], { stdio: 'inherit', env: { ...process.env, KANBAN_LEAD_IN: String(process.pid) } });
     started(child);

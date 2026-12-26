@@ -159,10 +159,10 @@ const ROUND_STATES = { preparing: 'the runner is checking it', review: 'waits fo
 // The finished work on its way to the main branch.
 function roundHtml(rounds) {
   const r = rounds?.latest;
-  if (!rounds?.on && !r) return '';
+  if (!rounds?.on && !rounds?.needs_main_branch && !r) return '';
   const pull = r?.pull_request;
   return `<div class="review-card round-card"><h3>Finished rounds</h3>
-    ${rounds.on ? `<p class="muted small">From <code>${esc(rounds.from)}</code> to ${rounds.to ? `<code>${esc(rounds.to)}</code>` : 'the main branch'}, after a final review. You can switch this off in the project’s settings.</p>` : '<p class="muted small">Switched off.</p>'}
+    ${rounds.on ? `<p class="muted small">From <code>${esc(rounds.from)}</code> to <code>${esc(rounds.to)}</code>, after a final review. You can switch this off in the project’s settings.</p>` : rounds.needs_main_branch ? '<p class="muted small">They stay on the lead’s branch until it is said where they go: start the lead again in a terminal (<code>npm run lead</code>), which also says what goes along, or name the main branch in the project’s settings.</p>' : '<p class="muted small">Switched off.</p>'}
     ${r ? `<p><strong>Round ${r.number}</strong>: ${esc(ROUND_STATES[r.state] ?? r.state)}${pull ? ` · <a href="${esc(pull.url)}" target="_blank" rel="noopener">#${pull.number}</a>` : ''}${r.tasks.length ? ` · ${esc(r.tasks.join(', '))}` : ''}</p>` : ''}
     ${r?.failed_first ? `<p class="small">${esc(r.failed_first.join(', '))} failed first on this round, and passed when run again.</p>` : ''}
     ${r?.review ? `<p class="small"><strong>${esc(r.review.by)}:</strong> ${esc(r.review.reason)}</p>` : ''}

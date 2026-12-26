@@ -84,13 +84,14 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
     approve: (n, by) => host.pull(n).wrote.push({ id: next(), by, text: '', when: when(), verdict: 'APPROVED' }),
     check: (n, name, state, url = `https://ci.example/${name}`) => (host.pull(n).checks[name] = { state, url, sha: host.head(host.pull(n)) }),
     shut: (n, by) => Object.assign(host.pull(n), { state: 'closed', closed_at: when(), closer: by }),
-    // As a person's button there does, in a repository without a checkout.
+    // As a person's button there does, in a repository without a checkout: into the branch that it goes to.
     merge(n, by, { squash = false } = {}) {
       const p = host.pull(n);
-      const [main, head] = [headOf('main'), host.head(p)];
+      const base = lab ? p.target_branch : p.base.ref;
+      const [main, head] = [headOf(base), host.head(p)];
       const tree = host.git('merge-tree', '--write-tree', main, head);
       const sha = host.git('-c', 'user.name=p', '-c', 'user.email=p@p', 'commit-tree', tree, '-p', main, ...(squash ? [] : ['-p', head]), '-m', `Merge ${n}`);
-      host.git('update-ref', 'refs/heads/main', sha);
+      host.git('update-ref', `refs/heads/${base}`, sha);
       Object.assign(p, lab ? { state: 'merged' } : { state: 'closed' }, { merged_at: when(), merger: by, merged_as: sha });
       return sha;
     },
@@ -144,7 +145,7 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
     if (route === '/pulls' && method === 'POST') {
       if (host.noPulls) return [403, { message: 'Resource not accessible by personal access token' }];
       const refused = (message) => [422, { message: 'Validation Failed', errors: [{ resource: 'PullRequest', code: 'custom', message }] }];
-      if (host.pulls.some((p) => p.state === 'open' && p.head.ref === input.head)) return refused(`A pull request already exists for acme:${input.head}.`);
+      if (host.pulls.some((p) => p.state === 'open' && p.head.ref === input.head && p.base.ref === input.base)) return refused(`A pull request already exists for acme:${input.head}.`);
       if (!fs.existsSync(fileOf(input.head))) return refused('Head sha can\'t be blank');
       const pull = { number: 11 + host.pulls.length, state: 'open', merged_at: null, title: input.title, body: input.body, head: { ref: input.head }, base: { ref: input.base }, wrote: [], checks: {} };
       host.pulls.push(pull);
@@ -193,7 +194,7 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
     if (rest === '' && method === 'GET') return [200, host.pulls.filter((m) => m.source_branch === query.get('source_branch') && (query.get('state') === 'all' || m.state === query.get('state'))).map(brief).reverse()];
     if (rest === '' && method === 'POST') {
       if (host.slow > 0 || !fs.existsSync(fileOf(input.source_branch))) return (host.slow -= 1), [400, { message: { source_branch: ['does not exist'] } }];
-      if (host.pulls.some((m) => m.state === 'opened' && m.source_branch === input.source_branch)) return [409, { message: ['Another open merge request already exists for this source branch: !11'] }];
+      if (host.pulls.some((m) => m.state === 'opened' && m.source_branch === input.source_branch && m.target_branch === input.target_branch)) return [409, { message: ['Another open merge request already exists for this source branch: !11'] }];
       const made = { iid: 11 + host.pulls.length, state: 'opened', source_project_id: 7, title: input.title, description: obey(input.description), source_branch: input.source_branch, target_branch: input.target_branch, wrote: [], checks: {} };
       host.pulls.push(made);
       return [201, brief(made)];
@@ -213,6 +214,7 @@ async function fakeHost(kind, { at = '', tls = null, listen = {}, people = {} } 
     }
     if (mr && what === 'merge' && method === 'PUT') {
       if (mr.state !== 'opened') return [405, { message: '405 Method Not Allowed' }];
+      if (input.sha && input.sha !== host.head(mr)) return [409, { message: 'SHA does not match HEAD of source branch: ' + host.head(mr) }];
       host.merge(mr.iid, by);
       return [200, brief(mr)];
     }
