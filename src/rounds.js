@@ -6,7 +6,7 @@
 // A round: preparing (the runner checks it) → review → merging → merged. From preparing, review or merging it can go to changes, and from
 // there to preparing again. nothing: there turned out to be nothing to merge. dropped: switched off.
 import { line } from './findings.js';
-import { namedIn, OTHER_PROJECT, withoutPrivate } from './private.js';
+import { namedIn, OTHER_FOLDER, OTHER_PROJECT, withoutPrivate } from './private.js';
 import { cleaned, forHost, quiet } from './pull-request.js';
 import { asProof, failedLine } from './runner-jobs.js';
 import { now, prose, same, text } from './validate.js';
@@ -33,6 +33,12 @@ const keptChecks = (results) => results.map((c) => ({ ...asProof(c), ...(asProof
 function failedFirstOf(checks) {
   const names = checks.filter((c) => c.failed_first || (!c.passed && c.rerun?.passed)).map((c) => c.name);
   return names.length ? { failed_first: names } : {};
+}
+// What a task asks of whoever does it where the runner can't tell who brought in what it fixes. among: the tasks that may have.
+const NAMES_CAUSE = 'caused_by names the finished task that brought this in, or says older';
+function askCause(among = []) {
+  const list = among.length ? `. The round has ${among.slice(0, 20).join(', ')}${among.length > 20 ? ` and ${among.length - 20} more` : ''}` : '';
+  return `The runner can't tell which task brought this in${list}. Once you know, say it in \`caused_by\` with \`update_task\`: the task, or \`older\` if no finished task did.`;
 }
 const branchName = (name) => String(name ?? '').replace(/^origin\//, '');
 
@@ -208,28 +214,47 @@ export class Rounds {
     return new Set(landed.filter((l) => l.name !== runner || (l.machine && identity && l.machine !== identity.machine)).map((l) => l.sha));
   }
 
-  // The other projects of the same team, whose names stay off the git host: {keys, names (their names and folders), ordinary (words that were
-  // agreed to mean none of them here)}. The team is what its people can see. Those that the setting user_projects doesn't name are left out
-  // where they can't be told from this project itself.
+  // The other projects of the same team, whose names stay off the git host: {keys, names (their names, also those that they had before, and folders), ordinary
+  // (words that were agreed to mean none of them here), own (what this project is called)}. The team is what its people can see. Those that the setting
+  // user_projects doesn't name are left out where they can't be told from this project itself.
   others(projectId) {
     const { user_projects: listed, ordinary_words: ordinary } = this.kanban.settingsFor(projectId);
     const described = (row) => {
       const repo = read(row.settings, {}).repo_path;
       const folder = repo?.split(/[/\\]/).filter(Boolean).at(-1);
-      return { key: row.key, repo, names: [row.name, folder].filter((n) => n && n.length > 1) };
+      return { id: row.id, key: row.key, repo, names: [row.name, folder].filter((n) => n && n.length > 1) };
     };
-    const own = described(this.q('SELECT key, name, settings FROM projects WHERE id = ?').get(projectId));
+    const before = this.formerNames(projectId);
+    const own = described(this.q('SELECT id, key, name, settings FROM projects WHERE id = ?').get(projectId));
     const mine = [own.key, ...own.names];
-    const others = this.q('SELECT key, name, settings FROM projects WHERE id <> ? AND team_id IS (SELECT team_id FROM projects WHERE id = ?)')
+    const others = this.q('SELECT id, key, name, settings FROM projects WHERE id <> ? AND team_id IS (SELECT team_id FROM projects WHERE id = ?)')
       .all(projectId, projectId)
       .map(described)
       .flatMap((other) => {
         if (listed.includes(other.key)) return [other];
         // A second project on the same folder is about the same code.
         if (own.repo && other.repo === own.repo) return [];
-        return [{ key: namedIn(other.key, mine) ? null : other.key, names: other.names.filter((n) => !namedIn(n, mine)) }];
+        return [{ ...other, key: namedIn(other.key, mine) ? null : other.key, names: other.names.filter((n) => !namedIn(n, mine)) }];
       });
-    return { keys: others.flatMap((o) => o.key ?? []), names: [...new Set(others.flatMap((o) => o.names))], ordinary };
+    // A name that this project had itself is no news in it.
+    const old = others.flatMap((o) => before.get(o.id) ?? []).filter((n) => n.length > 1 && !namedIn(n, [...mine, ...(before.get(projectId) ?? [])]));
+    return { keys: others.flatMap((o) => o.key ?? []), names: [...new Set([...others.flatMap((o) => o.names), ...old])], ordinary, own: mine };
+  }
+
+  // The names that the projects of this one's team had before, as the record of what happened has them: Map of project id → names.
+  formerNames(projectId) {
+    const names = new Map();
+    const rows = this.q(
+      `SELECT DISTINCT p.id, json_extract(a.detail, '$.name') AS name FROM projects p JOIN activity a ON a.project_id = p.id
+       WHERE p.team_id IS (SELECT team_id FROM projects WHERE id = ?) AND a.action IN ('project_created', 'project_updated') AND json_extract(a.detail, '$.name') <> p.name`,
+    ).all(projectId);
+    for (const { id, name } of rows) names.set(id, [...(names.get(id) ?? []), name]);
+    return names;
+  }
+
+  // Whether the last look before a push found the name of a folder that only the runner's machine knows (OTHER_FOLDER).
+  foundFolder(projectId) {
+    return read(this.open(projectId)?.found, []).some((f) => f.startsWith(OTHER_FOLDER));
   }
 
   // What the runner needs to know of earlier rounds. held: heads whose history didn't go to the git host. done: heads of rounds that are
@@ -317,6 +342,16 @@ export class Rounds {
     }
   }
 
+  // Who brought in what keeps the round back, as far as that can be told without reading the code: a task's key, older, or null. A conflict comes
+  // from what others put on the main branch meanwhile, and what fails there by itself isn't from this round. Where the main branch passes and the
+  // round has one task and nothing else, it was that one. seen.tasks is only there from a runner that has tried the main branch by itself.
+  causeOf(result, failed) {
+    const { tasks = [], loose = [] } = result.round ?? {};
+    if (result.conflicts?.length || (failed.length && failed.every((c) => c.fails_on_base))) return 'older';
+    const sure = failed.length && !failed.some((c) => c.fails_on_base || c.base_failed_first);
+    return sure && tasks.length === 1 && !loose.length ? tasks[0] : null;
+  }
+
   // The checks fail on the round, it doesn't merge, or it holds what must not be published: that is new work. In a tx.
   broke(project, round, result, fields) {
     if (result.round?.found?.length) return this.wouldPublish(project, round, result.round.found, fields);
@@ -325,14 +360,17 @@ export class Rounds {
     const what = result.conflicts?.length ? `conflicts with the main branch in ${result.conflicts.join(', ')}` : failed.length ? `${failed.map((c) => c.name).join(', ')} fail${failed.length === 1 ? 's' : ''}` : (result.message ?? 'it could not be checked');
     const tails = result.checks.filter((c) => !c.passed).map((c) => `${failedLine(c, 'the round')}\n\`\`\`\n${String(c.output_tail).slice(-2000).replaceAll('```', "'''")}\n\`\`\``);
     const main = fields.main ?? round.main ?? 'the main branch';
+    const cause = this.causeOf(result, failed);
     const fix = this.newTask(project, {
       title: `Fix what keeps round ${round.number} from ${main}: ${line(what, 120)}`,
       description: [
         `Round ${round.number} can't go to ${main}: ${what}.`,
         result.conflicts?.length ? `Merge \`${main}\` into your branch (\`git merge ${main}\`, or, where the repo has a git host, \`git fetch origin\` and \`git merge origin/${main}\`), resolve the conflicts, run the checks and submit.` : 'The work that is merged already stays. Put the fix on top of it.',
+        ...(cause ? [] : [askCause(result.round?.tasks)]),
         ...tails,
       ].join('\n\n'),
-      criteria: result.conflicts?.length ? [`The branch contains ${main} and the checks pass`] : failed.map((c) => `${c.name} passes`),
+      criteria: [...(result.conflicts?.length ? [`The branch contains ${main} and the checks pass`] : failed.map((c) => `${c.name} passes`)), ...(cause ? [] : [NAMES_CAUSE])],
+      caused_by: cause,
     });
     this.sendBack(project, round, { by: 'runner', reason: `${what}.`, tasks: [], fixes: [fix] }, fields);
   }
@@ -352,23 +390,24 @@ export class Rounds {
         ...(only ? [] : ['Take it out of the files. That is the only way for a key, a token, a path in the home folder and a file that is too large to look through. A key that was in there is known to others: say so, so that it gets replaced.']),
         ...(words
           ? [
-              'For the name of another project (its name, its key or the folder of its repo, see list_projects) there are two ways:\n\n' +
+              'For the name of another project (its name, also one that it had before, its key or the folder of its repo, see list_projects) there are two ways:\n\n' +
                 '- The text means that project: take the name out.\n' +
-                '- It is only a word there, such as `const calendar` where another project is called Calendar: leave it, and hand the word in with your work, `ordinary_words: ["calendar"]` in submit_for_review. Pass `no_code: true` if you changed no file. Another agent has to agree in its review. After that, rounds of this project leave the word alone.',
+                '- It is only a word there, such as `const calendar` where another project is called Calendar: leave it, and hand the word in with your work, `ordinary_words: ["calendar"]` in submit_for_review. Pass `no_code: true` if you changed no file. Name it without what it is joined to (`weather app` for `WeatherAppView`). `sha-256` covers only that number, and `sha` any. Another agent has to agree in its review. After that, rounds of this project leave the word alone.',
             ]
           : []),
         "Don't write in a commit message or in your summary what it was: both can become public. The work that is merged already stays, so put the fix on top of it. If this is finished and nothing of the list is gone, the round waits, and the task isn't made again.",
+        askCause(),
       ].join('\n\n'),
-      criteria: [words ? 'What the list names is out of the files, or handed in as ordinary_words where it is only a word' : 'What the list names is out of the files'],
+      criteria: [words ? 'What the list names is out of the files, or handed in as ordinary_words where it is only a word' : 'What the list names is out of the files', NAMES_CAUSE],
       external_id: `${LOOK_THROUGH}${round.id}.${read(round.reviews, []).length + 1}`,
     });
     const reason = `${WOULD_PUBLISH}: ${found.slice(0, 8).join('; ')}${found.length > 8 ? ` and ${found.length - 8} more` : ''}.`;
     this.sendBack(project, round, { by: 'runner', reason, tasks: [], fixes: [fix], lookThrough: true }, { ...fields, found });
   }
 
-  newTask(project, { title, description, criteria, external_id: externalId }, by = 'runner') {
+  newTask(project, { title, description, criteria, caused_by, external_id: externalId }, by = 'runner') {
     return this.kanban.insertTask(
-      { project: project.key, title, type: 'bug', priority: 'high', status: 'todo', description, criteria: criteria.length ? criteria : [title], ...(externalId && { external_id: externalId }) },
+      { project: project.key, title, type: 'bug', priority: 'high', status: 'todo', description, criteria: criteria.length ? criteria : [title], caused_by, ...(externalId && { external_id: externalId }) },
       by,
       undefined,
       { role: 'director' },
@@ -488,6 +527,7 @@ export class Rounds {
       problems.push(err.message);
     }
     const named = read(round.tasks, []);
+    const project = this.q('SELECT * FROM projects WHERE id = ?').get(round.project_id);
     const tasks = [];
     const fixes = [];
     if (verdict === 'changes') {
@@ -502,13 +542,14 @@ export class Rounds {
         const title = line(f?.title, 200);
         const description = String(f?.description ?? '').slice(0, 4000);
         const criteria = (Array.isArray(f?.criteria) ? f.criteria : []).map((c) => line(c, 300)).filter(Boolean).slice(0, 10);
+        const { cause, no } = line(f?.caused_by, 40) ? this.kanban.results.readCause(project, f.caused_by) : { no: 'the finished task that brought it in, older if none did, or unknown' };
         if (!title || !description || !criteria.length) problems.push(`fixes[${i}] needs a title, a description and criteria`);
-        else fixes.push({ title, description, criteria });
+        if (no) problems.push(`fixes[${i}].caused_by: ${no}`);
+        fixes.push({ title, description, criteria, caused_by: cause });
       }
       if (!tasks.length && !fixes.length && !problems.length) problems.push('With changes, name the tasks concerned under tasks, or new work under fixes');
     }
     if (problems.length) return {};
-    const project = this.q('SELECT * FROM projects WHERE id = ?').get(round.project_id);
     if (verdict === 'pass') {
       const reviews = [...read(round.reviews, []), { by: turn.agent, at: now(), head: round.head_sha, verdict: 'pass', reason }];
       this.update(round.id, { state: 'merging', reviews });
@@ -575,12 +616,13 @@ export const ROUND_TURNS = {
       'pass: it goes to the main branch. changes: say why, and name under "tasks" those of its tasks that are wrong, each with what is wrong. They go back to To Do, and the fix goes on top of what is merged. ' +
       'commits_without_a_task are commits that no task brought, such as one that a person made by hand: nobody has reviewed them, and they go along. Ask for changes if one says, or looks like, it shouldn\'t go yet. ' +
       'Your reasons go on the pull request, which others may read: name nothing private in them. With history_stays_here, only the files go there and not the commits, so don\'t repeat what a commit says either. ' +
-      'What no single task did wrong goes under "fixes", as new work. Only ask for changes that are worth holding up the whole round for. You change no files.',
+      'What no single task did wrong goes under "fixes", as new work. Say in caused_by which finished task brought it in, also one of an earlier round: commits name their task, so git log and git blame in after/ show it. ' +
+      'Where two tasks don\'t fit together, that is the one that was merged last. older: no finished task did, it was there before them or came from elsewhere. unknown: you looked and can\'t tell. Only ask for changes that are worth holding up the whole round for. You change no files.',
     format: () => ({
       verdict: 'pass or changes',
       reason: 'What you tried, and why',
       tasks: [{ task: 'Only with changes: APP-12', reason: 'What is wrong with it' }],
-      fixes: [{ title: 'Only with changes, for what no task did', description: '…', criteria: ['A checkable statement of done'] }],
+      fixes: [{ title: 'Only with changes, for what no task did', description: '…', criteria: ['A checkable statement of done'], caused_by: 'The finished task that brought it in, like APP-12, older if none did, or unknown' }],
     }),
   },
 };

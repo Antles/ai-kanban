@@ -478,7 +478,7 @@ test('known bugs go to To Do as fixes, and what is no bug needs a bet', async ()
   assert.match((await answer(turn, 'ann', { ...nothing, fixes: [{ task: feature }] })).body.error, /is a task, not a bug/);
   assert.match((await answer(turn, 'ann', { ...nothing, fixes: [{ task: bugs[0] }, { task: bugs[0] }] })).body.error, /there twice/);
   assert.match((await answer(turn, 'ann', { ...nothing, fixes: [{ finding: refs[0], title: 'X', criteria: ['Y'] }] })).body.error, /comes from research/);
-  assert.match((await answer(turn, 'ann', { ...nothing, fixes: [{ finding: refs[1] }] })).body.error, /title: what has to work again.*criteria.*caused_by: the finished task that brought this bug in, or unknown/);
+  assert.match((await answer(turn, 'ann', { ...nothing, fixes: [{ finding: refs[1] }] })).body.error, /title: what has to work again.*criteria.*caused_by: the finished task that brought this bug in, older if none did, or unknown/);
   assert.match((await answer(turn, 'ann', { ...nothing, fixes: [{ task: bugs[0], caused_by: bugs[1] }] })).body.error, /caused_by: .* isn't finished/);
   assert.equal((await taskOf(bugs[0])).status, 'backlog', 'a refused answer moves nothing');
   const res = await answer(turn, 'ann', { ...nothing, fixes: [{ task: bugs[0], caused_by: 'unknown' }, { task: bugs[1], caused_by: cause, criteria: ['It works again'] }, { finding: refs[1], caused_by: 'Unknown', title: 'The report counts wrong', criteria: ['It counts right'] }] });

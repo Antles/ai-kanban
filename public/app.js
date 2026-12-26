@@ -1855,6 +1855,8 @@ function describeActivity(a, { withTask = true, where = 'feed' } = {}) {
       return `ended ${a.detail.bet} without knowing whether it helped: ${esc(a.detail.title)}`;
     case 'history_read':
       return `read the history: ${[['added', 'found'], ['seen', 'saw again'], ['back', 'brought back']].filter(([k]) => a.detail[k]?.length).map(([k, v]) => `${v} ${a.detail[k].map(esc).join(', ')}`).join('; ')}`;
+    case 'exam_scored':
+      return `sent in the exam’s scores of ${a.detail.commits.map((c) => `<code>${esc(c)}</code>`).join(', ')}`;
     case 'finding_added':
       return `found ${esc(a.detail.finding)}, from ${{ research: 'research', use: 'using the product', code: 'the code', history: 'the history', report: 'a report' }[a.detail.kind]}`;
     case 'finding_seen':

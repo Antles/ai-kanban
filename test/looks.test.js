@@ -330,6 +330,7 @@ test('while the only agent that can look on the web is out for days, the others 
   assert.equal(choice.action, 'choose', choice.reason);
   assert.deepEqual(choice.findings.map((f) => f.ref), [ref]);
   assert.equal(choice.research, research.why, 'whoever chooses has to say why no bet rests on research');
+  assert.match(buildTextPrompt(choice, { project: key, agent: 'ann', dir: '/tmp/x' }), new RegExp(`## research\\n${research.why.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n`));
   await answer(choice, 'cat', { ranking: 'It is slow', how_much: 'One', bets: [], fixes: [{ finding: ref, caused_by: 'unknown', title: 'Start faster', description: 'It takes nine seconds', criteria: ['It starts in one'], context: ['src/app.js'] }], not_picked: ['Colours'], nothing: 'The rest is thin' });
 
   // Once the fix is built she is back. Nothing was worth a bet, but nobody had looked on the web by then, so she does before the lead rests.
@@ -1393,4 +1394,187 @@ test('a CLI of a lead turn starts without the keys that agents.json gives it, an
   } finally {
     delete process.env.KANBAN_TOKEN_INHERITED;
   }
+});
+
+// ------------------------------------------------------------------- better ways of working (KB-243, D-044)
+
+// The lead rests after a round with nothing to choose. This ends the rest.
+async function rest(key, isolated = true) {
+  assert.equal((await next(key, 'ann', isolated)).action, 'wait');
+  s.app.kanban.q('UPDATE lead_rests SET until = started_at WHERE project_id = ?').run(s.app.kanban.projectRow(key).id);
+}
+// One round of three looks with nothing found, and what each one was.
+async function round(key, found = () => look()) {
+  const turns = [];
+  for (let i = 0; i < 3; i++) {
+    const turn = await next(key, 'ann', true);
+    assert.equal(turn.action, 'look', JSON.stringify(turn).slice(0, 300));
+    const about = JSON.parse(s.app.kanban.q('SELECT about FROM lead_turns WHERE id = ?').get(turn.lead_turn.id).about);
+    turns.push({ turn, ...about, refs: (await answer(turn, 'ann', found(about))).findings });
+  }
+  return turns;
+}
+
+test('looks also ask about better ways of working and untried techniques, beside the two in three that are about users', async () => {
+  const key = await lead();
+  meet(key);
+  // Claims that ran out, on two days, so that the history shows trouble. The task and the words stay on the board.
+  const id = s.app.kanban.projectRow(key).id;
+  const event = s.app.kanban.q('INSERT INTO activity (project_id, task_key, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)');
+  for (let i = 0; i < 6; i++) event.run(id, `${key}-77`, 'PRIVATE-agent', 'claim_expired', JSON.stringify({ previous_assignee: 'PRIVATE-agent', ttl_minutes: 30 }), new Date(Date.now() - (i % 2) * 86_400_000 - i * 1000).toISOString());
+  // Not read into findings here, or the lead would choose from them in between.
+  s.app.kanban.history.lookedAt.set(id, Date.now());
+  const all = [];
+  for (let i = 0; i < 5; i++) {
+    const turns = await round(key);
+    assert.deepEqual(turns.map((t) => t.look === 'research'), [true, true, false], 'research about users keeps two of three looks');
+    all.push(...turns);
+    await rest(key);
+  }
+  assert.deepEqual(all.filter((t) => t.look !== 'research').map((t) => t.look), ['use', 'ways', 'code', 'use', 'ways']);
+  const [better, borrowed] = all.filter((t) => t.look === 'ways').map((t) => t.turn);
+  assert.equal(better.question, 'What has been measured to work better than how this project is built, tested, reviewed and brought to users today?');
+  assert.deepEqual([better.lead_turn.limits, better.lead_turn.web, better.lead_turn.folder], ['web', true, []]);
+  assert.match(borrowed.question, /Which method from somewhere else could solve what goes wrong here again and again/);
+  assert.match(borrowed.guidance, /as the board counted it: claims that ran out\. /);
+  assert.doesNotMatch(buildTextPrompt(borrowed, { project: key, agent: 'ann', dir: '/tmp/x' }), /PRIVATE|-77/, 'a turn on the web gets the kind of trouble and no record');
+});
+
+test('without recurring trouble the question about borrowed methods is not asked, and without the web there is no such look', async () => {
+  const key = await lead();
+  meet(key);
+  const asks = [];
+  for (let i = 0; i < 6; i++) {
+    asks.push(...(await round(key)).filter((t) => t.look === 'ways').map((t) => t.ask));
+    await rest(key);
+  }
+  assert.deepEqual(asks, ['better', 'better']);
+  const shut = await lead();
+  const kinds = [];
+  for (let i = 0; i < 4; i++) {
+    for (let turn = await next(shut, 'ann', ['read', 'run']); turn.action === 'look'; turn = await next(shut, 'ann', ['read', 'run'])) {
+      kinds.push(turn.lead_turn.limits);
+      await answer(turn, 'ann', look());
+    }
+    await rest(shut, ['read', 'run']);
+  }
+  assert.ok(kinds.length >= 4 && !kinds.includes('web'), kinds.join());
+});
+
+test('a bet on how the work is done names a number from the list, and is accepted only with its value now', async () => {
+  const key = await lead();
+  meet(key);
+  await round(key);
+  await rest(key);
+  const found = { research: () => web(), ways: () => web({ title: 'Running only the tests that a change touches was measured to be faster' }) };
+  const turns = await round(key, (about) => (found[about.look] ? look(found[about.look]()) : look()));
+  const [ref] = turns.find((t) => t.look === 'ways').refs;
+  assert.equal((await findingOf(key, ref)).kind, 'research');
+  const check = await next(key, 'bob', true);
+  assert.equal(check.action, 'check_findings');
+  assert.equal(check.findings.find((f) => f.ref === ref).sightings[0].url, 'https://example.com/thread', 'whoever checks it gets its page');
+  await answer(check, 'bob', { checks: check.findings.map((f) => ({ finding: f.ref, verdict: 'holds', found: 'The page says so' })) });
+
+  const choose = await next(key, 'ann', true);
+  assert.equal(choose.action, 'choose', JSON.stringify(choose).slice(0, 300));
+  // What users get weighs more: the research about them comes first, although the look about the work brought its finding last.
+  const research = choose.findings.filter((f) => f.kind === 'research');
+  assert.ok(research.length > 1);
+  assert.deepEqual(research.map((f) => !!f.about_work), [...research.slice(1).map(() => false), true]);
+  assert.equal(research.at(-1).ref, ref);
+  assert.match(choose.guidance, /The measure is about what users get, never about which files change\./, 'the guard stays');
+  assert.match(choose.guidance, /minutes_per_task \(minutes of agents for each finished task\)/);
+  const bet = (extra) => ({
+    ranking: 'Faster work', how_much: 'One', not_picked: ['A faster machine: it costs money'],
+    bets: [{ title: 'Only the tests that a change touches run', kind: 'change', helps: 'Agents wait less', evidence: [{ finding: ref, here: 'All tests run' }], expected: 'Less waiting', measure: 'Minutes of the last ten finished tasks', measured_in: 'product', check_after_days: 0, gives_up_when: 'Faults get past review', turns: 4, ...extra }],
+  });
+  const refused = async (body, what) => {
+    const res = await send(choose, 'ann', { answer: body });
+    assert.equal(res.status, 400);
+    assert.match(res.body.missing.join('\n'), what);
+  };
+  await refused(bet({}), /work_measure: it rests only on what was found about how the work is done/);
+  await refused(bet({ work_measure: 'lines_changed' }), /work_measure must be one of exam_score/);
+  await refused(bet({ work_measure: 'minutes_per_task', measured_in: 'trial' }), /product or history, not trial/);
+  await answer(choose, 'ann', bet({ work_measure: 'minutes_per_task' }));
+
+  const challenge = await next(key, 'bob', true);
+  assert.equal(challenge.action, 'challenge');
+  assert.match(challenge.guidance, /its number is minutes of agents for each finished task/);
+  assert.ok('number' in challenge.answer_format.starting_point);
+  const good = { carried: 'yes', smaller: 'no', exists: 'no', only_copies: 'no' };
+  const questions = Object.fromEntries(Object.entries(good).map(([k, a]) => [k, { answer: a, why: 'I looked' }]));
+  const accept = (number) => ({ verdict: 'accept', reason: 'I measured it', questions, starting_point: { number, is: 'About half an hour', how: 'Counted the last ten' } });
+  for (const none of [undefined, null, '', 'about thirty']) {
+    const res = await send(challenge, 'bob', { answer: accept(none) });
+    assert.equal(res.status, 400, String(none));
+    assert.match(res.body.missing.join('\n'), /starting_point\.number: minutes of agents for each finished task, as it is now/);
+  }
+  assert.equal((await answer(challenge, 'bob', accept('31.5'))).state, 'accepted');
+  const made = (await s.call('GET', `/api/projects/${key}/bets/B-001`)).body;
+  assert.equal(made.work_measure, 'minutes_per_task');
+  assert.equal(made.starting_point.number, 31.5);
+  assert.match((await s.call('GET', `/api/tasks/${made.epic}`)).body.description, /Number that should move:\*\* minutes of agents for each finished task, 31\.5 today/);
+});
+
+// Puts every finding away, so that the next turn is a look and neither a check nor a choice.
+const settle = (key) => s.app.kanban.q("UPDATE findings SET state = 'dismissed', dismissed = '{}' WHERE project_id = ?").run(s.app.kanban.projectRow(key).id);
+
+test('a finding is about the work only if nothing but such looks brought it', async () => {
+  const key = await lead();
+  meet(key);
+  const id = s.app.kanban.projectRow(key).id;
+  const about = async (ref) => s.app.kanban.looks.aboutWork(id).has(s.app.kanban.findings.row(id, ref).id);
+  const byHand = async (extra) => (await s.director('POST', `/api/projects/${key}/findings`, web(extra))).body.finding.ref;
+  const hand = await byHand({ title: 'Users leave because setup is long' });
+  settle(key);
+  await round(key);
+  await rest(key);
+  let mine;
+  const [again, later, merged] = [web(), web(), web()];
+  const turns = await round(key, (a) => (a.look === 'ways' ? look(web({ same_as: hand, quote: 'Setup took a day' }), web(), again, later, merged) : look()));
+  const [seenByHand, only, repeated, seenLater, mergedInto] = turns.find((t) => t.look === 'ways').refs;
+  assert.equal(seenByHand, hand);
+  assert.equal(await about(hand), false, 'it was there already');
+  for (mine of [only, repeated, seenLater, mergedInto]) assert.equal(await about(mine), true, mine);
+  // The same words from somebody else add no sighting, and count all the same.
+  assert.equal((await s.director('POST', `/api/projects/${key}/findings`, again)).body.finding.ref, repeated);
+  assert.equal(await about(repeated), false);
+  await s.director('POST', `/api/projects/${key}/findings`, { ...later, same_as: seenLater, quote: 'Users say so too' });
+  assert.equal(await about(seenLater), false);
+  const other = await byHand();
+  assert.equal((await s.director('PATCH', `/api/projects/${key}/findings/${other}`, { same_as: mergedInto })).status, 200);
+  assert.equal(await about(mergedInto), false);
+  assert.equal(await about(only), true);
+});
+
+test('what a look about users saw too is about users as well', async () => {
+  const key = await lead();
+  meet(key);
+  await round(key);
+  await rest(key);
+  const page = web();
+  const [ref] = (await round(key, (a) => (a.look === 'ways' ? look(page) : look()))).find((t) => t.look === 'ways').refs;
+  const id = s.app.kanban.projectRow(key).id;
+  const about = () => s.app.kanban.looks.aboutWork(id).has(s.app.kanban.findings.row(id, ref).id);
+  assert.equal(about(), true);
+  settle(key);
+  await rest(key);
+  await answer(await next(key, 'ann', true), 'ann', look({ ...page, same_as: ref }));
+  assert.equal(about(), false);
+});
+
+test('asking whether there is a look counts no history, only handing one out does', async (t) => {
+  const key = await lead();
+  meet(key);
+  await round(key);
+  await rest(key);
+  for (let i = 0; i < 2; i++) await answer(await next(key, 'ann', true), 'ann', look());
+  const { history } = s.app.kanban;
+  const counted = t.mock.method(history, 'trouble');
+  assert.equal((await next(key, 'bob', true)).action, 'wait');
+  assert.equal(counted.mock.callCount(), 0);
+  const turn = await next(key, 'ann', true);
+  assert.match(turn.question, /built, tested, reviewed|from somewhere else/);
+  assert.equal(counted.mock.callCount(), 1);
 });

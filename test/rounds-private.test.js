@@ -111,6 +111,11 @@ test('a name or key that the main branch shows already stops nothing, and a key 
   const told = await fixText(key);
   assert.match(told, /name of another project in plume\.txt:1/, 'one that the main branch does not show');
   assert.match(told, /key or token in other\.txt:1/);
+  // Whoever fixes it is asked who brought it in: the runner says where it is, and not since when.
+  const fix = await get((await openFix(key)).key);
+  assert.equal(fix.caused_by, undefined);
+  assert.match(fix.description, /The runner can't tell which task brought this in\. Once you know, say it in `caused_by`/);
+  assert.deepEqual(fix.criteria.map((c) => c.text).slice(1), ['caused_by names the finished task that brought this in, or says older']);
 });
 
 test('a word that one agent calls ordinary, and another one accepts as such, stops no round any more, and before that it does', async (t) => {
@@ -167,7 +172,7 @@ test('a person takes a word back in the settings, and then it stops a round agai
   assert.deepEqual((await settings(key, { ordinary_words: ['Recipes', 'recipes', ' other  word '] })).body.ordinary_words, ['Recipes', 'other word']);
   await build(key, repo, { 'a.txt': 'recipes\n' }, { title: 'List the recipes', opts });
   assert.equal((await prepare(key, opts)).state, 'review');
-  await answer(await next(key, 'bob'), 'bob', { verdict: 'changes', reason: 'More.', fixes: [{ title: 'Two', description: 'Two.', criteria: ['two'] }] });
+  await answer(await next(key, 'bob'), 'bob', { verdict: 'changes', reason: 'More.', fixes: [{ title: 'Two', description: 'Two.', criteria: ['two'], caused_by: 'older' }] });
   assert.deepEqual((await settings(key, { ordinary_words: [] })).body.ordinary_words, []);
   const list = (await s.call('GET', `/api/tasks?project=${key}&status=todo`)).body;
   await build(key, repo, { 'b.txt': 'b\n' }, { task: list[0].key, opts });

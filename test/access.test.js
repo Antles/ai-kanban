@@ -168,6 +168,7 @@ const REQUESTS = {
   'POST /api/projects/:key/loop/complete': (r) => ({ ...at('DONE')(r), body: { summary: 'All done' } }),
   'POST /api/projects/:key/loop/verify': (r) => ({ ...at('SIGN')(r), body: { verdict: 'accept' }, agent: 'max-peer' }),
   'PATCH /api/projects/:key/brief': () => ({ body: { signals: 'Fewer bugs' } }),
+  'POST /api/projects/:key/exams': () => ({ body: { cases: 'a'.repeat(16), scoring: '1', versions: [{ commit: 'b'.repeat(10), runs: 3, found: { mean: 1, spread: 0 }, missed: { mean: 1, spread: 0 }, false_alarms: { mean: 0, spread: 0 }, minutes: 1, tokens: 1 }] }, reached: /has no lead/ }),
   'POST /api/projects/:key/findings': ({ c }) => ({ body: { title: 'T', claim: 'C', task: c.held, quote: 'Q' } }),
   'GET /api/projects/:key/bets/:id': () => ({ id: 'B-001' }),
   'POST /api/projects/:key/bets/:id/stop': () => ({ id: 'B-001', body: { reason: 'R' } }),

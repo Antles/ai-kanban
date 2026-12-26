@@ -177,9 +177,18 @@ export class Findings {
   // is a new one, since it was run again. In a tx.
   see(row, s, by, ts) {
     const known = this.q('SELECT at FROM sightings WHERE finding_id = ? AND place = ? AND source = ? AND quote = ? ORDER BY at DESC LIMIT 1').get(row.id, s.place, s.source, s.quote);
-    if (known && (s.place !== 'command' || known.at.slice(0, 10) === ts.slice(0, 10))) return false;
+    if (known && (s.place !== 'command' || known.at.slice(0, 10) === ts.slice(0, 10))) {
+      this.alsoFrom(row.id, s);
+      return false;
+    }
     this.q('INSERT INTO sightings (finding_id, place, source, commit_sha, quote, outside, by, at, came_with) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(row.id, s.place, s.source, s.commit, s.quote, s.outside ? 1 : 0, by, ts, s.came_with ?? null);
     return true;
+  }
+
+  // A sighting there is already came from elsewhere too, so it is no longer one that only a look at how the work is done has brought. In a tx.
+  alsoFrom(findingId, s) {
+    if (s.came_with === 'ways') return;
+    this.q("UPDATE sightings SET came_with = ? WHERE finding_id = ? AND place = ? AND source = ? AND quote = ? AND came_with = 'ways'").run(s.came_with ?? null, findingId, s.place, s.source, s.quote);
   }
 
   save(row, { state, checked, dismissed }, ts) {
@@ -219,12 +228,12 @@ export class Findings {
   }
 
   // here: what the product does about it today. That is from inside, so it is kept apart from the claim, which a turn that has the web may get.
-  // In a tx. {id, number, added, title, claim, note}
-  insert(project, input, by, { person = false, here = null, ts }) {
+  // In a tx. {id, number, added, title, claim, note}. way: a look at how the work is done found it, which its sighting keeps.
+  insert(project, input, by, { person = false, here = null, way = false, ts }) {
     const problems = [];
     const s = this.sighting(input, project, problems);
     const kind = given(input.kind) ? oneOf(input.kind, FINDING_KINDS, 'kind') : (PLACES[s?.place] ?? 'use');
-    if (s) s.came_with = kind;
+    if (s) s.came_with = way ? 'ways' : kind;
     const into = given(input.same_as) && isFinding(input.same_as) ? this.standing(this.row(project.id, input.same_as)) : null;
     if (into) {
       if (problems.length) this.refuse(problems);
@@ -246,7 +255,10 @@ export class Findings {
     const again = this.q(
       'SELECT f.id, f.number FROM findings f JOIN sightings s ON s.finding_id = f.id WHERE f.project_id = ? AND f.title = ? AND f.claim = ? AND s.place = ? AND s.source = ? AND s.quote = ? LIMIT 1',
     ).get(project.id, title, claim, s.place, s.source, s.quote);
-    if (again) return { ...again, added: false, note: `${findingRef(again.number)} is this finding already.` };
+    if (again) {
+      this.alsoFrom(again.id, s);
+      return { ...again, added: false, note: `${findingRef(again.number)} is this finding already.` };
+    }
     const task = given(input.same_as) ? this.ownTask(project, input.same_as) : null;
     const number = this.q('SELECT COALESCE(MAX(number), 0) + 1 AS n FROM findings WHERE project_id = ?').get(project.id).n;
     const { lastInsertRowid } = this.q(

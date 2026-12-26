@@ -7,7 +7,7 @@ import { Looks } from './looks.js';
 import { ReadRefused, RepoUnavailable, inTurns } from './repo-reads.js';
 import { clock } from './rests.js';
 import { roundsOf } from './rounds.js';
-import { ApiError, agentName, cutIn, now, prose, requireAgent, text } from './validate.js';
+import { ApiError, agentName, cutIn, noCause, now, prose, requireAgent, text } from './validate.js';
 
 export const RESULTS = ['helped', 'not_enough', 'no_help', 'cant_tell'];
 const DAY_MS = 24 * 60 * 60_000;
@@ -822,6 +822,13 @@ export class Results {
       ...(last.built_part && { checked_by_builder: true }),
       ...(last.outcome && { outcome: line(last.outcome.if, 200), then: line(last.outcome.then, 300) }),
     };
+  }
+
+  // Who brought a fault in, as somebody says it: {cause: a task's key, older or unknown, no: why it can't be that}.
+  readCause(project, given) {
+    const name = line(given, 40);
+    const none = noCause(name);
+    return none ? { cause: none, no: null } : { cause: name.toUpperCase(), no: this.notACause(project, name) };
   }
 
   // Why `name` can't be the task that brought a bug in, or null.

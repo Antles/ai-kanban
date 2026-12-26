@@ -7,7 +7,8 @@ import { personLimits } from './rests.js';
 
 // A program that wasn't heard for this long no longer runs the team, and another one may.
 const PROGRAM_MS = 60_000;
-const KEEP_UNLED = 20;
+// How many of the times in which none did are kept, apart from those since the change of the team that is being tried.
+const KEEP_UNLED = 200;
 // How long the board goes on saying that an agent can't be started, when nobody repeats it.
 const CANT_MS = 60 * 60_000;
 const SEEN_MS = 10 * 60_000;
@@ -46,7 +47,7 @@ export class LeadTeam {
   }
 
   // {program?: {id, at, running, clis}, leaving: {name: {agent, since}}, started_with?, heard?, unled?}. heard: when a program last reported.
-  // unled: the last times in which none did, as [from, to].
+  // unled: the times in which none did while the machine was awake, as [from, to] (withGap).
   of(loop) {
     return { leaving: {}, ...JSON.parse(loop?.team ?? '{}') };
   }
@@ -165,7 +166,9 @@ export class LeadTeam {
         const ts = now();
         const names = running.map((r) => r.agent);
         news = !this.followed(team) || input.ends === true || names.join('\n') !== team.program.running.join('\n');
-        if (team.heard && Date.parse(ts) - Date.parse(team.heard) >= PROGRAM_MS) team.unled = [...(team.unled ?? []), [team.heard, ts]].slice(-KEEP_UNLED);
+        // A record from before the board kept `heard` has the last report of its program.
+        const heard = team.heard ?? team.program?.at;
+        if (heard && this.awakeIn([heard, ts]) >= PROGRAM_MS) team.unled = this.withGap(team, heard, ts);
         team.heard = ts;
         if (input.ends === true) delete team.program;
         else team.program = { id, at: ts, running: names, ...((clis.length || team.program?.clis) && { clis: clis.length ? clis : team.program.clis }) };
@@ -184,6 +187,25 @@ export class LeadTeam {
     });
     if (news) this.kanban.emit('loop.updated', out.project, null, { loop_status: out.status, actor: 'system' });
     return out;
+  }
+
+  awakeIn([from, to]) {
+    return this.kanban.awake.between(Date.parse(from), Date.parse(to));
+  }
+
+  // The times in which no program ran, with one more. When there are too many, the shortest goes, so that many short ones never push out a long
+  // one. None goes that the change which is being tried still needs: its time is measured without them (staffing.js).
+  withGap({ unled = [], changes = [] }, from, to) {
+    const last = unled.at(-1);
+    // A program that reports too seldom has one long gap.
+    const gaps = last?.[1] === from ? [...unled.slice(0, -1), [last[0], to]] : [...unled, [from, to]];
+    const tried = changes.find((c) => c.result === null)?.at ?? to;
+    for (let over = gaps.length - KEEP_UNLED; over > 0; over--) {
+      const old = gaps.filter(([, end]) => end < tried);
+      if (!old.length) break;
+      gaps.splice(gaps.indexOf(old.reduce((a, b) => (this.awakeIn(b) < this.awakeIn(a) ? b : a))), 1);
+    }
+    return gaps;
   }
 
   // Who makes the model of an agent counts when the project wants reviewers from another vendor, and only the program knows it. In a tx.

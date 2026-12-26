@@ -69,7 +69,7 @@ const taskFields = {
     'Globs of the files this task may change ("src/checkout/**", "docs/checkout.md"). On submit, changed files outside it are flagged to the reviewer. Widen via update_task.',
   ),
   external_id: { type: ['string', 'null'], description: 'An ID from outside the board, e.g. "T07" from docs/backlog.md; unique per project' },
-  caused_by: { type: ['string', 'null'], description: 'For a bug: the finished task it came from' },
+  caused_by: { type: ['string', 'null'], description: 'For a bug: the finished task it came from, or older, or unknown' },
   prerequisites: strList(
     'Setup steps before an agent can start ("Install the .NET 8 SDK"). Unticked ones block claiming. In hands_off projects, agents tick them with check_prerequisites.',
   ),

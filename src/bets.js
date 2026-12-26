@@ -40,6 +40,16 @@ const MOST = { findings: 30, open_work: 30, earlier_bets: 15, decisions: 20 };
 // D-018: research counts most as evidence, then what users report.
 const KIND_ORDER = ['research', 'report', 'use', 'code', 'history'];
 
+// D-044: a bet on how the work is done can hardly say what users get. It names one of these numbers instead, measured before it is accepted.
+export const WORK_MEASURES = {
+  exam_score: "the score of the project's exam",
+  escaped_faults: 'faults that got past review',
+  minutes_per_task: 'minutes of agents for each finished task',
+  repair_share: 'share of work that repairs recent changes',
+  time_to_land: 'time from handed in to landed',
+};
+const MEASURE_LIST = Object.entries(WORK_MEASURES).map(([k, v]) => `${k} (${v})`).join(', ');
+
 export const betRef = (n) => `B-${String(n).padStart(3, '0')}`;
 const numberOf = (ref) => Number(String(ref ?? '').trim().match(/^(?:B-?)?0*(\d{1,9})$/i)?.[1] ?? 0);
 export const isBet = (ref) => /^B-?\d+$/i.test(String(ref ?? '').trim());
@@ -64,6 +74,7 @@ const BET_FORMAT = {
   expected: 'What should change for them, and by how much if that can be measured',
   measure: 'What anyone can run or count to see whether it did. It is repeated before and after',
   measured_in: 'product (run it and look), history (counted in the board\'s records) or trial (nothing can be counted: then measure is a task of a user, in their words and without a hint of what changes. An agent that doesn\'t know what changed does it on the version before and the version after)',
+  work_measure: `Only for a bet on how the work is done: ${Object.keys(WORK_MEASURES).join(', ')}. Leave it out for a bet on what users get`,
   counted_by: 'F-002, only with measured_in history, if the count of a finding with counted: true is the measure. Without it, whoever checks counts what measure says in the files of the history',
   check_after_days: 'How many days after users have it we look: 0 for product and trial, at least 1 for history, where something has to happen first',
   gives_up_when: 'What would make us stop',
@@ -93,6 +104,9 @@ export const BET_TURNS = {
           '1. What would help these users most? Rank what the findings and the open work point to by that alone, and write the ranking down before you think about effort. Between ideas of similar value, the one from research goes first, then what users report. ' +
           `2. What is the smallest version of it? If nobody knows whether it would work, make it an experiment: as few agent turns as answer the question (say how many in "turns"), and it says what we do for each outcome. If it is big (a major feature, or a change of direction), say what the smallest version is that shows whether the idea works. Only that is built first. ` +
           '3. How would we see that it helped? The measure is about what users get, never about which files change. ' +
+          `A bet on how the work is done (its speed, its design, the lead's own tools) can hardly say what users get: it names in work_measure one of these numbers instead: ${MEASURE_LIST}. measure says how that number is taken. If nobody can measure it now, it is no bet. ` +
+          'A bet that rests only on findings with about_work: true is such a bet. Speed counts only if faults that got past review don\'t go up, and no test, review or limit is weakened for it. ' +
+          'Unless the users in the brief are agents, what users get weighs more than how the work is done. ' +
           'A bet rests on findings. One that holds only partly counts in its narrower wording. For each finding with compare: true, look in the code and write under "here" what the product does about it today: if it is there already, don\'t bet on it. ' +
           'That a competitor has something is no evidence by itself. ' +
           'Learn from "earlier_bets" and "results_by_evidence": what helped, what didn\'t, and what an experiment said would follow. Where it says that there are too few results, conclude nothing from them. ' +
@@ -120,7 +134,7 @@ export const BET_TURNS = {
             nothing: 'Only if there is no bet, as nothing here is worth one: why',
             ...(canWait && { later: { why: 'Only if there is no bet, as too much is under way for it now: what is worth one, and what it waits for', at_most_unfinished: `Choose again once no more tasks than this are unfinished. Now it is ${canWait}. Leave it out for half of them` } }),
             fixes: [
-              { task: 'APP-12', caused_by: 'The finished task that brought the bug in, or unknown. Leave it out if caused_by is given already', context: ['src/report.js', 'test/report.test.js'] },
+              { task: 'APP-12', caused_by: 'The finished task that brought the bug in, older if none did, or unknown. Leave it out if caused_by is given already', context: ['src/report.js', 'test/report.test.js'] },
               { finding: 'F-003', caused_by: 'unknown', title: '…', description: '…', criteria: ['A checkable statement of done'], context: ['src/list.js'] },
             ],
             bugs_seen: [{ title: 'One sentence that somebody could prove wrong', claim: 'What is wrong', affects: 'Which users, in what situation', file: 'The file where you saw it', quote: 'The lines that show it' }],
@@ -132,7 +146,7 @@ export const BET_TURNS = {
     needs: ({ measured_in: where }) => (where === 'history' ? 'read' : 'run'),
     folder: ({ measured_in: where }) => (where === 'history' ? ['code', 'history'] : ['code']),
     question: ({ ref }) => `Should we build ${ref}? Another agent proposed it, and nothing is built before you agree.`,
-    guidance: ({ measured_in: where, counted }) =>
+    guidance: ({ measured_in: where, counted, work_measure: work }) =>
       `Try to show that it is wrong. Answer each question under "questions" with yes or no and why: ${Object.entries(QUESTIONS).map(([k, q]) => `${k}: ${q.ask}`).join(' ')} ` +
       'Read its findings and the code before you answer, not only what the bet says about them. In "overlooked", say what the lead turned down too quickly, if anything. ' +
       'If you get "under_way", see whether the bet would change what another bet in there measures. Neither result would say anything then, and that is a reason to send it back. ' +
@@ -141,11 +155,14 @@ export const BET_TURNS = {
         : where === 'trial'
           ? 'Then try the starting point: "measure" is a task of a user. Do it on the product as it is now, in the folder you are in, as they would, and say how it went. Later, an agent that doesn\'t know what changed gets this task as it is written, on the version before and the version after. If it gives away what changes, or can\'t be done, that is a reason to send the bet back. '
           : 'Then measure the starting point: do what "measure" says, on the product as it is now, in the folder you are in. Give the number or what you saw, the command, and what it printed. If the measure can\'t be done as written, that is a reason to send the bet back. ') +
+      (work
+        ? `It is a bet on how the work is done, and its number is ${WORK_MEASURES[work]}. Measure that number as it is now and give it in starting_point.number. If nobody can, it is no bet: change or drop. `
+        : `If it is about how the work is done and says nothing that users get, send it back: such a bet names one of ${Object.keys(WORK_MEASURES).join(', ')} in work_measure. `) +
       'accept: build it as it is. change: send it back with what has to be different, once. drop: it isn\'t worth it. A bet that rests only on a competitor having something is never accepted. You change no files.',
-    format: () => ({
+    format: ({ work_measure: work }) => ({
       questions: Object.fromEntries(Object.keys(QUESTIONS).map((k) => [k, { answer: 'yes or no', why: '…' }])),
       overlooked: null,
-      starting_point: { is: 'What it is today: a number, or what you saw', how: 'The command, or what was counted', printed: 'What the command printed' },
+      starting_point: { ...(work && { number: `${WORK_MEASURES[work]}, as it is now: a number` }), is: 'What it is today: a number, or what you saw', how: 'The command, or what was counted', printed: 'What the command printed' },
       verdict: 'accept, change or drop',
       reason: '…',
     }),
@@ -332,7 +349,7 @@ export class Bets {
   // The bet that `name` can challenge now, as a lead turn.
   challengeFor(project, name) {
     const bet = this.open(project.id).find((b) => b.awaits === 'challenge' && !this.running(project.id, b.id) && this.mayJudge(project, JSON.parse(b.authors), name));
-    return bet ? { kind: 'challenge', about: { bet: bet.id, ref: betRef(bet.number), measured_in: JSON.parse(bet.terms).measured_in, counted: Boolean(JSON.parse(bet.terms).counted_by) } } : null;
+    return bet ? { kind: 'challenge', about: { bet: bet.id, ref: betRef(bet.number), measured_in: JSON.parse(bet.terms).measured_in, counted: Boolean(JSON.parse(bet.terms).counted_by), ...(JSON.parse(bet.terms).work_measure && { work_measure: JSON.parse(bet.terms).work_measure }) } } : null;
   }
 
   // An accepted bet with nothing to work on needs its tasks planned.
@@ -528,6 +545,7 @@ export class Bets {
       ...(f.outside && { outside: true }),
       ...(this.mustCompare(row) && { compare: true }),
       ...(row.rule && { counted: true }),
+      ...(this.kanban.looks.aboutWork(row.project_id).has(row.id) && { about_work: true }),
       ...(f.task && { task: f.task.key }),
       seen: f.seen,
       last_seen: f.last_seen.slice(0, 10),
@@ -629,7 +647,7 @@ export class Bets {
   // The open tasks that nobody has begun and that have most to do with these findings, bugs and urgent ones a little earlier.
   openWork(projectId, findings) {
     const tasks = this.q(
-      `SELECT p.key, t.number, t.title, t.type, t.priority, t.status, substr(t.description, 1, 1500) AS description, (SELECT c.number FROM tasks c WHERE c.id = t.caused_by_id) AS cause FROM tasks t JOIN projects p ON p.id = t.project_id
+      `SELECT p.key, t.number, t.title, t.type, t.priority, t.status, substr(t.description, 1, 1500) AS description, t.no_cause, (SELECT c.number FROM tasks c WHERE c.id = t.caused_by_id) AS cause FROM tasks t JOIN projects p ON p.id = t.project_id
        WHERE t.project_id = ? AND t.status = 'backlog' AND t.type <> 'epic' AND t.shelved = 0 ORDER BY t.id DESC`,
     ).all(projectId);
     const seen = findings.map((f) => wordsOf(`${f.title}\n${f.claim}`));
@@ -646,7 +664,7 @@ export class Bets {
     return tasks
       .map((t) => ({ t, score: score(t) }))
       .sort((a, b) => b.score - a.score)
-      .map(({ t }) => ({ key: `${t.key}-${t.number}`, type: t.type, priority: t.priority, status: t.status, title: line(t.title, 160), ...(t.cause && { caused_by: `${t.key}-${t.cause}` }), ...(t.description && { description: line(t.description, 200) }) }));
+      .map(({ t }) => ({ key: `${t.key}-${t.number}`, type: t.type, priority: t.priority, status: t.status, title: line(t.title, 160), ...((t.cause || t.no_cause) && { caused_by: t.cause ? `${t.key}-${t.cause}` : t.no_cause }), ...(t.description && { description: line(t.description, 200) }) }));
   }
 
   // The other running loops of the team whose agents are the same: they share those agents' usage limits.
@@ -678,7 +696,9 @@ export class Bets {
         ...shares,
       };
     }
-    const rank = (f) => KIND_ORDER.indexOf(f.kind);
+    // What is only about how the work is done comes after the research about users: what users get weighs more (D-044).
+    const aboutWork = this.kanban.looks.aboutWork(id);
+    const rank = (f) => KIND_ORDER.indexOf(f.kind) + (aboutWork.has(f.id) ? 0.5 : 0);
     const taken = this.taken(id);
     const underWay = this.underWay(id);
     const found = this.q('SELECT * FROM findings WHERE project_id = ? AND state IN (\'holds\', \'partly\') AND same_as IS NULL ORDER BY updated_at DESC, id DESC').all(id).filter((f) => !taken.has(f.id));
@@ -786,6 +806,15 @@ export class Bets {
     const big = bet.big === true || String(bet.big).toLowerCase() === 'true';
     if (big) terms.smallest = say('smallest', 1000, 'it is big, so say what its smallest version is that shows whether the idea works');
     if (big && bet.first_tasks !== undefined && bet.first_tasks !== null) terms.first_tasks = this.whole(problems, bet.first_tasks, `${at}first_tasks`, 1, MOST_AT_ONCE, 'how many tasks its smallest version takes');
+    const work = String(bet.work_measure ?? '').trim().toLowerCase();
+    if (work) {
+      if (!Object.hasOwn(WORK_MEASURES, work)) problems.push(`${at}work_measure must be one of ${MEASURE_LIST}`);
+      else terms.work_measure = work;
+      if (where === 'trial') problems.push(`${at}measured_in: a bet with a work_measure has a number, so product or history, not trial`);
+    } else if (evidence.length) {
+      const ways = this.kanban.looks.aboutWork(project.id);
+      if (evidence.every((e) => ways.has(e.row.id))) problems.push(`${at}work_measure: it rests only on what was found about how the work is done, so name the number that it should move: ${MEASURE_LIST}`);
+    }
     const competitor = say('competitor', 800);
     if (competitor) terms.competitor = competitor;
     return { title, kind, big, terms, evidence };
@@ -835,7 +864,7 @@ export class Bets {
       if (no) problems.push(`${at}: ${no}`);
       // What somebody wrote down to read for it stays.
       if (row && patch.context) patch.context = [...new Set([...JSON.parse(row.context), ...array(patch.context)])];
-      return { row, patch, cause: this.causeOf(project, fix.caused_by, row?.caused_by_id && 'known', at, problems) };
+      return { row, patch, cause: this.causeOf(project, fix.caused_by, row && (row.caused_by_id ? 'known' : row.no_cause), at, problems) };
     }
     const found = isFindingRef(fix.finding) ? this.finding(project, fix.finding) : null;
     const name = line(fix.finding, 40);
@@ -869,18 +898,16 @@ export class Bets {
     return found ? `${task.project_key}-${task.number} is about ${findingRef(found.number)}, which is under way already: ${taken.get(found.id)}` : null;
   }
 
-  // Which finished task brought a bug in, or that nobody can say. Without that, nobody learns which reviews and bets held up. The key,
-  // 'unknown', or 'known' when it is written down already.
+  // Which finished task brought a bug in, that none did (older), or that nobody can say. Without that, nobody learns which reviews and bets held
+  // up. The key, 'older', 'unknown', or 'known' when a task is written down already.
   causeOf(project, given, known, at, problems) {
-    const name = line(given, 40);
-    if (!name) {
-      if (!known) problems.push(`${at}.caused_by: the finished task that brought this bug in, or unknown`);
+    if (!line(given, 40)) {
+      if (!known) problems.push(`${at}.caused_by: the finished task that brought this bug in, older if none did, or unknown`);
       return known;
     }
-    if (/^unknown$/i.test(name)) return known && known !== 'unknown' ? known : 'unknown';
-    const no = this.kanban.results.notACause(project, name);
+    const { cause, no } = this.kanban.results.readCause(project, given);
     if (no) problems.push(`${at}.caused_by: ${no}`);
-    return name.toUpperCase();
+    return cause === 'unknown' && known ? known : cause;
   }
 
   // Bugs that the choosing turn saw in the code itself. Each becomes a finding, which another agent checks. One that can't be written
@@ -984,7 +1011,7 @@ export class Bets {
   }
 
   fix(project, by, { row, found, patch, cause }, events, ts) {
-    const from = !['known', 'unknown'].includes(cause) && { caused_by: cause };
+    const from = cause !== 'known' && { caused_by: cause };
     const unknown = 'Which finished task brought this bug in is not known.';
     if (row) {
       const task = this.kanban.applyTaskPatch(this.kanban.taskRow(String(row.id)), { ...patch, ...from, status: 'todo' }, by);
@@ -1050,6 +1077,9 @@ export class Bets {
       how: this.say(problems, start.how, 'starting_point.how', 1000, required && 'the command, or what was counted, so that somebody can repeat it', { exact: true }),
       printed: this.say(problems, start.printed, 'starting_point.printed', 4000),
     };
+    const { work_measure: work } = JSON.parse(bet.terms);
+    const number = typeof start.number === 'string' && start.number.trim() ? Number(start.number) : start.number;
+    if (work && required && !Number.isFinite(number)) problems.push(`starting_point.number: ${WORK_MEASURES[work]}, as it is now, as a number. Without it this is no bet: measure it, or answer change or drop`);
     // A finding may have been put away, or turned out wrong, since the bet was proposed.
     const gone = verdict === 'accept' ? this.evidenceOf(bet).map((f) => this.kanban.findings.standing(f)).filter((f) => !HOLDS.includes(f.state)) : [];
     for (const f of gone) problems.push(`verdict: the bet rests on ${findingRef(f.number)}, which doesn't hold any more (${NO_LONGER[f.state]}), so it can't be accepted as it is. Send it back with change, or drop it`);
@@ -1059,7 +1089,7 @@ export class Bets {
     const counted = rule && this.kanban.history.tally(project, this.kanban.findings.row(project.id, rule).rule, ts);
     const overlooked = this.say([], answer.overlooked, 'overlooked', 1000);
     const said = { verdict, reason, questions, ...(overlooked && { overlooked }), by: turn.agent, at: ts };
-    const starting = point.is ? { is: point.is, how: point.how, ...(point.printed && { printed: point.printed }), ...(counted && { counted }), ...(commits.code && { commit: commits.code }), by: turn.agent, at: ts } : null;
+    const starting = point.is ? { ...(work && Number.isFinite(number) && { number }), is: point.is, how: point.how, ...(point.printed && { printed: point.printed }), ...(counted && { counted }), ...(commits.code && { commit: commits.code }), by: turn.agent, at: ts } : null;
     const changes = bet.changes + (verdict === 'change' ? 1 : 0);
     this.q('UPDATE bets SET challenge = ?, starting_point = ?, changes = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(said), starting && JSON.stringify(starting), changes, ts, bet.id);
     const events = [];
@@ -1083,6 +1113,7 @@ export class Bets {
       part('Helps', t.helps),
       part('Should change', t.expected),
       part('How we see it', t.measure),
+      t.work_measure && part('Number that should move', `${WORK_MEASURES[t.work_measure]}, ${start.number} today`),
       part('Today', start.is),
       part('Smallest version, which is built first', t.smallest),
       t.outcomes && part('What follows', t.outcomes.map((o) => `\n- ${o.if}: ${o.then}`).join('')),

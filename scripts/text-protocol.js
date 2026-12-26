@@ -164,6 +164,20 @@ export const repairPrompt = (turn, { problems, reply }, at = {}) =>
     `# How to end\nEnd with the whole answer as one JSON block of this shape:\n${FENCE}json\n${JSON.stringify(turn.answer_format, null, 2)}\n${FENCE}`,
   ].join('\n\n');
 
+// What leadPrompt has a section for, and what the agent isn't told: its folder is said in "What you can touch", instructions are for agents that
+// talk to the board themselves, and commits would tell a blind trial which version is newer.
+const LEAD_SECTIONS = [
+  ...['question', 'user_task', 'project', 'goal', 'brief', 'doubts', 'decisions', 'known', 'last_attempt', 'guidance', 'answer_format'],
+  ...['bet', 'findings', 'built', 'users_have_it_since', 'also_changed', 'periods', 'counted', 'team', 'under_way', 'open_work', 'on_the_board', 'earlier_bets', 'results_by_evidence', 'other_loops', 'left_out'],
+];
+const LEAD_NOT_TOLD = ['action', 'iteration', 'lead_turn', 'repo_path', 'instructions', 'commits'];
+// Everything else that the board gave the turn, under the names that the guidance uses. So a new field is never left out without a word, and an
+// empty list says that there is nothing.
+const otherMaterial = (turn) =>
+  Object.entries(turn)
+    .filter(([name, value]) => (value ?? '') !== '' && !LEAD_SECTIONS.includes(name) && !LEAD_NOT_TOLD.includes(name))
+    .map(([name, value]) => section(name, typeof value === 'string' ? value : JSON.stringify(value, null, 1)));
+
 // One question of the project lead for one agent (src/lead.js). The board writes the question and checks the answer, so all kinds look alike here.
 function leadPrompt(turn, at) {
   return [
@@ -176,6 +190,7 @@ function leadPrompt(turn, at) {
     section('Decisions', has(turn.decisions) ? bullets(turn.decisions.map((d) => `${d.id} ${d.title}: ${d.decision}`)) : ''),
     ...betSections(turn),
     section('Known already', has(turn.known) ? turn.known.map((k) => `- ${k.ref} (${k.kind}, ${k.state}): ${k.outside ? `\n${k.title}` : k.title}`).join('\n') : ''),
+    ...otherMaterial(turn),
     section('Last time', turn.last_attempt),
     `# How to work\n${turn.guidance}`,
     at.dir ? `# What you can touch\n${touchText(turn.lead_turn, at)}` : '',
@@ -251,7 +266,7 @@ The work is commit ${h.commit ?? h.commit_sha ?? h.branch ?? '(none given)'}; ${
 End your answer with these lines:
 VERDICT: <accept, or changes>
 FEEDBACK: <accept: what you verified. changes: exactly what to fix>
-LESSON: <only if the feedback holds for other tasks too: one short rule>`,
+${has(h.ordinary_words) ? `ORDINARY_WORDS: <to accept, name each of these words that you looked at and that means no other project here, with commas between them: ${h.ordinary_words.join(', ')}. Without all of them your verdict doesn't count>\n` : ''}LESSON: <only if the feedback holds for other tasks too: one short rule>`,
     );
   } else if (turn.action === 'plan' && turn.why === 'bet') {
     lines.push(
@@ -377,6 +392,14 @@ export function parseReply(raw, prompt = '') {
     plan,
     plan_error: planError,
   };
+}
+
+// Which of these words an accepting review doesn't name: neither in its own line nor in the feedback.
+export function unnamedWords(words, { ordinary_words: said = [], feedback = '' }) {
+  const plain = (text) => text.toLowerCase().replace(/\s+/g, ' ').trim();
+  const named = new Set(said.map(plain));
+  const alone = (word) => new RegExp(`(?<![\\p{L}\\p{N}])${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'u');
+  return (words ?? []).filter((word) => !named.has(plain(word)) && !alone(plain(word)).test(plain(feedback)));
 }
 
 const PLAN_FIELDS = ['epic', 'title', 'description', 'criteria', 'type', 'priority', 'context', 'scope', 'labels', 'estimate', 'prerequisites', 'caused_by'];

@@ -1153,19 +1153,20 @@ test('a check says which finished task brought a fault in, and the fix carries t
   await s.director('POST', `/api/projects/${key}/bets/B-001/stop`, {});
   const done = (await post('/api/tasks', { project: key, title: 'The report' }, 'ann')).body.key;
   await s.director('POST', `/api/tasks/${done}/move`, { status: 'done' });
-  for (const name of ['One', 'Two']) await post(`/api/projects/${key}/findings`, { kind: 'use', title: `${name} is broken`, claim: 'It prints nothing', command: 'npm start', quote: `${name}: nothing` }, 'ann');
+  for (const name of ['One', 'Two', 'Three']) await post(`/api/projects/${key}/findings`, { kind: 'use', title: `${name} is broken`, claim: 'It prints nothing', command: 'npm start', quote: `${name}: nothing` }, 'ann');
   const turn = await next(key, 'bob');
   assert.equal(turn.action, 'check_findings');
   assert.match(turn.guidance, /say in caused_by which task brought it in: .*git blame/);
-  const check = (caused_by) => ({ checks: turn.findings.map((f, i) => ({ finding: f.ref, verdict: 'holds', found: 'I saw it', caused_by: i ? 'unknown' : caused_by })) });
+  const check = (caused_by) => ({ checks: turn.findings.map((f, i) => ({ finding: f.ref, verdict: 'holds', found: 'I saw it', caused_by: [caused_by, 'unknown', 'Older'][i] })) });
   assert.match((await send(turn, 'bob', check('B-1'))).body.error, /F-002\.caused_by: there is no task B-1/);
   await answer(turn, 'bob', check(done));
   const choose = await next(key, 'ann');
-  assert.deepEqual(choose.findings.map((f) => [f.ref, f.caused_by]).filter(([, c]) => c).sort(), [['F-002', done], ['F-003', 'unknown']]);
+  assert.deepEqual(choose.findings.map((f) => [f.ref, f.caused_by]).filter(([, c]) => c).sort(), [['F-002', done], ['F-003', 'unknown'], ['F-004', 'older']]);
   const fix = (finding) => ({ finding, title: 'It prints again', criteria: ['It prints'] });
-  const { fixes } = await answer(choose, 'ann', { nothing: 'Only fixes', how_much: 'Both', fixes: [fix('F-002'), fix('F-003')] });
+  const { fixes } = await answer(choose, 'ann', { nothing: 'Only fixes', how_much: 'Both', fixes: [fix('F-002'), fix('F-003'), fix('F-004')] });
   assert.equal((await get(`/api/tasks/${fixes[0]}`)).caused_by, done);
   assert.match((await get(`/api/tasks/${fixes[1]}`)).description, /Which finished task brought this bug in is not known/);
+  assert.deepEqual([(await get(`/api/tasks/${fixes[1]}`)).caused_by, (await get(`/api/tasks/${fixes[2]}`)).caused_by], ['unknown', 'older']);
 });
 
 test('a result that is due is checked during a rest, and a person can stop a bet that waits for one', async () => {

@@ -5,6 +5,9 @@ import { now, num, requireAgent, same, text } from './validate.js';
 
 // Below this many finished submissions of a kind of task, an agent's record says nothing yet.
 export const MIN_SAMPLES = 5;
+const HOUR = 3_600_000;
+// Work that came from something finished within this time repairs the lead's own recent changes.
+const RECENT_MS = 7 * 24 * HOUR;
 
 const PROVIDERS = [
   [/claude|anthropic/i, 'anthropic'],
@@ -155,10 +158,10 @@ export class Scores {
     const from = text(since, 'since', { max: 40 }) || '';
     const submissions = this.submissions(project.id, from);
     const escaped = this.q(
-      `SELECT b.caused_by_id AS task_id, COUNT(*) AS n FROM tasks b WHERE b.project_id = ? AND b.type = 'bug' AND b.created_at >= ? GROUP BY b.caused_by_id`,
+      `SELECT b.caused_by_id AS task_id, COUNT(*) AS n, COUNT(CASE WHEN b.no_cause = 'older' THEN 1 END) AS older FROM tasks b WHERE b.project_id = ? AND b.type = 'bug' AND b.created_at >= ? GROUP BY b.caused_by_id`,
     ).all(project.id, from);
     // Bugs, but none says where it came from: how many got past a review isn't known.
-    const unrecorded = escaped.length > 0 && escaped.every((e) => e.task_id === null);
+    const unrecorded = escaped.length > 0 && escaped.every((e) => e.task_id === null && !e.older);
     const escapes = new Map(escaped.map((e) => [e.task_id, e.n]));
     const agents = new Map();
     const entry = (name) => {
@@ -213,6 +216,36 @@ export class Scores {
     });
     rows.sort((a, b) => b.accepted - a.accepted || (b.first_pass_rate ?? 0) - (a.first_pass_rate ?? 0) || a.agent.localeCompare(b.agent));
     return { project: project.key, since: from || null, min_samples: MIN_SAMPLES, agents: rows };
+  }
+
+  // ----------------------------------------------------------------- pace
+
+  // How much of the work that was finished from one time to another repaired what the lead had finished shortly before, and how fast tasks get
+  // finished (D-044): {finished, repairs, share, unknown, hours, per_hour, repaired}. repairs: finished tasks whose cause was itself finished in
+  // the seven days before. unknown: finished bugs that don't say where they came from, so the share can be higher. repaired: the task numbers of the
+  // repairs. Only the time counts in which the lead ran and the computer was awake: a rest does, since the lead ran, and a pause doesn't. Nor
+  // does what somebody finished meanwhile count for the rate.
+  pace(projectId, from, until) {
+    const tasks = this.q(
+      `SELECT t.number, t.type, t.completed_at AS at, t.no_cause, c.id AS cause, COALESCE(
+         (SELECT MAX(a.created_at) FROM activity a WHERE a.task_id = c.id AND a.created_at <= t.completed_at AND json_extract(a.detail, '$.changes.status[1]') = 'done'), c.completed_at) AS cause_at
+       FROM tasks t LEFT JOIN tasks c ON c.id = t.caused_by_id
+       WHERE t.project_id = ? AND t.type <> 'epic' AND t.status = 'done' AND t.completed_at >= ? AND t.completed_at < ? ORDER BY t.completed_at, t.id`,
+    ).all(projectId, from, until);
+    const repaired = tasks.filter((t) => t.cause_at && t.cause_at <= t.at && Date.parse(t.at) - Date.parse(t.cause_at) <= RECENT_MS);
+    const ran = this.kanban.updates.ranIn(projectId, from, until);
+    const hours = ran.reduce((ms, [a, b]) => ms + this.kanban.awake.between(a, b), 0) / HOUR;
+    const meanwhile = tasks.filter((t) => ran.some(([a, b]) => Date.parse(t.at) >= a && Date.parse(t.at) <= b)).length;
+    return {
+      finished: tasks.length,
+      repairs: repaired.length,
+      share: rate(repaired.length, tasks.length),
+      unknown: tasks.filter((t) => t.type === 'bug' && !t.cause && t.no_cause !== 'older').length,
+      hours: Math.round(hours * 10) / 10,
+      // In less than an hour, one task more or less would change it too much.
+      per_hour: hours >= 1 ? Number((meanwhile / hours).toFixed(meanwhile < hours ? 2 : 1)) : null,
+      repaired: repaired.map((t) => t.number),
+    };
   }
 
   // ---------------------------------------------------------------- routing

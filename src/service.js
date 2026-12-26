@@ -8,10 +8,11 @@ import { matchesAny, matchesGlob, globsOverlap } from './glob.js';
 import { GitReader, GitError } from './git.js';
 import { parseGlossary, lintGlossary, glossaryWarning } from './glossary.js';
 import { matchAllSafe, REGEX_BUDGET_MS } from './safe-regex.js';
-import { ApiError, agentName, csv, flag, interruption, list, now, num, obj, oneOf, requireAgent, same, text } from './validate.js';
+import { ApiError, agentName, csv, flag, interruption, list, noCause, now, num, obj, oneOf, requireAgent, same, text } from './validate.js';
 import { PullFollower } from './pull-follow.js';
 import { GIT_HOSTS, gitHost, landsLater, taskBranch } from './pull-request.js';
 import { RunnerJobs, asProof } from './runner-jobs.js';
+import { Exams } from './exams.js';
 import { TaskNews } from './news.js';
 import { Scores, normProvider } from './scores.js';
 import { Bets, isBet } from './bets.js';
@@ -1363,6 +1364,7 @@ export class Kanban {
     this.jobs = new RunnerJobs(this);
     this.pulls = new PullFollower(this);
     this.scores = new Scores(this);
+    this.exams = new Exams(this);
     this.lessons = new Lessons(this);
     this.lead = new Lead(this);
     this.leadTeam = new LeadTeam(this);
@@ -2014,7 +2016,7 @@ export class Kanban {
       ...(sharing && { sharing }),
       ...(pull && { pull_request: pull }),
       ...(nobody && { no_reviewer: nobody }),
-      ...(row.caused_by_key && { caused_by: row.caused_by_key }),
+      ...((row.caused_by_key || row.no_cause) && { caused_by: row.caused_by_key ?? row.no_cause }),
       ...(row.shelved && { shelved: true }),
       ...(escalation && { escalation: { state: escalation.state, reason: escalation.reason, plans: escalation.plans, failed_by: escalation.failed_by } }),
       last_activity_at: lastActivity,
@@ -2318,7 +2320,8 @@ export class Kanban {
     const out = [];
     for (const t of created) {
       const readiness = t.status === 'backlog' && t.missing_fields ? [readinessWarning(t.missing_fields)] : [];
-      out.push(withWarnings(this.withGlossaryWarnings(t), [...readiness, ...(await this.planningWarnings(t.id))]));
+      const cause = role === 'director' ? [] : this.askForCause(t);
+      out.push(withWarnings(this.withGlossaryWarnings(t), [...readiness, ...cause, ...(await this.planningWarnings(t.id))]));
     }
     return out;
   }
@@ -2430,7 +2433,10 @@ export class Kanban {
     const id = Number(lastInsertRowid);
     if (externalId) this.q('UPDATE tasks SET external_id = ? WHERE id = ?').run(externalId, id);
     if (needsReview) this.q('UPDATE tasks SET needs_review = 1 WHERE id = ?').run(id);
-    if (input.caused_by) this.q('UPDATE tasks SET caused_by_id = ? WHERE id = ?').run(this.causeRow(input.caused_by, project.id).id, id);
+    if (input.caused_by) {
+      const cause = this.readCause(input.caused_by, project.id);
+      this.q('UPDATE tasks SET caused_by_id = ?, no_cause = ? WHERE id = ?').run(cause.id, cause.none, id);
+    }
     if (input.depends_on !== undefined) this.setDependencies(id, csv(input.depends_on).map(resolve));
     this.log(project.id, id, `${project.key}-${project.next_number}`, actor, 'created', { title, status, ...(input.request_id && { request_id: text(input.request_id, 'request_id', { max: 64 }) }) });
     return id;
@@ -2481,12 +2487,26 @@ export class Kanban {
     );
   }
 
-  // The finished task a bug came from (caused_by), which is how the scoreboard counts bugs that got past review.
-  causeRow(ref, projectId) {
-    if (ref === null || ref === '') return null;
+  // The finished task a bug came from (caused_by), which is how the scoreboard counts bugs that got past review, and the daily update how much
+  // work repaired the lead's own changes: {id, none, said}. none: older or unknown, where no task is named. said: what caused_by shows.
+  readCause(ref, projectId) {
+    if (ref === null || ref === '') return { id: null, none: null, said: null };
+    const none = noCause(ref);
+    if (none) return { id: null, none, said: none };
     const cause = this.taskRow(ref);
     if (cause.project_id !== projectId) throw new ApiError(400, `caused_by must be a task in the same project (${taskKey(cause)} isn't)`);
-    return cause;
+    return { id: cause.id, none: null, said: taskKey(cause) };
+  }
+
+  // Asks for the cause of a bug that has none, in a project with a lead: [a warning], or []. Never a refusal, since whoever sees a bug may not know.
+  askForCause(task) {
+    if (task.type !== 'bug' || task.caused_by || !this.hasLead(this.projectRow(task.project).id)) return [];
+    return [`caused_by is missing: name the finished task that brought this bug in (git blame and git log show it), "older" if none did, or "unknown" if you can't tell. Set it with update_task on ${task.key}. The lead's daily update counts from it how much work repairs its own changes.`];
+  }
+
+  hasLead(projectId) {
+    const loop = this.loopRow(projectId);
+    return Boolean(loop) && this.loopConfig(loop).mode === 'lead';
   }
 
   // The body of updateTask, for callers already inside a transaction. Returns the formatted task.
@@ -2588,10 +2608,11 @@ export class Kanban {
       set('external_id', externalId);
     }
     if (patch.caused_by !== undefined) {
-      const cause = this.causeRow(patch.caused_by, row.project_id);
-      if ((cause?.id ?? null) !== row.caused_by_id) {
-        sets.caused_by_id = cause?.id ?? null;
-        changes.caused_by = [row.caused_by_key, cause ? taskKey(cause) : null];
+      const cause = this.readCause(patch.caused_by, row.project_id);
+      if (cause.id !== row.caused_by_id || cause.none !== row.no_cause) {
+        sets.caused_by_id = cause.id;
+        sets.no_cause = cause.none;
+        changes.caused_by = [row.caused_by_key ?? row.no_cause, cause.said];
       }
     }
     if (patch.scope !== undefined) {
@@ -2686,6 +2707,7 @@ export class Kanban {
       .prepare(`UPDATE tasks SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`)
       .run(...cols.map((c) => sets[c]), row.id);
     this.log(row.project_id, row.id, taskKey(row), actor, 'updated', { changes });
+    if (changes.status) this.closedByHand(row, sets.status, actor, role);
     if (changes.status) this.unshelve(row, sets.status, role);
     const updated = this.taskRow(row.id);
     if (changes.status) this.assertReady(updated, role);
@@ -2714,6 +2736,11 @@ export class Kanban {
     if (landsLater(settings)) throw new ApiError(409, `${key} is done once it's accepted and ${settings.pull_requests ? `its ${gitHost(settings.pull_requests).pull} is merged` : 'the runner has merged it'}.`);
     this.assertProven(row);
     this.news.assertTold(row, actor, role, `${key} isn't closed yet: others changed it since you read it. Make sure that your work fits changed_by_others, then close it again.`);
+  }
+
+  // A person who moves work from review to Done has accepted it, with the words that came with it (ordinary-words.js). row: as it was. In a tx.
+  closedByHand(row, status, actor, role) {
+    if (role === 'director' && row.status === 'review' && status === 'done' && row.handoff) this.ordinaryWords.agreed(row, JSON.parse(row.handoff), actor);
   }
 
   // Work that comes back to review by hand: what the runner still had to do for it ended when it was moved out, so that is asked for again. Not
@@ -2773,6 +2800,7 @@ export class Kanban {
           row.id,
         );
         this.log(row.project_id, row.id, taskKey(row), actor, 'updated', { changes });
+        this.closedByHand(row, status, actor, role);
         this.unshelve(row, status, role);
       }
       this.placeInColumn(row.project_id, status, row.id, input.index);
@@ -3728,6 +3756,8 @@ export class Kanban {
       const warnings = [...repoWarnings, ...(verification ? [] : checkWarnings(checks, results, handoff.files)), ...wording];
       // After the repo: media are attached, so that they count.
       if (handoff.files.some(isPageFile) && !this.hasImageFrom(row.id, handoff.submitted_by)) warnings.push(lookWarning(key));
+      // Whoever has fixed it knows best, also when the board made the task and could not tell.
+      warnings.push(...this.askForCause(this.formatTask(row)));
       if (warnings.length) handoff.warnings = warnings;
       const stamps = statusTimestamps(row, 'review', handoff.submitted_at);
       this.q(
