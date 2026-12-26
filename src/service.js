@@ -1,6 +1,6 @@
 // All board logic lives here. The REST API and the MCP endpoint are thin
 // adapters over this class, so both behave identically.
-import { acceptedBeforeConflict, isConflictBounce, mergeStep, reviewNote, reworkNote } from './accepted.js';
+import { acceptedBeforeConflict, conflictedBefore, isConflictBounce, mergeStep, reviewNote, reworkNote } from './accepted.js';
 import { Awake, Heard, savedNaps, saveNap } from './awake.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -15,7 +15,7 @@ import { RunnerJobs, asProof } from './runner-jobs.js';
 import { TaskNews } from './news.js';
 import { Scores, normProvider } from './scores.js';
 import { Bets, isBet } from './bets.js';
-import { Findings } from './findings.js';
+import { Findings, line } from './findings.js';
 import { History } from './history.js';
 import { BUDGET_FIELDS, PERIODS, Rests } from './rests.js';
 import { isZone } from './calendar.js';
@@ -23,8 +23,13 @@ import { Mails } from './mails.js';
 import { Deliveries } from './deliveries.js';
 import { Updates } from './updates.js';
 import { Results } from './results.js';
+import { Rounds, roundsOf } from './rounds.js';
 import { FirstCheck } from './first-check.js';
+import { OrdinaryWords, readWords, wordsNote } from './ordinary-words.js';
+import { isSecret } from './private.js';
 import { Lead, LOOP_MODES } from './lead.js';
+import { LeadTeam, normSeat } from './lead-team.js';
+import { Staffing } from './staffing.js';
 import { Looks } from './looks.js';
 import { Lessons } from './lessons.js';
 import { LoopRuns } from './loop-runs.js';
@@ -54,7 +59,9 @@ export const MILESTONE_STATUSES = ['open', 'closed'];
 export const SPRINT_STATUSES = ['planned', 'active', 'completed'];
 export const REVIEW_VERDICTS = ['accept', 'changes'];
 export const LOOP_STATUSES = ['idle', 'running', 'paused', 'completed', 'stopped'];
-export const LOOP_ROLES = ['plan', 'implement', 'review'];
+export const LOOP_ROLES = ['plan', 'implement', 'review', 'final'];
+// What a participant does that names no role. final is a role of its own: it only reviews a lead's finished rounds, and builds nothing.
+const USUAL_ROLES = ['plan', 'implement', 'review'];
 // Screenshots, clips and logs from quick captures or agent handoffs. Served back with these
 // exact types, so nothing that a browser would execute (HTML, SVG) is allowed.
 export const ATTACHMENT_TYPES = [
@@ -74,6 +81,7 @@ export const MAX_HEARTBEAT_MINUTES = 240;
 // How long an audit of a proposed completion counts as somebody at work. It can't be claimed or sent heartbeats; this is as long as
 // a bridge lets a turn take by default (--turn-timeout).
 const AUDIT_MINUTES = 90;
+const DELETED_KEEP = 20;
 // Who may tick a criterion. "human" items are the Director's to verify (e.g. "readable on your phone").
 export const CRITERION_OWNERS = ['agent', 'human'];
 // Requests from the board UI are the Director (see resolveRole in server.js). Everything else (agents, MCP) is an agent.
@@ -159,6 +167,25 @@ const BLOCKED_SQL = `(${UNFINISHED_DEPENDENCY_SQL} OR ${OPEN_PREREQUISITE_SQL})`
 // A blocking question the Director hasn't answered yet.
 const WAITING_SQL = `EXISTS (
   SELECT 1 FROM questions wq WHERE wq.task_id = t.id AND wq.blocking = 1 AND wq.answered_at IS NULL)`;
+
+// other_decisions of a briefing, as JSON, and each title in it, are at most this long.
+const OTHER_DECISIONS_CHARS = 1500;
+const OTHER_TITLE_CHARS = 120;
+
+// What a briefing says about the decisions it doesn't carry: id and title, as many as fit, the rest counted.
+function otherDecisions(projectKey, decisions) {
+  const field = {
+    note: `This briefing doesn't carry these decisions. Read one with get_decision, or GET /api/projects/${projectKey}/decisions/D-001`,
+    list: [],
+  };
+  const withRest = (list) => ({ ...field, list, ...(list.length < decisions.length && { not_listed: decisions.length - list.length }) });
+  for (const d of decisions) {
+    const list = [...field.list, { id: d.id, title: line(d.title, OTHER_TITLE_CHARS) }];
+    if (JSON.stringify(withRest(list)).length > OTHER_DECISIONS_CHARS) break;
+    field.list = list;
+  }
+  return withRest(field.list);
+}
 
 // Upstream handoff summaries in briefings are trimmed to about this many characters.
 const UPSTREAM_SUMMARY_CHARS = 1500;
@@ -536,11 +563,46 @@ SETTINGS.merge_queue = {
   norm: (value) => flag(value, 'merge_queue', false),
 };
 
+SETTINGS.merge_batch_size = {
+  // Most accepted merges the runner tests together before landing them as one commit each (1 = off, one at a time).
+  default: 1,
+  norm(value) {
+    if (value === null || value === '' || value === false) return 1;
+    const n = Number(value);
+    if (!Number.isInteger(n) || n < 1 || n > 20) throw new ApiError(400, 'merge_batch_size must be a whole number from 1 to 20 (1 turns batches off)');
+    return n;
+  },
+};
+
 SETTINGS.pull_requests = {
   // Instead of merge_queue: the runner pushes accepted work to a branch of its own and opens a pull request on this git host. Nothing is
   // ever pushed while this is off.
   default: null,
   norm: (value) => (['', 'off', 'none', false, 'false'].includes(value) ? null : oneOf(value, Object.keys(GIT_HOSTS), 'pull_requests')),
+};
+
+SETTINGS.merge_rounds = {
+  // Whether a lead brings its finished rounds from its own branch (base_branch) to the main branch by itself, after a final review
+  // (rounds.js): as a pull request where the repo has a git host, else with a merge on the runner's machine. On unless somebody turns it off.
+  default: true,
+  norm: (value) => flag(value, 'merge_rounds', true),
+};
+
+SETTINGS.main_branch = {
+  // Where finished rounds go. null: nowhere. npm run lead sets it once it has told the person where that is (roundsOf in rounds.js).
+  default: null,
+  norm: (value) => text(value, 'main_branch', { max: 200 }) || null,
+};
+
+SETTINGS.ordinary_words = {
+  // Names and keys of other projects of the board that are only words in this one, so that they stop no round (ordinary-words.js). An agent
+  // can't set it: a word gets here once another agent has accepted the work that says so.
+  default: [],
+  norm(value) {
+    const words = readWords(value);
+    if (words.some(isSecret)) throw new ApiError(400, "ordinary_words is for words. Keys, tokens and paths of a home folder stop a round in any case, so don't write them here");
+    return words;
+  },
 };
 
 SETTINGS.setup_command = {
@@ -918,6 +980,7 @@ function handoffFlags(row) {
     ...(handoff.violations ?? []).map((v) => v.message),
     ...failed.map((name) => `Check "${name}" failed.`),
     ...(handoff.no_code ? ['It says it changed no files, so nothing was verified or merged.'] : []),
+    ...(handoff.ordinary_words ? [wordsNote(handoff.ordinary_words)] : []),
   ];
 }
 
@@ -1088,8 +1151,13 @@ const MAX_HANDED_BACK = 3;
 const MAX_IDLE_PLANS = 3;
 // How long work is held for a better-placed agent (a fresh pair of eyes, another provider) before anyone gets it.
 const PREFERENCE_MS = 10 * 60_000;
+// An agent that nobody has heard from for so long is gone, as far as rework is concerned. Its program sends a sign of life a minute.
+const GONE_MS = 10 * 60_000;
+// How long a lead's others wait for a look or a check that only an agent that is away could take. The first tries of an agent that doesn't know
+// when it can work again fit in (30 minutes at most). A usage limit of five hours doesn't, nor one of a week.
+const LONG_AWAY_MS = 60 * 60_000;
 // The comment that sendBack writes: its heading, the round and the feedback.
-const SENT_BACK = /^\*\*((?:Changes requested|Sent back by the runner|Closed on )[^*\n]*)\*\* \(review round (\d+)\)\n\n([\s\S]*)$/;
+const SENT_BACK = /^\*\*((?:Changes requested|Sent back by the runner|Sent back by the review of round |Closed on )[^*\n]*)\*\* \(review round (\d+)\)\n\n([\s\S]*)$/;
 // How much of it a turn that takes over rework repeats. The task has all of it.
 const MAX_REWORK_FEEDBACK = 8_000;
 // The longest a loop_next_turn call is held, and how often the next step is worked out again meanwhile: a claim that expires and a
@@ -1097,7 +1165,8 @@ const MAX_REWORK_FEEDBACK = 8_000;
 const LOOP_WAIT_MAX_S = 240;
 const LOOP_RECHECK_MS = 25_000;
 
-function normParticipants(value) {
+// had: the participants until now. An entry that doesn't say which CLI and model it is for keeps those of its name.
+function normParticipants(value, had = []) {
   if (value === undefined) return undefined;
   const raw = list(value, 'participants', 20);
   const seen = new Set();
@@ -1109,11 +1178,14 @@ function normParticipants(value) {
     const key = name.toLowerCase();
     if (seen.has(key)) throw new ApiError(400, `participants: duplicate agent "${name}"`);
     seen.add(key);
-    const rolesRaw = item.roles === undefined ? LOOP_ROLES : csv(item.roles);
+    const rolesRaw = item.roles === undefined ? USUAL_ROLES : csv(item.roles);
     const roles = [...new Set(rolesRaw.map((r) => oneOf(r, LOOP_ROLES, `participants[${i}].roles`)))];
     if (!roles.length) throw new ApiError(400, `participants[${i}].roles must include at least one of: ${LOOP_ROLES.join(', ')}`);
-    const provider = normProvider(item.provider, `participants[${i}].provider`);
-    out.push({ agent: name, roles, ...(provider && { provider }) });
+    const before = had.find((p) => same(p.agent, name));
+    const seat = normSeat(item, before, `participants[${i}]`);
+    const kept = seat.cli && seat.cli === before?.cli && item.provider === undefined ? before.provider : null;
+    const provider = normProvider(item.provider, `participants[${i}].provider`) ?? kept;
+    out.push({ agent: name, roles, ...(provider && { provider }), ...seat });
   }
   return out;
 }
@@ -1233,8 +1305,17 @@ function optionalChecksClause(optional) {
   return ` and ${formatAgentChecks(optional)} (the runner doesn't run ${optional.length === 1 ? 'it' : 'them'})`;
 }
 
-function runnerChecksNote(checks, optional = []) {
-  return `${runnerChecksText(checks)} Run only the tests that cover your change${optionalChecksClause(optional)}, commit, and submit with that commit.`;
+// quick: {name, seconds} of those that take the runner so little time that they are worth running first (RunnerJobs.quickOnes).
+function quickChecksText(checks, quick = []) {
+  const each = checks.flatMap((c) => {
+    const took = quick.find((q) => q.name === c.name);
+    return took ? [`${c.name} (\`${c.command}\`, ${took.seconds} s${c.required ? '' : `, when changing ${c.required_when_paths.join(', ')}`})`] : [];
+  });
+  return each.length === 0 ? '' : ` Before you hand it in, also run the required checks that are quick in the runner: ${each.join(', ')}.`;
+}
+
+function runnerChecksNote(checks, optional, quick) {
+  return `${runnerChecksText(checks)} Run only the tests that cover your change${optionalChecksClause(optional)}, commit, and submit with that commit.${quickChecksText(checks, quick)}`;
 }
 
 function reviewInstructions(task) {
@@ -1257,6 +1338,7 @@ function reviewInstructions(task) {
       ? `${unsteady.join(', ')} failed first, while other checks ran beside it, and passed alone. Mostly two of them wanted the same port or the computer was busy, but look whether something in this change can race. `
       : '') +
     (h.no_code ? 'It says no files changed, so nothing was checked: make sure that is right for this task. ' : '') +
+    (h.ordinary_words ? `${wordsNote(h.ordinary_words)} Look at each place in the files and commit messages. Accept it only if none of them means that project, and say in the feedback that you looked. ` : '') +
     (thinner.length ? `It removes more test code than it adds (${thinner.slice(0, 5).join(', ')}): make sure no check was weakened to pass. ` : '') +
     ((h.files ?? []).some(isPageFile)
       ? "If this changes what people see, open the submitter's images (get_attachment) and judge the look from them, or say in the feedback that there is none. "
@@ -1283,16 +1365,20 @@ export class Kanban {
     this.scores = new Scores(this);
     this.lessons = new Lessons(this);
     this.lead = new Lead(this);
+    this.leadTeam = new LeadTeam(this);
+    this.staffing = new Staffing(this);
     this.findings = new Findings(this);
     this.history = new History(this);
     this.bets = new Bets(this);
     this.looks = new Looks(this);
     this.rests = new Rests(this);
     this.results = new Results(this);
+    this.rounds = new Rounds(this);
     this.updates = new Updates(this);
     this.mails = new Mails(this);
     this.deliveries = new Deliveries(this);
     this.firstCheck = new FirstCheck(this);
+    this.ordinaryWords = new OrdinaryWords(this);
     this.runs = new LoopRuns(this);
     this.teams = new Teams(this);
     this.tokens = new Tokens(this);
@@ -1442,7 +1528,11 @@ export class Kanban {
   // On a team board input.team says which team will own it, if the caller is an admin of several. `team` is for callers inside
   // the board; a personal board's input doesn't get to pick.
   async createProject(input, actor, { team, role = 'agent' } = {}) {
-    if (input.deliver_command && role !== 'director') throw directorOnly('let a project bring its work to users by itself (deliver_command)');
+    if (role !== 'director') {
+      if (input.deliver_command) throw directorOnly('let a project bring its work to users by itself (deliver_command)');
+      if (input.main_branch) throw directorOnly('say which branch finished rounds go to (main_branch)');
+      if (input.ordinary_words?.length) throw directorOnly('say which names of other projects are only words here (ordinary_words)');
+    }
     const teamId = this.access.limited ? this.access.teamForNewProject(input.team) : this.teams.forNewProject(team);
     if (input.repo_path) await this.assertRepoPath(input.repo_path);
     const key = String(input.key ?? '').trim().toUpperCase();
@@ -1495,6 +1585,8 @@ export class Kanban {
       if (before.pull_requests && !settings.pull_requests) this.jobs.stopPushing(row.id);
       if (!before.pull_requests && settings.pull_requests) this.jobs.startPushing(row.id);
       if (before.research_sees_code && !settings.research_sees_code) this.lead.hideCode(row.id);
+      // With the defaults: a project that never said anything about merge_rounds has it on.
+      if (!roundsOf(this.settingsFor(row.id))) this.rounds.stop(row.id);
       if (Boolean(before.deliver_command) !== Boolean(settings.deliver_command)) this.deliveries.switched(row.id, Boolean(settings.deliver_command));
       this.log(row.id, null, null, actor, 'project_updated', {
         name,
@@ -1864,7 +1956,12 @@ export class Kanban {
   deleteProject(key, actor, { role = 'agent' } = {}) {
     if (role !== 'director') throw directorOnly('delete a project');
     const row = this.projectRow(key);
-    this.tx(() => this.q('DELETE FROM projects WHERE id = ?').run(row.id));
+    this.tx(() => {
+      this.q('DELETE FROM projects WHERE id = ?').run(row.id);
+      // Its activity went with it. This is what is left to show that somebody did that, and not a new version of the board (scripts/update-board.js).
+      const known = JSON.parse(this.q("SELECT value FROM board_settings WHERE key = 'deleted_projects'").get()?.value ?? '[]');
+      this.q("INSERT INTO board_settings (key, value) VALUES ('deleted_projects', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(JSON.stringify([...known, { key: row.key, by: actor, at: now() }].slice(-DELETED_KEEP)));
+    });
     this.emit('project.deleted', row.key, null, {}, row.team_id);
     return { deleted: row.key, by: actor };
   }
@@ -2393,7 +2490,12 @@ export class Kanban {
   }
 
   // The body of updateTask, for callers already inside a transaction. Returns the formatted task.
-  applyTaskPatch(row, patch, actor, { role = 'agent' } = {}) {
+  applyTaskPatch(row, patch, actor, options) {
+    return this.patchTask(row, patch, actor, options).task;
+  }
+
+  // The same, and whether the patch changed anything. updated_at can't tell: two changes in one millisecond have the same.
+  patchTask(row, patch, actor, { role = 'agent' } = {}) {
     const sets = {};
     const changes = {};
     const set = (field, value) => {
@@ -2575,7 +2677,7 @@ export class Kanban {
       }
     }
 
-    if (Object.keys(changes).length === 0) return this.formatTask(row);
+    if (Object.keys(changes).length === 0) return { task: this.formatTask(row), changed: false };
     // A task joining a column or a priority level goes to the bottom of that level.
     if (changes.priority && !changes.status) sets.position = this.nextPosition(row.project_id, row.status);
     sets.updated_at = ts;
@@ -2587,8 +2689,9 @@ export class Kanban {
     if (changes.status) this.unshelve(row, sets.status, role);
     const updated = this.taskRow(row.id);
     if (changes.status) this.assertReady(updated, role);
+    this.askAgain(updated, row.status);
     this.news.own(row, updated, actor, role);
-    return this.formatTask(updated);
+    return { task: this.formatTask(this.taskRow(row.id)), changed: true };
   }
 
   // With an index, the task's priority is adjusted to fit its new neighbours
@@ -2611,6 +2714,19 @@ export class Kanban {
     if (landsLater(settings)) throw new ApiError(409, `${key} is done once it's accepted and ${settings.pull_requests ? `its ${gitHost(settings.pull_requests).pull} is merged` : 'the runner has merged it'}.`);
     this.assertProven(row);
     this.news.assertTold(row, actor, role, `${key} isn't closed yet: others changed it since you read it. Make sure that your work fits changed_by_others, then close it again.`);
+  }
+
+  // Work that comes back to review by hand: what the runner still had to do for it ended when it was moved out, so that is asked for again. Not
+  // what is known by now or still runs, and not a merge: that takes a new verdict. was: the status before. In a tx.
+  askAgain(row, was) {
+    if (row.status !== 'review' || was === 'review' || !row.handoff) return;
+    const handoff = JSON.parse(row.handoff);
+    // Without a commit there is nothing to run. One that nobody could look for yet is checked once somebody can (finishRepoChecks).
+    if (!handoff.commit_sha || handoff.no_code || handoff.repo_unchecked || this.jobs.mergeOf(row)) return;
+    const by = this.latestSubmitter(row);
+    const { state = 'passed' } = this.jobs.proofOf(row) ?? {};
+    if (state === 'missing') this.requestProof(row, handoff, by);
+    else if (state === 'passed' && handoff.pushed?.commit !== handoff.commit_sha) this.jobs.requestShare(row, handoff, by);
   }
 
   // Taking a shelved task out of the backlog gives it another go; the Director's go starts from scratch.
@@ -2660,6 +2776,7 @@ export class Kanban {
         this.unshelve(row, status, role);
       }
       this.placeInColumn(row.project_id, status, row.id, input.index);
+      this.askAgain(this.taskRow(row.id), row.status);
       return this.formatTask(this.taskRow(row.id));
     });
     this.emit('task.moved', task.project, task.key);
@@ -2763,12 +2880,13 @@ export class Kanban {
       released.push({ kind: 'review', key: taskKey(row), previous: row.review_assignee });
     }
 
-    // 3. Pinned rework tasks sitting unclaimed in todo past TTL: unpin so any agent can fix them.
+    // 3. Pinned rework tasks sitting unclaimed in todo past TTL: unpin so any agent can fix them. One that was given to somebody who
+    // didn't build it stays there, like any other task in To Do that has an assignee.
     const reworks = this.q(
       `${TASK_SELECT} WHERE t.project_id = ? AND t.status = 'todo' AND t.rework = 1 AND t.assignee IS NOT NULL AND ${NOT_EPIC_SQL}`,
     ).all(projectId);
     for (const row of reworks) {
-      if (!quiet(row.last_activity_at ?? row.updated_at)) continue;
+      if (!quiet(row.last_activity_at ?? row.updated_at) || !this.builtBefore(row, row.assignee)) continue;
       this.q('UPDATE tasks SET assignee = NULL, updated_at = ? WHERE id = ?').run(ts, row.id);
       this.log(projectId, row.id, taskKey(row), 'system', 'rework_unpinned', {
         previous_assignee: row.assignee,
@@ -2933,7 +3051,7 @@ export class Kanban {
   // comments, review feedback, attachments) plus the project's standing instructions. holder: the agent that starts work with it.
   async briefing(ref, holder = null) {
     const { activity, ...task } = await this.getTask(ref, { reader: holder });
-    const decisions = this.decisionsFor(this.taskRow(task.key));
+    const { decisions, others } = this.decisionsFor(this.taskRow(task.key));
     const project = this.projectRow(task.project);
     const settings = readSettings(project);
     const { checks, brief_sections: sections, hands_off: handsOff } = settings;
@@ -2941,6 +3059,7 @@ export class Kanban {
     const drift = task.status === 'in_progress' ? driftStep(task, handsOff) : null;
     // Only for whoever is building: reviewers get reviewBriefing(), which says what the runner already passed.
     const runnerChecks = task.status === 'in_progress' ? this.runnerChecksFor(project, settings) : null;
+    const quick = runnerChecks ? this.jobs.quickOnes(project.id, runnerChecks) : [];
     const lessons = this.lessons.forTask(this.taskRow(task.key));
     const accepted = this.acceptedWork(task, settings);
     const epicTitle = task.epic ? this.taskRow(task.epic).title : null;
@@ -2965,8 +3084,10 @@ export class Kanban {
       ...(lessons.length && { lessons }),
       ...(product && { product }),
       ...(checks.length && { checks }),
-      ...(runnerChecks && { runner_checks: runnerChecksNote(runnerChecks, agentChecksFor(settings)) }),
+      ...(runnerChecks && { runner_checks: runnerChecksNote(runnerChecks, agentChecksFor(settings), quick) }),
+      ...(quick.length && { quick_checks: quick }),
       ...(decisions.length && { decisions }),
+      ...(others.length && { other_decisions: otherDecisions(projectKey, others) }),
     };
   }
 
@@ -3519,12 +3640,14 @@ export class Kanban {
     return this.q("SELECT COUNT(*) AS n FROM activity WHERE task_id = ? AND action = 'submitted'").get(taskId).n;
   }
 
-  // How many rounds after `since` ended only in a merge conflict.
+  // How many rounds after `since` ended only in a merge conflict, and count toward no limit. Those that handed in a commit again that had
+  // come back for conflicts already do count, or accepted work could go round for ever.
   conflictRounds(taskId, since) {
     let [round, conflicts] = [0, 0];
-    for (const { action, detail } of this.taskEvents(taskId)) {
+    const events = this.taskEvents(taskId);
+    for (const [i, { action, detail }] of events.entries()) {
       if (action === 'submitted') round += 1;
-      else if (round > since && isConflictBounce(action, detail)) conflicts += 1;
+      else if (round > since && isConflictBounce(action, detail) && !conflictedBefore(events.slice(0, i), detail.commit)) conflicts += 1;
     }
     return conflicts;
   }
@@ -3579,6 +3702,8 @@ export class Kanban {
     if (results.length) handoff.checks = results;
     const firstCheck = this.firstCheck.read(before, input);
     if (firstCheck) handoff.first_check = firstCheck;
+    const words = this.ordinaryWords.read(before, input);
+    if (words) handoff.ordinary_words = words;
     const { files: repoMedia, warnings: mediaWarnings } = await this.readRepoMedia(before, handoff.media);
     // Git runs before the transaction (it's asynchronous); the task is re-checked inside it.
     const repoWarnings = [...mediaWarnings, ...(await this.checkHandoff(before, handoff))];
@@ -3887,6 +4012,8 @@ export class Kanban {
       const round = Math.max(1, this.reviewRound(fresh.id));
       const handoff = fresh.handoff ? JSON.parse(fresh.handoff) : {};
       let changes = {};
+      // It takes nothing but this verdict, so it holds whatever becomes of the merge.
+      if (verdict === 'accept') this.ordinaryWords.agreed(fresh, handoff, actor);
       if (verdict === 'accept' && landsLater(settings) && handoff.commit_sha) {
         // Accepted, but not done: it still has to land (see finishMerged). With its pull request open already, that is up to the git host.
         const note = role === 'director' && this.jobs.mergeOf(fresh)?.state === 'open' && this.jobs.landingNote(fresh, key);
@@ -3916,7 +4043,7 @@ export class Kanban {
         feedback: feedback.slice(0, 5000),
         changes,
       });
-      if (lesson) learned = this.lessons.saw(fresh.project_id, lesson, { taskId: fresh.id, by: actor });
+      if (lesson) learned = this.lessons.saw(fresh.project_id, lesson, { taskId: fresh.id, by: actor, person: !peer });
       return this.formatTask(this.taskRow(fresh.id));
     });
     this.emit('task.moved', task.project, task.key, { status: task.status, actor });
@@ -3930,7 +4057,8 @@ export class Kanban {
   // comment. It stays with the agent that submitted it, unless that agent left the running loop or the
   // round limit is reached: then it's unassigned and, in a loop, a planner rethinks it first (escalate).
   // Used by reviewTask, by the runner's failures, and for what people say on a pull request (outside: {host, url} of it). In a tx.
-  // conflictOnly: accepted work that only has to be merged again. That says nothing against it, so it counts toward no round limit.
+  // conflictOnly: accepted work that only has to be merged again, and wasn't sent back for that with this commit before. That says nothing
+  // against it, so it counts toward no round limit.
   sendBack(row, { actor, heading, feedback, outside = null, ts = now(), conflictOnly = false }) {
     const settings = this.settingsFor(row.project_id);
     const loop = this.loopRow(row.project_id);
@@ -3993,6 +4121,7 @@ export class Kanban {
 
   // Accepted work that is on the base branch now: merged by the runner, or by somebody on the git host. In a tx.
   finishMerged(row, handoff, ts) {
+    const failedFirst = (handoff.merged.checks ?? []).filter((c) => c.failed_first).map((c) => c.name);
     const stamps = statusTimestamps(row, 'done', ts);
     this.q(
       "UPDATE tasks SET status = 'done', handoff = ?, rework = 0, escalation = NULL, review_assignee = NULL, review_claimed_at = NULL, started_at = ?, completed_at = ?, updated_at = ? WHERE id = ?",
@@ -4000,7 +4129,7 @@ export class Kanban {
     this.placeInColumn(row.project_id, 'done', row.id);
     this.unshelve(row, 'done', 'agent');
     this.firstCheck.adopt(row, handoff);
-    this.log(row.project_id, row.id, taskKey(row), 'runner', 'merged', { sha: handoff.merged.sha, accepted_by: handoff.merged.accepted_by, machine: handoff.merged.machine, owner: handoff.merged.owner, ...(handoff.merged.proven_by && { proven_by: handoff.merged.proven_by }), ...(handoff.merged.via && (({ via, host, number, url, merged_by: by }) => ({ via, host, number, url, by }))(handoff.merged)), changes: { status: [row.status, 'done'] } });
+    this.log(row.project_id, row.id, taskKey(row), 'runner', 'merged', { sha: handoff.merged.sha, accepted_by: handoff.merged.accepted_by, machine: handoff.merged.machine, owner: handoff.merged.owner, ...(handoff.merged.proven_by && { proven_by: handoff.merged.proven_by }), ...(failedFirst.length && { failed_first: failedFirst }), ...(handoff.merged.via && (({ via, host, number, url, merged_by: by }) => ({ via, host, number, url, by }))(handoff.merged)), changes: { status: [row.status, 'done'] } });
   }
 
   // Someone fixed what kept a pull request from being opened (a login, say) and doesn't want to wait for the next try.
@@ -4517,15 +4646,16 @@ export class Kanban {
     return this.formatDecision(row);
   }
 
-  // The 10 most recent decisions tagged with one of the task's labels or its epic (key or title).
+  // decisions: the 10 most recent tagged with one of the task's labels or its epic (key or title). others: all the
+  // rest of the project's, untagged ones first, each group newest first.
   decisionsFor(row) {
     const wanted = new Set([...JSON.parse(row.labels), row.epic_key].filter(Boolean).map((t) => t.toLowerCase()));
     if (row.epic_id) wanted.add(this.q('SELECT title FROM tasks WHERE id = ?').get(row.epic_id).title.toLowerCase());
-    if (!wanted.size) return [];
-    return this.decisionRows('d.project_id = ?', row.project_id)
-      .map((r) => this.formatDecision(r))
-      .filter((d) => d.tags.some((t) => wanted.has(t.toLowerCase())))
-      .slice(0, 10);
+    const all = this.decisionRows('d.project_id = ?', row.project_id).map((r) => this.formatDecision(r));
+    const decisions = all.filter((d) => d.tags.some((t) => wanted.has(t.toLowerCase()))).slice(0, 10);
+    const carried = new Set(decisions);
+    const others = all.filter((d) => !carried.has(d));
+    return { decisions, others: [...others.filter((d) => !d.tags.length), ...others.filter((d) => d.tags.length)] };
   }
 
   // -------------------------------------------------------- import / export
@@ -4561,7 +4691,7 @@ export class Kanban {
         const { external_id: _, project: __, tasks: ___, ...fields } = item;
         const base = Object.fromEntries(Object.entries(fields).filter(([k]) => !LINKS.includes(k)));
         try {
-          const existing = this.q('SELECT id, updated_at FROM tasks WHERE project_id = ? AND external_id = ?').get(project.id, externalId);
+          const existing = this.q('SELECT id FROM tasks WHERE project_id = ? AND external_id = ?').get(project.id, externalId);
           if (existing) {
             if (base.type !== undefined && (base.type === 'epic') !== (this.taskRow(existing.id).type === 'epic')) {
               throw new ApiError(400, 'cannot turn a task into an epic (or back) by import');
@@ -4569,9 +4699,9 @@ export class Kanban {
             const { type, ...patch } = base;
             const row = this.taskRow(existing.id);
             const news = this.newsBeforeEdit(row, base, actor, role);
-            const after = this.applyTaskPatch(row, type === 'epic' ? patch : base, actor, { role });
+            const { task, changed } = this.patchTask(row, type === 'epic' ? patch : base, actor, { role });
             ids.set(externalId, existing.id);
-            (after.updated_at !== existing.updated_at ? out.updated : out.unchanged).push(withNews({ key: after.key, external_id: externalId }, news));
+            (changed ? out.updated : out.unchanged).push(withNews({ key: task.key, external_id: externalId }, news));
           } else {
             const status = base.status ?? (base.type === 'epic' ? 'todo' : undefined);
             const id = this.insertTask({ ...base, status, project: project.key, external_id: externalId }, actor, undefined, {
@@ -4601,10 +4731,9 @@ export class Kanban {
         if (!Object.keys(links).length) continue;
         try {
           const id = ids.get(externalId);
-          const before = this.q('SELECT updated_at FROM tasks WHERE id = ?').get(id).updated_at;
-          const after = this.applyTaskPatch(this.taskRow(id), links, actor, { role });
+          const { changed } = this.patchTask(this.taskRow(id), links, actor, { role });
           const entry = out.unchanged.find((u) => u.external_id === externalId);
-          if (after.updated_at !== before && entry) {
+          if (changed && entry) {
             out.unchanged = out.unchanged.filter((u) => u !== entry);
             out.updated.push(entry);
           }
@@ -5321,6 +5450,8 @@ export class Kanban {
       spent: row?.started_at ? this.scores.spentOnLoop(project.id, row.started_at) : { tokens: 0, cached_tokens: 0, cost_usd: 0, turns: 0 },
       seen: row ? JSON.parse(row.seen) : {},
       ...(out.length && { out_of_usage: out }),
+      ...(config.mode === 'lead' && { team: this.leadTeam.summary(row) }),
+      ...(row && this.leadTeam.of(row).limits && { person_limits: this.leadTeam.of(row).limits }),
       ...((settings.verification || landsLater(settings)) && { runner: { online: Boolean(this.jobs.online(project.key)), pending: this.jobs.pending(project.id) } }),
       board_summary: this.boardSummary(project.id),
     };
@@ -5372,7 +5503,7 @@ export class Kanban {
       const existing = this.loopRow(project.id);
       const participants =
         input.participants !== undefined
-          ? normParticipants(input.participants)
+          ? normParticipants(input.participants, JSON.parse(existing?.participants || '[]'))
           : existing
             ? JSON.parse(existing.participants || '[]')
             : [];
@@ -5404,6 +5535,8 @@ export class Kanban {
         ).run(project.id, goal, JSON.stringify(participants), JSON.stringify(config), iteration, startedAt, ts);
       }
       this.assertLeadMode(project, existing, 'running', config, participants);
+      if (role === 'director') this.leadTeam.gave(project.id, mergedInput, config, startedAt, { starts: resetIterations });
+      this.leadTeam.changed(project, existing, participants, actor, ts, { startedWith: text(input.started_with, 'started_with', { max: 4000 }) });
       // A worker that sat out left when its loop did, so what it said then says nothing about a fresh run. In one that is running, it still waits.
       if (resetIterations && existing && existing.status !== 'running') this.q("UPDATE project_loops SET out_of_usage = '{}' WHERE project_id = ?").run(project.id);
       if (config.mode === 'lead') this.firstCheck.settle(project);
@@ -5436,7 +5569,7 @@ export class Kanban {
         }
       }
       const participants =
-        patch.participants === undefined ? (existing ? JSON.parse(existing.participants || '[]') : []) : normParticipants(patch.participants);
+        patch.participants === undefined ? (existing ? JSON.parse(existing.participants || '[]') : []) : normParticipants(patch.participants, JSON.parse(existing?.participants || '[]'));
       const cfgPatch = { ...(patch.config ?? {}), ...patch };
       const before = existing ? JSON.parse(existing.config || '{}') : DEFAULT_LOOP_CONFIG;
       const config = normLoopConfig(cfgPatch, before);
@@ -5501,6 +5634,9 @@ export class Kanban {
         );
       }
       this.assertLeadMode(project, existing, nextStatus, config, participants);
+      if (role === 'director') this.leadTeam.gave(project.id, cfgPatch, config, startedAt);
+      const startedWith = text(patch.started_with, 'started_with', { max: 4000 });
+      if (patch.participants !== undefined || startedWith !== undefined) this.leadTeam.changed(project, existing, participants, actor, ts, { startedWith });
       this.runs.sync(project.id);
       if (nextStatus === 'running' && existing?.status !== 'running') this.q('UPDATE project_loops SET plan_state = NULL WHERE project_id = ?').run(project.id);
       this.log(project.id, null, null, actor, 'loop_updated', { status: nextStatus, ...(stopReason && { stop_reason: stopReason }) });
@@ -5508,6 +5644,24 @@ export class Kanban {
     });
     this.emit('loop.updated', loop.project, null, { loop_status: loop.status, actor });
     return loop;
+  }
+
+  // The participants that the lead decided on (staffing.js), read as any change of the team is. In a tx.
+  normSeats(seats, had, field) {
+    try {
+      return normParticipants(seats, had);
+    } catch (err) {
+      if (err instanceof ApiError) throw new ApiError(err.status, err.message.replace(/participants(\[0\])?/, field));
+      throw err;
+    }
+  }
+
+  setTeam(project, participants, actor, ts) {
+    const before = this.loopRow(project.id);
+    this.q('UPDATE project_loops SET participants = ?, updated_at = ? WHERE project_id = ?').run(JSON.stringify(participants), ts, project.id);
+    this.lead.assertCanLead(project, participants);
+    this.leadTeam.changed(project, before, participants, actor, ts);
+    this.runs.sync(project.id);
   }
 
   // Ends a loop as completed. In a tx.
@@ -5656,7 +5810,10 @@ export class Kanban {
         const { audit, ...open } = proposal;
         this.q('UPDATE project_loops SET completion_proposal = ? WHERE project_id = ?').run(JSON.stringify(open), project.id);
       }
-      if (!loop?.active_plan_agent || !same(loop.active_plan_agent, name)) return { released: false };
+      if (!loop?.active_plan_agent || !same(loop.active_plan_agent, name)) {
+        if (loop) this.leadTeam.turnOver(project, name, ts);
+        return { released: false };
+      }
       const state = JSON.parse(loop.plan_state ?? 'null');
       if (why && state) {
         state.repeats -= 1;
@@ -5666,6 +5823,7 @@ export class Kanban {
       this.q('UPDATE project_loops SET active_plan_agent = NULL, active_plan_at = NULL, plan_state = ?, updated_at = ? WHERE project_id = ?').run(state && JSON.stringify(state), ts, project.id);
       this.setEscalations(project.id, 'planning', why ? 'open' : 'cleared');
       this.log(project.id, null, null, name, 'plan_released', { ...(why && { interrupted: why }) });
+      this.leadTeam.turnOver(project, name, ts);
       return { released: true };
     });
   }
@@ -5731,7 +5889,9 @@ export class Kanban {
           throw new ApiError(409, `"${to}" is already a participant of the ${project.key} loop (${names})`, { participants });
         }
         if (seat < 0) throw new ApiError(409, `"${from}" is not a participant of the ${project.key} loop (${names})`, { participants });
-        participants[seat] = { ...participants[seat], agent: to };
+        // How the leaver was started says nothing about the newcomer.
+        const { cli, model, provider, ...kept } = participants[seat];
+        participants[seat] = { ...kept, agent: to, ...(!cli && provider && { provider }) };
       }
       const ts = now();
       // The why stays in the activity log: quoted in a resume note, an agent's own usage-limit error would
@@ -5956,6 +6116,67 @@ export class Kanban {
     return [...new Set([...this.submitters(row), row.assignee].filter(Boolean))];
   }
 
+  // Whether `agent` submitted a round of this task. What somebody else has as rework was given to them, and is no pin left over.
+  builtBefore(row, agent) {
+    return this.submitters(row).some((a) => same(a, agent)) || same(row.handoff ? JSON.parse(row.handoff).submitted_by : null, agent);
+  }
+
+  // For how long (awake, in ms) nobody has heard from `agent` in this project: it asked for no turn, wrote nothing and sent no heartbeat.
+  silentFor(project, loop, agent) {
+    const lower = agent.toLowerCase();
+    // Nothing is heard from these two while they last.
+    const audit = JSON.parse(loop?.completion_proposal ?? 'null')?.audit;
+    const plan = loop?.active_plan_agent && { agent: loop.active_plan_agent, at: loop.active_plan_at };
+    if ([audit, plan].some((turn) => turn?.agent && same(turn.agent, agent) && this.awake.since(turn.at) < AUDIT_MINUTES * 60_000)) return 0;
+    const claims = this.q(
+      `SELECT h.at, h.hold_ms FROM heard h JOIN tasks t ON t.id = h.task_id
+       WHERE t.project_id = ? AND ((t.status = 'in_progress' AND LOWER(t.assignee) = ?) OR (t.status = 'review' AND LOWER(t.review_assignee) = ?))`,
+    ).all(project.id, lower, lower);
+    if (claims.some((c) => c.hold_ms && this.awake.since(c.at) < c.hold_ms)) return 0;
+    const signs = [
+      JSON.parse(loop?.seen || '{}')[lower],
+      this.q('SELECT created_at AS at FROM activity WHERE project_id = ? AND LOWER(actor) = ? ORDER BY id DESC LIMIT 1').get(project.id, lower)?.at,
+      this.q('SELECT MAX(seen_at) AS at FROM lead_turns WHERE project_id = ? AND LOWER(agent) = ?').get(project.id, lower).at,
+      ...claims.map((c) => c.at),
+    ];
+    return Math.min(Infinity, ...signs.filter(Boolean).map((at) => this.awake.since(at)));
+  }
+
+  // For how long an author has been gone (ms), or 0 while it isn't. A loop that has just started or gone on gives everybody the time to ask.
+  goneFor(project, loop, agent) {
+    const silent = this.silentFor(project, loop, agent);
+    return silent < GONE_MS || this.sinceBegun(project) < GONE_MS ? 0 : silent;
+  }
+
+  // For how long (awake, in ms) the loop has run since it was started or changed.
+  sinceBegun(project) {
+    const began = this.q("SELECT created_at AS at FROM activity WHERE project_id = ? AND action IN ('loop_started', 'loop_updated') ORDER BY id DESC LIMIT 1").get(project.id)?.at;
+    return began ? this.awake.since(began) : Infinity;
+  }
+
+  // Why `agent` can take nothing in a running loop now, in words that follow its name, or '': it said so (rests.js), or it is gone.
+  away(project, loop, agent) {
+    if (loop?.status !== 'running') return '';
+    if (this.rests.outOfUsage(loop).some((o) => same(o.agent, agent))) return "can't work now";
+    const gone = this.goneFor(project, loop, agent);
+    if (!gone) return '';
+    return Number.isFinite(gone) ? `hasn't been heard from for ${idleFor(gone)}` : 'was never heard from';
+  }
+
+  // Whether `agent` is away for so long that the others go on without it: from when it couldn't work any more until it is due back, or for as long as
+  // nobody has heard from it.
+  awayLong(project, loop, agent) {
+    if (loop?.status !== 'running') return false;
+    const out = this.rests.outFor(loop, agent);
+    return (out || Math.min(this.goneFor(project, loop, agent), this.sinceBegun(project))) > LONG_AWAY_MS;
+  }
+
+  // Those of `agents` that can work now, or all of them if none can: whom it really waits for when each of them could do it.
+  whoCan(project, loop, agents) {
+    const here = agents.filter((agent) => !this.away(project, loop, agent));
+    return here.length ? here : agents;
+  }
+
   // When a rework task was last sent back to To Do.
   reworkSince(row) {
     return lastSendBack(this.commentsFor(row))?.at ?? row.updated_at;
@@ -5991,49 +6212,59 @@ export class Kanban {
     );
   }
 
-  // Whether some agent other than `authors` (including earlier builders and the prospective taker) may review.
-  canReviewRework(project, loop, authors, participants, settings) {
-    if (participants.length) return this.bets.canBeJudged(project, authors, participants);
-    const pool = this.reviewers.candidates(project.id, settings.reviewer_rule);
-    let names = pool?.names;
-    if (!this.reviewers.team()) {
-      const skip = new Set(['system', 'runner', 'anonymous', ...this.reviewers.directors]);
-      const seen = Object.keys(JSON.parse(loop?.seen || '{}')).filter((n) => !skip.has(n.toLowerCase()));
-      const base = names ?? this.q('SELECT DISTINCT actor FROM activity WHERE project_id = ?').all(project.id).map((r) => r.actor).filter((n) => !skip.has(n.toLowerCase()));
-      names = [...new Set([...base, ...seen])];
+  // The agents other than `authors` (earlier builders and the prospective taker) that may review.
+  reworkReviewers(project, loop, authors, participants, settings) {
+    let names = participants.filter((p) => p.roles.includes('review')).map((p) => p.agent);
+    if (!participants.length) {
+      names = this.reviewers.candidates(project.id, settings.reviewer_rule)?.names;
+      if (!this.reviewers.team()) {
+        const skip = new Set(['system', 'runner', 'anonymous', ...this.reviewers.directors]);
+        const seen = Object.keys(JSON.parse(loop?.seen || '{}')).filter((n) => !skip.has(n.toLowerCase()));
+        const base = names ?? this.q('SELECT DISTINCT actor FROM activity WHERE project_id = ?').all(project.id).map((r) => r.actor).filter((n) => !skip.has(n.toLowerCase()));
+        names = [...new Set([...base, ...seen])];
+      }
     }
-    return names.some((n) => this.bets.mayJudge(project, authors, n));
+    return names.filter((n) => this.bets.mayJudge(project, authors, n));
   }
 
-  // Whether `name` may take over a rework task pinned to `row.assignee`.
-  // Fresh-process workers remember nothing between turns, so takeover happens immediately when the author is busy or can't work.
-  // Open sessions keep the rework for the author for PREFERENCE_MS of awake time first. An author that can't implement in this loop (any
-  // more) would never get it, so nothing is kept for it. What somebody assigned to an outsider that didn't build it stays with that one.
+  // Whether `name` may take over a rework task pinned to `row.assignee`: only from somebody who built it. Who else has it was chosen.
+  // An author that can't work (out of usage, not heard from, or unable to implement in this loop) would keep it waiting, so then it is enough
+  // that somebody else may review it later. From one that is only busy, it isn't taken while no such reviewer is around, or the author would
+  // end up accepting its own task; nor by the last agent that could check independently what came of the bet.
+  // Fresh-process workers remember nothing between turns, so takeover happens immediately. Open sessions keep the rework for the author for
+  // PREFERENCE_MS of awake time first, unless that one is gone or can't implement in this loop (any more).
   checkReworkTakeover(project, loop, row, name, participants, settings) {
+    const key = taskKey(row);
     const author = row.assignee;
     const seat = participants.find((p) => same(p.agent, author));
     const builds = !participants.length || Boolean(seat?.roles.includes('implement'));
-    if (!builds && !this.submitters(row).some((a) => same(a, author))) return { ok: false, reason: `${taskKey(row)} is assigned to ${author}, who can't implement in this loop.` };
+    const no = (reason) => ({ ok: false, reason });
+    if (!this.builtBefore(row, author)) return no(`${key} is assigned to ${author}, ${builds ? "who didn't build it, so it stays there" : "who can't implement in this loop"}.`);
     const builders = this.reworkBuilders(row);
-    if (!this.canReviewRework(project, loop, [...builders, name], participants, settings)) {
+    const others = this.reworkReviewers(project, loop, [...builders, name], participants, settings);
+    if (!others.length) {
       const why = 'nobody else would be left to review it';
-      return { ok: false, reason: builds ? `${taskKey(row)} is kept for ${author} because ${why}.` : `${taskKey(row)} waits: ${author}, who built it, can't implement in this loop, and if ${name} did, ${why}.` };
+      return no(builds ? `${key} is kept for ${author} because ${why}.` : `${key} waits: ${author}, who built it, can't implement in this loop, and if ${name} did, ${why}.`);
     }
-    if (!builds) return { ok: true, previousAuthor: author, builders, why: seat ? 'not an implementer in this loop' : 'no longer in this loop' };
-    const busy = this.agentBusy(project, loop, author);
-    const out = !busy && this.rests.outOfUsage(loop).find((o) => same(o.agent, author));
-    if (!busy && !out) {
-      return { ok: false, reason: `${taskKey(row)} is kept for ${author} while it is free.` };
+    const yes = (why) => ({ ok: true, previousAuthor: author, builders, why });
+    if (!builds) return yes(seat ? 'not an implementer in this loop' : 'no longer in this loop');
+    const resting = this.rests.outOfUsage(loop);
+    const out = resting.find((o) => same(o.agent, author));
+    const gone = this.goneFor(project, loop, author);
+    if (!out && !gone) {
+      if (!this.agentBusy(project, loop, author)) return no(`${key} is kept for ${author} while it is free.`);
+      if (!others.some((n) => !resting.some((o) => same(o.agent, n)) && this.silentFor(project, loop, n) < GONE_MS)) {
+        return no(`${key} is kept for ${author} because whoever else could review it (${others.slice(0, 3).join(', ')}${others.length > 3 ? ', …' : ''}) can't work now or hasn't been heard from for ${GONE_MS / 60_000} minutes.`);
+      }
+      const bet = this.loopConfig(loop).mode === 'lead' && this.results.lastToCheck(row, name);
+      if (bet) return no(`${key} is kept for ${author}, who is only busy: ${name} is the last agent here that could check what came of ${bet} without having built a part of it.`);
     }
     const freshAuthor = Array.isArray(this.looks.known(project.id, author));
-    if (!freshAuthor) {
+    if (!gone && !freshAuthor) {
       const elapsed = this.awake.since(this.reworkSince(row));
       if (elapsed < PREFERENCE_MS) {
         const left = Math.max(1, Math.ceil((PREFERENCE_MS - elapsed) / 60_000));
-        return {
-          ok: false,
-          reason: `${taskKey(row)} is kept for ${author} for ${left} more minute${left === 1 ? '' : 's'} (up to ${PREFERENCE_MS / 60_000} minutes) because it runs in an open session and still has the context.`,
-        };
+        return no(`${key} is kept for ${author} for ${left} more minute${left === 1 ? '' : 's'} (up to ${PREFERENCE_MS / 60_000} minutes) because it runs in an open session and still has the context.`);
       }
     }
     const outWhy = {
@@ -6044,12 +6275,9 @@ export class Kanban {
       missing: "can't be started",
       uncapped: 'missing a spending limit',
     };
-    return {
-      ok: true,
-      previousAuthor: author,
-      builders,
-      why: busy ? 'busy with other work' : (outWhy[out.why] ?? "can't work right now"),
-    };
+    if (out) return yes(outWhy[out.why] ?? "can't work right now");
+    if (gone) return yes(Number.isFinite(gone) ? `not heard from for ${idleFor(gone)}` : 'never heard from');
+    return yes('busy with other work');
   }
 
   // Deterministic turn dispatcher for autonomous loops. Supports SSE-backed long-polling via wait_seconds.
@@ -6070,7 +6298,10 @@ export class Kanban {
         const settings = readSettings(project);
         const row = this.loopRow(project.id);
         // Its last turn is over, also when it gets no other because the loop was paused or stopped meanwhile.
-        if (row) this.rests.stopClock(project.id, name, now());
+        if (row) {
+          this.rests.stopClock(project.id, name, now());
+          this.leadTeam.turnOver(project, name, now());
+        }
         if (!row || row.status !== 'running') {
           return {
             _kind: 'stop',
@@ -6103,7 +6334,7 @@ export class Kanban {
             loop: this.formatLoop(project, fresh),
           };
         }
-        const roles = mine?.roles ?? LOOP_ROLES;
+        const roles = mine?.roles ?? USUAL_ROLES;
         const seen = { ...JSON.parse(fresh.seen), [name.toLowerCase()]: ts };
         this.q('UPDATE project_loops SET seen = ? WHERE project_id = ?').run(JSON.stringify(seen), project.id);
 
@@ -6118,7 +6349,10 @@ export class Kanban {
         } else if (!fresh.active_plan_agent) this.setEscalations(project.id, 'planning', 'open');
 
         const leading = config.mode === 'lead';
-        if (leading) this.updates.ran(project.id);
+        if (leading) {
+          this.updates.ran(project.id);
+          this.leadTeam.tidy(project, ts);
+        }
         this.rests.asks(project, fresh, name, ts);
         if (!leading && fresh.iteration >= config.max_iterations) {
           return pause(`Reached max_iterations (${config.max_iterations}). Review progress and resume or increase max_iterations.`);
@@ -6126,9 +6360,12 @@ export class Kanban {
         const over = this.overBudget(project, fresh, config);
         if (over) return pause(over);
         if (leading) {
+          this.rounds.settle(project, ts);
           this.rests.settle(project, fresh, ts);
           const spent = this.rests.forBudget(project, config, ts);
           if (spent) return { _kind: 'wait', projectKey: project.key, reason: this.rests.say(spent), rest: spent };
+          // Whoever asks, so that a change of the team is looked at also when none that plans can work. Then all of the above is read again.
+          if (this.staffing.settle(project, ts)) return { _kind: 'wait', projectKey: project.key, reason: 'The team has just changed. Ask again.' };
         }
         // Without a check that has to pass, making one comes before all other work.
         const first = leading ? this.firstCheck.settle(project) : null;
@@ -6160,7 +6397,7 @@ export class Kanban {
         const asked = { name, roles, participants, limits: Looks.limitsOf(options.isolated), looks: config.look_turns, ttlMinutes: config.claim_ttl_minutes, planning: Boolean(fresh.active_plan_agent), ts };
         const leadStep = (turn) => turn && { _kind: 'lead', projectKey: project.key, turnId: turn.id, iteration: turn.again ? fresh.iteration : bump() };
         if (leading) {
-          const step = leadStep(this.lead.next(project, asked));
+          const step = leadStep(this.lead.next(project, asked)) ?? leadStep(this.lead.staffing(project, asked));
           if (step) return step;
         } else {
           this.looks.heard(project.id, name, asked.limits);
@@ -6363,7 +6600,7 @@ export class Kanban {
         } else if (summary.blocked_todo > 0) {
           reason = `${summary.blocked_todo} task(s) in To Do are blocked by dependencies or prerequisites.`;
         } else if (leading && allActiveDrained) {
-          reason = this.lead.waiting(project.id);
+          reason = `${this.lead.waiting(project.id)}${this.rounds.say(project.id)}`;
         }
         const rest = leading && allActiveDrained ? this.rests.current(project.id) : null;
         return { _kind: 'wait', projectKey: project.key, reason: `${reason}${this.rests.sayOut(this.loopRow(project.id))}`, rest };
@@ -6414,7 +6651,7 @@ export class Kanban {
             (task.workspace ? `${task.workspace.rule} ` : '') +
             (task.lessons ? 'Follow the lessons: they come from earlier reviews in this project. ' : '') +
             (runnerChecks
-              ? `Tick each criterion with check_criteria (with evidence), run only the tests that cover your change${optionalChecksClause(optionalChecks)}, commit your changes, and call submit_for_review. Pass the commit: ${runnerChecksText(runnerChecks)} `
+              ? `Tick each criterion with check_criteria (with evidence), run only the tests that cover your change${optionalChecksClause(optionalChecks)}, commit your changes, and call submit_for_review. Pass the commit: ${runnerChecksText(runnerChecks)}${quickChecksText(runnerChecks, task.quick_checks)} `
               : 'Tick each criterion with check_criteria (with evidence), run the briefing checks, commit your changes, and call submit_for_review. ' +
                 (settings.verification ? 'Pass the commit: a runner checks exactly that commit in a clean checkout, and sends it straight back if a check fails. ' : '')) +
             'Then call loop_next_turn again.',

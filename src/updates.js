@@ -255,11 +255,11 @@ export class Updates {
     return { label: `${project.key}-${number}`, task: `${project.key}-${number}` };
   }
 
-  // Whether users got a bet in this time that was built before, by a tag or because somebody said so.
+  // Whether users got a bet in this time that was built before: by a tag, with a round, or because somebody said so.
   reachedIn({ project, from, until }, bet) {
     const hands = JSON.parse(bet.in_hands ?? 'null');
     const seen = hands && (hands.seen ?? hands.at);
-    return this.kanban.results.inHandsWhen(project.id) !== 'merged' && seen >= from && seen < until ? hands : null;
+    return !this.kanban.results.atOnce(project.id) && seen >= from && seen < until ? hands : null;
   }
 
   headline({ project, from, until }, { changes, results, reached }) {
@@ -267,8 +267,7 @@ export class Updates {
     const n = (kind) => results.filter((r) => r.result === kind).length;
     const said = [n('helped') && `${plural(n('helped'), 'bet')} helped`, n('not_enough') && `${plural(n('not_enough'), 'bet')} helped too little`, n('no_help') && `${plural(n('no_help'), 'bet')} didn't help`, n('cant_tell') && `for ${plural(n('cant_tell'), 'bet')} nobody can tell`].filter(Boolean);
     const outcome = said.length ? ` Of what was built, ${said.join(', ')}.` : '';
-    const merged = this.kanban.results.inHandsWhen(project.id) === 'merged';
-    const has = merged ? `, and your users have ${changes.length === 1 ? 'it' : 'them'}` : '';
+    const has = this.kanban.results.atOnce(project.id) ? `, and your users have ${changes.length === 1 ? 'it' : 'them'}` : '';
     const got = reached.length ? ` Your users got ${plural(reached.length, 'bet')} that ${reached.length === 1 ? 'was' : 'were'} built.` : '';
     // where: " in Water log", or nothing where the name stands beside it.
     const say = (where) =>
@@ -303,7 +302,7 @@ export class Updates {
   // Finished work: once for each bet, with what came of it if that is known by now, and each other task by itself.
   changed(at, tasks, bets, results, told) {
     const { project, until, cut } = at;
-    const how = this.kanban.results.inHandsWhen(project.id);
+    const atOnce = this.kanban.results.atOnce(project.id);
     const items = [];
     for (const bet of bets) {
       const mine = tasks.filter((t) => t.epic_id && t.epic_id === bet.epic_id);
@@ -316,7 +315,7 @@ export class Updates {
       const state = bet.state === 'stopped' && bet.built_at ? 'built' : bet.state;
       const some = ['accepted', 'stopped'].includes(state);
       const built = some ? ` ${It ? `${It}: ` : ''}${plural(done, 'task')} done${state === 'stopped' ? '. Then it was stopped.' : ' so far.'}` : state === 'built' && It ? ` ${It} is built.` : '';
-      const hands = reached ? ` Users have ${It && !built ? lower(It) : 'it'} now${reached.tag ? ` (${reached.tag})` : ''}.` : how !== 'merged' && state === 'built' && !bet.in_hands ? " Users don't have it yet." : '';
+      const hands = reached ? ` Users have ${It && !built ? lower(It) : 'it'} now${reached.tag ? ` (${reached.tag})` : ''}.` : !atOnce && state === 'built' && !bet.in_hands ? " Users don't have it yet." : '';
       const result = results.findLast((r) => r.bet.id === bet.id);
       if (result) {
         told.add(result);
@@ -455,9 +454,11 @@ export class Updates {
     const lead = { label: 'Lead view', view: 'lead' };
     // One that is broken for a reason that nobody foresaw has only what it said to go by.
     // What to do is never cut, since half of it is of no use. Agents of one CLI mostly need the same thing done, once.
-    const out = Map.groupBy(this.kanban.rests.outOfUsage(loop).filter((o) => o.fix || o.why === 'broken'), (o) => JSON.stringify(o.fix ? [o.why === 'signed_out', o.fix] : [o.reason]));
+    const out = Map.groupBy(this.kanban.rests.outOfUsage(loop).filter((o) => o.fix || ['broken', 'refused'].includes(o.why)), (o) => JSON.stringify(o.why === 'refused' ? [o.why, o.reason, o.fix] : o.fix ? [o.why === 'signed_out', o.fix] : [o.reason]));
     const items = [...out.values()].map((all) => {
       const [{ why, fix, reason }] = all;
+      // Somebody wanted it in the team, and what to do makes no sense without what is wrong.
+      if (why === 'refused') return { text: `${names(all.map((o) => o.agent))} ${all.length > 1 ? "aren't" : "isn't"} started: ${stop(cut(reason || 'nobody said why', 260))}${fix ? ` To put that right: ${stop(flat(fix))}` : ''}`, refs: [lead] };
       const who = `${names(all.map((o) => o.agent))} can't work now`;
       const [they, only] = all.length > 1 ? ['they are', 'only try'] : ['it is', 'only tries'];
       return { text: fix ? `${who}${why === 'signed_out' ? `, because ${they} signed out` : ''}. To put that right: ${stop(flat(fix))}` : `${who}, and ${only} again now and then: ${stop(cut(reason || 'nobody said why', 260))}`, refs: [lead] };

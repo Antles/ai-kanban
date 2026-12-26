@@ -1,6 +1,7 @@
 // Pull requests for accepted work: which git hosts there are, and what a pull request says. The board only writes the text. The
 // runner pushes and talks to the git host (scripts/git-hosts.js), with a login that stays on its machine.
 import { withoutHidden } from './hidden-text.js';
+import { privateFinder, withoutPrivate } from './private.js';
 
 export const GIT_HOSTS = {
   github: { label: 'GitHub', pull: 'pull request' },
@@ -46,6 +47,28 @@ export function quiet(markdown) {
     at = code.index + all.length;
   }
   return (out + harmless(text.slice(at))).trim();
+}
+
+const unmarked = (text) => text.replaceAll('<!-- -->', '');
+
+// What somebody wrote, without what is private (about: as for privateFinder in private.js), and not harmless on a git host yet: whatever cuts it comes
+// first, and quiet() last. Its marks would hide a name such as @app/ui, "App #2" or, after "Fixes", APP-12; and a comment that it takes out can stand
+// in the middle of one, so that goes before the names are looked for. Text that has been through quiet() is fine too.
+export function cleaned(markdown, about) {
+  const find = privateFinder(about);
+  return withoutPrivate(unmarked(quiet(markdown)), about)
+    .split('\n')
+    .map((line) => (find(line) ? '(left out)' : line))
+    .join('\n');
+}
+export const forHost = (markdown, about) => quiet(cleaned(markdown, about));
+
+// Without these subjects of commits, where it quotes them. One of a single word, or a short one, says nothing and could be anywhere.
+export function withoutSubjects(markdown, subjects) {
+  const quotes = subjects.map((s) => unmarked(s).trim().split(/\s+/)).filter((words) => words.length > 1 && words.join(' ').length >= 8);
+  if (!quotes.length) return markdown;
+  const any = quotes.sort((a, b) => b.join(' ').length - a.join(' ').length).map((words) => words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+'));
+  return quiet(unmarked(markdown).replace(new RegExp(any.join('|'), 'giu'), '(what a commit says that stays here)'));
 }
 
 // At most max characters, up to the end of a line, without leaving a code block open.
@@ -96,6 +119,27 @@ export function pullRequestText(task) {
   const foot = `*Opened by AI Kanban for ${task.key}.*`;
   const body = cut(parts.filter(Boolean).join('\n\n'), MAX_BODY - 200);
   return { title: `${task.key}: ${oneLine(task.title, 200)}`, body: `${BODY_START}\n${body}\n\n${foot}\n${BODY_END}` };
+}
+
+// The commits of a round that no task brought: {sha, subject} each, and past the first ones only how many more there are.
+const countOf = (loose) => loose.reduce((n, c) => n + (c.sha ? 1 : Number(/\d+/.exec(c.subject)?.[0] ?? 1)), 0);
+function looseText(loose, held) {
+  if (!loose.length) return '';
+  const n = countOf(loose);
+  const said = held
+    ? `${n === 1 ? 'One commit' : `${n} commits`}. The history of this round stays on the machine that the lead works on, so what ${n === 1 ? 'it says' : 'they say'} isn't repeated here. The files are those that were checked and reviewed.`
+    : loose.map((c) => `- ${c.sha ? `\`${c.sha}\` ` : ''}${c.subject}`).join('\n');
+  return `### Commits that belong to no task\n\n${said}`;
+}
+
+// The body of the pull request of a lead's round (rounds.js), whose parts are harmless on a git host already. The runner puts them together:
+// only it can tell which tasks the main branch has already, and what of the text is private on its machine. tasks: [{text}], those that the round
+// brings. held: the commits themselves don't go to the git host, and so nothing here says what is in their messages.
+export function roundBody({ intro, review, loose = [], held = false }, tasks) {
+  const subjects = held ? loose.filter((c) => c.sha).map((c) => c.subject) : [];
+  const brings = withoutSubjects(tasks.map((t) => t.text).join('\n'), subjects);
+  const parts = [intro, tasks.length && `### What it brings\n\n${brings}`, looseText(loose, held), review && withoutSubjects(review, subjects)];
+  return `${BODY_START}\n${cut(parts.filter(Boolean).join('\n\n'), MAX_BODY)}\n\n*Opened by AI Kanban.*\n${BODY_END}`;
 }
 
 // ---------------------------------------------------------------- the other way: from the git host to an agent

@@ -81,6 +81,7 @@ To rehearse without publishing, run the Release workflow by hand from the Action
 | `src/awake.js`, `scripts/awake.js` | Time asleep doesn't count. Compare times with `awake.since`, and end a program with `afterAwake`, whenever something runs out because nobody was heard |
 | `scripts/processes.js`, `scripts/files.js` | Finding a process again that was written down, and files that are written whole or not at all. Never end a process by its number alone |
 | `scripts/at-login.js`, `scripts/turn-note.js` | A lead that starts at login (launchd), and what it was doing when it was killed. The tests use `test/fake-launchctl.js` and never the real launchd |
+| `scripts/lead-exam.js`, `scripts/exam-board.js`, `scripts/exam-review.js` | The exam that scores versions of the lead on frozen cases ([how it works](docs/design/lead.md#15-the-exam-is-this-version-of-the-lead-better-than-the-last-one)). A change in the last two makes it another exam. Never make it in the same round as a change of what it judges |
 | `scripts/agents.js`, `scripts/text-protocol.js` | Which CLIs, and how the ones without MCP take part |
 | `scripts/lead-folder.js`, `scripts/pages.js` | Where the lead's turns run, and how the pages they cite get there. What each CLI is held to is `limits` in `scripts/agents.js`: when you change it, try the real CLI with a prompt that asks it to get out |
 | `scripts/release.js`, `release/`, `.github/workflows/release.yml` | Releases and the offline bundle |

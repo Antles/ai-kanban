@@ -132,7 +132,7 @@ test('a bet without evidence that holds, an expected change or a way to check it
   await refused(choice([bet(refs, { evidence: refs })]), /what the product does about this today/);
   await refused(choice([bet(refs, { expected: '<!-- nothing to see -->' })]), /expected:/);
   await refused(choice([bet(refs, { measured_in: 'history', counted_by: counted })]), /counted_by: a finding with counted: true/);
-  await refused(choice([bet(refs, { kind: 'experiment', turns: 32 })]), /turns: .*from 1 to 20/, /outcomes: an experiment says/);
+  await refused(choice([bet(refs, { kind: 'experiment', turns: 201 })]), /turns: .*from 1 to 200/, /outcomes: an experiment says/);
   await refused(choice([bet(refs, { big: true })]), /smallest: it is big/);
   await refused({ bets: [bet(refs)] }, /ranking:/, /not_picked:/);
   await refused({}, /nothing: there is no bet, so say why/);
@@ -235,6 +235,129 @@ test('a bet that only copies a competitor is sent back, reworked once, and dropp
   const over = await betOf(key, 'B-001');
   assert.match(over.ended.why, /Sent back 2 times.*Still nobody asks/);
   assert.equal(over.epic, undefined);
+});
+
+// ann's bet, which bob sent back. cat plans too.
+const PLANNERS = [{ agent: 'ann', roles: ['plan', 'implement'] }, { agent: 'cat', roles: ['plan', 'implement'] }, { agent: 'bob', roles: ['review'] }];
+async function returned(participants = PLANNERS, by = 'bob') {
+  const { key, refs } = await proposed({ participants });
+  assert.equal((await answer(await next(key, by), by, verdict('change', { reason: 'Say which tests' }))).body.state, 'proposed');
+  return { key, refs };
+}
+const cantWork = async (key, agent, extra = {}) => {
+  const res = await post(`/api/projects/${key}/loop/resting`, { agent, until: new Date(Date.now() + 3_600_000).toISOString(), reason: 'usage limit', ...extra }, agent);
+  assert.equal(res.status, 200, res.body.error);
+};
+// Nobody has heard from `agent` for so long, in a loop that has run for longer.
+const silent = (key, agent, minutes) => {
+  const { id } = s.app.kanban.projectRow(key);
+  const at = (m) => new Date(Date.now() - m * 60_000).toISOString();
+  sql("UPDATE activity SET created_at = ? WHERE project_id = ? AND action IN ('loop_started', 'loop_updated')", at(minutes + 60), id);
+  sql('UPDATE activity SET created_at = ? WHERE project_id = ? AND actor = ?', at(minutes), id, agent);
+  sql('UPDATE lead_turns SET seen_at = ? WHERE project_id = ? AND agent = ?', at(minutes), id, agent);
+  sql('UPDATE project_loops SET seen = json_set(seen, ?, ?) WHERE project_id = ?', `$.${agent}`, at(minutes), id);
+};
+
+test('a bet that was sent back goes to another agent that plans while its author can not work', async () => {
+  const ways = [
+    [(key) => cantWork(key, 'ann'), /^Sent back\. It waits for cat to rework it, as ann can't work now\.$/],
+    [(key) => cantWork(key, 'ann', { why: 'broken', reason: '5 turns in a row came to nothing' }), /^Sent back\. It waits for cat to rework it, as ann can't work now\.$/],
+    [(key) => silent(key, 'ann', 45), /^Sent back\. It waits for cat to rework it, as ann hasn't been heard from for 45 minutes\.$/],
+  ];
+  for (const [away, words] of ways) {
+    const { key, refs } = await returned();
+    assert.equal((await next(key, 'cat')).action, 'wait', 'ann is there');
+    await away(key);
+    assert.match((await betOf(key, 'B-001')).now, words);
+    assert.equal((await next(key, 'bob')).action, 'wait', 'bob only reviews');
+    const turn = await next(key, 'cat');
+    assert.equal(turn.action, 'choose', turn.reason);
+    assert.match(turn.question, /sent B-001 back/);
+    assert.equal(turn.bet.challenge.reason, 'Say which tests');
+    assert.equal((await betOf(key, 'B-001')).now, 'Sent back. cat is reworking it.');
+    const author = await next(key, 'ann');
+    assert.equal(author.action, 'wait', 'ann is back too late: one of them is enough');
+    assert.match(author.reason, /B-001: Sent back\. cat is reworking it\./);
+    assert.equal((await answer(turn, 'cat', { bet: bet(refs, { title: 'The report names the tests that did not run' }) })).status, 200);
+    assert.match((await betOf(key, 'B-001')).now, /another agent than ann and cat to challenge it/);
+    assert.equal((await next(key, 'cat')).action, 'wait', 'it wrote a version, so it does not judge it');
+    assert.equal((await next(key, 'bob')).action, 'challenge');
+  }
+});
+
+test('an author that can work gets its own bet back, also when it is busy or was away', async () => {
+  const { key } = await returned();
+  const own = 'Sent back. It waits for ann to rework it.';
+  assert.equal((await betOf(key, 'B-001')).now, own);
+  const other = await next(key, 'cat');
+  assert.equal(other.action, 'wait');
+  assert.ok(other.reason.includes(`B-001: ${own}`), other.reason);
+  const work = await task(key);
+  await post(`/api/tasks/${work.key}/claim`, {}, 'ann');
+  assert.equal((await next(key, 'cat')).action, 'wait', 'ann is only busy');
+  await post(`/api/tasks/${work.key}/submit`, { summary: 'Done' }, 'ann');
+  // Away, and back before anybody asked.
+  await cantWork(key, 'ann');
+  const turn = await next(key, 'ann');
+  assert.equal(turn.action, 'choose');
+  assert.match(turn.question, /sent B-001 back/);
+  assert.equal((await betOf(key, 'B-001')).now, 'Sent back. ann is reworking it.');
+  assert.equal((await next(key, 'cat')).action, 'wait');
+});
+
+test('a bet that was sent back stays with its author while nobody could judge what another agent makes of it', async () => {
+  // bob is the only one that could judge a version of cat's. He may be away for longer than ann.
+  const { key } = await returned();
+  await cantWork(key, 'ann');
+  await cantWork(key, 'bob', { until: new Date(Date.now() + 72 * 3_600_000).toISOString() });
+  const held = await next(key, 'cat');
+  assert.equal(held.action, 'wait');
+  assert.match(held.reason, /B-001: Sent back\. It waits until ann is back to rework it\. cat can do that once bob is back to judge it\./);
+  await next(key, 'bob');
+  assert.equal((await next(key, 'cat')).action, 'choose', 'bob is back');
+
+  // cat is the one who judges.
+  const two = await returned([{ agent: 'ann', roles: ['plan', 'implement'] }, { agent: 'cat', roles: ['plan', 'review'] }], 'cat');
+  await cantWork(two.key, 'ann');
+  assert.equal((await next(two.key, 'cat')).action, 'wait');
+  assert.equal((await betOf(two.key, 'B-001')).now, 'Sent back. It waits until ann is back to rework it.');
+
+  // Both that may are away: the first one back gets it.
+  const both = await returned();
+  await cantWork(both.key, 'ann');
+  await cantWork(both.key, 'cat');
+  assert.equal((await betOf(both.key, 'B-001')).now, 'Sent back. It waits until ann or cat is back to rework it.');
+  assert.equal((await next(both.key, 'cat')).action, 'choose');
+});
+
+test('a bet whose author left the loop names nobody who is not there', async () => {
+  const { key } = await returned();
+  const team = async (participants) => assert.equal((await s.director('PATCH', `/api/projects/${key}/loop`, { participants })).status, 200);
+  await team(PLANNERS.slice(1));
+  assert.equal((await betOf(key, 'B-001')).now, "Sent back. It waits for cat to rework it, as ann doesn't plan here any more.");
+  await cantWork(key, 'bob');
+  assert.equal((await next(key, 'cat')).action, 'choose', 'ann never comes back, so it need not wait for bob either');
+
+  const last = await returned();
+  const res = await s.director('PATCH', `/api/projects/${last.key}/loop`, { participants: [{ agent: 'cat', roles: ['plan', 'review'] }, { agent: 'dan', roles: ['review'] }] });
+  assert.equal(res.status, 200, res.body.error);
+  assert.match((await betOf(last.key, 'B-001')).now, /It waits for cat to rework it/, 'dan can judge it');
+});
+
+test('a challenge says who is at it, and whom it waits for when only one may judge and is away', async () => {
+  const { key } = await proposed({ participants: PLANNERS });
+  await cantWork(key, 'bob');
+  assert.equal((await betOf(key, 'B-001')).now, 'It waits until bob is back to challenge it.');
+  const wait = await next(key, 'cat');
+  assert.equal(wait.action, 'wait', 'cat does not review');
+  assert.match(wait.reason, /B-001: It waits until bob is back to challenge it\. bob is out of usage until about/);
+  assert.equal((await next(key, 'bob')).action, 'challenge');
+  assert.equal((await betOf(key, 'B-001')).now, 'bob is challenging it.');
+
+  const more = await proposed({ participants: [...PLANNERS, { agent: 'dan', roles: ['review'] }] });
+  await cantWork(more.key, 'bob');
+  assert.equal((await betOf(more.key, 'B-001')).now, 'It waits for another agent than ann to challenge it.');
+  assert.equal((await next(more.key, 'dan')).action, 'challenge');
 });
 
 test('a bet is only accepted while everything it rests on still holds', async () => {
@@ -393,6 +516,24 @@ test('the choosing turn is told beforehand what the board refuses as a fix', asy
     assert.match(turn.guidance, said, `said before ${error}`);
   }
   assert.equal((await answer(turn, 'ann', { nothing: 'Nothing to fix' })).status, 200, 'without fixes');
+});
+
+test("of a choice's long texts only what is saved is named as cut, and what has to be exact is refused", async () => {
+  const { key, refs } = await lead();
+  const turn = await next(key, 'ann');
+  const long = 'word '.repeat(500).trim();
+  const experiment = (extra) => bet(refs, { kind: 'experiment', outcomes: [{ if: long, then: 'Use it' }, { if: long }, { if: 'It does not', then: long }], ...extra });
+  const exact = await answer(turn, 'ann', choice([experiment({ measure: long })]));
+  assert.equal(exact.status, 400);
+  assert.match(exact.body.missing.join('\n'), /bets\[0\]\.measure is too long \(at most 1500 characters, it has 2499\)/);
+  // This bug has no quote, so it isn't written down.
+  const res = await answer(turn, 'ann', choice([experiment()], { bugs_seen: [{ title: 'Half a thought', claim: long, file: 'src/list.js' }] }));
+  assert.equal(res.status, 200, res.body.error);
+  assert.equal(res.body.cut, 'Cut to fit: bets[0].outcomes[0].if (2499 characters, at most 400), bets[0].outcomes[2].then (2499 characters, at most 400).');
+  const check = await next(key, 'bob');
+  const how = await answer(check, 'bob', verdict('accept', { starting_point: { is: '2 of 10', how: long } }));
+  assert.equal(how.status, 400);
+  assert.match(how.body.missing.join('\n'), /starting_point\.how is too long/);
 });
 
 test('a bug that the choosing turn sees itself becomes a finding, and one that is not written down does not send the choice back', async () => {
@@ -709,7 +850,11 @@ test('with 500 tasks in the backlog, what a choosing turn sends stays under 40,0
 });
 
 // A lead with `count` checked findings of about 850 characters, and by default a dozen built bets, 30 open tasks and a long brief.
+// The projects of earlier tests are loops with the same agents, and a choosing turn names each of them (other_loops). A test about the size of
+// that turn ends them first, or it would depend on how many tests ran before it.
+const alone = () => sql("UPDATE project_loops SET status = 'stopped' WHERE status = 'running'");
 async function crowded(count = 12, { built = 12, open = 30, part = 1500 } = {}) {
+  alone();
   const { key } = await lead({ kinds: [] });
   const words = (word, size) => `${word} `.repeat(size).slice(0, size).trim();
   for (const name of ['users', 'value', 'different', 'alternatives']) await s.director('PATCH', `/api/projects/${key}/brief`, { [name]: words('builders', part) });
@@ -1053,6 +1198,7 @@ test('the choosing turn sees what is under way with its files, and none of it ca
 });
 
 test('with very much under way, the choosing turn still has room for the evidence', async () => {
+  alone();
   const { key, epic } = await accepted();
   const first = await task(key, epic);
   const long = Array.from({ length: 9 }, (_, i) => `src/${'deep/'.repeat(20)}file-${i}.js`);
@@ -1213,7 +1359,7 @@ test('a long queue is for the lead to weigh: the board lets it choose, and it ca
   for (const no of [8, -1, 2.5, 'soon']) assert.match((await answer(turn, 'ann', later(no))).body.error, /later\.at_most_unfinished: .* a whole number from 0 to 7/);
   assert.equal((await answer(turn, 'ann', later(6))).status, 200);
 
-  const said = /ann chooses again once at most 6 tasks are unfinished: The report needs a bet, but 8 tasks wait for bob/;
+  const said = /The lead chooses again once at most 6 tasks are unfinished: The report needs a bet, but 8 tasks wait for bob/;
   const accept = async () => {
     const { task: t } = await next(key, 'bob');
     assert.equal((await post(`/api/tasks/${t.key}/review`, { verdict: 'accept', comment: 'Tried it' }, 'bob')).status, 200);
@@ -1325,7 +1471,7 @@ test('"later" does not wait for good for work that only a person can move, nor f
   const gone = await lead({ kinds: ['use'] });
   await handIn((await task(gone.key)).key, 'ann');
   await answer(await next(gone.key, 'ann'), 'ann', { later: 'First this' });
-  assert.match((await leadOf(gone.key)).now, /ann chooses again once every task is finished: First this/);
+  assert.match((await leadOf(gone.key)).now, /The lead chooses again once every task is finished: First this/);
   await s.director('PATCH', `/api/projects/${gone.key}/findings/F-001`, { state: 'wrong', reason: 'Looked again' });
   assert.doesNotMatch((await leadOf(gone.key)).now, /chooses again/);
   await s.director('PATCH', `/api/projects/${gone.key}/loop`, { config: { look_turns: 1 } });

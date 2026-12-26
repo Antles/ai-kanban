@@ -6,6 +6,7 @@ import { isBet } from './bets.js';
 import { FINDING_KINDS } from './findings.js';
 import { BRIEF_PARTS, LOOP_MODES } from './lead.js';
 import { TOOLS as ACCESS } from './access.js';
+import { shortBoard } from './big-board.js';
 import { currentRequest, withRule } from './caller.js';
 
 const SUPPORTED_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
@@ -13,6 +14,8 @@ const SUPPORTED_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const CONTENT = Symbol('mcp content');
 // Larger images are too big to inline for the model; the tool points at the URL instead.
 const MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
+// A longer board than this is answered short: Claude Code would save it to a file.
+const LONG_BOARD = 50_000;
 // For the tools that hand out briefings: Claude Code saves a longer answer than 50,000 characters to a file unless the tool says so.
 const BRIEFING = { 'anthropic/maxResultSizeChars': 100_000 };
 
@@ -29,12 +32,12 @@ const taskFields = {
     type: 'string',
     enum: STATUSES,
     description:
-      'Agents change status only through its door: in_progress by claiming (409), review by submit_for_review (409), done by the holder (see move_task). Never on a task another agent holds (403). New tasks start in backlog or todo.',
+      'Agents: in_progress only by claiming, review by submit_for_review, done by the holder (see move_task). Never on a task another agent holds. New tasks start in backlog or todo.',
   },
   priority: {
     type: 'string',
     enum: [...PRIORITIES].reverse(),
-    description: 'Columns sort highest first and claim_next_task hands out work in that order.',
+    description: "Columns, claim_next_task and the runner's checks go highest first.",
   },
   type: { type: 'string', enum: TYPES.filter((t) => t !== 'epic'), description: 'Use create_epic for epics' },
   assignee: { type: ['string', 'null'], description: 'Agent or person name; null to unassign. Only on your own or unassigned tasks (403 otherwise).' },
@@ -300,9 +303,14 @@ const TOOLS = [
   },
   {
     name: 'get_board',
-    description: 'Get a project board: every task grouped into columns (backlog, todo, in_progress, review, done).',
-    inputSchema: schema({ project }, ['project']),
-    run: (k, a) => k.getBoard(a.project),
+    description:
+      'Get a project board: tasks in columns (backlog, todo, in_progress, review, done). One over 50,000 characters comes short, saying what is left out and how to read it; full: true gives all.',
+    inputSchema: schema({ project, full: { type: 'boolean' } }, ['project']),
+    run: (k, a) => {
+      const board = k.getBoard(a.project);
+      if (a.full || JSON.stringify(board).length <= LONG_BOARD) return board;
+      return shortBoard(board, { summary: (t) => summary(k, t), limit: LONG_BOARD });
+    },
   },
   {
     name: 'list_tasks',
@@ -403,12 +411,12 @@ const TOOLS = [
     name: 'claim_next_task',
     _meta: BRIEFING,
     description:
-      'Claim the most important available task, atomically. Order: a task you hold whose question was answered since you last acted (resumed: true; not with new_only), then your rework, ' +
+      'Claim the top available task, atomically. Order: a task you hold whose question was answered since you last acted (resumed: true; not with new_only), then your rework, ' +
       'then the top unblocked To Do card (priority, then board order) that isn\'t waiting on the Director and is unassigned or pre-assigned to you. ' +
-      'Nothing available: {task: null, reasons: [{key, title, why}]}, your parked tasks first, then why each of the top 5 To Do cards isn\'t yours; report that to the human instead of guessing. ' +
+      'Nothing available: {task: null, reasons: [{key, title, why}]}, your parked tasks first, then why the top 5 To Do cards aren\'t yours; tell the human instead of guessing. ' +
       'held: your other in_progress tasks; claim_task one to resume it. ' +
-      'The task is a full briefing: description, criteria, context, comments (review feedback), questions and answers, attachments, upstream (what its dependencies handed over), ' +
-      'repo {path (null: your own clone), base_branch, head}, protected_paths (don\'t touch unless unlocked), stale_context, missing_context and dangling_references (these need the project\'s repo_path), decisions and agent_brief. Read all of it (context_drift first) before starting.',
+      'The task is a full briefing: description, criteria, context, comments (review feedback), questions and answers, attachments, upstream (its dependencies\' handover), ' +
+      'repo {path (null: your own clone), base_branch, head}, protected_paths (don\'t touch unless unlocked), stale_context, missing_context and dangling_references (these need the project\'s repo_path), decisions, other_decisions (titles only) and agent_brief. Read all (context_drift first) before starting.',
     inputSchema: schema(
       {
         project,
@@ -519,9 +527,9 @@ const TOOLS = [
       'Moves it to review, with a handoff. Only when move_task to done is refused or a criterion can\'t be met. Tick criteria with check_criteria (with evidence) first. ' +
       'The result lists unchecked_criteria (yours), awaiting_director (the human\'s) and warnings: a required check missing or failed, files that don\'t match the diff, page files and no picture from you, a protected path touched, a file outside the scope; each says what to do. ' +
       'With verification, verification.state says where the runner\'s checks are. ' +
-      'Only the holder may submit (409 unclaimed, 403 names holder and when; reclaims your own expired claim). ' +
-      '409 once if others changed the task and you weren\'t told: check changed_by_others, then submit again. ' +
-      'With repo_path, a commit (or, without one, a branch) the repo lacks is a 409.',
+      'Only the holder may submit (409 unclaimed, 403 names holder and when; reclaims your expired claim). ' +
+      '409 once if others changed the task and you weren\'t told: check changed_by_others, then resubmit. ' +
+      'With repo_path, a commit (or else a branch) the repo lacks is a 409.',
     inputSchema: schema(
       {
         task,
@@ -530,7 +538,7 @@ const TOOLS = [
         untested: str("What you didn't test"),
         branch: str('Git branch with the work'),
         commit: str('Commit SHA. Working in a clone the board can\'t see, leave it out.'),
-        files: strList('Files you changed. With repo_path and a commit/branch, leave it out to take it from the git diff; if you list them, the diff is compared.'),
+        files: strList('Files you changed. With repo_path and a commit/branch, leave it out: the git diff has them. Listed ones are compared with it.'),
         verify: str('Markdown: exact steps to see it working (page, command, what to look for)'),
         media: strList(
           'Screenshots, clips or logs. "repo:<path>" attaches a file from the project repo (needs repo_path; path relative to its top; images, video, .txt/.log/.json up to 20 MB). ' +
@@ -544,13 +552,14 @@ const TOOLS = [
             properties: {
               name: { type: 'string', description: 'As in your briefing' },
               passed: { type: 'boolean' },
-              output_tail: { type: 'string', description: 'Its last lines (kept to 4,000 characters)' },
+              output_tail: { type: 'string', description: 'Its last lines (4,000 characters)' },
             },
             required: ['name', 'passed'],
           },
           description: 'Results of the checks you ran.',
         },
         first_check: { type: 'object', description: 'Only if the task asks for it: {command, setup}' },
+        ordinary_words: strList('Only if the task asks for it'),
         verbose,
       },
       ['task', 'summary'],
@@ -579,13 +588,13 @@ const TOOLS = [
   {
     name: 'list_decisions',
     description:
-      'The Director\'s recorded rulings (D-001, ...), newest first. Check them before asking a question that may be settled; briefings include the ones tagged with the task\'s labels or epic.',
-    inputSchema: schema({ project, tag: str('Only decisions with this tag (comma-separate several)'), q: str('Text search') }, ['project']),
+      'The Director\'s recorded rulings (D-001, ...), newest first. Check before asking what may be settled. Briefings carry those tagged with the task\'s labels or epic, and title others in other_decisions.',
+    inputSchema: schema({ project, tag: str('Only this tag (comma-separate several)'), q: str('Text search') }, ['project']),
     run: (k, a) => k.listDecisions(a.project, a),
   },
   {
     name: 'get_decision',
-    description: 'One Decision by id ("D-007", or 7): the ruling, its rationale, date, tags and the task it came from.',
+    description: 'One Decision by id ("D-007", or 7): the ruling, rationale, date, tags and source task.',
     inputSchema: schema({ project, id: { type: ['string', 'integer'], description: 'e.g. "D-007"' } }, ['project', 'id']),
     run: (k, a) => k.getDecision(a.project, a.id),
   },
@@ -616,7 +625,7 @@ const TOOLS = [
     name: 'claim_review',
     _meta: BRIEFING,
     description:
-      'Claim the review of a task, or of the next one in project, and get its briefing (agent_brief, checks, decisions, diff_stat). Hands-off projects.',
+      'Claim the review of a task, or of the next one in project, and get its briefing (agent_brief, checks, decisions, other_decisions, diff_stat). Hands-off projects.',
     inputSchema: schema({ project, task, agent }),
     run: (k, a, actor) => {
       const who = a.agent ?? actor;
@@ -688,7 +697,7 @@ const TOOLS = [
         agent: str('Agent name'),
         mode: { type: 'string', enum: LOOP_MODES, description: 'goal (default), or lead: decides what to build from the brief, never finishes, needs two agents' },
         goal: str('Project goal'),
-        participants: { type: 'array', items: {}, description: 'Agent names or {agent,roles}' },
+        participants: { type: 'array', items: {}, description: 'Agent names or {agent,roles,cli,model}' },
         max_iterations: { type: 'integer' },
         max_review_rounds: { type: 'integer' },
         claim_ttl_minutes: { type: 'number' },
@@ -823,13 +832,13 @@ const TOOLS = [
   {
     name: 'get_attachment',
     description:
-      'View an attachment (a screenshot, a clip, a log) by id. Images come back as images you can see; get ids from a task\'s "attachments".',
+      'View an attachment (a screenshot, a clip, a log) by id. Images come back as images; get ids from a task\'s "attachments".',
     inputSchema: schema({ id: { type: ['integer', 'string'], description: 'Attachment id' } }, ['id']),
     run: (k, a) => attachmentContent(k.getAttachment(a.id)),
   },
   {
     name: 'list_epics',
-    description: 'List a project\'s epics (large bodies of work that group tasks) with progress.',
+    description: 'List a project\'s epics with progress.',
     inputSchema: schema({ project }, ['project']),
     run: (k, a) => k.listEpics(a.project),
   },
@@ -858,7 +867,7 @@ const TOOLS = [
   {
     name: 'get_plan',
     description:
-      'The sprint plan: every sprint (active, planned, completed) with its goal, dates, progress, points and tasks, plus unscheduled open tasks and the epics.',
+      'The sprint plan: every sprint with its goal, dates, progress, points and tasks, plus unscheduled open tasks and the epics.',
     inputSchema: schema({ project }, ['project']),
     run: (k, a) => k.getPlan(a.project),
   },
@@ -916,20 +925,20 @@ const TOOLS = [
   },
   {
     name: 'get_milestone',
-    description: 'Get a milestone with its progress and all its tasks.',
+    description: 'A milestone with its progress and all its tasks.',
     inputSchema: schema({ milestone: str('Milestone name or id'), project }, ['milestone']),
     run: (k, a) => k.getMilestone(a.milestone, a.project),
   },
   {
     name: 'create_milestone',
     description:
-      'Create a milestone (a goal or release that groups tasks), optionally attaching existing tasks. Attach new tasks later with the "milestone" field of create_task/update_task.',
+      'Create a milestone (a goal or release that groups tasks). Attach new tasks later with the "milestone" field of create_task/update_task.',
     inputSchema: schema(
       {
         project,
         agent,
         name: str('Unique within the project, e.g. "Vertical slice"'),
-        description: str('Markdown: the goal and what "done" means for this milestone'),
+        description: str('Markdown: the goal and what "done" means'),
         due_date: str('YYYY-MM-DD'),
         tasks: strList('Existing task keys to attach'),
       },
@@ -998,7 +1007,7 @@ function attachmentContent(file) {
 
 // Claude Code shows about 2,000 characters of these; a test holds them to that. Rules that change what an agent does
 // come first; the catalogue lives in the tool descriptions and the guide.
-const INSTRUCTIONS = `AI Kanban: a task board shared by AI agents and their human, the Director.
+const INSTRUCTIONS = `AI Kanban: a task board of AI agents and their human, the Director.
 Loop: claim_next_task (answered first; held lists rest) -> read briefing -> work + add_comment -> check_criteria with evidence -> checks -> wrap-up, move_task to done. Needs the Director (needs_review, Director criteria, unmeetable)? submit_for_review. Rework first.
 Project loops: loop_start/loop_update (hands_off), then loop_next_turn (wait_seconds: 55) until stop. Answer lead_turn with lead_answer. Long check? Call heartbeat (minutes: 60) to keep your claim.
 Only a task's holder ticks, submits or moves it; subagents pass agent: "<name>". changed_by_others: others changed your task; fit your work to it.
@@ -1007,8 +1016,8 @@ You run sprints: start the next planned one if none is active; complete it when 
 Director only (403; propose with ask_director): review verdicts (unless hands_off), "human" criteria, prerequisites, project settings, unlock labels (unless hands_off), needs_review, forced claims, deleting sprints or milestones.
 If the briefing has a workspace, work only there. Stay inside the task's scope and never touch protected_paths unless unlocked: true (always, in hands_off). update_task widens the scope.
 Drift (context_drift, stale_context, missing_context, dangling_references): read what changed, then recheck_context with a note and update: {...} to fix the task. ask_director only if it changes what they asked for.
-When docs disagree or a choice is the Director's, ask_director with options and a recommendation. A blocking question parks the task, but you keep the claim: do other work; claim_next_task hands it back once answered. Follow list_decisions.
-Can't finish? add_comment why, then release_task with a checkpoint. Follow-ups: create_task (lands in backlog).
+When docs disagree or a choice is the Director's, ask_director with options and a recommendation. A blocking question parks the task, but you keep the claim: do other work; claim_next_task hands it back once answered. Follow list_decisions, other_decisions too.
+Can't finish? add_comment why, release_task with a checkpoint. Follow-ups: create_task (in backlog).
 Warnings never block: fix them.
 Details: GET /api/guide.`;
 

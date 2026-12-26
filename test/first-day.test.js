@@ -1,7 +1,7 @@
 // The faults that somebody meets on their first day: what the board says when something isn't set up, and what it does then.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -235,6 +235,8 @@ test('when git itself fails, a submit is not told that its commit doesn’t exis
   // Fails as git does on a repo it can't read, only when asked for a commit.
   const broken = path.join(dir, 'broken-git');
   fs.writeFileSync(broken, '#!/bin/sh\ncase "$*" in *--verify*) echo "fatal: detected dubious ownership" >&2; exit 128;; esac\nexec git "$@"\n', { mode: 0o755 });
+  // A Mac looks at a new program before it runs it the first time, which on a busy one can outlast the time git gets. So that happens here.
+  execFileSync(broken, ['--version']);
   GitReader.binary = broken;
   t.after(() => (GitReader.binary = 'git'));
   for (const work of [{ commit: head }, { branch: 'main' }]) {

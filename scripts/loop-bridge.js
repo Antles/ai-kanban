@@ -18,8 +18,10 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { roundsOf } from '../src/rounds.js';
 import { agentEnv, askSignIn, capsFor, ensureMcp, howItPays, keyFor, loadAgents, parseAgentList } from './agents.js';
 import { boardFetch, rest, tooOldForLead } from './board-fetch.js';
+import { broughtSeats, followTeam, hostFacts, inWords, isSeat, namedSeats, programId, seatsOf, specFor, teamAtStart } from './lead-team.js';
 import { boardApi, createWorker, killRunning, newShared } from './loop-worker.js';
 import { onStop, outliveReader } from './processes.js';
 import { loadRepos } from './repos.js';
@@ -61,7 +63,7 @@ const BUDGETS = {
 const TIMES = { '--turn-timeout': ['turnTimeoutMinutes', 0.05, Infinity, 90], '--retry-minutes': ['retryMinutes', 1, Infinity, 30], '--wait': ['waitSeconds', 0, 60, 25], '--poll': ['pollSeconds', 1, Infinity, 5] };
 
 // Those of "npm run lead", but for --key: npm has a setting of that name too, and doesn't pass it on.
-const OF_LEAD = ['--status', '--stop', '--stop-board', '--keep-running', '--stay-awake', '--background', '--email', '--base', '--test', '--setup'];
+const OF_LEAD = ['--status', '--stop', '--stop-board', '--keep-running', '--stay-awake', '--background', '--email', '--base', '--rounds', '--test', '--setup'];
 
 // Without "--" before them, npm keeps the options for itself and passes on the rest: "npm run lead --stop ~/my-app" would start a lead, and
 // a limit would be gone. What npm kept is in its environment. So is what stands in an .npmrc, and "email" is an old setting there.
@@ -145,6 +147,12 @@ export function parseBridgeArgs(argv = process.argv.slice(2), env = process.env)
   return opts;
 }
 
+// The prompt has only part of the briefing, and get_task, the obvious call, leaves out the project's rules and decisions. The agent holds the
+// task or the review already, so claiming it once more only returns the briefing.
+const briefingLine = (key, tool, route) =>
+  `Get your briefing before anything else: call ${tool} (task: "${key}"), or POST /api/tasks/${key}/${route} over HTTP. You hold it already, so this only returns the briefing. ` +
+  "It has what get_task and this prompt leave out: the project's rules (agent_brief), the decisions and lessons that hold for this task, and who the product is for.";
+
 export function buildTurnPrompt(project, agentName, turn, boardUrl) {
   const header = `AI Kanban autonomous loop turn #${turn.iteration ?? '?'} for project ${project} as agent "${agentName}" (board: ${boardUrl}).`;
   if (turn.action === 'implement') {
@@ -165,6 +173,7 @@ export function buildTurnPrompt(project, agentName, turn, boardUrl) {
       t.repo ? `Repo: ${t.repo.path} (base: ${t.repo.base_branch})` : '',
       takeover,
       t.checkpoint ? `Checkpoint:\n${t.checkpoint.body}` : '',
+      briefingLine(t.key, 'claim_task', 'claim'),
       `Instructions: ${turn.instructions}`,
       `Always pass agent: "${agentName}" on kanban MCP calls (or header X-Agent: ${agentName} on HTTP).`,
       'Complete this single turn thoroughly, commit your work, tick criteria with evidence, call submit_for_review (with what you did not test in untested), and exit.',
@@ -180,6 +189,7 @@ export function buildTurnPrompt(project, agentName, turn, boardUrl) {
       t.repo ? `Repo: ${t.repo.path} (base: ${t.repo.base_branch})` : '',
       t.handoff?.summary ? `Handoff summary:\n${t.handoff.summary}` : '',
       t.diff_stat ? `Diff stat:\n${t.diff_stat}` : '',
+      briefingLine(t.key, 'claim_review', 'claim-review'),
       `Instructions: ${turn.instructions}`,
       `Always pass agent: "${agentName}" on kanban MCP calls (or header X-Agent: ${agentName} on HTTP).`,
       `After verifying code, criteria, and checks, post your verdict with review_task for ${t.key} and exit.`,
@@ -421,6 +431,14 @@ const PAYS_MS = 10 * 60_000;
 const hasCap = (spec, config) => capsFor(spec).some((c) => CAPS[c].some((f) => config[f] > 0));
 const CAPS = { minutes: ['budget_minutes', 'max_minutes'], tokens: ['budget_tokens', 'max_tokens'], cost_usd: ['budget_cost_usd', 'max_cost_usd'] };
 
+// Whether the lead still keeps to a limit that a person gave. given: theirs, with the days and the run that they meant. config and run: what
+// the board keeps to now, which an agent can change too.
+export function keptTo(spec, given, config, run) {
+  if (!given) return false;
+  const sameDays = config.time_zone === given.time_zone && (config.budget_period === given.budget_period || config.budget_period === 'week');
+  return capsFor(spec).some((c) => CAPS[c].some((f) => config[f] > 0 && config[f] <= given[f] && (f.startsWith('budget_') ? sameDays : run === given.run)));
+}
+
 // A lead never finishes, so with an agent that costs money each time, only a cap would stop the bill. Subscriptions have their own.
 export async function uncapped(specs, config, exec = execChild) {
   const open = [];
@@ -444,15 +462,38 @@ export async function assertCapped(specs, config, exec = execChild) {
   );
 }
 
+// The agents that a lead adds for the final review of its rounds: one that never builds, per CLI, so that another one takes over while one
+// is out of usage. Each has the model of that CLI's first seat.
+export function finalReviewers(specs) {
+  if (specs.some((s) => s.roles?.join() === 'final')) return [];
+  const taken = new Set(specs.map((s) => s.agent.toLowerCase()));
+  const seats = specs.filter((s, i) => s.limits && specs.findIndex((o) => o.bin === s.bin) === i);
+  const out = [];
+  for (let n = 1; out.length < seats.length; n++) {
+    const agent = n === 1 ? 'final-review' : `final-review-${n}`;
+    if (!taken.has(agent)) out.push({ ...seats[out.length], agent, roles: ['final'] });
+  }
+  return out;
+}
+
+// A team as the board has it, with the final reviewers that it lacks, or without them where no rounds go anywhere.
+function withFinal(team, agents, rounds) {
+  if (!rounds) return namedSeats(team);
+  const specs = team.map((seat) => (Object.hasOwn(agents, seat.cli ?? '') ? { ...agents[seat.cli], ...seat } : seat));
+  return [...team, ...seatsOf(finalReviewers(specs), agents)];
+}
+
 export const participantsOf = (specs) => specs.map((s) => ({ agent: s.agent, ...(s.roles && { roles: s.roles }), ...(s.provider && { provider: s.provider }) }));
 
 // Runs the agents named in --agents until the loop ends, with a runner alongside when the project needs one
 // and none is up. Returns how each worker ended. signal: stop now, and hand back what is under way.
 export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new Date().toISOString().slice(11, 19)}] [${tag}] ${msg}`), state = {}, signal, agents = loadAgents({ file: opts.agentsFile }), exec = execChild, retryMs = 60_000, deps = {} } = {}) {
-  const specs = parseAgentList(opts.agents, agents);
+  let specs = parseAgentList(opts.agents, agents);
   if (!specs.length) throw new Error('--agents needs at least one agent, e.g. --agents claude,codex');
   // On a team board the bridge has no name of its own: it speaks as the first of its agents.
-  const board = boardApi({ ...opts, apiKey: keyFor(specs[0].agent, opts.apiKey) }, 'loop-bridge');
+  // Kept from here on: the team on the board can leave none of the agents that were named.
+  const apiKey = keyFor(specs[0].agent, opts.apiKey);
+  const board = boardApi({ ...opts, apiKey }, 'loop-bridge');
   const at = `/api/projects/${encodeURIComponent(opts.project)}`;
   const old = opts.lead && (await tooOldForLead(board, opts.url));
   if (old) throw new Error(old);
@@ -478,39 +519,62 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
     throw new Error(`${opts.project}'s code isn't on the board: say where it is on this machine, in repos.json (see repos.example.json).`);
   }
   opts = { ...opts, repo: mine[opts.project] ?? null, hosts: runnerOpts.hosts };
-  if (!opts.dryRun) {
-    for (const [i, spec] of specs.entries()) {
-      const mcp = await ensureMcp(spec, { board: opts.url, apiKey: opts.apiKey }, exec).catch((err) => ({ status: 'warning', message: err.message }));
-      if (mcp.status === 'other_board') {
-        // Its own config belongs to another board. Leave that alone, and do the board's side for it.
-        specs[i] = { ...spec, protocol: 'text' };
-        log(spec.agent, `its kanban MCP server points at ${mcp.url}, so the bridge talks to ${opts.url} for it`);
-      } else if (mcp.status !== 'not_needed') log(spec.agent, `kanban MCP server: ${mcp.status.replace('_', ' ')}${mcp.message ? ` (${mcp.message})` : ''}`);
-    }
+  const now = await board('GET', `${at}/loop`);
+  const leads = now.config?.mode === 'lead' && ['running', 'paused'].includes(now.status);
+  // The team of a lead is on the board, and this program follows it there while it runs (lead-team.js). A board from before that answers 404.
+  const asked = seatsOf(specs, agents);
+  const program = { program: programId(runnerOpts), clis: Object.keys(agents) };
+  const joined = opts.lead && !opts.once && !opts.dryRun ? await board('POST', `${at}/loop/team`, program).catch((err) => (err.status === 404 ? null : Promise.reject(err))) : null;
+  const follows = joined?.follows === true;
+  if (joined && !follows) log('bridge', `another program runs the agents of this lead already, so this one only runs ${specs.map((s) => s.agent).join(', ')}`);
+  const isLead = opts.lead || (leads && !opts.start);
+  const rounds = isLead && Boolean(roundsOf(project));
+  // The team on the board, with those for the final review of its rounds. They are started like any other seat of it.
+  const team = follows && withFinal(teamAtStart(now, asked), agents, rounds);
+  if (follows) {
+    specs = specs.filter((s, i) => team.some((p) => isSeat(p, asked[i])));
+    if (inWords(namedSeats(team)) !== inWords(asked)) log('bridge', `the team was changed on the board, and stays as it is there: ${inWords(namedSeats(team))}`);
   }
-  const textOnly = specs.filter((s) => s.protocol === 'text' && (s.roles ?? ['implement']).includes('implement'));
+  const withMcp = async (spec) => {
+    if (opts.dryRun) return spec;
+    const mcp = await ensureMcp(spec, { board: opts.url, apiKey: opts.apiKey }, exec).catch((err) => ({ status: 'warning', message: err.message }));
+    if (mcp.status === 'other_board') {
+      // Its own config belongs to another board. Leave that alone, and do the board's side for it.
+      log(spec.agent, `its kanban MCP server points at ${mcp.url}, so the bridge talks to ${opts.url} for it`);
+      return { ...spec, protocol: 'text' };
+    }
+    if (mcp.status !== 'not_needed') log(spec.agent, `kanban MCP server: ${mcp.status.replace('_', ' ')}${mcp.message ? ` (${mcp.message})` : ''}`);
+    return spec;
+  };
+  for (const [i, spec] of specs.entries()) specs[i] = await withMcp(spec);
+  const buildsInText = (s) => s.protocol === 'text' && (s.roles ?? ['implement']).includes('implement');
+  const textOnly = specs.filter(buildsInText);
   if (textOnly.length && !project.merge_queue && !project.pull_requests) {
     throw new Error(`${textOnly.map((s) => s.label).join(', ')} can only implement tasks in a folder of its own, which needs the merge queue on ${opts.project}. Add --enable to switch it on.`);
   }
-  const now = await board('GET', `${at}/loop`);
-  const leads = now.config?.mode === 'lead' && ['running', 'paused'].includes(now.status);
-  const isLead = opts.lead || (leads && !opts.start);
+  if (rounds && !joined) specs.push(...finalReviewers(specs));
   // One that is signed out can't spend anything, and doesn't say how it pays. It is asked again once it is back.
   const signedIn = isLead ? await Promise.all(specs.map(async (s) => (await askSignIn(s, exec)) === 'ready')) : [];
-  if (isLead) await assertCapped(leads ? specs.filter((s, i) => signedIn[i]) : specs, { ...now.config, ...opts.budgets }, exec);
   // A lead works for weeks next to somebody who works in the same repo, so its agents stay out of that folder also when they plan.
   opts.aside ??= isLead;
   // And nobody watches it, so an agent that can't work for now stays and tries again, instead of leaving for good.
   opts.keep ??= opts.aside && !opts.once;
-  const participants = participantsOf(specs);
+  // An agent can set a limit too, so what counts here is what a person gave: on the board, or with the flags of this program. A lead that runs
+  // already isn't refused as a whole, as nobody may be there to read why: its agents start, and one without a limit sits out (noCap below).
+  const goesOn = leads && now.status === 'running' && opts.keep && !opts.once;
+  if (isLead && !goesOn) await assertCapped(leads ? specs.filter((s, i) => signedIn[i]) : specs, { ...now.person_limits, ...opts.budgets }, exec);
+  // Another program that runs the lead has brought those for the final review.
+  const participants = team || [...participantsOf(specs), ...(joined ? broughtSeats(now.participants ?? []) : [])];
+  const startedWith = follows && { started_with: inWords(asked) };
   if (opts.lead && leads && now.status === 'running') {
     // It goes on where it was: starting it again would end its rest and begin a new round.
     const seats = (list) => list.map((p) => p.agent.toLowerCase()).sort().join();
-    const patch = { ...opts.budgets, ...(opts.goal && { goal: opts.goal }), ...(seats(now.participants) !== seats(participants) && { participants }) };
+    const others = follows ? inWords(now.participants) !== inWords(team) || now.team?.started_with !== startedWith.started_with : seats(now.participants) !== seats(participants);
+    const patch = { ...opts.budgets, ...(opts.goal && { goal: opts.goal }), ...(others && { participants, ...startedWith }) };
     if (Object.keys(patch).length) await board('PATCH', `${at}/loop`, patch);
     if (!opts.begun) log('bridge', `the lead of ${opts.project} is running, and goes on`);
   } else if (opts.lead) {
-    await board('POST', `${at}/loop/start`, { mode: 'lead', ...(opts.goal && { goal: opts.goal }), participants, config: { ...(!now.config?.time_zone && { time_zone: hereZone() }), ...opts.budgets } });
+    await board('POST', `${at}/loop/start`, { mode: 'lead', ...(opts.goal && { goal: opts.goal }), participants, ...startedWith, config: { ...(!now.config?.time_zone && { time_zone: hereZone() }), ...opts.budgets } });
     log('bridge', `the lead of ${opts.project} started: it works from the brief, and goes on until somebody stops it`);
   } else if (opts.start) {
     const loop = await board('POST', `${at}/loop/start`, {
@@ -521,6 +585,18 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
     });
     log('bridge', `loop started: ${loop.goal ?? '(no goal)'}`);
   } else if (Object.keys(opts.budgets).length) await board('PATCH', `${at}/loop`, opts.budgets);
+  // Whoever runs this gave the limits of the flags, so the board keeps them as a person's: for the next start, which may name none, and against
+  // an agent that raises them. A board that takes a key or a sign-in for that refuses, and then only this program knows them.
+  const limits = Object.fromEntries(Object.entries(opts.budgets).filter(([f]) => Object.values(CAPS).flat().includes(f)));
+  const named = Object.keys(limits).length > 0;
+  if (named && !opts.dryRun) {
+    const asPerson = boardApi({ ...opts, apiKey }, 'loop-bridge', fetch, { 'X-Role': 'director' });
+    await asPerson('PATCH', `${at}/loop`, limits).catch((err) => log('bridge', `the board didn't keep the limits as yours (${err.message}), so only this program knows them`));
+  }
+  const after = await board('GET', `${at}/loop`);
+  // With the days and the run that they are for. They count until a person says something else on the board.
+  const flags = named && { ...limits, budget_period: after.config.budget_period, time_zone: after.config.time_zone, run: after.started_at };
+  const boardSaid = JSON.stringify(after.person_limits);
 
   const stop = new AbortController();
   if (signal?.aborted) stop.abort();
@@ -547,12 +623,16 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
   // Whether an agent that pays for each use has nothing that stops the bill (any more): somebody can take a limit away while it runs.
   const plans = new Map(); // agent → when it was last seen to have a plan
   const clock = deps.now ?? Date.now;
-  const noCap = async (s) => {
+  // turnInHand: the next thing that happens is that its CLI runs, so no word from the board is no limit.
+  const noCap = async (s, turnInHand = false) => {
     if (!opts.keep || clock() - (plans.get(s.agent) ?? -Infinity) < PAYS_MS) return false;
-    const { config, status } = await board('GET', `${at}/loop`).catch(() => ({}));
+    const { config, status, started_at: run, person_limits: said } = await board('GET', `${at}/loop`).catch(() => ({}));
     // With the board away, no turn comes from it before it is back, and then this is asked again.
-    if (config?.mode !== 'lead' || status !== 'running' || hasCap(s, config)) return false;
-    const open = (await uncapped([s], config, exec)).length > 0;
+    if (config ? (status !== 'running' && !turnInHand) || (config.mode !== 'lead' && !isLead) : !(turnInHand && isLead)) return false;
+    const theirs = flags && JSON.stringify(said) === boardSaid ? flags : said;
+    // A loop with a goal has no budget per day, so there a lead's agent has nothing to keep to.
+    if (config?.mode === 'lead' && keptTo(s, theirs, config, run)) return false;
+    const open = (await uncapped([s], {}, exec)).length > 0;
     if (open) plans.delete(s.agent);
     else plans.set(s.agent, clock());
     return open;
@@ -564,24 +644,41 @@ export async function runAgents(opts, { log = (tag, msg) => console.log(`[${new 
   };
   // What the agents of this program share, since they work next to each other on one machine.
   const shared = newShared();
-  const workers = specs.map((spec) =>
-    createWorker(opts, spec, { signIn, noCap, signal, shared, ...deps, log: (msg) => log(spec.agent, msg), buildMcpPrompt: (turn, dir) => `${buildTurnPrompt(opts.project, spec.agent, opts.aside && !turn.task ? { ...turn, repo_path: dir } : turn, opts.url)}${turn.copy ? `\n\nYou are in a clean copy of the submitted commit (${dir}). Review it here: the task's workspace folder has other work in it. The copy is thrown away afterwards.${turn.task.workspace.setup ? ` Set it up first: ${turn.task.workspace.setup}` : ''}` : turn.task?.workspace ? `\n\nYou are already in the task's workspace (${dir}).` : opts.aside ? `\n\nYou are in a clean copy of the base branch (${dir}). It is thrown away afterwards, so change nothing. Stay out of the repo's own folder: somebody may have work in it that isn't committed.` : ''}\n\nDo only this turn: don't call loop_next_turn. You're started again for the next one.` }),
-  );
-  const ended = await Promise.all(
-    workers.map(async (w) => {
-      let out;
-      // One that fails for a reason nobody foresaw must not take the others with it: whoever starts the lead again would have them twice.
-      while (!out) {
-        out = await w.work(state).catch((err) => {
-          log(w.name, `stopped: ${err.message}`);
-          return opts.keep && !state.stopping ? null : { ended: 'broken', reason: err.message };
-        });
-        if (!out) await rest(retryMs, stop.signal);
-      }
-      if (['missing', 'refused', 'broken'].includes(out.ended)) log(w.name, `left the loop: ${out.reason}`);
-      return { agent: w.name, ...out };
-    }),
-  );
+  const hire = (spec) =>
+    createWorker(opts, spec, { signIn, noCap, signal, shared, ...deps, log: (msg) => log(spec.agent, msg), buildMcpPrompt: (turn, dir) => `${buildTurnPrompt(opts.project, spec.agent, opts.aside && !turn.task ? { ...turn, repo_path: dir } : turn, opts.url)}${turn.copy ? `\n\nYou are in a clean copy of the submitted commit (${dir}). Review it here: the task's workspace folder has other work in it. The copy is thrown away afterwards.${turn.task.workspace.setup ? ` Set it up first: ${turn.task.workspace.setup}` : ''}` : turn.task?.workspace ? `\n\nYou are already in the task's workspace (${dir}).` : opts.aside ? `\n\nYou are in a clean copy of the base branch (${dir}). It is thrown away afterwards, so change nothing. Stay out of the repo's own folder: somebody may have work in it that isn't committed.` : ''}${turn.task ? `\n\nThis turn is ended after ${opts.turnTimeoutMinutes} minutes, so commit as you go, and hand over what you have before then.` : ''}\n\nDo only this turn: don't call loop_next_turn. You're started again for the next one.` });
+  const work = async (spec, its) => {
+    const w = hire(spec);
+    let out;
+    // One that fails for a reason nobody foresaw must not take the others with it: whoever starts the lead again would have them twice.
+    while (!out) {
+      out = await w.work(its).catch((err) => {
+        log(w.name, `stopped: ${err.message}`);
+        return opts.keep && !its.stopping ? null : { ended: 'broken', reason: err.message };
+      });
+      if (!out) await rest(retryMs, stop.signal);
+    }
+    if (['missing', 'refused', 'broken'].includes(out.ended)) log(w.name, `left the loop: ${out.reason}`);
+    return { agent: w.name, ...out };
+  };
+  // Somebody may have added a CLI to agents.json since this began.
+  const find = (cli) => {
+    if (Object.hasOwn(agents, cli)) return agents;
+    try {
+      return { ...loadAgents({ file: opts.agentsFile }), ...agents };
+    } catch {
+      return agents;
+    }
+  };
+  const open = async (entry) => {
+    const got = await specFor(entry, { find, given: asked, exec });
+    if (!got.spec) return got;
+    const spec = await withMcp(got.spec);
+    if (!buildsInText({ ...spec, roles: entry.roles }) || (await board('GET', at)).merge_queue || project.pull_requests) return { spec };
+    return { why: 'refused', reason: `${spec.label} can only build in a folder of its own, which needs the merge queue on ${opts.project}`, fix: `switch the merge queue on in the project's settings` };
+  };
+  const ended = follows
+    ? await followTeam({ specs, seats: team, team: await board('POST', `${at}/loop/team`, { ...program, running: specs.map((s) => ({ agent: s.agent, cli: s.kind, ...(s.provider && { provider: s.provider }) })) }), open, work, sync: (said) => board('POST', `${at}/loop/team`, { ...program, ...said }), state, signal, log, host: hostFacts({ agents: () => ({ ...agents }), exec }), ...opts.team })
+    : await Promise.all(specs.map((spec) => work(spec, state)));
   stop.abort();
   await runner;
   if (ended.some((e) => e.ended === 'completed')) log('bridge', `report: ${opts.url}${at}/loop/runs/latest/report.html`);
@@ -602,7 +699,7 @@ Options:
   --agents-file <path>       Agents file (default: $KANBAN_AGENTS, then agents.json in this repo)
   --goal <text>              Start the loop with this goal and these agents (--start reuses the saved goal)
   --lead                     Start the project lead with these agents: it decides itself what to build, and never finishes.
-                             If it runs already, it goes on where it was
+                             If it runs already, it goes on where it was. Its team can be changed on the board meanwhile
   --budget-minutes, --budget-tokens, --budget-cost <n>, --per day|week
                              What the lead may use per day (or week) before it rests until the next one. Off by default. An
                              agent that pays for each use needs one

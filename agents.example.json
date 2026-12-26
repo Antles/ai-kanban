@@ -21,6 +21,7 @@
       "headless": ["--yes", "--prompt", "{prompt}"],
       "provider": "my-provider",
       "usage_limit": ["come back tomorrow"],
+      "_models": "Only for the project lead: rename to models, and list the names that may be chosen on the board while it runs. {model} or {model_args} has to be in headless. Left out, it always has the model that is set here.",
       "_pays": "Only for the project lead: rename to pays. plan: a subscription, or a model of your own. use: it costs money each time, so the lead needs a cap. Left out, it needs one too.",
       "_limits": "Only for the project lead: rename to limits, and give the args that hold the command to it. web: searches and opens pages, no commands, no writing. read: only reads its folder. run: runs commands without any network. {dir} is that folder. What you leave out, it doesn't get.",
       "_limits_example": { "read": ["--read-only", "--root", "{dir}", "--prompt", "{prompt}"] }

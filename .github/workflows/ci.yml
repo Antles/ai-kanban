@@ -11,20 +11,26 @@ permissions:
 
 jobs:
   test:
-    name: Node ${{ matrix.node }} on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    name: Node ${{ matrix.node }} on ${{ matrix.where.os }}, part ${{ matrix.where.part }}
+    runs-on: ${{ matrix.where.os }}
+    # For a test that hangs. The slowest part takes about nine minutes on a slow day.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
         node: ['22.13', '24']
+        # Part 1/2 is every second test file. GitHub's Macs take more than twice as long as its Linux machines, so there two share the work.
+        where:
+          - { os: ubuntu-latest, part: 1/1 }
+          - { os: macos-latest, part: 1/2 }
+          - { os: macos-latest, part: 2/2 }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      - run: npm test
+      # What `npm test` runs. After the files, where npm puts what it is given, Node would ignore the part and run everything.
+      - run: node --disable-warning=ExperimentalWarning --test --test-shard=${{ matrix.where.part }} test/*.test.js
       # A whole loop, end to end: real board, runner, merges and bridge, pretend agents, no API keys.
       - run: npm run demo -- --exit
 

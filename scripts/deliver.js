@@ -40,6 +40,22 @@ export async function mainOf(repo, { name = null, fetch = true } = {}) {
   return { name: main, remote, commit: await commitOf(repo, at), ...(!asked.ok && { trouble: asked.stderr }) };
 }
 
+// What came to the main branch with this commit and wasn't there with `from`: a set of commits, or null when one of the two isn't here any more, because
+// somebody rewrote the branch. rounds: [{head, commit}] from the board. Where such a commit came, the work in its head did too, though it can be one
+// commit with none of the history (publishable in runner.js).
+export async function cameWith(repo, commit, { from = null, rounds = [] } = {}) {
+  const list = async (...args) => {
+    const out = await git(repo, ['rev-list', '--ignore-missing', ...args], { allowFail: true });
+    return out.ok ? out.stdout.split('\n').filter(Boolean) : null;
+  };
+  for (const it of [commit, from]) if (it && !(await commitOf(repo, it))) return null;
+  const came = new Set(await list(commit, ...(from ? [`^${from}`] : [])));
+  const heads = rounds.filter((r) => came.has(r.commit)).map((r) => r.head);
+  // A head that isn't here says nothing: the round was made in another clone.
+  if (heads.length) for (const sha of (await list(...heads, `^${commit}`)) ?? []) came.add(sha);
+  return came;
+}
+
 // Looks after the main branches until told to stop (opts.signal). opts: {url, name, repos, projects, dataDir, ...}, as the runner has them.
 export async function followMain(opts, client, log, { every = LOOK_MS, start = startCommand } = {}) {
   const asked = new Map(); // project → when origin was last asked
@@ -62,15 +78,12 @@ export async function followMain(opts, client, log, { every = LOOK_MS, start = s
           once(d.project, `there is no main branch in ${repo}, so nothing can go to users from there`);
           continue;
         }
-        // Null when one of them isn't there any more, because somebody rewrote the branch.
-        const since = async (from) => {
-          const out = await git(repo, ['rev-list', main.commit, ...(from ? [`^${from}`] : [])], { allowFail: true });
-          return out.ok ? new Set(out.stdout.split('\n')) : null;
-        };
-        const all = (await since(d.from)) ?? (await since(null));
+        const { from, rounds } = d;
+        const since = async (commit) => (await cameWith(repo, commit, { from, rounds })) ?? (await cameWith(repo, commit, { rounds }));
+        const all = await since(main.commit);
         const covers = d.works.filter((sha) => all.has(sha));
-        const news = d.failed ? ((await since(d.failed)) ?? all) : all;
-        if (d.from && !covers.some((sha) => news.has(sha))) continue;
+        const tried = d.failed ? await since(d.failed) : null;
+        if (from && !covers.some((sha) => !tried?.has(sha))) continue;
         const { id } = await client.startDelivery({ project: d.project, commit: main.commit, covers });
         if (!id) continue;
         once(d.project, `${main.commit.slice(0, 10)} is on ${main.name}, and goes to users now: ${d.command}`);

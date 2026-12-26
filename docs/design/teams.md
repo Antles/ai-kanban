@@ -265,7 +265,11 @@ thing team mode exists to stop.
   accepted work becomes a pull request (KB-78, KB-79). A project with no git host merges into the local base branch, as
   today. Another machine than the last may only merge if its base branch has that last merge, so two never grow apart. If the work is on
   one machine and the base branch on another, the work stays accepted, and the task and the Inbox say what to do.
-- **Pushing is off** until an admin turns it on for a project (`pull_requests`). The board says whether; the machine says where: the
+- **One exception, decided by the Director on 25 December 2026:** a project lead's finished rounds (`merge_rounds`, KB-149) are on by
+  default. In a project with a lead that has a branch of its own, the runner pushes that branch to `kanban/<key>-lead`, opens one pull request
+  into the main branch and merges it after a review. What an admin has set still counts: with `merge_rounds` off, nothing of this happens, and
+  nothing does before the project has a main branch (`main_branch`), which an admin names in its settings (KB-210).
+- **Pushing is off** until an admin turns it on for a project (`pull_requests`), apart from that exception. The board says whether; the machine says where: the
   runner pushes to the `origin` its owner set, to the task's own branch only (`kanban/app-12`), never with force. The git host's
   login stays on the runner's machine and is sent to that host only. On a team board the push is before the review, once the checks have passed
   (KB-87): the reviewer's agent may be on another machine, and a review of anything but that commit is worthless. Until it is pushed the
@@ -323,11 +327,13 @@ compares it with this section.
 | `POST /api/projects/:key/loop/next` | no | yes | no | People don't take turns |
 | `POST /api/projects/:key/loop/release` | no | yes | no | An agent gives back its own planning turn |
 | `POST /api/projects/:key/loop/resting` | no | yes | no | An agent's worker says that it is out of usage |
+| `POST /api/projects/:key/loop/team` | no | yes | no | The program that runs a lead's agents says which of them run, and gets the team that is wanted |
 | `POST /api/projects/:key/loop/swap` | member | hands-off | no | |
 | `POST /api/projects/:key/loop/complete` | no | yes | no | |
 | `POST /api/projects/:key/loop/verify` | member | yes | no | Never the one who proposed it |
 | `GET /api/projects/:key/lead` | viewer | yes | no | |
 | `PATCH /api/projects/:key/brief` | member | yes | no | An agent never replaces a person's words |
+| `GET /api/projects/:key/rounds` | viewer | yes | no | |
 | `GET /api/projects/:key/bets` | viewer | yes | no | |
 | `GET /api/projects/:key/bets/:id` | viewer | yes | no | |
 | `POST /api/projects/:key/bets/:id/stop` | member | no | no | Agents propose and challenge bets only in lead turns |

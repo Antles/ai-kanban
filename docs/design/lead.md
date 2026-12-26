@@ -32,6 +32,17 @@ How a loop goes from building what somebody asked for to deciding what is worth 
 
 **What a look turn is asked** comes from a list in `src/looks.js`: five questions for research (what users complain about, what nobody does well yet, how they get by today, what changed lately, what has been measured), three for using the product, two for its code and two for its history. Each kind goes through its questions in turn, so two looks in a row never ask the same. `look_turns` in the loop's config says how many looks come before a choice, 0 to 12. When research isn't possible, looks inside the project take its place, and the history is only looked at when at least ten submissions in 30 days make one.
 
+**When the agent that a look or a check needs is away** (KB-207). The others wait for it for up to an hour. Research counts most (D-018), so a round shouldn't lose it because an agent rests for half an hour. If it is away for longer, the others go on. Before that, the lead chose nothing for as long as the only agent with the web, or the only one that could check a finding from there, was out of usage, although there was other evidence that was checked already.
+
+- **How long it is away** runs from when it first couldn't work until it is due back. Tries in between that came to nothing don't start it anew, or an agent that tries every 15 minutes would hold up everybody for good. Once it got something done in between (it answered a turn, submitted a task or gave a verdict, `didAnything` in `src/rests.js`), the next rest is a new absence. Time at a turn is never time away: a look that ran for two hours and then hit a limit counts for nothing, and only the rests before and after it are added up. For one that says nothing, what counts is how long nobody has heard from it, at most since the loop started or was changed. The machine's sleep doesn't count.
+- **Why an hour:** an agent that doesn't know when it can work again first rests for 30 minutes at most, and that fits in. A usage limit of five hours doesn't, nor one of a week.
+- **The others choose from the evidence that is checked,** and the turn says why there is no research (`research`). A finding that waits for its check keeps waiting. It is checked when that agent is back, and a later choice gets it.
+- **Without evidence to choose from,** looks inside the project take the place of the research that is left. If nothing comes of them, the lead rests.
+- **The research is made up for.** A round that went without it because somebody was away gets it as soon as that agent is back, also during the rest that followed (`research_away` in the turn's `about`). The rest goes on meanwhile, so an agent that only tries whether it can work again starts no new round for the others.
+- **No research while nobody can check it** for so long. The findings would pile up, and everybody would wait for all of those checks at once when that agent is back.
+- **Where nobody could go on, nothing changes.** That takes an agent that plans and another that may judge what it chooses. With two agents, the one that is left prepares what it can, and the choice waits for the other. A choice that nobody can challenge would gain nothing and cost the research.
+- **It is one rule** (`soon` in `src/looks.js`) for the turns, for what the lead says it waits for, and for the note about research in the Lead view.
+
 **Looking up the alternatives** is also a turn of its own (`look_up`). It comes when the brief was checked by an agent without the web, as soon as somebody's turn can read it.
 
 Steps 1 and 2 only run when the brief is empty, and come before everything else, because every other step needs the brief. "Change" in step 6 sends the bet back once: a `choose` turn about that bet alone, which may rewrite it or withdraw it. After a second "change" it is dropped for this cycle.
@@ -116,6 +127,7 @@ A sighting is one place where it was seen: a web address, a file at a commit, a 
 
 **One door for answers.** An agent hands in a lead turn with `POST /api/lead/turns/:id/answer`, or the MCP tool `lead_answer`. The board checks the answer, writes all of it or nothing, and says what is missing.
 
+- **A text that is over its limit is cut, not refused** (KB-225). It ends at a word with "…", the turn's note and the answer say which fields were cut, and the rest of the answer is kept. An agent can't count characters, and was often too long again when it was asked once more, so a whole turn was lost for the end of a sentence. What has to be exact is still refused, with how long it was: a quote, an address, a file, a command, what was measured and how, a commit, a number or a choice. Outside a lead turn every limit holds as before.
 - **Why:** only the agent that got the turn can answer it, so nobody can accept a bet they weren't asked about. The rules are in one place. It takes one MCP tool instead of eight, which matters because every agent reads the tool list on every turn.
 - **Turned down:** a tool for each action (`propose_bet`, `challenge_bet`, `check_finding` and so on).
 
@@ -173,7 +185,7 @@ A sighting is one place where it was seen: a web address, a file at a commit, a 
 | `measured_in` | `product` (run it and look), `history` (count in the board's records) or `trial` (nothing can be counted: an agent does a user's task on both versions, section 7). It decides what the turns that measure can do (section 9) |
 | `counted_by` | For `history`, if there is one: the finding whose rule counts it (KB-100). The board then does the counting, before and after. Otherwise the turn that measures counts what `measure` says, in the files of the history |
 | `check_after_days`, `gives_up_when` | When to look, at least a day later for `history`, and what would make us stop |
-| `turns` | How many agent turns it needs, at most 20 for an experiment |
+| `turns` | How many agent turns it needs |
 | `big`, `smallest` | For something big, the smallest version that shows whether the idea works |
 | `stage` | What is being built: `smallest`, `rest` or `follow_up`. Empty for a bet that is built in one go |
 | `in_hands`, `results` | Since when users have it and how we know, and what each check said (section 7) |
@@ -218,6 +230,12 @@ In the trial, everything that was built came from the board's history. That is o
 
 **The challenge** comes before anything is built. A bet can only be accepted while every finding that it rests on still holds. The other agent gets the bet, its findings and the code. It asks: does the evidence carry this? Is there a smaller version? Is it on the board already? Does it only copy? What did the lead turn down too quickly? The first four have a yes or no, and the board refuses to accept a bet against them. So a bet that only copies can't be accepted by mistake. The challenge also measures the starting point, since it is there anyway and didn't propose the bet, and a bet isn't accepted without one. The project's reviewer rule applies, against everyone who wrote a version of the bet.
 
+**Who reworks a bet that was sent back** (KB-205). Its author, as long as it can work, also while it is only busy: it knows why it proposed the bet. While the author is out of usage, resting or not heard from for ten minutes, another agent that plans gets it when it asks. Before that, a bet waited for hours for an author that was resting, and everybody else stood still, since nothing more is chosen meanwhile.
+
+- **Only while somebody could judge the new version at once.** Whoever reworks a bet can't judge it any more. If the only judge left is out for days, waiting for an author that is back in half an hour is faster, so the bet waits for whichever is back first. Once the author has left the loop, any judge will do.
+- **A challenge can't be passed on like that.** When only one agent may judge the bet and it is away, the bet waits for it.
+- **The words follow the same rule as the turns** (`reworkers` in `src/bets.js`): the lead names an agent only if that agent would get the turn, or if the bet waits for it to be back.
+
 **From one state to the next.** Every state has a way out, and none needs a person:
 
 | From | When | To |
@@ -229,10 +247,10 @@ In the trial, everything that was built came from the board's history. That is o
 | `accepted` | Nothing was merged and nothing is left to try, or two planning turns made no task | `stopped`, with the reason |
 | `built` | The check says so | `helped`, `not_enough`, `no_help` or `cant_tell` |
 | `built` | Users still don't have it after 90 days | `cant_tell`, "never reached users" |
-| `not_enough`, the bet's first | At once | `accepted`, stage `follow_up`: at most three tasks, then a second check, which is final |
+| `not_enough`, the bet's first | At once | `accepted`, stage `follow_up`: at most `first_tasks` tasks (3 if the bet doesn't say), then a second check, which is final |
 | `helped`, and it is a big bet whose rest isn't built | At once | `accepted`, stage `rest`. It takes tasks once a daily update has named it |
 
-**A big bet** gets at most three tasks until its smallest version has helped. Neither a task that was given up on nor, in a follow-up, one that was finished before the last result takes up a place. So every change of status asks one question: did this task take up a place before, and does it after? If it would take a new one, it needs room, also on its way to the backlog or to done. While a bet is over, what it built stays as it is; a task can be taken out of its epic and worked on apart. A test makes thousands of random calls and checks these rules after each one. The only way past them is a merge on the git host: what has landed counts. A daily update has to name the bet before more of it is built than that (section 8). What follows depends on the result of the smallest version:
+**A big bet** gets at most `first_tasks` tasks (3 if it doesn't say) until its smallest version has helped. Neither a task that was given up on nor, in a follow-up, one that was finished before the last result takes up a place. So every change of status asks one question: did this task take up a place before, and does it after? If it would take a new one, it needs room, also on its way to the backlog or to done. While a bet is over, what it built stays as it is; a task can be taken out of its epic and worked on apart. A test makes thousands of random calls and checks these rules after each one. The only way past them is a merge on the git host: what has landed counts. A daily update has to name the bet before more of it is built than that (section 8). What follows depends on the result of the smallest version:
 
 - **`helped`:** once an update has named the bet, the lead plans the rest (step 7) and builds it, and the whole is checked once more. If that check says `no_help`, only the rest is undone.
 - **`not_enough`:** one follow-up on the smallest version. If that helps, the rest follows.
@@ -248,13 +266,15 @@ A bet that comes back like this is open again.
 
 | `in_hands_when` | Users have it when |
 |---|---|
-| `merged` (also if the brief says nothing) | All of the bet's tasks are done |
+| `merged` (also if the brief says nothing) | All of the bet's tasks are done. Where finished rounds go to a main branch (section 8): the last round with a part of it is merged there |
 | `tagged` | A tag in the repository contains all of their commits. The board looks every ten minutes while an agent asks for turns |
 | `delivered` | Somebody says so: in the Lead view, or `POST /api/projects/APP/bets/all/delivered` at the end of a deploy script |
 
 - **Projects that never release** use `merged`. Then the result says "tried by an agent", not "used by people".
+- **With rounds, a task that is done is only on the lead's branch** (KB-167). So the days of the bet start when its round is merged, and the version after is that merge (`in_hands`: `round`, `commit`, `at`), not the lead's branch, which has gone on. The board goes by time: a round took in what had landed when the runner fetched its job (`rounds.upto`). Work that the runner didn't merge is in no round, so nothing waits for it.
 - **A bet that waits** says for what, on the bet and in what the lead is doing. The lead doesn't release anything itself in this version (KB-109 is about that).
 - **A tag has to be in the repository that the board reads.** One that was only made on the git host counts once somebody has fetched it. A person or a script can also say `delivered` for such a project.
+- **A round can be on the main branch without its commits** (section 8): as one commit with its files, because something private was in its history. A tag that contains that commit has the bet too (KB-192, `tagWith` in `src/results.js`). The bet keeps which commit stands for which of its tasks' (`in_hands.as`), and the check looks for those in the version after, since the tag never has the others.
 
 **Who checks.** An agent that built no part of the bet, and better one that didn't propose it either. In a loop of two that both build, there may be none, so:
 
@@ -315,6 +335,31 @@ That is weaker, and acceptable: the measure and the starting point were fixed be
 - **A CLI that is new on the machine joins** when a person runs the command again, unless they named the agents.
 - **Agents stay out of the folder where a person works,** also when they plan: they get a clean copy. A merge waits while it would touch a file with uncommitted work, or while they are in the middle of a merge or rebase of the base branch. A file that is only missing is no such work, so moving the work away is enough; a deletion holds the merge once it is staged. Of a submodule that git was told to look away from, the commit that is checked out in it is compared. What is only staged counts as such work too, and so does a file that git ignores. A file is also in the way where the merge needs a folder of its name, or puts a file in place of its folder. Where a file or a link takes the place of a submodule, or of a folder above it, git deletes the submodule's folder without a word. So the merge waits while something in there is nowhere else: files that no commit has, and, if its `.git` folder is in there too, what is staged and commits that no remote has. There too, a file that is only missing holds nothing up. What they have staged stays staged, whatever their git is set to do with a merge.
 
+**The team changes while it runs** (KB-156). The participants of the loop are the team that is wanted, and each names its CLI and model. The program that runs the agents asks for it every 10 seconds (`POST /api/projects/:key/loop/team`), starts what is new and ends what is gone (`src/lead-team.js`, `scripts/lead-team.js`). Who decides on the team is below.
+
+**The lead decides its team** (KB-157, `src/staffing.js`). The Director: "The lead should be able to decide how many and what kind of agents to run. We should not be limiting him with settings."
+
+- **When.** Not at fixed times, but when something has shown for ten minutes that the team doesn't fit: agents that build have nothing to build, work waits for a builder, check, review or merge, the computer's load is above 4.5 per CPU, an agent's last three turns or submissions came to nothing, an agent can't work, or 80% of a budget is used. These numbers only say when to ask. What was answered isn't asked again until it went away and came back, or a change was judged. A `staff` turn goes to an agent that plans, only while a program runs the agents. After two such turns in a row that failed, the next comes an hour later, and the agent gets other work meanwhile. Whether an agent's submissions failed is told by the verdict on each one's own task; a return for a conflict with what landed meanwhile counts neither way.
+- **What it gets**, from the board's records and from the program on the computer: what waits and how long, the minutes of each agent by kind of turn, turns and submissions per model, each reviewer's later faults, what was refused for want of a permission (apart, and not counted against the model), the load, the budget and who is out of usage, the CLIs with their state, models and way of paying, other loops, and the changes so far. How much is left of a subscription is said to be unknown, because no CLI says it.
+- **What it answers.** All the seats that the program runs, why, and what it should bring: one measure from a fixed list and after how many minutes. Or `keep`, with why.
+- **Looking afterwards.** The board measures the same length of time before the change and since. Not better is taken back; what somebody else changed meanwhile stands; with nothing to measure after four times as long it is "can't tell". Both lengths are of time awake, so a night that the machine slept counts against no change. While a change is being tried, only an overloaded computer or work that nobody can do now brings a new turn. Any agent's request for a turn has a change looked at that is due, since the ones that plan may all be out (KB-213).
+- **It never brings itself to a standstill** (KB-213). A check may be days away, so these don't wait for it:
+  - Nobody who can work now could build, review what is built, or plan, for ten minutes: if the team before a change could, the change is taken back at once, by the board. The program's report every few seconds is enough for that, as nobody asks for a turn when all are out. Else the lead is asked, and an answer that leaves it so is refused, unless it says in `keep` why it waits. When nobody who plans can work, another agent is asked (not one that only does final reviews).
+  - Tasks were finished before the change, none is since, and agents have work (not only what is blocked, or waits for a person or the runner): the change is taken back whatever was measured. Some measures say nothing then, and others even look better (load, failed turns). That takes an hour to work in, without the time in which everybody was out of usage, a budget was used up, somebody had paused the lead or its program didn't run: nothing finished for some minutes may be chance. While an agent has been building one task for half an hour, or handed such a one in within the last hour, it takes four hours, as that task may be why (KB-237). The change's own look isn't waited for.
+  - A team that was taken back isn't tried again for the same reasons within a day, also not under other names. One that has somebody for work which nobody can do now may be, since that work stands still without them (KB-237). And what an agent did on another CLI or model isn't held against the one it has now.
+  - A change isn't taken back to a team that can't do now what the present one can (KB-237). An agent that stands in for one who is out of usage nearly always gets less finished than both did before, so its number says nothing. A change keeps who was out when it was made and until when (`out`), since nothing more is known of an agent that has left the team or has another CLI. Such a change ends as `stands_in`. When the other is back, nothing takes the stand-in out by itself: that is a new decision, once something shows that the team doesn't fit.
+- **It doesn't decide over a change that it wasn't told of** (KB-237). The turn keeps the team as it was when it was handed out. If somebody changed it since, and the answer would undo that, the answer is refused with what changed, and the agent answers once more.
+- **What stays firm, checked by the board.** A CLI that costs money, or that nobody can tell about, is only added when a person has set a limit (and the program checks again before each turn). Whoever plans or builds needs another agent that may review them, judged by the vendors of the proposed seats and not of those that are there. A seat has a name, CLI, model and roles and nothing else, so nothing about permissions can be said. Seats that somebody opens themselves are left alone. Where finished rounds go to the main branch, a change can't take out the last agent that could review one (`final`, or `review` without building): the round would wait for ever. An agent that is named without roles keeps its own, and final reviewers don't count in `idle_share`, as they only work when a round is ready.
+- **Turned down:** the board deciding by rules of its own (it can't tell which model a task needs), and asking a person first (they asked not to be a gate).
+
+- **No turn is cut off.** An agent that is taken out, or that gets another CLI or model, first finishes what it is doing. Until then it is `leaving`: its claims and its lead turn stay its own, and it gets nothing new. What it hasn't finished goes back with a checkpoint. A question or rework that only waited for it goes back too.
+- **The board chooses, this computer decides what that means.** An entry has a name, a CLI, a model and roles, and an entry with anything else is refused. The CLI has to be one of `scripts/agents.js` or of the person's own `agents.json`, and how it is started stands there only. The model has to be one that the CLI lists, so that no text from the board becomes an argument that nobody looked at. What a person gave in `--agents` themselves needs no such check.
+- **What can't be started says so on the board,** with what to do about it: `refused` for an entry that isn't known, and the reasons there were already for a CLI that is signed out, missing or without a cap. It counts as an agent that can't work now, so the others go on, and it is tried again after five minutes or once its entry changes.
+- **One program at a time.** Two would have one agent work twice under one name. A program that wasn't heard for a minute has given the team up. One that finds another in its place lets its agents finish and waits.
+- **A restart keeps the team.** The board remembers the list that the lead was started with (`started_with`). The same list again is a restart, and what was changed on the board since then stands. Another list is what somebody wants now, and replaces it.
+- **A participant without a CLI** is an open session, or an agent of another computer. The program leaves it alone, as before.
+- **Turned down:** commands or options in the entry (whoever can write to the board could then run anything on this computer), a list of its own next to the participants (two answers to who takes part), and ending a turn at once (work and usage would be lost).
+
 **A first check comes first** (`src/first-check.js`). Without a check that has to pass, "accepted" means only that another agent thought so. So in a project without one:
 
 - The board makes a task for it, and offers no other task and no other review until it is done. Another agent can't accept other code either. A person can.
@@ -323,13 +368,51 @@ That is weaker, and acceptable: the measure and the starting point were fixed be
 - If it fails after two new plans, the lead pauses and says what a person can do. Going on without a check would be worse than stopping.
 - **Turned down:** letting the command guess and require whatever it finds. A test that fails from the start blocks all work, and one that runs nothing proves nothing. So it tries what it finds, and requires only what passes and runs at least one test. A script that only prints something, or only looks at how the code is written, isn't one (`scripts/find-checks.js`).
 
+**Finished rounds** (KB-149). Tasks are merged into the lead's branch as they are accepted, so none waits for another. What piled up was the way from there to the main branch, which was a person's. `npm run lead` now gives the lead a branch of its own (`lead`), and a finished round goes from it to the main branch by itself (`merge_rounds`, on by default, `src/rounds.js`):
+
+1. A round is ready when work has landed on the lead's branch and no bet is only partly there. After a day it goes with what is there.
+2. The runner merges the main branch into the lead's branch, if others added to it, and runs every required check. With a git host it pushes the branch to `kanban/<key>-lead` and opens one pull request, or updates the one that is open.
+3. An agent that built none of the round reviews it as a whole (`review_round`): do the parts work together, does it fit the brief, can a board in use be upgraded? There is no way round this: the lead brings an agent of its own for it, `final-review` (one per CLI, so another takes over while one is out of usage). It has the role `final`, which builds, plans and reviews no tasks. It is a seat of the team on the board like any other, added when the program starts, and doesn't count as a change of the team that somebody made (KB-156). Taken out of the team, it comes back when the program starts again, as long as rounds go to the main branch and nobody else in the team has only the role `final`. To do without it for good, switch `merge_rounds` off. In a loop that names its participants by hand, a reviewer that built none of the round does it too; with neither, the round waits and says why.
+4. Passed: the runner checks the result of the merge once more, and merges, through the git host or on its own machine. Not passed: the tasks named go back to To Do with the reasons, and what no task did wrong becomes a new one. The same round, and pull request, goes on once they are done. Failing checks and conflicts become a task the same way. A check that fails is run once more on the same files first (KB-198): if it passes, the round goes on, and the final review is told, with what it printed.
+
+- **Nothing goes before the person was told** (KB-210). `merge_rounds` is on without anybody having said so, so by itself it starts nothing: rounds go only once
+  the project has a `main_branch`. `npm run lead` sets it, after it has said where rounds go. The first time, it also counts down for a lead that
+  ran before, and `update-board` prints the line, because nobody sees what a lead says that it starts in the background. This is about telling and not about asking:
+  it stays on by default, and whoever does nothing gets it. Nobody guesses the main branch, neither the board nor the runner.
+- **What the person never pushed is said, too** (KB-234). The lead's branch begins at the tip of the local main branch, so the first round also takes the
+  commits there that the git host doesn't have, and that push comes before the final review. The start counts them (`notPushed` in `scripts/lead.js`) and names the
+  newest that no task brought. It asks the host what it has, at the address that rounds are pushed to, since what was fetched last can be from another one. With
+  rounds off it says so too: the page that can switch them on knows no commits. A lead's branch that is gone and made again
+  later begins with what the host has, since no start names anything then. Where nobody sees the start, telling isn't enough, because a push can't be taken back: then the lead
+  sets no `main_branch`, works on as it did, and says how to start it in a terminal. Such starts are those in the background or without a terminal, and that of a
+  lead which goes on in its window after an update. Without a git host nothing leaves the machine, so nothing holds it.
+- **A machine that lacks work doesn't end the round** (KB-210). Each machine has a `lead` of its own. The board marks the tasks that another machine merged
+  (by the runner's name and the machine, as far as both are known), and a runner that has one of them neither on its `lead` nor on the main branch says `not_here`. So does one that
+  lacks the commit that was reviewed. Another machine is asked then, and with none there the round waits and says where the work is. What a machine merged itself
+  and has no more, somebody took out, and that holds nothing.
+- **Only what was reviewed, and only into the main branch** (KB-210). People can point a pull request at another branch, or push to it. The runner looks before the checks
+  and again right before the merge: a pull request that goes elsewhere holds the round, and so does a commit of somebody else's. It never says to merge that by hand: nobody
+  has reviewed it. It gives the command that puts the branch back.
+- **One round per pull request, not per task.** A review of each task by itself is there already.
+- **What is missing doesn't stop the lead.** Without a login, with a protected main branch or with somebody's uncommitted work in the way, the round waits and says what to do. It is tried again by itself, each minute as long as that costs nothing. So whatever can be known before the checks is looked at before them: the login, whether it may push, a pull request that somebody closed, uncommitted work in the way. What only the git host can say comes after them, and all checks run again before it is asked again. So when it refuses the push, the pull request or the merge, the next try is 15 minutes later.
+- **The pull request names only what the main branch lacks.** On a board in use, much of what ever landed is there already. The board can't tell, so it hands the runner the text in parts, and the runner leaves out the tasks that the main branch has (`roundBody` in `src/pull-request.js`).
+- **For the runner it is accepted work** (KB-172). It gets its turn before submissions that came earlier. Its checks run with nothing of the runner beside them, like those of a merge (KB-178), both before the review and when it is merged: a check can also pass on what another job has started, such as its server. While a round is held, the others don't make room for it until it gets as far as its checks. If the main branch moves meanwhile, nothing is merged, and the checks run again on what is there then.
+- **It looks for what is private before anything gets public.** The text of the pull request comes from handoffs and reviews. Names of other projects of the team (their name, key and the folder of their repo), paths in a home folder and things that look like keys are taken out of it, also for a private repository. Before a push the runner looks through every change, file name and commit message for the same (`src/private.js`), also in renamed, empty and binary files. Found in the files as they are: nothing is pushed, and it becomes a task that says where. A file over 32 MB isn't looked through, so it counts as found. Found only in a commit on the way there: a task can't take that out without rewriting the lead's commits, so the runner pushes one commit with the same files and none of that history, and the lead's branch takes that commit in once it is merged. History held back once stays held back: the board remembers those rounds, and a merge that has the very files of a parent on the main branch and of one that isn't says that the same was done by hand. A commit that no task brought, such as one a person made by hand, is named in the pull request and to the final review. Where the history stays here (what was pushed isn't the head of the round), the pull request only says how many there are, and a review that quotes one is published without the quote (KB-222).
+- **A word isn't always a name** (KB-222). One project called Calendar, or with the key UTF, stopped every round with `const calendar` or `utf-8` in it, and no list of everyday words covers that. So two things count as no finding, for names and keys only and never for a key, a token or the home folder:
+  - What the main branch shows already, in a file or a file's name (`shownIn` in `scripts/runner.js`): whoever can read that branch knows it. All spellings of that name or key are free then. Binary files don't count, since three letters in one can be chance.
+  - What two agents agreed on (`src/ordinary-words.js`). Whoever has the fix task takes the name out, or hands in the word as `ordinary_words`. The reviewer is told what it means and has to give a reason to accept it. Then it is in the project's setting `ordinary_words`, where a person can take it off or add one. Agents can't set it. Any task can bring words, not only the fix task, since the review is what counts.
+- **The same finding twice in a row holds the round** (KB-222), instead of making the task a third and a fourth time. The board remembers what was found, the runner compares: if nothing of it is gone (the same things in the same files, whatever the line), the round waits and says what can be done. It then looks before the checks, so waiting costs no run of them. If a part is gone, what is left becomes a task.
+- **The text goes through the same looks at every step** (KB-222): when the pull request is opened, with the note after a review, and at the merge. The board takes out what it knows of, the runner once more and with its own home folder, wherever that is. The text never stops a round: what is found is taken out of it. Names come first and the marks that keep a git host quiet after that, or `Fixes APP-12` would hide `APP-12`. The task that takes out a finding has neutral words there and in its title, which gets into a commit message, so that nothing in public says where to look.
+- **A paused or stopped lead merges nothing.** Switching `merge_rounds` off drops the round, and finished work stays on the lead's branch for a person to merge.
+- **Merging isn't delivering.** When users have a change is still what the brief says (section 7).
+
 **It needs two agents.** Steps 2, 4 and 6 are for another agent than the one whose work is judged, so lead mode doesn't start unless somebody else may review under the project's reviewer rule. Two models of one CLI will do.
 
 **It rests** in three cases. The loop stays `running`, the board says until when and why, and agents that wait make no model calls.
 
 | Why | Until |
 |---|---|
-| Nothing is worth doing | 6 hours. Each further time in a row doubles it, up to 48, until work is finished again. 1 hour if every look failed |
+| Nothing is worth doing | 6 hours. Each further time in a row doubles it, up to 48, until work is finished again. 1 hour if every look failed. |
 | The budget for the day or week is used up | The next one starts |
 | Every agent is out of usage | The first of them is back |
 
@@ -341,7 +424,7 @@ That is weaker, and acceptable: the measure and the starting point were fixed be
 
 From a used-up budget, only a higher budget wakes it.
 
-**When only one agent is out of usage,** the others go on. If the next step is for that one alone, the board says so and until when. The worker tells the board (`POST /api/projects/:key/loop/resting`) what its CLI said about the reset. It tries again at that time, and at least every 4 hours, since usage can also be bought.
+**When only one agent is out of usage,** the others go on. If the next step is for that one alone, the board says so and until when. For a look or a check they wait an hour at most, as long as they can go on without it (section 2). The worker tells the board (`POST /api/projects/:key/loop/resting`) what its CLI said about the reset. It tries again at that time, and at least every 4 hours, since usage can also be bought.
 
 **Day after day** (KB-112). The lead runs on somebody's Mac, which sleeps, restarts and loses its connection (D-008).
 
@@ -369,37 +452,47 @@ Only time in which the lead could have gone on counts as being stuck (`stuck_min
 **Budgets** (D-011). None by default. `budget_minutes`, `budget_tokens` and `budget_cost_usd` count per `budget_period` (`day` or `week`). They are checked before each turn is handed out, so the running turn is finished.
 
 - **A day or a week** is one of the calendar of whoever started the lead (`time_zone` in the loop's settings, `src/calendar.js`), since a board in Docker runs in UTC. `npm run lead`, `npm run loop -- --lead` and the button on the page fill it in. Empty means where the board runs. A week starts on Monday.
+- **A limit unlocks a CLI that pays per use only if a person gave it** (KB-156). Agents can change limits, and since they can change the team too, one agent could start a paid CLI and give it any budget. So the board keeps what the Director said apart (`person_limits`, `src/rests.js`), and the flags of the program count as theirs. The program lets such a CLI work only while the limit that the board holds is no higher than the person's, with the same days (`keptTo`, `scripts/loop-bridge.js`), and looks again when a turn arrives. A limit for the whole run (`max_*`) counts for the run it was given for, since an agent can start a new one. Only what a person's request names becomes theirs. So the form in the Loop view sends a limit, its days or its time zone only when that was changed there or ticked as theirs, and marks what isn't theirs: the form holds the loop's limits, which may be an agent's. A board without a Director key or sign-in takes anybody's word for being the Director, here as everywhere. Turned down: letting the board hold the lead as a whole to the person's limit, which would also stop agents that cost nothing extra.
 - **Minutes** count the time from handing out a turn until that agent asks again, also when the answer is that the lead is paused or stopped by then. One that ends without asking says so (`loop/release`): after Ctrl-C, or when its window is closed. That works for agents that report no usage, too. A turn counts for 4 hours at most, so an agent that vanished doesn't use up the budget.
 - **A limit that can't be read is refused,** such as `$5` or `4h`, and so is an option that nobody knows, such as `--budget-cost=5`. Dropping it would start a lead without any limit. Without `--` before the options, npm keeps them for itself: `npm run lead --stop ~/my-app` would start a lead. What npm kept is in its environment, so both commands see it there and do nothing. Two names are npm's own as well. An `email` in an `.npmrc` is none of ours, unless it says `true` or `off`. And `key` isn't passed on, so `--key=APP` without the `--` is lost: the project's key is then made from the folder's name.
-- **With a pay-per-use key,** the bridge doesn't start without a cap. It asks the CLI how it is signed in (`claude auth status`, `codex login status`); `pays` in `scripts/agents.js` says how, and `"pays": "plan"` in `agents.json` answers it for a CLI that can't say. When nobody can tell, a cap is needed too. Somebody can also take the cap away while the lead runs. So the bridge looks before each turn of such an agent, and lets it rest until there is one again. Nor does an agent keep the sign-in that it started with. The bridge asks its CLI again every ten minutes, and each time after it was signed out. One that was moved from a subscription to a key while the lead runs can so use the key for ten minutes, and for the turn that it is in then. On a board without accounts an agent could do that itself, as it could do anything else there: whoever wants to be sure of a limit sets it with the provider. Some CLIs report no dollars. For those the cap has to be in tokens or minutes, or it would never be reached.
+- **With a pay-per-use key,** the bridge doesn't start without a cap. A lead that runs already is the exception: nobody may be there to read the refusal, and refusing would stop the agents that cost nothing extra too. It starts them all, and the one without a cap rests as `uncapped`, which the board shows. It asks the CLI how it is signed in (`claude auth status`, `codex login status`); `pays` in `scripts/agents.js` says how, and `"pays": "plan"` in `agents.json` answers it for a CLI that can't say. When nobody can tell, a cap is needed too. The cap has to be a person's (below). Somebody can also take it away while the lead runs. So the bridge looks before each turn of such an agent, and lets it rest until there is one again. Nor does an agent keep the sign-in that it started with. The bridge asks its CLI again every ten minutes, and each time after it was signed out. One that was moved from a subscription to a key while the lead runs can so use the key for ten minutes, and for the turn that it is in then. On a board without accounts an agent could do that itself, as it could do anything else there: whoever wants to be sure of a limit sets it with the provider. Some CLIs report no dollars. For those the cap has to be in tokens or minutes, or it would never be reached.
 - **What a cap can't see:** a turn that is ended because it took too long reports no tokens and no cost. Minutes count it.
 - **A budget is for the lead's own project.** Two projects each have their own.
 
-**Sharing agents with other loops.** In the trial, one experiment used up a subscription that another project's loop needed. So the choosing and challenging turns are told which other running loops of the team use the same agents. A bet says how many turns it needs, and an experiment gets 20 at most. The board can't see how much of a subscription is left, so this lowers the risk and doesn't remove it.
+**Sharing agents with other loops.** In the trial, one experiment used up a subscription that another project's loop needed. So the choosing and challenging turns are told which other running loops of the team use the same agents. A bet says how many turns it needs. The board can't see how much of a subscription is left, so this lowers the risk and doesn't remove it.
+
+### What isn't caught before a push
+
+It looks for certain things and can miss others, so it is no promise that nothing private gets out. A project whose key or name is one everyday word (`EVERYDAY` in `src/private.js`, such as Test or Lead), or whose key has under three letters, is only found as its key in capitals with a number (`TEST-12`). Also not found: a key in small letters that stands alone, a name that is joined to another word or written in another way than on the board, a project that has another name by now, other kinds of keys than those in `src/private.js`, text in UTF-16, the content of Git LFS files, what is packed inside an archive or an image, the names and addresses of commit authors, projects of other teams, and history that was squashed onto the main branch by hand without being taken back into the lead's branch. A word that was agreed on, or that the main branch shows, is left alone everywhere, also where it does mean the other project.
 
 ### Bringing finished work to users (KB-152)
 
 Up to here a round ends on the main branch, and users have what is there only once somebody brings it to them. For AI Kanban itself that was half an hour by hand after each round: look for keys, test on Linux, try the upgrade on a copy, back up, restart, compare. Now a project can name a command for it, `deliver_command`, and the lead does it.
 
 - **Only where the Director allowed it.** The setting is the permission. Agents can't write it, not even in a project they create. It is refused on a team board, since the command runs on one person's machine and changes what others use. It needs a lead that runs: a loop with a goal starts nothing.
-- **When.** The runner looks at the main branch each minute (at `origin` every five). It is time when the commit of an accepted task has got there that no delivery has brought. Commits of a person go along, but start nothing. Somebody who squashes the lead's branch into one commit takes its commits away, and then nothing is seen to arrive. Switching it on starts nothing either: what is there already goes with the first work that comes after.
+- **When.** The runner looks at the main branch each minute (at `origin` every five). It is time when the commit of an accepted task has got there that no delivery has brought. Commits of a person go along, but start nothing. A round can also get there as one commit without its history: because something private was in that, or because the git host squashes. The commits of its tasks are then not on the main branch, but the board knows the head of each round and the commit that it went as. Once that commit is there, what is in the head counts as being there (KB-169, `cameWith` in `scripts/deliver.js`; `npm run update-board` by hand goes by the same). Only a person who squashes the lead's branch without the pull request of a round takes its commits away unseen, and then nothing is seen to arrive. Switching it on starts nothing either: what is there already goes with the first work that comes after.
 - **How it went** is the exit code. 0: users have it, and the bets whose work is all in it count as delivered. 75: something was in the way that says nothing about the work, such as Docker that isn't running. It is tried again after 15 minutes, then up to three hours apart, and the daily update names it under what needs you. Anything else: the work is at fault. One bug is filed with what the command printed, and the next try waits for new work on the main branch.
 - **It outlives the lead.** The command can end the program that started it, since `update-board` asks the lead to make room. So it runs in a process of its own (`scripts/deliver.js`), which tells the board how it went as soon as that is back. Nothing heard for ten minutes counts as something in the way.
 
-**`npm run update-board`** is that command for AI Kanban, and works by hand too. It is locked until KB-181 is done: a cut-off update could lose work. README, "Upgrading, and going back", lists its eight steps. What was decided on the way:
+**`npm run update-board`** is that command for AI Kanban, and works by hand too. README, "Upgrading, and going back", lists its eight steps. What was decided on the way:
 
-- **Checked where nobody can reach it.** After the backup, the new version opens the real data without a port, and is compared with the board as it was a moment before. A fault that shows there costs a few seconds and no work. Only what shows later, in the 80 seconds that follow, can cost what agents did meanwhile.
+- **Checked where nobody can reach it.** Once the board is stopped, the new version opens a copy of what it has, without a port, and is compared with the board as it was a moment before. A fault that shows there costs a few seconds and no work. Only what shows later, in the 80 seconds that follow, can cost what agents did meanwhile. Until KB-181 it opened the real data there. Then a power cut in that moment left the old version with a database that it refuses.
+- **The compose file is tried too.** On the copy, the new version is started as its own `docker-compose.yml` says, only without the board's name, port and network. What Docker can't start that way it can't start in the exchange either.
 - **Two versions side by side** on two copies, the one that runs now and the next. A loop that runs out of time in both is no fault of the new one, so the old one is the measure and not a list of what may change.
-- **Going back** puts the old image and the backup in place, since an older version refuses a newer database. What was done in between is listed, written to `data/updates/`, and the database that has it stays beside the board's own. It isn't played back: that would be guessing.
+- **Going back** puts the old image and the backup in place, since an older version refuses a newer database. What was done in between is listed, written to `data/updates/`, and the database that has it stays beside the board's own, always: lessons and reports of usage leave no entry in the record, so nobody can be sure that nothing was done. It isn't played back: that would be guessing.
 - **Whose doing was it?** A loop that isn't running any more, or a claim that is gone, counts as a fault only if the board did it by itself, and it wasn't due.
-- **Killed in the middle.** `data/update.json` says how far it was. The next run first takes back an exchange that wasn't finished.
+- **Cut off in the middle (KB-181).** The order of the exchange makes sure that `docker compose up -d` starts a version that can use the data at any moment: first everything that can go wrong, on the copy, and then the folder, the name of the image, and last the data. On the way back it is the data first. The next run of the command looks at the board itself, and not only at how far `data/update.json` says it was, since somebody can have started it by hand and worked for a day. What runs and answers stays. What doesn't is started with the data that it has, if that is its own or somebody worked on it. Only otherwise, or when the version was on its way back already, the data from before is put back, and what was there is set aside.
+- **A full disk (KB-216).** With less than 100 MB free, the exchange doesn't begin. What can't be written on the way there ends it while the board's data is still untouched, since the note comes before the step. On the way back nothing waits for a note: a board that runs is worth more than one about it. The note goes only when the board is at one end or the other, so the next run always finds how far it was, and the commands to do it by hand come in any case. When git can't move the folder back, the old version starts without that. A version isn't remembered as bad where that couldn't be written: the disk was the trouble. And data is never put back under a board that somebody has started meanwhile.
+- **Not twice.** A version that took the board away for nothing is remembered in `data/update-bad.json`, and only `--again` tries it once more.
+- **One at a time.** The lock is one of the operating system's on `data/update.lock`. It ends with the process, so a killed update leaves none behind.
+- **Nothing waits for ever.** Each call to Docker has a time limit, longer for what copies the data. When it runs out during the exchange, the board goes back, after what the call had started inside Docker is ended too.
 - **Ctrl-C** ends it at any moment before the exchange, and the last look at that is right before the exchange begins. From there on, and while an exchange that wasn't finished is taken back, no call to Docker hears it (`toTheEnd` in `scripts/board-docker.js`): the way back needs Docker as much as the way there.
 - **The lead** gets the same signal as Ctrl-C, finishes its turns, waits, and starts itself again with the new files in the same window. One of a version before this can't, and goes on in the background.
 - **Turned down:** two boards at a time on one database, and a switch without any break. A few seconds do no harm, since agents and the lead try again by themselves.
 
 | Road, for runners | For |
 |---|---|
-| `POST /api/runner/deliveries/claim` | Which projects may have something: `from` (users have everything up to there), `failed`, and `works`, the commits to look for |
+| `POST /api/runner/deliveries/claim` | Which projects may have something: `from` (users have everything up to there), `failed`, `works`, the commits to look for, and `rounds`, the commits that stand for others |
 | `POST /api/runner/deliveries/start` | It starts for `commit`, which `covers` these works |
 | `POST /api/runner/deliveries/:id/report` | `said`, and at the end `state`: `done`, `failed` or `later` |
 
@@ -525,6 +618,7 @@ Findings and bets belong to a project, so the team check on projects covers them
 | `PATCH /api/projects/:key/findings/:id` | | Dismiss, or add a sighting |
 | `POST /api/lead/turns/:id/answer` | `lead_answer` | |
 | `GET /api/lead/turns/:id/files` | | The history as files, for the agent that has the turn |
+| `GET /api/projects/:key/rounds` | | Which commit on the main branch stands for which round |
 | `GET /api/projects/:key/bets`, `/bets/:id` | `get_lead` with `finding: "B-003"` | |
 | `POST /api/projects/:key/bets/:id/stop` | | For people |
 | `POST /api/projects/:key/bets/:id/delivered` | | For people and deploy scripts. `all` instead of an id is everything that is built |
@@ -577,3 +671,78 @@ This uses findings that are really on the board or in the trial. The question is
 - **Changing its own method** (KB-110).
 - **Knowing how much usage is left** on a subscription.
 - **Starting at login on Linux and Windows.**
+
+## 15. The exam: is this version of the lead better than the last one?
+
+Bets and team changes are judged one by one, and nothing in them says whether the lead as a whole got better. The exam (KB-239, `scripts/lead-exam.js`) says that: versions of the lead take the same frozen cases, and what each of them finds is compared with what is known. The first kind of turn it has is the **review**, because the trial by hand found the lead weakest there: reviewers named both planted faults and none of the five real ones.
+
+### How to run it
+
+```sh
+npm run exam -- --cases <folder> --versions main,lead --agents claude:opus --scorer codex
+```
+
+| Option | What it does |
+|---|---|
+| `--versions` | Two or more commits, branches or tags of this repo. The others are compared with the first |
+| `--agents` | Who takes the exam. Each of them does every case with every version. Name the model, so that it stays the same |
+| `--scorer` | Who compares the reviews with the known faults. Better not one that takes the exam |
+| `--runs` | How often each version does all cases: 3 unless you say otherwise, and at least 2 |
+| `--max-minutes` | Minutes of agents for the whole exam, those of earlier starts included. 120 unless you say otherwise. A turn that would go over it is ended |
+| `--turn-minutes` | Minutes for one turn (30). It is in the question that the reviewer gets, so another number makes another exam |
+| `--out` | Where the scores are saved. `~/.cache/ai-kanban/exam` unless you say otherwise |
+
+- **The same command goes on** where an exam stopped: when the computer was switched off, an agent ran out of usage, or the limit was reached. What is done isn't done again. It ends with 0 when everything is scored, and with 3 when something is left.
+- **More runs later:** the same command with a higher `--runs`.
+- **`--cases <folder> --check`** says how many cases there are, whether they are whole, and their hash. It starts no agent.
+- **`--compare a.json b.json`** puts two saved results next to each other.
+- **How long it takes:** cases × versions × runs × agents reviews, one after the other. 12 cases, 2 versions and 3 runs are 72 reviews and 72 scorings, so at 5 minutes for a review and 1 for its score that is about 7 hours.
+
+### What happens in it
+
+1. Each version is copied from its commit, without git's history. For every single review it gets a new, empty board of its own, on a free port.
+2. The case is put on that board through its HTTP API: a project with the repo of the case, and a task that a builder has handed in. Then the version's own `npm run loop` does one turn. So the briefing, the question and the rules are those of that version, and the exam writes none of them.
+3. What the reviewer left for the builder (its verdict, its feedback, its comments, tasks that it made) goes to the scorer, with the known faults and the code. The scorer isn't told which version it reads, or that there are several.
+4. The versions take turns within each case, so that a computer or a plan that gets slower meets all of them.
+
+### A case
+
+A folder of its own in the folder of cases:
+
+| File | What is in it |
+|---|---|
+| `repo.bundle` | A git bundle that ends at the commit under review. Whatever is in it beyond that commit is left out before the reviewer gets the repo |
+| `case.json` | `{base, commit, title, description, criteria, summary}`, as a builder would hand it in. `base` and `commit` are whole commit ids, `criteria` is a list of texts |
+| `answers.json` | `[{fault, where, how_to_see_it}]`, the faults that the work really has. `[]` for work without one: a reviewer that always finds something shows itself there |
+
+### What it measures
+
+For each version the mean of its complete runs, with the lowest and the highest:
+
+- **Real faults found and missed.** Found means that the review describes this fault, whether or not it accepted the work.
+- **False alarms:** what the review calls wrong and isn't.
+- **Other remarks that hold:** real faults that the answers don't have. They are counted apart, and don't make up for a missed one. Remarks that the scorer couldn't settle are shown as such.
+- **Sent back:** how much of the work got another round.
+- **Turns without a verdict,** if there are any. Such a turn is tried once more. Then it counts as having found nothing, since a builder would have learned nothing from it.
+- **Minutes and tokens** of the reviews. Those of the scorer are only in the total. Tokens are counted as on the board, without what came from a cache, and are missing for a CLI that doesn't report them.
+
+**A difference counts only when it is larger than the spread,** which is how far apart the runs of one and the same version are (the larger one of the two). Otherwise the exam says that it names no winner.
+
+### What it doesn't measure
+
+- **Anything but the review turn.** Looking, choosing, planning and building aren't in it yet. Such a turn is a file next to `scripts/exam-review.js` and an entry in `TURNS`.
+- **Reviews after the runner's checks.** The exam has no runner, so the question says "run the project checks" and not "the runner already passed them". The lessons, decisions and brief of a real project are missing too, and so is a second round after rework.
+- **How well versions work with other agents** than those that took it. A CLI or a model can also change between two exams without any sign of it. So compare versions within one exam where you can, and use `--compare` for a rough look.
+- **Small differences.** With few cases and three runs, only a big one is larger than the spread.
+- **The scorer.** It is an agent and can be wrong. It is the same for all versions.
+
+### What keeps it honest
+
+- **Scores only.** What it prints and saves has numbers, the versions, the names of the agents and two hashes, and never a word of a case, an answer or a review. An error names the number of the case and the field, or only the place in the code. A review that still waits for its scorer has to be kept somewhere: in `.waiting` in the folder of cases, until it is scored.
+- **The reviewer gets nothing that leads to the answers.** They are in no prompt, no environment, no command line, and not on its board. While an agent works, the folder of cases is closed (its permissions are taken away) and opened again afterwards. If the exam was killed, the next start opens it, or `chmod 700` does.
+- **Not in a git checkout.** The exam refuses such a folder, as whoever works in that repo would come upon it.
+- **Results from another exam aren't compared.** Each result has a hash of the cases and one of the scoring (the text of `exam-review.js` and `exam-board.js`). `--compare` refuses results that differ in one of them, in the scorer, the agents or the minutes for a turn.
+- **Only agents on a plan.** One that pays for each use is refused. So is a reviewer that reaches the board through its own settings, as Antigravity does: that would be your real board. It can score.
+- **One exam at a time** for each folder of cases, and one agent at a time in it.
+
+**What this doesn't protect against:** all agents run as the same user on one computer, so one that wants to can open the folder again (and for root it is never closed), look through the disk, or call a board that lets everybody in on `localhost`. Nothing it is given points there. The CLI of the reviewer also keeps its own record of the session, with the case in it (Claude Code in `~/.claude/projects`). Whoever builds the lead shouldn't look there for it.

@@ -21,13 +21,22 @@ const DB = '/data/kanban.db';
 const FACTS = readText(new URL('./board-facts.js', import.meta.url));
 const OUTPUT_KEEP = 4 * 1024 * 1024;
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+// How long Docker gets for one thing, in ms. During the exchange the board is away, so nothing may hang for ever: what takes longer than this is
+// ended, and the board goes back. What reads or copies all of the data gets longer, by how much there is (forData below).
+const PATIENCE = { call: 60_000, stop: 120_000, up: 180_000, ready: 300_000, data: 120_000 };
+const BYTES_PER_MS = 10_000; // 10 MB in a second, for a slow disk
+const UNKNOWN_BYTES = 8 * 1024 ** 3;
+const inWords = (ms) => (ms < 120_000 ? `${Math.max(1, Math.round(ms / 1000))} seconds` : `${Math.round(ms / 60_000)} minutes`);
 // What Docker says when the machine or the internet is the trouble, and not what it was asked to do.
 const NOT_THE_VERSION = /no space left on device|not enough disk space|ENOSPC|failed to (?:do request|resolve (?:source|reference)|fetch)|i\/o timeout|TLS handshake|no such host|connection (?:refused|reset)|temporary (?:error|failure)|cannot connect to the docker daemon|toomanyrequests/i;
 
+// What Docker Compose says about each thing that it does, before it says what went wrong.
+const PROGRESS = /^\s*(?:Container|Network|Volume|Image) \S+ +[A-Z][a-z]+\s*$/;
+
 // Runs a program to its end: {ok, stdout, stderr}, or an error with what it said. In a process group of its own, so that Ctrl-C in the window
 // doesn't end it in the middle of the exchange. from: a program whose output it reads, as [bin, ...args]. signal: ends it, and refuses to start it.
-// That is always an error, also with allowFail, so that nobody takes it for an answer.
-export function run(bin, args, { input = '', from = null, cwd, env, timeout = 0, signal, allowFail = false, onLine = null } = {}) {
+// That is always an error, also with allowFail, so that nobody takes it for an answer. onStart: gets the program's number, and null at its end.
+export function run(bin, args, { input = '', from = null, cwd, env, timeout = 0, signal, allowFail = false, onStart = null } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new Later('It was stopped.'));
     const options = { cwd, env: env ? { ...process.env, ...env } : process.env, detached: true };
@@ -43,11 +52,9 @@ export function run(bin, args, { input = '', from = null, cwd, env, timeout = 0,
     };
     const onAbort = () => end('It was stopped.');
     signal?.addEventListener('abort', onAbort, { once: true });
-    const limit = timeout && setTimeout(() => end(`It took longer than ${Math.round(timeout / 60_000)} minutes.`), timeout);
-    child.stdout.on('data', (d) => {
-      stdout = (stdout + d).slice(-OUTPUT_KEEP);
-      if (onLine) for (const line of String(d).split('\n').filter(Boolean)) onLine(line);
-    });
+    const limit = timeout && setTimeout(() => end(`It took longer than ${inWords(timeout)}.`), timeout);
+    if (child.pid) onStart?.(child.pid);
+    child.stdout.on('data', (d) => (stdout = (stdout + d).slice(-OUTPUT_KEEP)));
     child.stderr.on('data', (d) => (stderr = (stderr + d).slice(-OUTPUT_KEEP)));
     child.stdin.on('error', () => {}); // It ended without reading all of it, and says why itself.
     if (source) {
@@ -58,9 +65,10 @@ export function run(bin, args, { input = '', from = null, cwd, env, timeout = 0,
     const done = (code, error) => {
       clearTimeout(limit);
       signal?.removeEventListener('abort', onAbort);
+      onStart?.(null);
       const ok = code === 0 && !why && !sourceFailed;
-      if (ok || (allowFail && !signal?.aborted)) return resolve({ ok, stdout: stdout.trimEnd(), stderr: stderr.trimEnd() });
-      const said = why || sourceFailed || error?.message || (stderr.trim() || stdout.trim()).split('\n').slice(-15).join('\n') || `ended with ${code}`;
+      if (ok || (allowFail && !signal?.aborted)) return resolve({ ok, stdout: stdout.trimEnd(), stderr: [stderr.trimEnd(), why].filter(Boolean).join('\n') });
+      const said = why || sourceFailed || error?.message || (stderr.trim() || stdout.trim()).split('\n').filter((l) => !PROGRESS.test(l)).slice(-15).join('\n') || `ended with ${code}`;
       reject(Object.assign(signal?.aborted || (bin === 'docker' && NOT_THE_VERSION.test(stderr)) ? new Later(said) : new Error(`${bin} ${args[0]}: ${said}`), { code: error?.code, stdout, stderr }));
     };
     child.on('error', (err) => done(null, err));
@@ -79,40 +87,50 @@ try {
   console.log(JSON.stringify({ status: res.status, body: said }));
 } catch (err) { console.log(JSON.stringify({ status: 0, body: { error: err.cause?.message ?? err.message } })); }`;
 
+const NO_SUCH = /no such (?:object|container)/i;
 const quoted = (value) => JSON.stringify(value);
 const quiet = ['--input-type=module', '--disable-warning=ExperimentalWarning'];
 
 // A board in a container that is there: ask it something, or look into its database.
 class Board {
-  constructor(docker, container) {
-    Object.assign(this, { docker, container });
+  constructor(docker, container, { patience, forData }) {
+    Object.assign(this, { docker, container, patience, forData });
   }
 
   // {status, body}. status 0: it couldn't be reached.
   async ask(method, at, body, { agent = 'update-board', role, timeout = 20_000 } = {}) {
-    const out = await this.docker(['exec', '-i', this.container, 'node', ...quiet, '-e', ASK], { input: JSON.stringify({ method, path: at, body, agent, role, timeout }), timeout: timeout + 30_000, allowFail: true });
+    const out = await this.docker(['exec', '-i', this.container, 'node', ...quiet, '-e', ASK], { input: JSON.stringify({ method, path: at, body, agent, role, timeout }), timeout: timeout + this.patience.call / 2, allowFail: true });
     return out.ok ? JSON.parse(out.stdout) : { status: 0, body: { error: out.stderr } };
   }
 
   async facts(what = {}) {
     const db = what.db ?? DB;
-    return JSON.parse((await this.docker(['exec', '-i', '-e', `FACTS=${JSON.stringify({ ...what, db })}`, this.container, 'node', ...quiet, '-'], { input: FACTS })).stdout);
+    return JSON.parse((await this.docker(['exec', '-i', '-e', `FACTS=${JSON.stringify({ ...what, db })}`, this.container, 'node', ...quiet, '-'], { input: FACTS, timeout: this.forData() })).stdout);
   }
 
+  // {running, restarts}. An error when Docker doesn't say: a board of which nothing is known isn't one that is stopped.
+  async state() {
+    const out = await this.docker(['inspect', '--format', '{{.State.Running}} {{.RestartCount}}', this.container], { allowFail: true });
+    if (!out.ok && !NO_SUCH.test(out.stderr)) throw new Error(`Docker doesn't say whether the board runs: ${out.stderr}`);
+    const [running, restarts] = out.ok ? out.stdout.split(' ') : [];
+    return { running: running === 'true', restarts: Number(restarts) || 0 };
+  }
   async runs() {
-    const out = await this.docker(['inspect', '--format', '{{.State.Running}}', this.container], { allowFail: true });
-    return out.ok && out.stdout === 'true';
+    return (await this.state()).running;
   }
 
-  // Waits until it answers. Otherwise an error with what the board itself said.
-  async ready(seconds = 300) {
-    for (const until = Date.now() + seconds * 1000; Date.now() < until; await pause(250)) {
+  // Waits until it answers. Otherwise an error with what the board itself said, and failed: true, since then it was the version, and not Docker.
+  async ready(ms = this.patience.ready) {
+    const { restarts: before } = await this.state();
+    for (const until = Date.now() + ms; Date.now() < until; await pause(250)) {
       const { status, body } = await this.ask('GET', '/api/health', undefined, { timeout: 5000 });
       if (status === 200 && body.ok) return body;
-      if (!(await this.runs())) break;
+      const { running, restarts } = await this.state();
+      // Docker starts one that ends again and again.
+      if (!running || restarts >= before + 3) break;
     }
     const { stdout, stderr } = await this.docker(['logs', '--tail', '15', this.container], { allowFail: true });
-    throw new Error(`It didn't start. What it said:\n${`${stdout}\n${stderr}`.trim() || '(nothing)'}`);
+    throw Object.assign(new Error(`It didn't start. What it said:\n${`${stdout}\n${stderr}`.trim() || '(nothing)'}`), { failed: true });
   }
 
   // Its volume without a name goes with it.
@@ -122,23 +140,45 @@ class Board {
 }
 
 export class DockerBoard extends Board {
-  // The board that was started with Docker Compose from this folder.
-  static async find(repo, { signal } = {}) {
+  // The board that was started with Docker Compose from this folder. compose: {project, files} of one that was being exchanged. If its container is
+  // gone, because Docker Compose was cut off between taking the old one away and starting the new one, it is made again, and not started.
+  static async find(repo, { signal, compose = null } = {}) {
     const place = new DockerBoard(null, repo, signal);
     const { docker } = place;
     const up = await docker(['version', '--format', '{{.Server.Version}}'], { timeout: 30_000 }).catch((err) => err);
     if (up instanceof Error) throw signal?.aborted ? up : new Later(up.code === 'ENOENT' ? "Docker isn't installed on this machine, or isn't on the PATH." : "Docker isn't running, or doesn't answer. Start it first.");
-    const list = (await docker(['ps', '-a', '--no-trunc', '--format', '{{.State}} {{.ID}} {{.Label "com.docker.compose.project"}}', '--filter', `label=com.docker.compose.service=${SERVICE}`, '--filter', `label=com.docker.compose.project.working_dir=${repo}`])).stdout;
-    const all = list.split('\n').filter(Boolean).map((row) => row.split(' '));
-    if (new Set(all.map(([, , project]) => project)).size > 1) throw new Later(`${all.length} boards were started from ${repo}. This knows how to update one.`);
-    // An exchange that was cut off can leave two. The one that runs comes first, and otherwise the newest, as Docker lists them.
-    const [, id] = all.find(([state]) => state === 'running') ?? all[0] ?? [];
-    return id ? Object.assign(place, { container: id }).look() : null;
+    let all = await place.listed();
+    if (!all.length && compose) {
+      await Object.assign(place, { project: compose.project }).compose(compose.files, ['create', '--no-build', SERVICE], { timeout: PATIENCE.up });
+      all = await place.listed();
+    }
+    if (new Set(all.map(({ project }) => project)).size > 1) throw new Later(`${all.length} boards were started from ${repo}. This knows how to update one.`);
+    return all.length ? Object.assign(place, { container: all[0].id }).look() : null;
+  }
+
+  // The containers of the board, [{id, project}]. An exchange that was cut off can leave two. The one that runs comes first, and otherwise the
+  // newest, as Docker lists them.
+  async listed() {
+    const { stdout } = await this.docker(['ps', '-a', '--no-trunc', '--format', '{{.State}} {{.ID}} {{.Label "com.docker.compose.project"}}', '--filter', `label=com.docker.compose.service=${SERVICE}`, '--filter', `label=com.docker.compose.project.working_dir=${this.repo}`]);
+    const all = stdout.split('\n').filter(Boolean).map((row) => row.split(' ')).map(([state, id, project]) => ({ state, id, project }));
+    return [...all.filter((c) => c.state === 'running'), ...all.filter((c) => c.state !== 'running')];
+  }
+
+  // Whether another container is there now than the one that this looked at: somebody has started the board anew meanwhile.
+  async replaced() {
+    return (await this.listed())[0]?.id !== this.container;
   }
 
   // signal: ends whatever it is doing, except inside toTheEnd(). last: this one call goes on all the same, since it clears up.
   constructor(container, repo, signal) {
-    super((args, { last = false, ...opts } = {}) => run('docker', args, { ...opts, signal: last ? undefined : this.signal }), container);
+    super((args, { last = false, ...opts } = {}) => run('docker', args, { timeout: this.patience.call, ...opts, signal: last ? undefined : this.signal }), container, {
+      patience: { ...PATIENCE },
+      forData: () => this.patience.data + (this.bytes ?? UNKNOWN_BYTES) / BYTES_PER_MS,
+    });
+    // How big the database is, once that is known.
+    this.bytes = null;
+    // Called with the number of a program that stops or starts the board, and with null once that is over. It goes on when this one is killed.
+    this.onChange = null;
     this.repo = repo;
     this.signal = signal;
     this.id = randomBytes(4).toString('hex');
@@ -162,7 +202,8 @@ export class DockerBoard extends Board {
     const [image] = JSON.parse((await this.docker(['image', 'inspect', c.Image])).stdout);
     const labels = c.Config.Labels;
     const known = new Set(image.Config.Env ?? []);
-    const port = c.NetworkSettings.Ports?.['8080/tcp']?.[0];
+    // The second one is for a board that is stopped.
+    const port = (c.NetworkSettings.Ports?.['8080/tcp'] ?? c.HostConfig?.PortBindings?.['8080/tcp'])?.[0];
     Object.assign(this, {
       image: c.Image,
       name: c.Name.replace(/^\//, ''),
@@ -185,6 +226,11 @@ export class DockerBoard extends Board {
     return m && (m.Name ?? m.Source);
   }
 
+  // The board's volumes and folders for another container. Named one by one, since the container that has them can be gone.
+  get volumes() {
+    return this.mounts.filter((m) => ['volume', 'bind'].includes(m.Type)).flatMap((m) => ['-v', `${m.Type === 'volume' ? m.Name : m.Source.replace(/^\/host_mnt/, '')}:${m.Destination}${m.RW === false ? ':ro' : ''}`]);
+  }
+
   // The options that give a container the settings of the board, without showing their values in the list of programs.
   settings(more = {}) {
     const env = { ...this.env, ...more };
@@ -200,11 +246,26 @@ export class DockerBoard extends Board {
         const [id, by] = row.split(' ');
         const [pid, started] = (by ?? '').split(':').map(Number);
         if (pid && pid !== process.pid && (await isStill({ pid, started }))) continue;
-        await this.docker([...remove, id], { allowFail: true, last: true });
+        if (list[0] === 'ps') await this.remove(id);
+        else await this.docker([...remove, id], { allowFail: true, last: true });
         gone += 1;
       }
     }
     return gone;
+  }
+
+  // Removes a container, for certain: one that is still at the board's data would go on changing it.
+  async remove(container) {
+    let said;
+    for (let tries = 0; tries < 20; tries++) {
+      const { ok, stderr } = await this.docker(['rm', '-f', '-v', container], { allowFail: true, last: true });
+      if (ok || NO_SUCH.test(stderr)) return;
+      said = stderr;
+      // Docker can be at it already, since most are started with --rm.
+      if (!/already in progress/i.test(stderr)) break;
+      await pause(500);
+    }
+    throw new Later(`Docker doesn't remove the container ${container}: ${said}`);
   }
 
   // ------------------------------------------------------------- what the new version would run as
@@ -243,9 +304,11 @@ export class DockerBoard extends Board {
       const mine = this.url && new URL(this.url).port;
       if (mine && String(port?.published) !== mine) throw new Error(`The board is at port ${mine}, and would come back at ${port?.published ?? 'none'}. Set KANBAN_PORT in .env.`);
       for (const name of ['API_KEY', 'DIRECTOR_KEY', 'RUNNER_KEY']) {
-        if (this.env[name] && this.env[name] !== service.environment?.[name]) throw new Error(`The board has ${name === 'API_KEY' ? 'an' : 'a'} ${name}, and would come back ${service.environment?.[name] ? 'with another' : 'without it'}. Set KANBAN_${name} in .env.`);
+        // Docker Compose writes a $ as $$ there.
+        if (this.env[name] && this.env[name] !== service.environment?.[name]?.replaceAll('$$', () => '$')) throw new Error(`The board has ${name === 'API_KEY' ? 'an' : 'a'} ${name}, and would come back ${service.environment?.[name] ? 'with another' : 'without it'}. Set KANBAN_${name} in .env.`);
       }
       this.tag = service.image ?? this.tag;
+      this.next = { service, secrets: config.secrets, configs: config.configs };
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -256,11 +319,11 @@ export class DockerBoard extends Board {
     return `${this.tag.replace(/@.*$|:[^:/]*$/, '')}:${version}`;
   }
 
-  // Builds the image from the commit itself, never from the files in the folder. Returns its id.
+  // Builds the image from the commit itself, never from the files in the folder. Returns its {name, id}.
   async build(commit) {
     const name = this.called(commit.slice(0, 12));
     await run('docker', ['build', '--label', `${REVISION}=${commit}`, '-t', name, '-'], { from: ['git', '-C', this.repo, 'archive', '--format=tar', commit], signal: this.signal, timeout: 30 * 60_000 });
-    return (await this.docker(['image', 'inspect', '--format', '{{.Id}}', name])).stdout;
+    return { name, id: (await this.docker(['image', 'inspect', '--format', '{{.Id}}', name])).stdout };
   }
 
   // Every test file of that commit on Linux with this version of Node, in a container that can't reach the internet. One that fails is run a
@@ -299,33 +362,27 @@ export class DockerBoard extends Board {
     const volume = (name) => `ai-kanban-update-${this.id}-${name}`;
     const boards = [];
     const end = async () => {
-      for (const b of boards) await this.docker(['rm', '-f', '-v', b.container], { allowFail: true, last: true });
-      for (const name of names) await this.docker(['volume', 'rm', '-f', volume(name)], { allowFail: true, last: true });
+      for (const b of boards) await b.end();
+      for (const name of names) await this.dropVolume(volume(name));
     };
     try {
-      for (const name of names) {
-        await this.docker(['volume', 'create', ...this.label, volume(name)]);
-        // A new volume that is mounted where the image has a folder gets that folder's owner. The board isn't root.
-        await this.docker(['run', '--rm', ...this.label, '--network', 'none', '-v', `${volume(name)}:/data`, '--entrypoint', 'true', this.image]);
-      }
+      for (const name of names) await this.makeVolume(volume(name), this.image);
       const [first, ...rest] = names;
       const script = `import { copyFileSync, renameSync } from 'node:fs'; import { writeBackup } from './src/backups.js';
         const made = writeBackup({ dbPath: ${quoted(DB)}, dir: '/copies/${first}' }); renameSync(made.file, '/copies/${first}/kanban.db');
         ${rest.map((name) => `copyFileSync('/copies/${first}/kanban.db', '/copies/${name}/kanban.db');`).join(' ')}
         console.log(JSON.stringify(made));`;
-      const made = await this.docker(['run', '--rm', ...this.label, '--network', 'none', '--volumes-from', this.container, ...names.flatMap((name) => ['-v', `${volume(name)}:/copies/${name}`]), '--entrypoint', 'node', this.image, ...quiet, '-e', script]);
+      const made = await this.docker(['run', '--rm', ...this.label, '--network', 'none', ...this.volumes, ...names.flatMap((name) => ['-v', `${volume(name)}:/copies/${name}`]), '--entrypoint', 'node', this.image, ...quiet, '-e', script], { timeout: this.forData() });
+      this.bytes = JSON.parse(made.stdout).bytes;
       return {
-        bytes: JSON.parse(made.stdout).bytes,
-        // Starts this image on one of the copies.
+        bytes: this.bytes,
+        // Starts this image on one of the copies: the new version as its docker-compose.yml says.
         open: async (name, image) => {
-          const { args, env } = this.settings({ DB_PATH: DB, BACKUP_DIR: '/data/backups', BACKUP_HOURS: '0' });
-          const container = `${volume(name)}-board`;
-          boards.push(new Board((a, o) => this.docker(a, o), container));
-          const repos = this.mounts.filter((m) => m.Type === 'bind' && !['/data', '/backups'].includes(m.Destination)).flatMap((m) => ['-v', `${m.Source.replace(/^\/host_mnt/, '')}:${m.Destination}:ro`]);
-          // As before the real exchange, so that what happens there has been tried too.
-          await this.docker(['run', '--rm', ...this.label, '--network', 'none', '-v', `${volume(name)}:/data`, ...args, '--entrypoint', 'node', image, ...quiet, '-e', COPY(image === this.image)], { env });
-          await this.docker(['run', '-d', '--name', container, ...this.label, '--network', 'none', '-v', `${volume(name)}:/data`, ...repos, ...args, image], { env });
-          return boards.at(-1);
+          const board = this.pretend(volume(name));
+          // Before the start, so that end() removes one that is only half there too.
+          boards.push(board);
+          await this.startOn(volume(name), image, { compose: image !== this.image });
+          return board;
         },
         end,
       };
@@ -333,6 +390,65 @@ export class DockerBoard extends Board {
       await end();
       throw err;
     }
+  }
+
+  async makeVolume(volume, image) {
+    await this.docker(['volume', 'create', ...this.label, volume]);
+    // A new volume that is mounted where the image has a folder gets that folder's owner. The board isn't root.
+    await this.docker(['run', '--rm', ...this.label, '--network', 'none', '-v', `${volume}:/data`, '--entrypoint', 'true', image]);
+  }
+  async dropVolume(volume) {
+    await this.docker(['volume', 'rm', '-f', volume], { allowFail: true, last: true });
+  }
+
+  // The board that startOn() starts on this volume.
+  pretend(volume) {
+    const board = new Board((a, o) => this.docker(a, o), `${volume}-board`, this);
+    board.end = async () => {
+      await this.docker(['rm', '-f', '-v', board.container], { allowFail: true, last: true });
+    };
+    return board;
+  }
+
+  // Starts this image on a volume that has a copy of the data, without a network.
+  async startOn(volume, image, { compose = false } = {}) {
+    const own = { DB_PATH: DB, BACKUP_DIR: '/data/backups', BACKUP_HOURS: '0' };
+    const { args, env } = this.settings(own);
+    // As it is for the real one, so that what happens there has been tried too.
+    await this.docker(['run', '--rm', ...this.label, '--network', 'none', '-v', `${volume}:/data`, ...args, '--entrypoint', 'node', image, ...quiet, '-e', COPY(image === this.image)], { env, timeout: this.forData() });
+    if (compose && this.next) {
+      return this.docker(['compose', '-p', `ai-kanban-update-${this.id}`, '--project-directory', this.repo, '-f', '-', 'up', '-d', '--no-build'], { input: JSON.stringify(this.composed({ volume, image, own })), timeout: this.patience.up }).catch((err) => {
+        throw err instanceof Later ? err : new Error(`Docker can't start the new version as its docker-compose.yml says: ${err.message}`);
+      });
+    }
+    const repos = this.mounts.filter((m) => m.Type === 'bind' && !['/data', '/backups'].includes(m.Destination)).flatMap((m) => ['-v', `${m.Source.replace(/^\/host_mnt/, '')}:${m.Destination}:ro`]);
+    return this.docker(['run', '-d', '--name', `${volume}-board`, ...this.label, '--network', 'none', '-v', `${volume}:/data`, ...repos, ...args, image], { env });
+  }
+
+  // The new version's docker-compose.yml, with the volume in the place of the data, and without what would reach the board that runs: its name,
+  // its port and its network. What Docker can't start that way it couldn't start in the exchange either, and then the board would be away.
+  composed({ volume, image, own }) {
+    const { build, container_name, ports, expose, networks, depends_on, links, profiles, volumes = [], ...service } = this.next.service;
+    const [id, by] = [this.label[1], this.label[3]].map((l) => l.split('='));
+    const others = volumes.filter((v) => !['/data', '/backups'].includes(v.target)).map((v) => (v.type === 'bind' ? { ...v, read_only: true } : v.type === 'volume' ? { type: 'volume', target: v.target } : v));
+    return {
+      // Under another name, or it would be taken for the board (listed() above).
+      services: {
+        try: {
+          ...service,
+          image,
+          container_name: `${volume}-board`,
+          network_mode: 'none',
+          restart: 'no',
+          labels: { ...service.labels, [id[0]]: id[1], [by[0]]: by[1] },
+          environment: { ...service.environment, ...own },
+          volumes: [{ type: 'volume', source: 'copy', target: '/data' }, ...others],
+        },
+      },
+      volumes: { copy: { external: true, name: volume } },
+      ...(this.next.secrets && { secrets: this.next.secrets }),
+      ...(this.next.configs && { configs: this.next.configs }),
+    };
   }
 
   // Whether anything that carries this run's label is still there.
@@ -343,22 +459,31 @@ export class DockerBoard extends Board {
 
   // ------------------------------------------------------------- the exchange, which is always done inside toTheEnd()
 
-  // Gives the image that runs now a name of its own, so that nothing clears it away. Returns that. before: the commit that comes in its place.
+  // Gives the image that runs now a name of its own, so that nothing clears it away. Returns {name, id}. before: the commit that comes in its place.
   async keepImage(before) {
     const name = this.called(`before-${before.slice(0, 12)}`);
     await this.docker(['tag', this.image, name]);
-    return name;
+    return { name, id: this.image };
   }
 
   async stop() {
-    const { stderr } = await this.docker(['stop', '-t', '30', this.container], { timeout: 120_000, allowFail: true });
+    // Docker Compose can have made another one meanwhile, also when it couldn't start that.
+    this.container = (await this.listed())[0]?.id ?? this.container;
+    const { stderr } = await this.docker(['stop', '-t', '30', this.container], { timeout: this.patience.stop, allowFail: true, onStart: this.onChange });
     if (await this.runs()) throw new Error(`The board couldn't be stopped: ${stderr}`);
   }
 
-  // A program of this image on the data of the board that is stopped.
-  beside(image, script, more = []) {
+  // A program of this image on the data of the board. If Docker gives no answer in time, it is ended for certain, before anything else is done
+  // with that data.
+  async beside(image, script, more = []) {
     const { args, env } = this.settings();
-    return this.docker(['run', '--rm', '-i', ...this.label, '--network', 'none', '--volumes-from', this.container, ...args, ...more, '--entrypoint', 'node', image, ...quiet, ...(script === '-' ? ['-'] : ['-e', script])], { env, ...(script === '-' && { input: FACTS }) });
+    const name = `ai-kanban-update-${this.id}-${randomBytes(3).toString('hex')}`;
+    try {
+      return await this.docker(['run', '--rm', '-i', '--name', name, ...this.label, '--network', 'none', ...this.volumes, ...args, ...more, '--entrypoint', 'node', image, ...quiet, ...(script === '-' ? ['-'] : ['-e', script])], { env, timeout: this.forData(), ...(script === '-' && { input: FACTS }) });
+    } catch (err) {
+      await this.remove(name);
+      throw err;
+    }
   }
 
   // Copies the stopped board's data, and returns {backup, facts}: the copy's name, and what is in it.
@@ -372,53 +497,88 @@ export class DockerBoard extends Board {
     return JSON.parse((await this.beside(image, '-', ['-e', `FACTS=${JSON.stringify({ ...what, db: DB })}`])).stdout);
   }
 
-  // Starts this version on the real data where nobody can reach it. {ready, ask, facts, end}
-  async openAside(image) {
-    const { args, env } = this.settings({ BACKUP_HOURS: '0' });
-    const container = `ai-kanban-update-${this.id}-aside`;
-    await this.docker(['run', '-d', '--name', container, ...this.label, '--network', 'none', '--volumes-from', this.container, ...args, image], { env });
-    const board = new Board((a, o) => this.docker(a, o), container);
+  // Starts this version where nobody can reach it, on a copy of what the stopped board has: the file that keepData() made. So until everybody gets
+  // to it, a new version has never had the board's own data in its hands, and whoever starts the old one again finds that as it was.
+  // {ready, ask, facts, end}. clearUp() removes it too.
+  async openAside(image, backup) {
+    const volume = `ai-kanban-update-${this.id}-aside`;
+    const board = this.pretend(volume);
+    const { end } = board;
     board.end = async () => {
-      // Told to stop first, so that it closes its database.
-      await this.docker(['stop', '-t', '30', container], { allowFail: true });
-      await this.docker(['rm', '-f', '-v', container], { allowFail: true });
+      await end();
+      await this.dropVolume(volume);
     };
+    await this.makeVolume(volume, image);
+    await this.beside(image, `import { copyFileSync } from 'node:fs'; copyFileSync((process.env.BACKUP_DIR || '/backups') + '/' + ${quoted(path.basename(backup))}, '/aside/kanban.db');`, ['-v', `${volume}:/aside`]);
+    await this.startOn(volume, image);
     return board;
   }
 
-  // Puts this version in the place of the one before, for everybody.
+  // Puts this version in the place of the one before, for everybody. When Docker did its part and the version is the trouble, the error has failed: true.
   async open(image) {
     await this.docker(['tag', image, this.tag]);
-    await this.compose(this.files, ['up', '-d', '--no-build', '--no-deps', SERVICE], { timeout: 180_000 });
-    this.container = (await this.compose(this.files, ['ps', '-q', '--no-trunc', SERVICE])).stdout.split('\n')[0];
+    try {
+      await this.compose(this.files, ['up', '-d', '--no-build', '--no-deps', SERVICE], { timeout: this.patience.up, onStart: this.onChange });
+    } finally {
+      // The one before is gone by now, also when the new one couldn't be started.
+      const [now] = await this.listed().catch(() => []);
+      this.container = now?.id ?? this.container;
+    }
     const runs = (await this.docker(['inspect', '--format', '{{.Image}}', this.container])).stdout;
     if (runs !== image) throw new Error(`Docker started ${runs.slice(7, 19)} instead of ${image.slice(7, 19)}.`);
-    const health = await this.ready(60);
+    const health = await this.ready();
     // From outside too: this is where people and agents come in.
-    if (this.url && !(await fetch(`${this.url}/api/health`, { signal: AbortSignal.timeout(10_000) }).then((r) => r.ok, () => false))) throw new Error(`It runs, but doesn't answer at ${this.url}.`);
+    const outside = () => fetch(`${this.url}/api/health`, { signal: AbortSignal.timeout(10_000) }).then((r) => r.ok, () => false);
+    for (let tries = 1; this.url && !(await outside()); tries++) {
+      if (tries === 5) throw new Error(`It runs, but doesn't answer at ${this.url}.`);
+      await pause(1000);
+    }
     return health;
   }
 
-  // Puts the data from before back. aside: the name under which the database that is there now stays beside it, since somebody worked with it.
-  async putDataBack(image, backup, aside = null) {
+  // Puts the data from before back. aside: the name under which the database that is there now stays beside it. There is a board at every moment, the
+  // one or the other, and one that was cut off here is done from the start again. isBack() says whether it is done.
+  async putDataBack(image, backup, aside) {
     await this.beside(
       image,
-      `import fs from 'node:fs'; import path from 'node:path';
+      `import fs from 'node:fs'; import path from 'node:path'; import { DatabaseSync } from 'node:sqlite';
        const from = path.join(process.env.BACKUP_DIR || '/backups', ${quoted(path.basename(backup))}); const db = process.env.DB_PATH || ${quoted(DB)};
-       const fresh = db + '.back'; fs.copyFileSync(from, fresh); fs.chmodSync(fresh, 0o600);
-       const aside = ${quoted(aside)} && path.join(path.dirname(db), ${quoted(aside)});
-       for (const end of ['', '-wal', '-shm']) if (fs.existsSync(db + end)) aside ? fs.renameSync(db + end, aside + end) : fs.rmSync(db + end);
-       fs.renameSync(fresh, db);`,
+       const aside = path.join(path.dirname(db), ${quoted(aside)}); const fresh = aside + '.next';
+       const flush = (file) => { const fd = fs.openSync(file, 'r'); fs.fsyncSync(fd); fs.closeSync(fd); };
+       if (fs.existsSync(aside) && !fs.existsSync(fresh)) process.exit(0);
+       fs.copyFileSync(from, fresh + '.partial'); fs.chmodSync(fresh + '.partial', 0o600); flush(fresh + '.partial'); fs.renameSync(fresh + '.partial', fresh);
+       if (fs.existsSync(db)) {
+         // What is still in its log goes into the file. Left there, it would be taken for the other's. That is refused while somebody has it open: a
+         // board that was started by hand meanwhile, and that would go on writing into a file that is no longer its own.
+         try { const it = new DatabaseSync(db); it.exec('PRAGMA busy_timeout = 10000; PRAGMA journal_mode = DELETE'); it.close(); } catch (err) {
+           if (/locked|busy/i.test(err.message)) { console.error('Somebody has started the board meanwhile, so its data stays as it is.'); process.exit(1); }
+         }
+         // Two names for one file, so that nothing has to be copied. Where a disk can't do that, a copy.
+         fs.rmSync(aside, { force: true });
+         try { fs.linkSync(db, aside); } catch { fs.copyFileSync(db, aside + '.partial'); flush(aside + '.partial'); fs.renameSync(aside + '.partial', aside); }
+         for (const end of ['-wal', '-shm']) if (fs.existsSync(db + end)) fs.renameSync(db + end, aside + end);
+       } else fs.writeFileSync(aside, '');
+       fs.renameSync(fresh, db);
+       flush(path.dirname(db));`,
     );
   }
 
-  // Removes what earlier updates kept, except for the last three: images of this program's own, by the names that it gives them.
-  async tidy(keep = 3) {
-    const rows = (await this.docker(['image', 'ls', '--format', '{{.Tag}} {{.ID}}', this.called('').slice(0, -1)], { allowFail: true })).stdout.split('\n').map((row) => row.split(' '));
-    for (const mine of [/^before-[0-9a-f]{12}$/, /^[0-9a-f]{12}$/]) {
-      // Docker lists the newest first.
-      for (const [tag] of rows.filter(([t]) => mine.test(t)).slice(keep)) await this.docker(['image', 'rm', this.called(tag)], { allowFail: true });
+  // Whether the database that was there is set aside under this name, and the one from before in its place.
+  async isBack(image, aside) {
+    const { stdout } = await this.beside(image, `import fs from 'node:fs'; import path from 'node:path'; const aside = path.join(path.dirname(process.env.DB_PATH || ${quoted(DB)}), ${quoted(aside)}); console.log(fs.existsSync(aside) && !fs.existsSync(aside + '.next'));`);
+    return stdout === 'true';
+  }
+
+  // Removes the oldest of these names of images, [{name, id}], and returns what stays: the last few of each kind. Only names that this program gave
+  // (whoever calls this wrote them down) and that still mean the same image. Somebody can have one of their own that looks like it.
+  async tidy(names, keep = 3) {
+    const kept = (name) => /:before-[^:]*$/.test(name);
+    const old = [names.filter((n) => kept(n.name)), names.filter((n) => !kept(n.name))].flatMap((kind) => kind.slice(0, -keep));
+    for (const { name, id } of old) {
+      const is = await this.docker(['image', 'inspect', '--format', '{{.Id}}', name], { allowFail: true });
+      if (is.ok && is.stdout === id) await this.docker(['image', 'rm', name], { allowFail: true });
     }
+    return names.filter((n) => !old.includes(n));
   }
 }
 

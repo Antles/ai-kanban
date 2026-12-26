@@ -3,10 +3,11 @@
 // tasks, only once it is accepted. Its state follows from its tasks, so a restart changes nothing.
 import { findingRef, line } from './findings.js';
 import { wordsOf } from './lessons.js';
+import { Looks } from './looks.js';
 import { quoted, visible } from './pull-request.js';
 import { clock } from './rests.js';
 import { RESULTS } from './results.js';
-import { ApiError, now, oneOf, same, text } from './validate.js';
+import { ApiError, cutIn, now, oneOf, prose, same, text } from './validate.js';
 
 export const BET_STATES = ['proposed', 'accepted', 'built', 'helped', 'not_enough', 'no_help', 'cant_tell', 'stopped', 'dropped'];
 // Bets that wait for their result don't count, or a project that rarely releases would block its lead.
@@ -20,10 +21,8 @@ const NO_LONGER = { new: 'nobody has checked it', wrong: 'it was wrong', dismiss
 const MOST_AT_ONCE = 50;
 // What is under way, as a choosing turn gets it. It is short, is made shorter when it would crowd out the findings, and says what it leaves out.
 const MAX_UNDER_WAY = { tasks: 40, files: 6, tasks_size: 12_000, bets: 20, bets_size: 7_000 };
-const MAX_BUGS_SEEN = 3;
-// What a big bet may build before its smallest version has helped, and what one follow-up may take.
-const MAX_FIRST_TASKS = 3;
-const MAX_EXPERIMENT_TURNS = 20;
+// How many tasks the smallest version of a big bet, or a follow-up, takes when the bet doesn't say. The lead says (first_tasks).
+const USUAL_FIRST_TASKS = 3;
 const MAX_TURNS = 200;
 const MAX_CHANGES = 2;
 const MAX_PLANS = 2;
@@ -72,6 +71,7 @@ const BET_FORMAT = {
   outcomes: [{ if: 'Only for an experiment. What it may show', then: 'What we do then' }],
   big: false,
   smallest: 'Only if big: the smallest version that shows whether the idea works',
+  first_tasks: `Only if big: how many tasks that smallest version takes, and at most as many a follow-up. ${USUAL_FIRST_TASKS} if left out`,
   competitor: 'Only if it comes from what a competitor has: why these users would care, and how it fits what makes this product different',
 };
 
@@ -91,7 +91,7 @@ export const BET_TURNS = {
           `Send the whole bet again, not only what changed. ${SHORT} You change no files and run no commands.`
         : 'Go in this order. ' +
           '1. What would help these users most? Rank what the findings and the open work point to by that alone, and write the ranking down before you think about effort. Between ideas of similar value, the one from research goes first, then what users report. ' +
-          `2. What is the smallest version of it? If nobody knows whether it would work, make it an experiment: at most ${MAX_EXPERIMENT_TURNS} agent turns, and it says what we do for each outcome. If it is big (a major feature, or a change of direction), say what the smallest version is that shows whether the idea works. Only that is built first. ` +
+          `2. What is the smallest version of it? If nobody knows whether it would work, make it an experiment: as few agent turns as answer the question (say how many in "turns"), and it says what we do for each outcome. If it is big (a major feature, or a change of direction), say what the smallest version is that shows whether the idea works. Only that is built first. ` +
           '3. How would we see that it helped? The measure is about what users get, never about which files change. ' +
           'A bet rests on findings. One that holds only partly counts in its narrower wording. For each finding with compare: true, look in the code and write under "here" what the product does about it today: if it is there already, don\'t bet on it. ' +
           'That a competitor has something is no evidence by itself. ' +
@@ -230,7 +230,7 @@ export class Bets {
   }
 
   nowOf(row, authors, tasks) {
-    if (row.state === 'proposed') return row.awaits === 'revise' ? `Sent back. It waits for ${authors.at(-1)} to rework it.` : `It waits for another agent than ${authors.join(' and ')} to challenge it.`;
+    if (row.state === 'proposed') return row.awaits === 'revise' ? `Sent back. ${this.sayRework(row)}` : this.sayChallenge(row, authors);
     const stage = { follow_up: 'It helped, but not enough. Its follow-up is', rest: 'Its smallest version helped. The rest is' }[row.stage];
     if (this.unannounced(row)) return `Its smallest version helped. The rest is planned once a daily update has named it, ${this.kanban.updates.goesOut(row.project_id)}, so that you can object first.`;
     // All of its tasks may be finished before anybody asks for work again, which is when it counts as built.
@@ -350,16 +350,58 @@ export class Bets {
     return this.open(projectId).filter((b) => !this.unannounced(b));
   }
 
-  // The bet that `name` reworks: its author does, or anyone that plans once its author has left, as long as somebody else can judge it.
-  reviseFor(project, name, participants) {
-    const plans = (agent) => participants.some((p) => p.roles.includes('plan') && this.kanban.oneAgent(p.agent, agent));
-    const bet = this.open(project.id).find((b) => {
-      if (b.awaits !== 'revise' || this.running(project.id, b.id)) return false;
-      const authors = JSON.parse(b.authors);
-      if (authors.some((a) => this.kanban.oneAgent(a, name))) return true;
-      return !authors.some(plans) && this.canBeJudged(project, [...authors, name], participants);
-    });
+  // The bet that `name` reworks, as a lead turn.
+  reviseFor(project, name) {
+    const bet = this.open(project.id).find((b) => b.awaits === 'revise' && !this.running(project.id, b.id) && this.reworkers(b).now.some((agent) => same(agent, name)));
     return bet ? { kind: 'choose', about: { revise: true, bet: bet.id, ref: betRef(bet.number) } } : null;
+  }
+
+  // Who reworks a bet that was sent back. now: whoever gets it when it asks. Its author does, as long as one that plans here can work. While none
+  // can, anyone else that plans gets it, if somebody could then judge it at once: an author that is back within the hour is better than a judge that
+  // is out for days. Once every author has left, any judge will do. Without anybody now, later is who gets it once it is back, and blocked an
+  // agent that could begin, with the judges that it waits for.
+  reworkers(bet) {
+    const project = { id: bet.project_id };
+    const loop = this.kanban.loopRow(bet.project_id);
+    const participants = JSON.parse(loop?.participants ?? '[]');
+    const authors = JSON.parse(bet.authors);
+    const here = (agent) => !this.kanban.away(project, loop, agent);
+    const planners = participants.filter((p) => p.roles.includes('plan') && Looks.may(this.kanban.looks.known(project.id, p.agent), BET_TURNS.choose.needs())).map((p) => p.agent);
+    const own = planners.filter((agent) => authors.some((a) => this.kanban.oneAgent(a, agent)));
+    if (own.some(here)) return { now: own.filter(here), own };
+    const others = planners.filter((agent) => !own.includes(agent)).map((agent) => ({ agent, judges: this.judges(bet, [...authors, agent], participants) })).filter((o) => o.judges.length);
+    const ready = others.filter((o) => !own.length || o.judges.some(here)).map((o) => o.agent);
+    if (ready.some(here)) return { now: ready.filter(here), own };
+    return { now: [], own, later: [...own, ...ready], blocked: others.find((o) => here(o.agent)) };
+  }
+
+  sayRework(bet) {
+    const running = this.running(bet.project_id, bet.id);
+    if (running) return `${running.agent} is reworking it.`;
+    const { now: able, own, later, blocked } = this.reworkers(bet);
+    if (able.length && able.every((agent) => own.includes(agent))) return `It waits for ${able.join(' or ')} to rework it.`;
+    if (able.length) {
+      const loop = this.kanban.loopRow(bet.project_id);
+      const why = own.map((agent) => `${agent} ${this.kanban.away({ id: bet.project_id }, loop, agent)}`).join(' and ');
+      return `It waits for ${able.join(' or ')} to rework it, as ${why || `${JSON.parse(bet.authors).at(-1)} doesn't plan here any more`}.`;
+    }
+    if (!later.length) return 'It waits for an agent that may plan to rework it, and for one more that can judge it then.';
+    return `It waits until ${later.join(' or ')} is back to rework it.${blocked ? ` ${blocked.agent} can do that once ${blocked.judges.join(' or ')} is back to judge it.` : ''}`;
+  }
+
+  sayChallenge(bet, authors) {
+    const running = this.running(bet.project_id, bet.id);
+    if (running) return `${running.agent} is challenging it.`;
+    const loop = this.kanban.loopRow(bet.project_id);
+    const judges = this.judges(bet, authors, JSON.parse(loop?.participants ?? '[]'));
+    if (judges.length && judges.every((agent) => this.kanban.away({ id: bet.project_id }, loop, agent))) return `It waits until ${judges.join(' or ')} is back to challenge it.`;
+    return `It waits for another agent than ${authors.join(' and ')} to challenge it.`;
+  }
+
+  // The participants that may challenge a bet by `authors`, and whose turns can be held to what that takes.
+  judges(bet, authors, participants) {
+    const needs = BET_TURNS.challenge.needs(JSON.parse(bet.terms));
+    return participants.filter((p) => p.roles.includes('review') && this.mayJudge({ id: bet.project_id }, authors, p.agent) && Looks.may(this.kanban.looks.known(bet.project_id, p.agent), needs)).map((p) => p.agent);
   }
 
   canBeJudged(project, authors, participants) {
@@ -443,7 +485,7 @@ export class Bets {
   sayPutOff(projectId) {
     const later = this.putOff(projectId);
     if (!later || this.unfinished(projectId) <= later.at_most_unfinished) return '';
-    return `${later.by} chooses again once ${later.at_most_unfinished ? `at most ${plural(later.at_most_unfinished, 'task')} ${later.at_most_unfinished === 1 ? 'is' : 'are'} unfinished` : 'every task is finished'}: ${line(later.why, 300).replace(/([^.!?…])$/, '$1.')}`;
+    return `The lead chooses again once ${later.at_most_unfinished ? `at most ${plural(later.at_most_unfinished, 'task')} ${later.at_most_unfinished === 1 ? 'is' : 'are'} unfinished` : 'every task is finished'}: ${line(later.why, 300).replace(/([^.!?…])$/, '$1.')}`;
   }
 
   // Whether to choose now: {kind, about}, {wait} or null. There has to be checked evidence that no choice has settled, or that the last one left for
@@ -656,7 +698,9 @@ export class Bets {
       decisions: decisions.slice(0, MOST.decisions).map((d) => ({ id: d.id, title: line(d.title, 160), decision: line(d.decision, 240) })),
     };
     const track = this.kanban.results.track(id);
-    const rest = { ...(goal && { goal: goal.length > 2000 ? `${goal.slice(0, 1999)}…` : goal }), team: this.team(id), ...(underWay && { under_way: underWay }), ...(track.length && { results_by_evidence: track }), ...shares };
+    // So that whoever chooses can say why no bet rests on research.
+    const away = this.kanban.looks.researchAway({ id }, JSON.parse(this.kanban.loopRow(id)?.participants ?? '[]'));
+    const rest = { ...(away && { research: away }), ...(goal && { goal: goal.length > 2000 ? `${goal.slice(0, 1999)}…` : goal }), team: this.team(id), ...(underWay && { under_way: underWay }), ...(track.length && { results_by_evidence: track }), ...shares };
     const size = (x) => JSON.stringify(x).length;
     const sizes = Object.fromEntries(Object.entries(lists).map(([k, v]) => [k, size(v)]));
     const beside = () => used + size(rest) + ROOM_FOR_NAMES;
@@ -686,10 +730,12 @@ export class Bets {
   // ------------------------------------------------------------- answers
 
   // One text of an answer, cleaned, or '' with the reason in problems.
-  say(problems, value, field, max, what) {
-    const words = typeof value === 'string' ? visible(value).trim() : '';
+  // exact: a command, a number or the like, which is of no use when it is cut.
+  say(problems, value, field, max, what, { exact = false } = {}) {
+    const given = typeof value === 'string' ? visible(value).trim() : '';
+    const words = exact ? given : prose(given, field, max);
     if (!words && what) problems.push(`${field}: ${what}`);
-    if (words.length > max) problems.push(`${field} is too long (at most ${max} characters)`);
+    if (words.length > max) problems.push(`${field} is too long (at most ${max} characters, it has ${words.length})`);
     return words;
   }
 
@@ -702,7 +748,7 @@ export class Bets {
   // Reads a proposed bet. Whatever is missing goes into problems, all of it at once. own: the bet that it replaces.
   read(project, given, at, problems, own = null) {
     const bet = object(given);
-    const say = (field, max, what) => this.say(problems, bet[field], `${at}${field}`, max, what);
+    const say = (field, max, what, how) => this.say(problems, bet[field], `${at}${field}`, max, what, how);
     const title = line(say('title', 1000, 'what it is, in a few words'), 160);
     const kind = String(bet.kind ?? '').trim().toLowerCase();
     if (!['change', 'experiment'].includes(kind)) problems.push(`${at}kind must be change or experiment`);
@@ -711,11 +757,11 @@ export class Bets {
     const terms = {
       helps: say('helps', 800, 'who it helps, and what they get'),
       expected: say('expected', 800, 'what should change for them, and by how much if that can be measured'),
-      measure: say('measure', 1500, 'how anyone can check it: what to run or to count, before and after'),
+      measure: say('measure', 1500, 'how anyone can check it: what to run or to count, before and after', { exact: true }),
       measured_in: where,
       check_after_days: this.whole(problems, bet.check_after_days, `${at}check_after_days`, where === 'history' ? 1 : 0, MAX_CHECK_DAYS, `how many days after users have it we look${where === 'history' ? ' (in the history something has to happen first)' : ''}`),
       gives_up_when: say('gives_up_when', 600, 'what would make us stop'),
-      turns: this.whole(problems, bet.turns, `${at}turns`, 1, kind === 'experiment' ? MAX_EXPERIMENT_TURNS : MAX_TURNS, `about how many agent turns it takes${kind === 'experiment' ? ' (make a larger experiment smaller)' : ''}`),
+      turns: this.whole(problems, bet.turns, `${at}turns`, 1, MAX_TURNS, 'about how many agent turns it takes'),
     };
     if (!['product', 'history', 'trial'].includes(where)) problems.push(`${at}measured_in must be product, history or trial`);
     if (where === 'history' && bet.counted_by) {
@@ -728,11 +774,18 @@ export class Bets {
       }
     }
     if (kind === 'experiment') {
-      terms.outcomes = array(bet.outcomes).slice(0, 6).map((o) => ({ if: this.say([], object(o).if, '', 400), then: this.say([], object(o).then, '', 400) })).filter((o) => o.if && o.then);
+      // Only an outcome with both halves is kept, so only of such a one is anything cut.
+      const whole = (o) => ['if', 'then'].every((half) => typeof o[half] === 'string' && visible(o[half]).trim());
+      terms.outcomes = array(bet.outcomes).slice(0, 6).flatMap((raw, i) => {
+        const o = object(raw);
+        const half = (name) => this.say([], o[name], `${at}outcomes[${i}].${name}`, 400);
+        return whole(o) ? [{ if: half('if'), then: half('then') }] : [];
+      });
       if (terms.outcomes.length < 2) problems.push(`${at}outcomes: an experiment says what we do for each outcome, at least two ({if, then})`);
     }
     const big = bet.big === true || String(bet.big).toLowerCase() === 'true';
     if (big) terms.smallest = say('smallest', 1000, 'it is big, so say what its smallest version is that shows whether the idea works');
+    if (big && bet.first_tasks !== undefined && bet.first_tasks !== null) terms.first_tasks = this.whole(problems, bet.first_tasks, `${at}first_tasks`, 1, MOST_AT_ONCE, 'how many tasks its smallest version takes');
     const competitor = say('competitor', 800);
     if (competitor) terms.competitor = competitor;
     return { title, kind, big, terms, evidence };
@@ -770,6 +823,11 @@ export class Bets {
     const fix = object(given);
     const taken = this.taken(project.id);
     const patch = Object.fromEntries(['title', 'description', 'criteria', 'priority', 'estimate', 'labels', 'context'].filter((k) => fix[k] !== undefined && fix[k] !== null).map((k) => [k, fix[k]]));
+    // These go into the task, which has limits of its own.
+    if (patch.title !== undefined) patch.title = prose(patch.title, `${at}.title`, 500);
+    if (Array.isArray(patch.criteria)) {
+      patch.criteria = patch.criteria.map((c, i) => (typeof c?.text === 'string' ? { ...c, text: prose(c.text, `${at}.criteria[${i}]`, 500) } : prose(c, `${at}.criteria[${i}]`, 500)));
+    }
     if (fix.task) {
       const name = line(fix.task, 40);
       const row = this.q('SELECT t.*, p.key AS project_key FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.project_id = ? AND p.key || \'-\' || t.number = ?').get(project.id, name.toUpperCase());
@@ -795,7 +853,7 @@ export class Bets {
               ? `${name} is under way already: ${taken.get(found.id)}`
               : null;
     if (no) problems.push(`${at}: ${no}`);
-    this.say(problems, fix.title, `${at}.title`, 500, 'what has to work again');
+    this.say(problems, patch.title, `${at}.title`, 500, 'what has to work again');
     if (!array(fix.criteria).length) problems.push(`${at}.criteria: how anyone can check that it is fixed`);
     return { found, patch, cause: this.causeOf(project, fix.caused_by, JSON.parse(found?.checked ?? 'null')?.caused_by, at, problems) };
   }
@@ -830,10 +888,10 @@ export class Bets {
   bugsSeen(project, agent, given, ts) {
     const findings = [];
     const lost = [];
-    for (const raw of array(given).slice(0, MAX_BUGS_SEEN)) {
+    for (const [i, raw] of array(given).slice(0, MOST_AT_ONCE).entries()) {
       const { title, claim, affects, file, quote, same_as: sameAs } = object(raw);
       try {
-        const made = this.kanban.findings.insert(project, { kind: 'code', title, claim, affects, file, quote, same_as: sameAs }, agent, { ts });
+        const made = cutIn(`bugs[${i}]`, () => this.kanban.findings.insert(project, { kind: 'code', title, claim, affects, file, quote, same_as: sameAs }, agent, { ts }));
         findings.push(findingRef(made.number));
       } catch (err) {
         if (!(err instanceof ApiError)) throw err;
@@ -988,8 +1046,8 @@ export class Bets {
     const start = object(answer.starting_point);
     const required = verdict === 'accept';
     const point = {
-      is: this.say(problems, start.is === undefined || start.is === null ? '' : String(start.is), 'starting_point.is', 1000, required && 'a bet is only accepted with what it is today, or nobody can see later whether it helped'),
-      how: this.say(problems, start.how, 'starting_point.how', 1000, required && 'the command, or what was counted, so that somebody can repeat it'),
+      is: this.say(problems, start.is === undefined || start.is === null ? '' : String(start.is), 'starting_point.is', 1000, required && 'a bet is only accepted with what it is today, or nobody can see later whether it helped', { exact: true }),
+      how: this.say(problems, start.how, 'starting_point.how', 1000, required && 'the command, or what was counted, so that somebody can repeat it', { exact: true }),
       printed: this.say(problems, start.printed, 'starting_point.printed', 4000),
     };
     // A finding may have been put away, or turned out wrong, since the bet was proposed.
@@ -1072,13 +1130,18 @@ export class Bets {
     this.q('UPDATE bets SET planned = planned + 1 WHERE id = ?').run(bet.id);
   }
 
+  firstTasks(bet) {
+    return JSON.parse(bet.terms).first_tasks ?? USUAL_FIRST_TASKS;
+  }
+
   // What a planning turn for a bet gets.
   planTurn(betId) {
     const row = this.q('SELECT * FROM bets WHERE id = ?').get(betId);
     const project = this.q('SELECT * FROM projects WHERE id = ?').get(row.project_id);
     const { now: _, ...bet } = this.format(row);
     const { total, shelved } = this.tasksOf(row);
-    const room = ['smallest', 'follow_up'].includes(row.stage) ? MAX_FIRST_TASKS - (total - shelved) : null;
+    const first = this.firstTasks(row);
+    const room = ['smallest', 'follow_up'].includes(row.stage) ? first - (total - shelved) : null;
     const underWay = this.underWay(project.id, row);
     return {
       bet,
@@ -1089,9 +1152,9 @@ export class Bets {
       instructions:
         `${bet.ref} was accepted. Plan its tasks: small, each checkable by itself, in status "todo", with epic "${bet.epic}". ` +
         (row.stage === 'smallest'
-          ? `It is a big bet, so plan only its smallest version, in at most ${MAX_FIRST_TASKS} tasks. The rest follows once that has helped. `
+          ? `It is a big bet, so plan only its smallest version, in at most ${first} tasks. The rest follows once that has helped. `
           : row.stage === 'follow_up'
-            ? `It is built, and a check found that it helps, but not enough: see its last result. Plan one follow-up in at most ${MAX_FIRST_TASKS} tasks, about what follow_up in that result says. There is no second one. `
+            ? `It is built, and a check found that it helps, but not enough: see its last result. Plan one follow-up in at most ${first} tasks, about what follow_up in that result says. There is no second one. `
             : row.stage === 'rest'
               ? 'It is a big bet whose smallest version is built and has helped: see its last result. Plan the rest now, from what that result showed. Leave out what turned out to be of no use. '
               : '') +
@@ -1142,8 +1205,9 @@ export class Bets {
     if (this.unannounced(bet)) throw new ApiError(409, `${ref} is a big bet, and its smallest version helped. The rest is planned once a daily update has named it, ${this.kanban.updates.goesOut(bet.project_id)}, so that a person can object first${apart}`);
     if (!['smallest', 'follow_up'].includes(bet.stage)) return;
     const { total, shelved } = this.tasksOf(bet);
-    if (total - shelved < MAX_FIRST_TASKS) return;
-    throw new ApiError(409, `${bet.stage === 'smallest' ? `${ref} is a big bet, and has the ${MAX_FIRST_TASKS} tasks that its smallest version may take. The rest is planned once that has helped` : `${ref} has the ${MAX_FIRST_TASKS} tasks that a follow-up may take`}${apart}`);
+    const first = this.firstTasks(bet);
+    if (total - shelved < first) return;
+    throw new ApiError(409, `${bet.stage === 'smallest' ? `${ref} is a big bet, and has the ${first} tasks that its smallest version may take. The rest is planned once that has helped` : `${ref} has the ${first} tasks that a follow-up may take`}${apart}`);
   }
 
   // A person objects. Work on the bet stops at once; what is merged stays.

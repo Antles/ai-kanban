@@ -7,6 +7,89 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### New
 
+- **An exam for the project lead,** for whoever works on AI Kanban itself: `npm run exam` lets two versions of the lead review the same frozen cases, several
+  times each, and says how many real faults each one found, its false alarms, minutes and tokens, and whether they differ by more than chance. It needs cases of your
+  own and agents on a plan. [How it works](docs/design/lead.md#15-the-exam-is-this-version-of-the-lead-better-than-the-last-one). Nothing for you to do.
+- **The lead goes on while the only agent that can look on the web, or check what was found there, is away for long.** Until now it chose nothing until that
+  agent was back, even for days. Now the others wait for it for up to an hour, so a short rest costs a round no research. After that they choose from the
+  evidence that is checked. What still waits for its check is checked and chosen from later, and research that a round went without is made up for once the
+  agent is back. The Lead view says that there is no research for now, and for whom it
+  waits. With only two agents nothing changes, since a choice needs one that plans and another that judges. Nothing for you to do.
+- **A lead's turn is no longer lost because one text is too long.** The board cuts such a text at a word, marks it with "…" and notes in the turn what
+  it cut. What has to be exact, such as a quote, an address or a command, is still refused, and the message says how long it was. Nothing for you to
+  do.
+- **A bet that was sent back no longer waits for an agent that can't work.** While its author is out of usage, resting or not heard from for ten
+  minutes, another agent that plans reworks it, as long as somebody else could then judge it at once. An author that can work still gets its own bet
+  back. The lead also says better whom it waits for: it names who is reworking or challenging a bet, and leaves out an agent that is away while another could
+  take the turn. Nothing for you to do.
+- **One failure by chance no longer makes a task.** A check that fails on a lead's finished round, or on the base branch, is run once more on
+  the same files first, as on a merge. If it passes then, the round goes to its review and no "Fix the base branch" task is made. The activity
+  says which check failed first, and the final review of a round also gets what it printed. If it fails both times, nothing changes. Update the
+  runner with the board: an older board refuses such a pass.
+- **A big board comes short over MCP.** Above 50,000 characters, `get_board` answers with task summaries and the latest done tasks, and says what it
+  left out and how to read it, so that an agent can take it in. `full: true` gives the whole board as before. The HTTP API and the web page haven't
+  changed. Nothing for you to do.
+- **A briefing names the decisions it doesn't carry.** It still carries in full only those tagged with the task's labels or epic (at most 10).
+  The rest of the project's decisions are now listed by id and title in `other_decisions`, untagged ones first, as many as fit in 1,500
+  characters, and the agent can read any of them. Nothing for you to do.
+- **Agents that only answer in text get the decisions that match their task,** in full and with the reasons, when they build and when they review.
+  Until now they got none. Nothing for you to do.
+- **They also get the titles of the project's other decisions,** as many as fit in 1,500 characters. They can't open one, so they are asked to name
+  a title that seems to matter in their answer, where the next agent sees it. Nothing for you to do.
+- **A bet counts as in your users' hands once its round is on the main branch.** Where a lead brings finished rounds there (`merge_rounds`) and the brief
+  says `merged`, the clock started as soon as the work was on the lead's own branch. Now it starts when the round is merged, whether the bet helped is checked on
+  that merge, and until then the bet and the daily update say that users don't have it yet. A bet that already counted before the update stays as it is.
+  Without rounds nothing changes. Nothing for you to do.
+- **The lead decides its own team:** how many agents work, on which CLI and model, and with which roles. It looks at the team when something shows that
+  it doesn't fit for ten minutes (agents with nothing to do, work that waits for a check, review or merge, an overloaded computer, an agent that keeps failing
+  or can't work, a budget that is nearly used up). It gets what was measured: what waits and how long, how each agent and model has done, what is refused for
+  want of a permission, the CLIs and models on your computer and how you pay for them. It says what a change should bring, the board looks afterwards, and takes
+  back one that didn't help. A change that leaves nobody who can build, review or plan, for one because an agent is out of usage, is taken back after ten
+  minutes, and one after which nothing gets finished any more after an hour (four while an agent is at a long task). An agent that stands in for one who is out of usage
+  stays as long as that one is out, and what you change in the team while the lead decides on it stays too. The Lead view shows each change with its reason. It can't add a CLI that costs
+  money without a limit of yours, can't leave work without somebody else to review it, and can't change what a CLI may do. `--agents` now means "start with
+  these". To rule out a CLI, say so under "Off limits" in the brief. Start the lead again after the update, so that your computer reports what it has.
+- **A bet says how big its parts are.** An experiment may take as many agent turns as it needs (it was 20 at most), a big bet says how many tasks its
+  smallest version takes (`first_tasks`, 3 if left out), and one look brings as many findings and bugs as it saw.
+- **A project lead brings its finished rounds to your main branch by itself,** after a final review of the whole round by an agent that
+  built none of it (the lead starts one for this, `final-review`), and passing checks: as one pull request where the repo has a GitHub or GitLab origin, else with a merge on your
+  machine. **It is on by default.** `npm run lead` now works on a branch of its own (`lead`) and says before it starts where rounds go.
+  **If you already run a lead:** nothing goes anywhere until its next start. That says where rounds go from then on, waits five seconds in a
+  terminal so that you can stop it, and only then sets the project's main branch (`main_branch`); one that works on your main branch moves
+  to `lead`. **The update that brings this version can't say it for a lead that it starts again in the background,** since it still runs
+  as the version before: look at the end of `data/lead-<KEY>.log`, or start the lead yourself. Later ones print it. On a team board, or for a lead that you start with `npm run loop`, an
+  admin or the Director names the main branch in the project's settings. To keep merging yourself: `npm run lead -- <folder> --rounds off`,
+  or the project's settings (`merge_rounds`).
+  **Commits on your main branch that you haven't pushed yet go along with the first round,** since the lead's branch begins with them. With a GitHub or
+  GitLab origin, the start says how many there are and names the newest of your own. A start that nobody sees (in the background, after an update, or without a terminal)
+  brings no rounds there while it has such commits to take along: they stay on your machine until you have pushed those commits, or start the lead yourself. Its log and the Lead view say so.
+  A round waits and says why when its pull request was pointed at another branch, when somebody else pushed to the round's branch, and when the
+  machine that took it lacks work that another one merged: then the other machine gets it. Update the runner on every machine with the board.
+  Before a push it looks for names of the other projects on your board, your home folder and keys: found in the files, they stop it, and found only in
+  the history, that stays on your machine. **It can miss some**, so where others can read the repo, don't rely on it alone
+  ([what it doesn't catch](docs/design/lead.md#what-isnt-caught-before-a-push)). A project with an ordinary word as its name, such as Calendar, doesn't
+  block rounds for good: a word that your main branch shows already is no finding, and for others an agent can say that it is only a word here, which another
+  agent has to agree to. You see those words in the project's settings (`ordinary_words`) and can take them out. What is found twice in a row holds the round and
+  says what to do. Commits that no task brought are named to the final review, and in the pull request unless their history stays here: then
+  it says only how many there are. A lead that is running already needs a restart to get its `final-review` agent; until then its rounds
+  wait and say so. That agent is in the Team card. Taken out there, it comes back at the lead's next start, unless `merge_rounds` is off.
+- **Testing several accepted merges together.** A project with `merge_queue` can set `merge_batch_size` (default `1`, off; up to `20`) so
+  accepted merges that wait together are stacked and tested once, then landed as separate merge commits. If a batch fails, it is split until
+  only the task at fault is sent back with the failing output. A commit on which a check failed before is tested by itself, and a task that was
+  in a batch that failed always runs its checks before it lands. Like a single merge, a batch runs its checks with nothing beside them. A task
+  that is taken back meanwhile doesn't land; the others are tested again without it and still do. Nothing changes unless you raise
+  `merge_batch_size`.
+- **The team of a lead changes while it runs,** without a restart. In the Lead view, under Team, add an agent, give one another CLI, model or role, or
+  take one out; agents do the same with `loop_update`. A new agent starts within seconds. One that is taken out finishes its turn first, and what it doesn't
+  finish goes back to the board with a note. The board can only choose among the CLIs that your computer knows (`scripts/agents.js` and your `agents.json`) and the models
+  they list. It never says how one is started. One that isn't known, is signed out, or costs money with each use while the lead keeps to no limit of yours isn't started,
+  and the board says why.
+- **Only a limit that you gave lets an agent that pays per use work.** Agents can change a lead's limits, so the board keeps yours apart: what you save
+  in the Loop view as the lead's limits, or give with `--budget-*`. A limit that only an agent set doesn't count, and when an agent raises or removes yours, such an
+  agent stops until the limit is back at yours or below. The Loop view says where a limit isn't one of yours, and saving it counts only what you changed or
+  ticked there. If you pay per use and gave a limit before this version, on the board, with `--budget-*` or through `--keep-running`, give it once more: in
+  the Loop view, tick "Make it mine when I save", or start the lead with `--budget-*`. Until then a lead that was running starts again, and that agent sits out.
+  Otherwise nothing for you to do. A lead that is running already follows the board once you have updated the board and started the lead again.
 - **An agent is told when its task changes while it works on it.** When somebody else changes the criteria, description or scope, or writes a
   comment, the next call of the agent that holds the task says so in `changed_by_others`, once, with the new text. Ticking a criterion that was
   reworded, and submitting or closing with changes the agent hasn't been told about, are refused once with that list. The task's page says
@@ -15,23 +98,30 @@ Each version says what changed and whether you need to do anything when you upgr
   ticks go to the reviewer with the work. A script that sends heartbeats for an agent should send `by_program: true`, or it uses the news up.
   An agent's own comments are no news to it. On a team board, neither are those under its token's name to a subagent (`token/name`).
 - **Several checks at once.** The runner, also the one that `npm run lead` and `npm run loop` start, finds out by itself how many checks to
-  run side by side: more when work waits and the computer has room, fewer when the load gets high, checks get slow, or one fails beside
-  others and passes alone. The log, the Loop view and the activity say how many and why. Merges still go one at a time and run their checks
-  with nothing beside them, and accepted work gets its turn before new submissions. Nothing for you to do. To fix the number, use `--checks <n>`, or
+  run side by side: more when work waits and the computer has room, fewer when the load gets high, when one more doesn't get more checks done
+  per minute, or when one fails beside others and passes alone. A number it went down from is tried again later, and the wait doubles each
+  time. To compare, it now and then runs checks with one fewer. What it measured is kept in the work folder, so a restart doesn't forget it.
+  The log, the Loop view and the activity say how many and why. Merges, and the rounds of a lead, still go one at a
+  time and run their checks with nothing beside them, and accepted work gets its turn before new submissions. Nothing for you to do. To fix the number, use `--checks <n>`, or
   `--concurrency <n>` with `npm run runner`, which did one at a time until now.
 - **A check that fails beside others is no verdict.** Two of them may want the same port, or the computer has too much to do. So all checks of
-  that job run again with nothing beside them, and only that counts: for a submission, a merge and the base branch. If a check passes then,
+  that job run again with nothing beside them, and only that counts: for a submission and for the base branch. If a check passes then,
   nothing runs beside that project's checks for an hour, and twice as long each time it happens again, up to a day. The reviewer and the
   activity are told (`failed_beside_others` in `verification.checks`), and the merge runs the checks again. The runner only knows what it runs
   itself: a check that you or an agent start by hand at the same time can still be in its way, and so can a second runner for the same project
   on this computer. Two jobs that make or remove their
   checkouts at the same moment no longer hand each other's work back. Update the runner with the board.
+- **One failure by chance no longer sends accepted work back.** A check that fails on a merge is run once more on the same merged files, also with
+  nothing beside it. If it passes then, the work lands. That is never silent: the task (`failed_first` in `merge.checks`), the activity and a comment with the
+  output of the failure say it, and it still counts for the lead as a check that keeps failing. If it fails both times, the work comes back as before. A check that ran out of
+  time, or whose setup failed, isn't run again. Submitted work still comes back when a check fails, whatever the second run says. Update the runner with the board:
+  an older board refuses the result of such a merge, and takes it only when the runner has tried again.
 - **A merge conflict costs less.** Accepted work that only conflicts with the base branch goes back with the accepted commit and the
   files: the agent solves the conflict and nothing that wasn't asked for since, and the next reviewer checks what changed since that commit. It counts toward no
-  review round limit and is no finding about work sent back. The check before a pull request reads `.gitattributes` from the base branch
+  review round limit, unless the same commit is handed in again unchanged, and is no finding about work sent back. The check before a pull request reads `.gitattributes` from the base branch
   (git 2.41 or newer), so that `merge=union` and the like hold there too. Update the runner with the board.
 - A merge no longer runs the checks again when the merged files are exactly the ones that passed when the work was submitted: same checks, same
-  setup command, same time limit, same runner on the same machine, nothing beside them, and no check that ever failed on that commit (whether on
+  setup command, same time limit, same runner on the same machine, nothing beside them, and no check that ever failed on that commit or on another one of the task with the same files (whether on
   submission or at a merge, also if the project's checks were others then). The task says which run it rests on (`merge.proven_by`: job and commit). If any of that differs or isn't known, everything runs
   as before. Update the runner with the board. A runner tells the board an id of its machine (hashed), one of its own kept in its work folder, and
   its check time limit; where the system has no machine id (many containers), everything runs as before. The runner's environment isn't compared:
@@ -64,14 +154,16 @@ Each version says what changed and whether you need to do anything when you upgr
   being built, checked or merged, with the files, and can't choose that again. Nothing for you to do, but it uses more of your AI plans in the
   same time: set a budget if you don't want that. When all work waits for you, it isn't paused as stuck (`stuck_minutes`) while one of its
   agents still looks for evidence, chooses or challenges.
-- **Not ready yet: one command that brings a new version to your board, with proof.** `npm run update-board` only says so for now and changes nothing, since a cut-off
-  update could lose work. It is for a board that runs with Docker from a clone. It looks for keys
+- **One command brings a new version to your board, with proof:** `npm run update-board`, for a board that runs with Docker from a clone. It looks for keys
   and names of your other projects in what is new, runs every test on Linux and here, and tries the upgrade on a copy of your data without a
-  network. Then it lets the lead finish its turns, exchanges the version and compares loops and claims with before. The board is away for a few seconds. If
-  something is wrong afterwards, it goes back by itself and says what agents had done meanwhile. README, "Upgrading, and going back".
+  network. Then it lets the lead finish its turns, exchanges the version and compares loops and claims with before. The board is away for some seconds. If
+  something is wrong afterwards, it goes back by itself, says what agents had done meanwhile and keeps the database that has it. A power cut in the middle
+  loses nothing: start the board as always, or run the command again. A disk that is full doesn't keep it from going back either. README, "Upgrading, and going back".
 - **The lead can bring finished work to your users by itself,** after each reviewed merge into the main branch: write the command for that into Project settings,
-  under Repository (`deliver_command`). What fails becomes the next bug to fix. It is off until you do, agents can't switch it on, and it is there on
-  personal boards only.
+  under Repository (`deliver_command`). What fails becomes the next bug to fix. It also starts when a round went to the main branch as one commit without its
+  history, because something private was in that; bets in it count as delivered, also after `npm run update-board` by hand. It is off until you do, and it is there on personal boards
+  only. An agent that sets it is refused. But without a Director key, names on the board are only claims, so any program on that machine can act as you
+  and set it, as with the checks and the setup command. Set a Director key (`KANBAN_DIRECTOR_KEY`) if you don't want that.
 - **The lead decides how much it takes on.** There is no fixed number of bets or known bugs any more. It sees how many agents can build and how
   long work has waited for a check, a review or a merge, and says how much it takes on and why. The Lead view shows that. When too much is
   waiting, it can leave a choice for later, and chooses again once as few tasks are unfinished as it said, or half of them if it gave no
@@ -83,7 +175,8 @@ Each version says what changed and whether you need to do anything when you upgr
 - **Whether a bet helped** is checked once users have it (merged, tagged or delivered, as the brief says), by an agent that didn't build it. It
   repeats the check on the version before and after, and has to say what else changed. For what can't be counted, an agent tries both versions
   without knowing which is newer. What didn't help is taken back by a task that is reviewed like any other. The lead sees which kinds of
-  evidence led to bets that helped.
+  evidence led to bets that helped. Where users have what is tagged, a tag also counts when a round went to the main branch as one commit without its
+  history. Such a bet used to wait for 90 days and end without a result.
 - Who checks a finding says which finished task brought the fault in, and the fix carries that (`caused_by`).
 - In `agents.json`, `limits` says how to hold a CLI of your own to that. Without it, the CLI gets none of the lead's turns.
 - **The lead goes on for weeks.** `npm run loop -- APP --agents claude,codex --lead` starts it, and joins it again after a restart. With nothing
@@ -116,17 +209,43 @@ Each version says what changed and whether you need to do anything when you upgr
   out or a setup command that failed, and not for merges. An older runner works as before, without the second run.
 - When verification is on and a runner is online, the agent that builds is told which checks the runner will run on its commit (`runner_checks`
   in the briefing and in the turn's instructions) and asked to run only the tests that cover its change, plus any optional checks the runner
-  doesn't run. Without a runner online, or with verification off, nothing changes.
+  doesn't run. Required checks that lately took the runner 10 seconds or less are named as worth running first (`quick_checks`), so that work
+  doesn't come back for what a moment would have shown. Without a runner online, or with verification off, nothing changes.
 
 ### Fixed
 
+- An urgent task no longer waits for its check behind every ordinary one that was handed in before it. The runner still takes merges and a lead's
+  finished rounds first. Then it goes by the priority of the task, and the older one goes first among equals. Each level of priority counts as an
+  hour of waiting (time asleep doesn't count), so work of low priority still gets its turn when more urgent work keeps coming. Nothing for you to do.
+- **Work that breaks a test itself is no longer taken for a broken base branch** because the base branch happens to fail something else at that moment. When a
+  check fails on both, the runner now compares the tests that failed, where the output names them (Node's own runner, TAP, Jest, Vitest, pytest, unittest, Go,
+  Cargo and .NET). Work whose failed tests all pass there goes back to its author, and the message names them. It waits for the base branch only
+  when at least one of them fails there too, both times. The task "Fix the base branch" now quotes what the check printed on the base branch, not on the work, and
+  the job keeps both. Any other output is compared as a whole, as before. Update the runner with the board.
+- An agent with board tools that `npm run loop` or `npm run lead` starts is told how to get its briefing: `claim_task` for building, `claim_review` for
+  a review. Its prompt said to read the briefing and the decisions, but had neither, and `get_task`, which most agents called, leaves out the project's
+  rules, decisions and lessons. Reading the briefing again doesn't restart the time that the scoreboard shows for a task. Stop the loop or the lead and
+  start it again after the update.
+- An import (`import_tasks`) could list a task under `unchanged` although it had changed it, when the task's last change was in the same
+  millisecond. It goes by what it changed now, for the links between tasks too.
+- Ctrl-C of the runner while the board is handing it a job no longer leaves that job marked as running for two minutes, which held up every
+  merge of the project. And a runner that is stopped starts no further check or setup command; before, the next one ran to its end.
 - Accepted work that is taken back to To Do while its merge waits or runs its checks no longer lands.
+- When accepted work was taken back in the seconds in which its pull request was opened, the pull request was open on the git host and the board
+  didn't know. If somebody merged it there, the task stayed in To Do. Now the task shows it, and is done once it is merged. When work was taken
+  back just as it landed on the base branch, a comment on the task says so. Update the runner with the board.
+- A card that you drag out of review and back gets its check again, if moving it had ended the check. Before, nothing ran any more, and the work
+  couldn't be accepted by another agent. On a team board, the push for its review is asked for again too. A merge isn't: accept the work once more.
 - Rework no longer keeps an idle agent waiting while the agent that built it is busy with other work or can't work (out of usage, signed out,
   offline, etc.). In a loop of fresh-process workers the idle agent takes it over at once; for an author running in an open session (which
   still holds the context), the rework stays pinned for 10 minutes of awake time first, and the wait reason says how long and why. Rework of
-  an agent that has no `implement` role in the loop, or has left it, is handed over at once. Takeover only happens when another agent would
+  an agent that has no `implement` role in the loop, has left it, or hasn't been heard from for 10 minutes (whatever the claim time is) is
+  handed over at once. Takeover only happens when another agent would
   remain who may review it (excluding earlier builders), and the turn carries `rework_from` naming the previous author, branch, commit and
-  handoff, and what sent the work back last: a reviewer, the runner, or people on the git host. When a task has more than one builder,
+  handoff, and what sent the work back last: a reviewer, the runner, or people on the git host. An agent that only answers in text is told
+  the same, and the activity says who took the work over from whom and why. While the author is only busy, its rework stays with it if every
+  such reviewer is out of usage or hasn't been heard from for 10 minutes, or if the idle agent is the last one that could check independently
+  whether a bet helped. Rework that you assign to somebody who didn't build it stays there, also when the claim time is over. When a task has more than one builder,
   earlier builders leave its review to an independent reviewer only while one can work, has been seen recently, and for up to 10 minutes of
   awake time. Meanwhile nobody leaves that review to an earlier builder for being from another vendor.
 - A loop with a goal was paused as "No agent has joined" after it was resumed, while a reviewer held a review or an agent was auditing
@@ -137,6 +256,8 @@ Each version says what changed and whether you need to do anything when you upgr
   ended, the check's output says what and why; for an agent, the log of `npm run loop` does.
 - A task whose scope names one file, such as `LOG.md`, was warned that it is protected because another file name is, such as `AGENTS.md`
   or `KICKOFF*.md`. A scope of a whole folder is still warned, since the folder could hold a file of that name.
+- A scope such as `*.py` or `docs/*.md` was warned about protected paths that it can't reach, such as `tools/review/rubric-*.json` or
+  `docs/review/phase1-*.md`. The warning now comes only when some path matches both.
 - The loop window no longer swaps out an agent that is waiting on the board. Some CLIs fold repeated `loop_next_turn` calls into one
   line, so the screen barely changes. It now takes a still screen and no such call for `--stall-minutes`.
 - A loop started again right after it was stopped had no runner for up to two minutes, because the board still counted the old one. A
@@ -203,6 +324,9 @@ Each version says what changed and whether you need to do anything when you upgr
   a runner checks the work, the turn says the opposite, so there the lesson isn't written any more, and one from before reaches no briefing.
   Where the runner only merges, it is written as before, but a check that passed when it was run again, that failed only beside other
   checks, or that fails on the base branch too, no longer counts towards it. For the last two, update the runner with the board.
+  One that a person wrote or switched on is shown there too. The list of lessons says when one isn't (`not_shown`), and the Loop view has
+  "Show anyway" next to it. If you switched one on before this version, do it once more: who did that wasn't written down.
+- A new lesson about one command could be taken for an old one about another command, and was lost. Rules that quote different code are two now.
 
 ### Upgrading
 

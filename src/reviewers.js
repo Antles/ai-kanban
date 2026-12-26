@@ -30,20 +30,22 @@ export class Reviewers {
 
   // Who a name on the board is: {agent, vendor, owner}, or {person: true, owner} for a person. null is unknown. On a team board
   // it comes from the token, which only people can change, and never from what an agent reports about itself.
-  who(projectId, name) {
+  // vendors: a Map of lower-case name to vendor or null, for a team that isn't saved yet (staffing.js). A token's vendor still comes first.
+  who(projectId, name, vendors) {
+    const given = vendors?.has(name.toLowerCase());
     if (!this.team()) {
       if (this.directors.includes(name.toLowerCase())) return { person: true, owner: null };
-      return { agent: name, vendor: this.kanban.scores.providerOf(projectId, name), owner: null };
+      return { agent: name, vendor: given ? vendors.get(name.toLowerCase()) : this.kanban.scores.providerOf(projectId, name), owner: null };
     }
     const base = baseName(name);
     const token = this.q(
       `SELECT t.name, t.vendor, u.username AS owner FROM tokens t LEFT JOIN users u ON u.id = t.owner_id
        WHERE t.kind = 'agent' AND t.name = ? AND t.team_id = (SELECT team_id FROM projects WHERE id = ?)`,
     ).get(base, projectId);
-    if (token) return { agent: token.name, vendor: token.vendor ?? guessProvider(token.name), owner: token.owner };
+    if (token) return { agent: token.name, vendor: token.vendor ?? (given ? vendors.get(name.toLowerCase()) : guessProvider(token.name)), owner: token.owner };
     const person = this.q('SELECT username FROM users WHERE username = ? COLLATE NOCASE').get(base);
     if (person) return { person: true, owner: person.username };
-    return { agent: base, vendor: guessProvider(base), owner: null }; // It worked here before team mode
+    return { agent: base, vendor: given ? vendors.get(name.toLowerCase()) : guessProvider(base), owner: null }; // It worked here before team mode
   }
 
   // For the review record, as things are now: a token's vendor and owner can change later.
@@ -52,11 +54,11 @@ export class Reviewers {
   }
 
   // Why an agent may not review `author`'s work, or null.
-  refusal(projectId, author, name, rule = this.ruleOf(projectId)) {
+  refusal(projectId, author, name, rule = this.ruleOf(projectId), vendors = undefined) {
     if (!author) return null;
     if (this.kanban.oneAgent(author, name)) return 'its review is another agent\'s';
     if (rule === 'different_agent') return null;
-    const [a, b] = [this.who(projectId, author), this.who(projectId, name)];
+    const [a, b] = [this.who(projectId, author, vendors), this.who(projectId, name, vendors)];
     if (rule === 'different_vendor') {
       if (a.person) return null;
       const unknown = [a, b].find((x) => !x.vendor);
@@ -71,8 +73,8 @@ export class Reviewers {
     return a.owner === b.owner ? `this project wants a reviewer with another owner, and both ${a.person ? 'the work' : a.agent} and ${b.agent} are ${a.owner}'s` : null;
   }
 
-  may(projectId, author, name) {
-    return this.refusal(projectId, author, name) === null;
+  may(projectId, author, name, vendors) {
+    return this.refusal(projectId, author, name, undefined, vendors) === null;
   }
 
   assertAgent(key, projectId, author, name) {

@@ -927,3 +927,16 @@ test('accepted work that only had to be merged again was not sent back', async (
   }
   assert.deepEqual((await read(key)).added, []);
 });
+
+test('a check that fails on merges and passes when run again there is still a check that keeps failing', async () => {
+  const key = await project();
+  for (const day of [3, 2, 1]) {
+    const t = await task(key);
+    log(key, 'merged', ago(day), { task: t, actor: 'runner', sha: 'abc', ...(day > 1 && { failed_first: ['npm test'] }) });
+  }
+  assert.deepEqual((await read(key)).added, [], 'two of the three merges');
+  log(key, 'merged', ago(1), { task: await task(key), actor: 'runner', sha: 'abc', failed_first: ['npm test'] });
+  const finding = await only(key);
+  assert.match(finding.title, /^The check "npm test" keeps failing/);
+  assert.match(JSON.stringify(finding), /\\"npm test\\" failed when the work was merged, and then passed when it was run again\./);
+});

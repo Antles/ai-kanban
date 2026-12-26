@@ -33,7 +33,7 @@ const CUT_OFF = {
   offline: 'it had no connection',
   asleep: 'the machine slept, and that ended its session',
   stopped: 'the lead was stopped',
-  uncapped: 'it may cost money with each use, and the lead has no limit that it could keep to',
+  uncapped: 'it may cost money with each use, and the lead has no limit from a person that it could keep to',
 };
 // How long a finished turn waits for a board that isn't there. A claim lasts longer than this without a heartbeat.
 const OUTAGE_MS = 60 * 60_000;
@@ -54,13 +54,13 @@ const hasNetwork = () => {
   }
 };
 
-export function boardApi({ url, apiKey }, agent, fetchFn = fetch) {
+export function boardApi({ url, apiKey }, agent, fetchFn = fetch, more = {}) {
   const key = keyFor(agent, apiKey);
   return async (method, apiPath, body, { signal } = {}) => {
     const res = await boardFetch(`${url}${apiPath}`, {
       method,
       signal,
-      headers: { 'Content-Type': 'application/json', 'X-Agent': agent, ...(key && { Authorization: `Bearer ${key}` }) },
+      headers: { 'Content-Type': 'application/json', 'X-Agent': agent, ...(key && { Authorization: `Bearer ${key}` }), ...more },
       ...(body !== undefined && { body: JSON.stringify(body) }),
     }, { fetchFn });
     const data = await res.json().catch(() => ({}));
@@ -314,6 +314,7 @@ export function createWorker(opts, spec, deps = {}) {
           checks: reply.checks,
           ...(reply.untested && { untested: reply.untested }),
           ...(reply.first_check && { first_check: reply.first_check }),
+          ...(reply.ordinary_words && { ordinary_words: reply.ordinary_words }),
           ...(changed ? { commit: head, branch: task.workspace.branch } : { no_code: true }),
         }).then(() => null, (err) => {
           if (!err.changes || tries >= 5) throw err;
@@ -553,7 +554,7 @@ export function createWorker(opts, spec, deps = {}) {
   async function sitOut(why, reason, resting, state, known) {
     const [first, longest] = RESTS[why];
     const delayMs = resting?.why === why ? Math.min(resting.delayMs * 2, longest) : first;
-    const fix = known ?? { signed_out: spec.signed_out?.fix, missing: `install ${spec.label}, or put ${spec.bin} on the PATH`, uncapped: 'start the lead again with a limit, such as --budget-cost 5 --per day' }[why];
+    const fix = known ?? { signed_out: spec.signed_out?.fix, missing: `install ${spec.label}, or put ${spec.bin} on the PATH`, uncapped: 'start the lead again with a limit, such as --budget-cost 5 --per day, or give one in the Loop view' }[why];
     // What can be seen to be over ends the rest at once: somebody signed in, or the connection is back. Also if it is something else now,
     // such as signed in with a key that costs money: then that is told.
     const seen = !known && FIXABLE.includes(why) && (await signIn(spec)) === why;
@@ -637,6 +638,11 @@ export function createWorker(opts, spec, deps = {}) {
         continue;
       }
       waitsFor = null;
+      // A limit can have been raised or taken away while it waited for this turn.
+      if (!opts.once && (await noCap(spec, true))) {
+        await quietly(settle(turn, { reason: CUT_OFF.uncapped, cut: 'uncapped' }));
+        continue;
+      }
       log(`${turn.action.replaceAll('_', ' ')}${turn.task ? ` ${turn.task.key}: ${turn.task.title}` : ''}`);
       const startedAt = now();
       let outcome;

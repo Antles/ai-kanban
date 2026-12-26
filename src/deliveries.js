@@ -84,9 +84,10 @@ export class Deliveries {
 
   // ------------------------------------------------------------- the runner's side
 
-  // What the runner should look at: {deliveries: [{project, command, main, from, failed?, works}]}. main: the name of the main branch, if the project
+  // What the runner should look at: {deliveries: [{project, command, main, from, failed?, works, rounds?}]}. main: the name of the main branch, if the project
   // says. from: the commit up to which users have everything, or null when the runner has to say where the main branch is now. failed: the later
-  // one that couldn't be brought. works: commits that users don't have. When one of them has come to the main branch since then, it is time.
+  // one that couldn't be brought. works: commits that users don't have. When one of them has come to the main branch since then, it is time. rounds:
+  // [{head, commit}], since what is in head has come there with commit (Rounds.commits).
   claim(runnerName, input = {}) {
     requireAgent(runnerName);
     const deliveries = [];
@@ -99,7 +100,8 @@ export class Deliveries {
       const works = this.works(project.id);
       const good = this.q("SELECT id, sha FROM deliveries WHERE project_id = ? AND state IN ('on', 'done') ORDER BY id DESC LIMIT 1").get(project.id);
       const bad = this.q("SELECT sha FROM deliveries WHERE project_id = ? AND state = 'failed' AND id > ? ORDER BY id DESC LIMIT 1").get(project.id, good?.id ?? 0);
-      if (!good?.sha || works.length) deliveries.push({ project: key, ...how, from: good?.sha ?? null, ...(good?.sha && bad && { failed: bad.sha }), works });
+      const rounds = this.kanban.rounds.commits(project.id).map(({ head, commit }) => ({ head, commit }));
+      if (!good?.sha || works.length) deliveries.push({ project: key, ...how, from: good?.sha ?? null, ...(good?.sha && bad && { failed: bad.sha }), works, ...(rounds.length && { rounds }) });
     }
     return { deliveries };
   }

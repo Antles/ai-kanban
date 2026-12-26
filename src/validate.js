@@ -11,6 +11,44 @@ export class ApiError extends Error {
 
 export const now = () => new Date().toISOString();
 
+// While an answer of a lead turn is read, its prose that is over a limit is cut at a word and not refused: the agent can't count
+// characters, and the answer is worth more than the end of a long sentence. What has to be exact doesn't go through prose().
+let cuts = null;
+
+export function cutting(into, read) {
+  cuts = into;
+  try {
+    return read();
+  } finally {
+    cuts = null;
+  }
+}
+
+export function prose(value, field, max) {
+  if (!cuts || typeof value !== 'string') return value;
+  const words = value.trim();
+  if (words.length <= max) return value;
+  cuts.push({ field, max, was: words.length });
+  let kept = words.slice(0, max - 1);
+  // Back to the last whole word, unless that would give up much of the text.
+  const space = /\s/.test(words[max - 1]) ? -1 : kept.search(/\s\S*$/);
+  if (space > max * 0.8) kept = kept.slice(0, space);
+  return `${kept.replace(/[\uD800-\uDBFF]$/, '').trimEnd()}…`;
+}
+
+// Says of which part of the answer the fields are that read() cuts. When read() throws, that part isn't saved, so nothing of it was cut.
+export function cutIn(part, read) {
+  const from = cuts?.length;
+  try {
+    const result = read();
+    for (const c of cuts?.slice(from) ?? []) c.field = `${part}.${c.field}`;
+    return result;
+  } catch (err) {
+    if (cuts) cuts.length = from;
+    throw err;
+  }
+}
+
 export function text(value, field, { max = 10000, required = false } = {}) {
   if (value === undefined || value === null) {
     if (required) throw new ApiError(400, `${field} is required`);
@@ -19,7 +57,7 @@ export function text(value, field, { max = 10000, required = false } = {}) {
   if (typeof value !== 'string') throw new ApiError(400, `${field} must be a string`);
   const v = value.trim();
   if (required && !v) throw new ApiError(400, `${field} is required`);
-  if (v.length > max) throw new ApiError(400, `${field} must be at most ${max} characters`);
+  if (v.length > max) throw new ApiError(400, `${field} must be at most ${max} characters (it has ${v.length})`);
   return v;
 }
 
@@ -34,6 +72,8 @@ export function oneOf(value, allowed, field) {
 // Why an agent stopped before its work was over, when that says nothing about the work: it goes back without counting as a failure.
 // changed: somebody changed what the task asks for meanwhile, and the agent couldn't be told.
 export const INTERRUPTED = ['usage', 'signed_out', 'offline', 'asleep', 'stopped', 'missing', 'uncapped', 'asking', 'broken', 'changed'];
+// Why an agent can't work now, as the board shows it. refused: the program that runs the agents won't start it as it was asked to.
+export const CANT_WORK = [...INTERRUPTED, 'refused'];
 // out_of_usage: true is how the first agents said it.
 export const interruption = (input) => (input?.interrupted ? oneOf(input.interrupted, INTERRUPTED, 'interrupted') : input?.out_of_usage === true ? 'usage' : null);
 

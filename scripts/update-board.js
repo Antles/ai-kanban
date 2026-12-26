@@ -4,8 +4,13 @@
 //   npm run update-board
 //
 // It looks through what is new, tests it, tries the upgrade on a copy of your data, and only then exchanges the version. The first thing that is
-// wrong ends it, and until the exchange nothing on your board has changed. During the exchange the new version is checked where nobody can reach
-// it. If something is wrong after that, the board goes back to the version and the data from before, and this says what agents had done meanwhile.
+// wrong ends it, and until the exchange nothing on your board has changed. During the exchange the board is stopped, and the new version is checked
+// on a copy of what it has then, where nobody can reach it. If something is wrong after that, the board goes back to the version and the data from
+// before, and this says what agents had done meanwhile.
+//
+// It can be cut off at any moment, by a power cut for example. Up to the end of the exchange nothing has changed but that the board is stopped, and
+// after that "docker compose up -d" starts a version that can use the data that is there. The next run of this looks what became of it (settle).
+// It never touches a board that runs and answers, and what it takes away from one that doesn't is set aside under a name that it says.
 //
 // The lead starts it by itself after a reviewed merge if the Director put it into the project's settings (deliver_command), and nowhere else.
 //
@@ -20,14 +25,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { withoutKeys } from '../src/keys.js';
 import { Login } from './at-login.js';
 import { DockerBoard, Later, run } from './board-docker.js';
-import { TRY_LATER, mainOf } from './deliver.js';
-import { readJson, readText, writeJson } from './files.js';
+import { TRY_LATER, cameWith, mainOf } from './deliver.js';
+import { readJson, readText, writeJson, writeWhole } from './files.js';
 import { HOSTS } from './git-hosts.js';
-import { Stop, leadsOf } from './lead.js';
-import { addedLines, lookThrough, wordsToKeep } from './look-through.js';
+import { Stop, leadsOf, newRounds } from './lead.js';
+import { lookThrough, newBetween, wordsToKeep } from './look-through.js';
 import { execChild } from './loop-bridge.js';
-import { isStill, onStop, outliveReader, thisProcess } from './processes.js';
+import { endGroup, isStill, newProcess, onStop, outliveReader, thisProcess } from './processes.js';
 import { git, parseRunnerArgs, readEnvFile, runCommand, withCheckout } from './runner.js';
+import { takeLock } from './update-lock.js';
 import { endNote, inExchange, readNote, underWay, writeNote } from './update-note.js';
 
 const HERE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -36,6 +42,29 @@ const filesOf = (repo) => ({ env: path.join(repo, '.env'), data: path.join(repo,
 const WATCH_SECONDS = 80;
 // How long a request for a turn is held in the try.
 const HOLD_SECONDS = 8;
+// What agents do on a version until this long after it went wrong belongs to that: it takes a moment until the board is stopped.
+const GOING_BACK_MS = 3 * 60_000;
+const MB = 1024 ** 2;
+// On the disk of this folder, before the board is stopped: for what is written down meanwhile, the files of the new version, and a way back. The copies of the
+// database look for their own room (src/backups.js).
+const ROOM_NEEDED = 100 * MB;
+const roomIn = (dir) => {
+  try {
+    const { bavail, bsize } = fs.statfsSync(dir);
+    return bavail * bsize;
+  } catch {
+    return Infinity; // Nobody can tell.
+  }
+};
+// Whether it could be done.
+const ifItCan = (write) => {
+  try {
+    write();
+    return true;
+  } catch {
+    return false;
+  }
+};
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 const isIn = async (repo, a, b) => (await git(repo, ['merge-base', '--is-ancestor', a, b], { allowFail: true })).ok;
 const short = (sha) => String(sha).slice(0, 10);
@@ -71,12 +100,16 @@ export function differences(before, after) {
   return out;
 }
 
+// The projects that somebody deleted between two looks: [{key, by, at}].
+const deletedBetween = (before, after) => (after.deleted ?? []).filter((d) => !(before?.deleted ?? []).some((x) => x.key === d.key && x.at === d.at));
+
 // The same for a board that agents worked on meanwhile: what neither they nor a person did. after.done: what was done since.
 export function unexplained(before, after) {
   const out = [];
   const by = (who, acts) => acts.some((a) => (who === 'system') === (a.actor === 'system'));
-  for (const key of Object.keys(before.projects)) if (!after.projects[key]) out.push(`Project ${key} is gone`);
-  for (const was of before.loops.filter((l) => l.status === 'running')) {
+  const deleted = new Set(deletedBetween(before, after).map((d) => d.key));
+  for (const key of Object.keys(before.projects)) if (!after.projects[key] && !deleted.has(key)) out.push(`Project ${key} is gone`);
+  for (const was of before.loops.filter((l) => l.status === 'running' && !deleted.has(l.project))) {
     const is = after.loops.find((l) => l.project === was.project);
     if (is?.status === 'running') continue;
     const acts = after.done.filter((a) => a.project === was.project && a.action.startsWith('loop_'));
@@ -84,7 +117,7 @@ export function unexplained(before, after) {
     if (by('others', acts) || /\(max_\w+\)/.test(is?.stop_reason ?? '')) continue;
     out.push(`The loop of ${was.project} is ${is?.status ?? 'gone'}, and nobody did that${is?.stop_reason ? `: ${is.stop_reason}` : ''}`);
   }
-  for (const c of before.claims) {
+  for (const c of before.claims.filter((x) => !deleted.has(x.task.replace(/-\d+$/, '')))) {
     if (after.claims.some((x) => x.task === c.task && x.assignee === c.assignee && x.reviewer === c.reviewer)) continue;
     const acts = after.done.filter((a) => a.task === c.task);
     if (by('others', acts)) continue;
@@ -97,10 +130,11 @@ export function unexplained(before, after) {
 }
 
 const WORDS = { created: 'made', submitted: 'handed in', reviewed: 'reviewed', commented: 'wrote a comment on', claimed: 'took', released: 'gave back', review_claimed: 'began to review' };
-// What agents and people did on a board since a moment: {brief: one line for each, long: all that they wrote, as Markdown}. The board's own doings aren't in it.
-export function doneSince({ done, comments, tasks }) {
-  const theirs = done.filter((a) => a.actor !== 'system');
-  const lines = theirs.map((a) => `${time(a.at)}  ${a.actor} ${WORDS[a.action] ?? a.action.replaceAll('_', ' ')} ${a.task ?? a.project}`);
+// What agents and people did on a board since a moment, as far as its record shows that: {count, brief: one line for each, long: all that they wrote,
+// as Markdown}. The board's own doings aren't in it. deleted: projects that are gone since, whose record went with them.
+export function doneSince({ done, comments, tasks }, deleted = []) {
+  const theirs = [...done.filter((a) => a.actor !== 'system').map((a) => ({ ...a, did: WORDS[a.action] ?? a.action.replaceAll('_', ' ') })), ...deleted.map((d) => ({ at: d.at, actor: d.by, did: 'deleted the project', project: d.key }))].sort((a, b) => a.at.localeCompare(b.at));
+  const lines = theirs.map((a) => `${time(a.at)}  ${a.actor} ${a.did} ${a.task ?? a.project}`);
   const long = [
     ...lines.map((l) => `- ${l}`),
     ...tasks.filter((t) => t.made !== undefined || t.handoff).map((t) => `\n## ${t.task}: ${t.title}\n${t.made !== undefined ? `\nNew. ${t.made}\n` : ''}${t.handoff ? `\nHanded in${t.commit ? ` as commit ${t.commit}` : ''}:\n\n${t.handoff}\n` : ''}`),
@@ -118,7 +152,7 @@ async function versions(repo, place, { commit: wanted, from: given }) {
   if (!main) throw new Stop(`${repo} has no main branch.`);
   if (trouble !== undefined) throw new Later(`Nobody could ask origin what is on ${main}: ${trouble}`);
   const local = await at(`refs/heads/${main}`);
-  if (!local) throw new Later(`${repo} has no branch ${main} of its own yet. The board and the lead run from there: git switch ${main}`);
+  if (!local) throw new Later(`${repo} has no branch ${main} of its own yet. The board and the lead run from there, so make it with "git switch ${main}".`);
   const to = wanted ? await at(wanted) : newest;
   if (!to || !(await isIn(repo, to, newest))) throw new Stop(`${wanted} isn't on ${remote ? 'origin/' : ''}${main}. Only what is there goes to the board.`);
   // Boards that were built by hand don't say from what. It was what the main branch had here when the image was made.
@@ -152,18 +186,23 @@ class Folder {
     return both.length ? `${and(both.slice(0, 5))} in ${this.repo} ${both.length === 1 ? 'has' : 'have'} changes that aren't committed, and the new version changes ${both.length === 1 ? 'it' : 'them'} too. Commit them first.` : '';
   }
 
-  // Returns where it was, or null if it didn't have to move.
-  async up(to) {
+  // Where it is, or null if it doesn't have to move.
+  async before(to) {
     const was = (await git(this.repo, ['rev-parse', 'HEAD'])).stdout;
-    if (await isIn(this.repo, to, was)) return null;
-    await git(this.repo, ['merge', '--ff-only', '--quiet', to]);
-    return was;
+    return (await isIn(this.repo, to, was)) ? null : was;
   }
 
-  // Only if nobody has committed since. What isn't committed stays.
+  async up(to) {
+    if (await this.before(to)) await git(this.repo, ['merge', '--ff-only', '--quiet', to]);
+  }
+
+  // Only if nobody has committed since. What isn't committed stays. Returns '', or why it isn't there now.
   async back(from, was) {
-    if ((await git(this.repo, ['rev-parse', 'HEAD'])).stdout !== from) return false;
-    return (await git(this.repo, ['reset', '--keep', '--quiet', was], { allowFail: true })).ok;
+    const at = (await git(this.repo, ['rev-parse', 'HEAD'])).stdout;
+    if (at === was) return '';
+    if (at !== from) return 'since somebody has worked there';
+    const { ok, stderr } = await git(this.repo, ['reset', '--keep', '--quiet', was], { allowFail: true });
+    return ok ? '' : `since git couldn't move it back (${stderr.trim().split('\n')[0]}). Once it can: git reset --keep ${was}`;
   }
 }
 
@@ -178,11 +217,13 @@ async function pullTexts(repo, subjects, whole, hosts) {
     const url = (await git(repo, ['remote', 'get-url', 'origin'])).stdout;
     const host = await HOSTS.github.connect(url, { ...hosts?.github, dir: repo });
     const texts = [];
+    const missing = [];
     for (const { number, branch } of named) {
       const pull = (await host.find(branch)).find((p) => p.number === number);
       if (pull) texts.push({ where: `the text of pull request ${number}`, text: String(pull.body ?? '') });
+      else missing.push(number);
     }
-    return { texts };
+    return { texts, ...(missing.length && { problem: `${and(missing)} couldn't be found` }) };
   } catch (err) {
     return { texts: [], problem: err.message };
   }
@@ -190,8 +231,9 @@ async function pullTexts(repo, subjects, whole, hosts) {
 
 // ------------------------------------------------------------------ all of it
 
-// place: the board (board-docker.js). here: how the tests are run on this machine. Both can be others, for this program's own tests.
-export async function updateBoard(opts, { say = console.log, repo = HERE, files = filesOf(repo), place = null, terminal = false, signal, login = new Login({ exec: execChild }), hosts = null, startLead = goOnWith, loopCommand = null, leadWait = 5000 } = {}) {
+// place: the board (board-docker.js). moment: called at each step of the exchange, and while leads finish their turns, with its name. That and lock can
+// be others for this program's own tests, which end it there, as a power cut would.
+export async function updateBoard(opts, { say = console.log, repo = HERE, files = filesOf(repo), place = null, terminal = false, signal, login = new Login({ exec: execChild }), hosts = null, startLead = goOnWith, loopCommand = null, freeRoom = roomIn, leadWait = 5000, retryMs = 5000, lock = takeLock, moment = async () => {} } = {}) {
   const from = Date.now();
   const env = readEnvFile(files.env);
   const saved = parseRunnerArgs([], process.env, env);
@@ -201,6 +243,10 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
   const begin = (title) => tell(`${++step}/8  ${title}`);
   const note = (text) => tell(`     ${text.replaceAll('\n', '\n     ')}`);
   let changed = false; // whether the board isn't as it was
+  const badFile = path.join(files.data, 'update-bad.json');
+  // Before anything else, so that two that start at the same moment can't both go on.
+  const unlock = lock(files);
+  if (!unlock) throw new Later(`Another update is under way${readNote(files)?.pid ? ` (process ${readNote(files).pid})` : ''}. This one has changed nothing.`);
   try {
     return await steps();
   } catch (err) {
@@ -208,16 +254,20 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
     const where = step ? `Stopped at step ${step} of 8. ` : '';
     const after = changed || err.told ? '' : ' Nothing on your board has changed.';
     throw Object.assign(known ? err : Object.assign(new Stop(''), { cause: err }), { message: hide(`${where}${err.message}${/[.!?:)\n]$/.test(err.message) ? '' : '.'}${after}`) });
+  } finally {
+    unlock();
   }
 
   async function steps() {
     const other = await underWay(files);
-    if (other) throw new Later(`Another update is under way (process ${other.pid}).`);
-    place ??= await DockerBoard.find(repo, { signal });
-    if (!place) throw new Stop(`No board runs in Docker from ${repo}. Start it there with docker compose up -d. A board that was started with npm start is updated by starting it again.`);
+    if (other) throw new Later(`Another update is under way (process ${other.pid}). This one has changed nothing.`);
+    const earlier = readNote(files);
+    await lastCall(earlier);
+    place ??= await DockerBoard.find(repo, { signal, compose: inExchange(earlier) ? earlier.compose : null });
+    if (!place) throw new Stop(`No board runs in Docker from ${repo}. "docker compose up -d" starts one there. A board that was started with npm start is updated by starting it again.`);
     await place.clearUp();
-    await finishEarlier();
-    if (!(await place.runs())) throw new Later('The board is stopped. Start it first: docker compose up -d');
+    await finishEarlier(earlier);
+    if (!(await place.runs())) throw new Later('The board is stopped. Start it with "docker compose up -d" first.');
 
     // Whose board this is, and whether this may touch it.
     const get = async (at) => {
@@ -239,38 +289,54 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
     if (opts.quiet) hide = withoutNames(others);
 
     const { main, from: was, to, sure } = await versions(repo, place, opts);
+    // What took the board away for nothing once.
+    const bad = opts.again ? null : (readJson(badFile) ?? []).find((b) => b.commit === to);
+    const wrong = bad && `on ${bad.at.slice(0, 16).replace('T', ' at ')} UTC: ${bad.why}`;
+    if (place.commit === to && bad) throw new Stop(`The board runs ${short(to)}, which went wrong when it was put there, ${wrong}\nIt stays, since somebody can have worked on it since then. To go back by hand: the image ${bad.kept} together with the backup ${bad.backup}. If it is fine, say so with --again.`);
     if (place.commit === to) {
+      forgetBad(to);
       tell(`The board runs ${short(to)} already, which is all there is on ${main}.`);
       await delivered(project, to);
       return { done: true, already: true };
     }
+    if (bad) throw new Stop(`${short(to)} went wrong when it was put on this board, ${wrong}\nSo it isn't tried again by itself. Bring something better to ${main}, or, if the trouble was somewhere else, run this with --again.`);
     const folder = new Folder(repo, main);
     const blocked = await folder.inTheWay(to);
     if (blocked) throw new Later(blocked);
     await place.check(async (file) => (await git(repo, ['show', `${to}:${file}`], { allowFail: true })).stdout || null);
-    const now = { pid: process.pid, ...thisProcess(), phase: 'trying', asked: [], from: was, to, main, old_image: place.image };
+    const now = { pid: process.pid, ...thisProcess(), phase: 'trying', asked: [], from: was, to, main, old_image: place.image, compose: { project: place.project, files: place.files } };
     writeNote(files, now);
     try {
       tell(`From ${short(was)}${sure ? '' : ' (as far as anybody can tell)'} to ${short(to)}, for the board at ${place.url}`);
       await look({ was, to, main, others });
       await tests({ to, project });
       begin('Build the new version');
-      const image = await place.build(to);
+      const { name, id: image } = await place.build(to);
       note(`built from ${short(to)}`);
+      const other = await startedAnew();
+      if (other) throw new Later(other);
       await tryOnCopy(image);
       begin('Keep the version that runs now');
-      now.kept = await place.keepImage(to);
+      const kept = await place.keepImage(to);
+      now.kept = kept.name;
+      now.names = [{ name, id: image }, kept];
       note(`its image is ${now.kept}. Its data is copied in the next step, when nobody can change it any more`);
       return await exchange({ now, folder, image, project });
     } finally {
       // The leads go on once this is gone.
-      if (!readNote(files)?.unfinished) endNote(files);
+      if (!now.unfinished) endNote(files);
     }
   }
 
-  // An update that was killed in the middle. Before anybody could reach the new version, it is taken back. After that, people have worked with it.
-  async function finishEarlier() {
-    const earlier = readNote(files);
+  // What a killed update had asked of Docker goes on without it. A board that is just being stopped or started can't be judged.
+  async function lastCall(earlier) {
+    if (!inExchange(earlier) || !(await isStill(earlier.call ?? {}))) return;
+    tell('Docker still does what the last update had asked of it. This waits for that.');
+    for (const until = Date.now() + 3 * 60_000; Date.now() < until && (await isStill(earlier.call)); ) await pause(200);
+    if (await isStill(earlier.call)) await endGroup(earlier.call.pid);
+  }
+
+  async function finishEarlier(earlier) {
     if (!earlier) return;
     if (inExchange(earlier)) await place.toTheEnd(() => settle(earlier));
     endNote(files);
@@ -278,19 +344,84 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
     await place.look();
   }
 
+  // An update that was cut off in the exchange, or on the way back. How far it had come says little about the board, since somebody can have started
+  // that by hand and worked on it for a day. So the board itself is looked at:
+  //   it runs and answers              it stays as it is, whichever version that is
+  //   its data is its own, or          a version is started that can use what is there
+  //   somebody worked on the new one
+  //   nobody did, or that one had      it goes back to the version and the data from before
+  //   gone wrong and was on its way back
   async function settle(earlier) {
+    const save = saver(earlier).ifItCan;
     // It is this process's now: leads stay away, and no other update begins.
-    writeNote(files, Object.assign(earlier, { ...thisProcess(), asked: [] }));
-    if (earlier.phase === 'open' && !earlier.unfinished && (await place.runs()) && (await place.ready(60).then(() => true, () => false))) {
-      tell(`The last update was cut off after the exchange. The board runs ${short(earlier.to)} and answers, so that stays.`);
-      return;
+    save({ ...thisProcess(), asked: [], call: null });
+    const folder = new Folder(repo, earlier.main);
+    // It can have been cut off between the data and the note about it.
+    const lost = earlier.lost?.at(-1);
+    if (earlier.phase === 'open' && lost && (await place.isBack(earlier.old_image, lost.aside))) {
+      lost.back = true;
+      save({ phase: 'restored' });
     }
-    tell('The last update was cut off in the middle of the exchange. First the board goes back to the version before.');
+    if ((await place.runs()) && (await place.ready().then(() => true, () => false))) return stays(earlier, folder);
+    tell("The last update was cut off, and the board doesn't answer. So that comes first.");
     changed = true;
-    const { failed, said } = await goBack(earlier, new Folder(repo, earlier.main));
+    await place.stop();
+    if (earlier.phase !== 'open' || (await workedOn(earlier))) {
+      const trouble = await startAsItIs(earlier, folder);
+      if (!trouble) {
+        await stays(earlier, folder);
+        changed = false;
+        return;
+      }
+      // If Docker can't start any version, then going back to another one doesn't help, and would only take the work off the board.
+      if (!trouble.failed || !earlier.backup) {
+        save({ unfinished: true });
+        throw new Later(`The board couldn't be started: ${trouble.message}\nIts data is as it was left. ${byHand(earlier, { restore: false })}`);
+      }
+      // None of them can use what is there.
+      save({ phase: 'open' });
+    }
+    const { failed, said } = await goBack(earlier, folder);
     if (failed) throw new Later(said);
     tell(said);
     changed = false;
+  }
+
+  // Whether somebody did something on the new version since it was opened, or, if it went wrong, long after that. If that can't be read, then maybe.
+  async function workedOn({ image, since, before, wrong_at: wrong }) {
+    const later = (all) => all.filter((a) => !wrong || Date.parse(a.at) > Date.parse(wrong) + GOING_BACK_MS);
+    return place.factsOf(image, { since }).then((is) => doneSince({ ...is, done: later(is.done) }, later(deletedBetween(before, is))).count > 0, () => !wrong);
+  }
+
+  // Starts the board with the data that is there: the version that it had last, or another one that can use it. An older one refuses a newer database
+  // and leaves it as it is, so trying costs nothing. Returns null, or the error.
+  async function startAsItIs(earlier, folder) {
+    let trouble = null;
+    const { image: next, old_image: old, phase } = earlier;
+    const first = { exchange: [place.image, old, next], open: [place.image, next, old], restored: [old, place.image, next] }[phase];
+    for (const image of new Set(first.filter(Boolean))) {
+      // Before the start: docker-compose.yml is in there.
+      if (image === old && earlier.main_before) await folder.back(earlier.to, earlier.main_before);
+      try {
+        await place.open(image);
+        return null;
+      } catch (err) {
+        if (!trouble || trouble.failed) trouble = err;
+      }
+      await place.stop();
+    }
+    return trouble;
+  }
+
+  async function stays(earlier, folder) {
+    await place.look();
+    const old = place.image === earlier.old_image;
+    const which = old ? `the version from before, ${short(earlier.from)}` : place.image === earlier.image ? short(earlier.to) : 'a version that somebody has started since';
+    tell(`The last update was cut off. The board runs ${which}, and answers. So it stays as it is, with all that is on it.${earlier.backup ? ` What it had before that update is in the backup ${earlier.backup}.` : ''}`);
+    const stay = old && earlier.main_before && (await folder.back(earlier.to, earlier.main_before));
+    if (stay) tell(folderStays(earlier, folder, stay));
+    // It was on its way back, and nobody has heard yet what that took off the board.
+    for (const it of earlier.lost ?? []) if (it.back) tell(lostText(it));
   }
 
   async function look({ was, to, main, others }) {
@@ -298,31 +429,49 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
     const mail = readJson(path.join(files.data, 'mail.json'));
     const secrets = [...Object.entries(env).filter(([name]) => /KEY$|TOKEN$|SECRET$|PASS(WORD)?$/.test(name)).map(([, value]) => value), mail?.pass, mail?.password].filter((s) => typeof s === 'string');
     const words = wordsToKeep({ projects: others, secrets, allow: opts.allow });
-    const lines = addedLines((await git(repo, ['diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', was, to])).stdout).map((l) => ({ where: `${l.file}:${l.line}`, text: l.text }));
-    const commits = (await git(repo, ['log', '--format=%h%x1f%B%x1e', `${was}..${to}`])).stdout.split('\x1e').map((c) => c.trim()).filter(Boolean).map((c) => c.split('\x1f'));
-    const pulls = await pullTexts(repo, commits.map(([, text]) => text.split('\n')[0]), commits.map(([, text]) => text).join('\n'), hosts ?? saved.hosts);
+    const fresh = await newBetween(repo, was, to);
+    const { commits } = fresh;
+    const pulls = await pullTexts(repo, commits.map((c) => c.message.split('\n')[0]), commits.map((c) => c.message).join('\n'), hosts ?? saved.hosts);
+    const names = new Set((await git(repo, ['ls-tree', '-r', '-z', '--name-only', to])).stdout.split('\0'));
+    // Somebody who has worked on this before is no news either.
+    const people = new Set((await git(repo, ['log', '--format=%an <%ae>%n%cn <%ce>', was])).stdout.split('\n'));
     // A name that the version before has too is no news.
     const known = async (word) => (await git(repo, ['grep', '-q', '-i', '-F', '-e', word, was], { allowFail: true })).ok;
-    const found = await lookThrough(lines, words, known);
-    const said = await lookThrough([...commits.map(([sha, text]) => ({ where: `the message of commit ${sha}`, text })), ...pulls.texts], words, known);
-    // Nobody can take back a commit message on the main branch. It ends the first run, so that somebody hears of it, and no later one.
+    const here = ({ file }) => ({ where: `the name of the file ${file}`, text: file });
+    const found = await lookThrough([...fresh.lines.map((l) => ({ ...l, where: `${l.file}:${l.line}` })), ...fresh.names.filter((n) => names.has(n.file)).map(here)], words, known);
+    // What can't be taken out by a new commit any more.
+    const said = await lookThrough(
+      [
+        ...commits.map((c) => ({ where: `the message of commit ${c.sha}`, text: c.message })),
+        ...commits.flatMap((c) => c.people.filter((p) => !people.has(p)).map((p) => ({ where: `who made commit ${c.sha}`, text: p }))),
+        ...pulls.texts,
+        ...fresh.way.map((l) => ({ ...l, where: `${l.file}:${l.line} as commit ${l.commit} had it` })),
+        ...fresh.names.filter((n) => !names.has(n.file)).map((n) => ({ where: `the name of a file in commit ${n.commit}`, text: n.file })),
+      ],
+      words,
+      known,
+    );
+    // It ends the first run, so that somebody hears of it, and no later one.
     const toldFile = path.join(files.data, 'update-told.json');
     const told = readJson(toldFile) ?? [];
     const mark = (f) => createHash('sha256').update(`${f.where}\0${f.word}`).digest('hex');
-    const fresh = said.filter((f) => !told.includes(mark(f)));
-    if (fresh.length) writeJson(toldFile, [...told, ...fresh.map(mark)].slice(-500), { mode: 0o600 });
-    const list = (all) => all.slice(0, 20).map((f) => `  ${f.where}: ${f.what}`).join('\n');
-    if (found.length || fresh.length) {
+    const news = said.filter((f) => !told.includes(mark(f)));
+    if (news.length) writeJson(toldFile, [...told, ...news.map(mark)].slice(-500), { mode: 0o600 });
+    // The word itself is never said, and it can be in the name of a file.
+    const clean = (where) => [...found, ...said].reduce((text, { word }) => text.replaceAll(word, '…'), where);
+    const list = (all) => all.slice(0, 20).map((f) => `  ${clean(f.where)}: ${f.what}`).join('\n');
+    if (found.length || news.length) {
       const how = [
         found.length && 'Take it out of the files, and bring that to the main branch.',
-        fresh.length && `What is in a message or a pull request is on ${main} already, and can't be taken back by a new commit. If it is a key, make a new one. The next run only mentions it.`,
+        news.length && `What is in a message, a pull request or a commit on the way is on ${main} already, and can't be taken back by a new commit. If it is a key, make a new one. The next run only mentions it.`,
         'If it is meant to be there: --allow "<the word>".',
       ].filter(Boolean);
-      throw new Stop(`This shouldn't be in there:\n${list([...found, ...fresh])}\n${how.join(' ')}`);
+      throw new Stop(`This shouldn't be in there:\n${list([...found, ...news])}\n${how.join(' ')}`);
     }
     if (said.length) note(`Said before, and still there:\n${list(said)}`);
-    if (pulls.problem) note(`The texts of the pull requests couldn't be read: ${pulls.problem}`);
-    note(`${plural(lines.length, 'new line')}, ${plural(commits.length, 'commit message')} and ${plural(pulls.texts.length, 'pull request')}: nothing found`);
+    const unseen = [...(pulls.problem ? [`the texts of the pull requests: ${pulls.problem}`] : []), ...[...fresh.unseen].map(([file, why]) => `${file}: ${why}`)];
+    note(`${plural(fresh.lines.length, 'new line')}, ${plural(fresh.names.length, 'new file name')}, ${plural(commits.length, 'commit')} with ${commits.length === 1 ? 'its' : 'their'} message and author, and ${plural(pulls.texts.length, 'pull request')}: nothing${said.length ? ' else' : ''} found${unseen.length ? ' in what this can read' : ''}`);
+    if (unseen.length) note(`It couldn't look at all of it. Look at this yourself:\n${unseen.slice(0, 20).map((u) => `  ${clean(u)}`).join('\n')}${unseen.length > 20 ? `\n  and ${unseen.length - 20} more` : ''}`);
   }
 
   async function tests({ to, project }) {
@@ -352,9 +501,9 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
     begin('Try the upgrade on a copy of your data, without a network');
     const copies = await place.copies(['old', 'new']);
     try {
-      const at = Date.now();
       const [older, newer] = await Promise.all([copies.open('old', place.image), copies.open('new', image)]);
       await Promise.all([older.ready(), newer.ready()]);
+      const at = Date.now();
       const { was, is, other } = await bothAre(older, newer, differences);
       if (other.length) throw new Stop(`On a copy of your data, the new version changes what is on the board:\n  ${other.join('\n  ')}`);
       const tasks = Object.values(is.projects).reduce((sum, p) => sum + Object.entries(p).reduce((n, [k, v]) => (['comments', 'attachments'].includes(k) ? n : n + v), 0), 0);
@@ -422,7 +571,9 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
 
   async function exchange({ now, folder, image, project }) {
     begin('Exchange the version');
-    const save = (more) => writeNote(files, Object.assign(now, more));
+    const free = freeRoom(files.data);
+    if (free < ROOM_NEEDED) throw new Later(`The disk of this computer is nearly full: ${Math.round(free / MB)} MB are free, and at least ${ROOM_NEEDED / MB} are needed to exchange the version safely.`);
+    const save = saver(now);
     const installed = loopCommand ?? loopCommandOf(repo);
     const command = await installed.before();
     save({ phase: 'leads', image });
@@ -430,38 +581,47 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
     try {
       // While the lead finished its turns, somebody may have begun to work in the folder.
       const blocked = await folder.inTheWay(now.to);
+      const other = await startedAnew();
       // The last moment to stop. No "await" from here to toTheEnd(), or a Ctrl-C in between would go unheard.
       if (signal?.aborted) throw new Later('It was stopped.');
-      if (blocked) throw new Later(blocked);
+      if (blocked || other) throw new Later(blocked || other);
       save({ phase: 'exchange' });
     } catch (err) {
-      await goOnLeads(leads);
+      await goOnLeads(leads, now);
       throw err;
     }
     changed = true;
     return place.toTheEnd(() => swap({ now, save, folder, image, project, leads, installed, command }));
   }
 
-  // From here on it ends with the new version or with the old one, and nothing stops it on the way.
+  // From here on it ends with the new version or with the old one, and nothing stops it on the way. Its order is what makes it safe to cut off.
+  // First all that can go wrong, on a copy, while the board is only stopped. Then the folder and the name that Docker Compose starts the board by,
+  // and last the new version gets the data. An older one couldn't use that any more.
   async function swap({ now, save, folder, image, project, leads, installed, command }) {
-    let aside = null;
     try {
-      save({ main_before: await folder.up(now.to) });
       const at = Date.now();
+      await moment('before the stop');
       await place.stop();
+      await moment('stopped');
+      const stopped = new Date().toISOString();
       const { backup, facts: before } = await place.keepData(image);
-      save({ backup, before });
-      aside = await place.openAside(image);
+      await moment('copied');
+      save({ backup, before, since: { activity: before.last, at: stopped } });
+      const aside = await place.openAside(image, backup);
+      await moment('open aside');
       await aside.ready();
-      const is = await aside.facts({ since: { activity: before.last, at: new Date(at).toISOString() } });
+      const is = await aside.facts({ since: now.since });
       // A claim can run out in just these seconds, and then its task is somewhere else too.
       const other = is.done.some((a) => a.actor === 'system' && /claim_expired$/.test(a.action)) ? unexplained(before, is) : differences(before, is);
       if (other.length) throw new Stop(`The new version changes what is on the board:\n  ${other.join('\n  ')}`);
       await aside.end();
-      aside = null;
-      const since = { activity: is.last, at: new Date().toISOString() };
-      save({ phase: 'open', since });
+      await moment('before it opens');
+      save({ phase: 'open', main_before: await folder.before(now.to) });
+      await moment('open is noted');
+      await folder.up(now.to);
+      await moment('folder is up');
       await place.open(image);
+      await moment('open');
       note(`the board was away for ${((Date.now() - at) / 1000).toFixed(1)} seconds. Its data from before is in the backup ${backup}`);
       note(`while nobody could reach the new version, it had everything as before: ${plural(before.loops.filter((l) => l.status === 'running').length, 'running loop')}, ${plural(before.claims.length, 'claim')}`);
 
@@ -469,78 +629,163 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
       for (const until = Date.now() + opts.watch * 1000; ; await pause(Math.min(5000, opts.watch * 200))) {
         const { status, body } = await place.ask('GET', '/api/health');
         if (status !== 200) throw new Stop(`The new version doesn't answer any more: ${body?.error ?? status}`);
-        const odd = unexplained(before, await place.facts({ since }));
+        const odd = unexplained(before, await place.facts({ since: now.since }));
         if (odd.length) throw new Stop(`Something changed that nobody did:\n  ${odd.join('\n  ')}`);
         if (Date.now() >= until) break;
       }
-      const sound = await place.facts({ check: true, since });
+      const sound = await place.facts({ check: true, since: now.since });
       if (sound.damage.length) throw new Stop(`The database isn't sound: ${sound.damage.join('; ')}`);
-      note(`loops and claims are as before. Agents and people did ${plural(doneSince(sound).count, 'thing')} on it meanwhile`);
+      const deleted = deletedBetween(before, sound);
+      note(`loops and claims are as before. Agents and people did ${plural(doneSince(sound, deleted).count, 'thing')} on it meanwhile`);
+      if (deleted.length) note(`${and(deleted.map((d) => `${d.by} deleted the project ${d.key}`))}. The backup still has ${deleted.length === 1 ? 'it' : 'them'}`);
     } catch (err) {
-      await aside?.end();
-      tell(`Going back to the version from before. ${err.message.split('\n').slice(0, 2).map((l) => l.trim()).join(' ')}`);
+      const why = err.message.split('\n').slice(0, 2).map((l) => l.trim()).join(' ');
+      // Whatever it was, it came with the new version, and a second try would take the board away again. Before the way back, which can be cut off too.
+      // Where that can't be written, the disk is the trouble: the board comes first, and then the version may well be tried again.
+      const noted = ifItCan(() => writeJson(badFile, [...(readJson(badFile) ?? []).filter((b) => b.commit !== now.to), { commit: now.to, at: new Date().toISOString(), why: cut(why, 500), kept: now.kept, backup: now.backup }].slice(-20), { mode: 0o600 }));
+      save.ifItCan({ wrong_at: new Date().toISOString() });
+      tell(`Going back to the version from before. ${why}`);
       const { said } = await goBack(now, folder);
-      await goOnLeads(leads);
-      // Whatever it was, it came with the new version, and a second try would take the board away again.
-      throw Object.assign(new Stop(`${err.message}\n${said}`), { told: true, ...(!(err instanceof Stop) && { cause: err }) });
+      // What the check ran on, if that is still there. The board comes first.
+      await place.clearUp().catch(() => {});
+      await goOnLeads(leads, now);
+      throw Object.assign(new (noted ? Stop : Later)(`${err.message}\n${said}`), { told: true, ...(!(err instanceof Stop) && { cause: err }) });
     }
     const told = await installed.after(command).catch((err) => `/kanban-loop couldn't be installed again: ${err.message}`);
     if (told) note(told);
-    await place.tidy();
-    await goOnLeads(leads);
+    const namesFile = path.join(files.data, 'update-images.json');
+    const mine = now.names.map((n) => n.name);
+    // The new version runs, whatever becomes of these two.
+    const names = await place.tidy([...(readJson(namesFile) ?? []).filter((n) => !mine.includes(n.name)), ...now.names]);
+    const listed = ifItCan(() => (writeJson(namesFile, names), forgetBad(now.to)));
+    if (!listed) note(`There was no room to write down which images this has made, so later updates don't remove them: ${and(mine)}`);
+    await goOnLeads(leads, now);
     await delivered(project, now.to);
     tell(`The board runs ${short(now.to)} now. That took ${plural(Math.max(1, Math.round((Date.now() - from) / 60_000)), 'minute')} in all. To go back by hand: the image ${now.kept} together with the backup ${now.backup}.`);
     return { done: true, from: now.from, to: now.to, backup: now.backup };
   }
 
+  function forgetBad(commit) {
+    const all = readJson(badFile) ?? [];
+    if (all.some((b) => b.commit === commit)) writeJson(badFile, all.filter((b) => b.commit !== commit), { mode: 0o600 });
+  }
+
+  // The tests take a while. If somebody has updated the board by hand meanwhile, then what is tried here isn't what it has. Says so, or ''.
+  async function startedAnew() {
+    return (await place.replaced()) ? 'Somebody has started the board anew meanwhile, maybe with another version. Run this again, and it begins with what is there now.' : '';
+  }
+
+  // Writes down more about an update, and which program of Docker's is stopping or starting the board for it. What can't be written, because the disk
+  // is full for one, isn't so, and ends the update before it goes any further. ifItCan: for all that is on the way to a board that runs. That
+  // goes on without the note, which only somebody who cuts it off just then would miss.
+  function saver(now) {
+    const save = (more) => {
+      writeNote(files, { ...now, ...more });
+      Object.assign(now, more);
+    };
+    save.ifItCan = (more) => {
+      Object.assign(now, more);
+      ifItCan(() => writeNote(files, now));
+    };
+    place.onChange = (pid) => save.ifItCan({ call: pid ? newProcess(pid) : null });
+    return save;
+  }
+
   // The old version with its data. now: the note of the update, this one's or that of one that was killed. Returns {said, failed}.
   async function goBack(now, folder) {
-    const save = (more) => writeNote(files, Object.assign(now, more));
-    try {
-      return { said: await takeBack(now, folder, save) };
-    } catch (err) {
-      // Kept, so that the next run goes on from here.
-      save({ unfinished: true });
-      const restore = now.backup && now.phase !== 'restored' ? `\n  docker compose run --rm kanban node src/admin.js restore ${now.backup}` : '';
-      return { failed: true, said: `Going back failed: ${err.message}\nTHE BOARD MAY BE DOWN. Run npm run update-board again: it goes on from here. By hand, in ${repo}:\n  docker tag ${now.kept} ${place.tag}\n  docker compose stop${restore}\n  docker compose up -d --no-build` };
+    const save = saver(now).ifItCan;
+    for (let tries = 1; ; tries++) {
+      try {
+        return { said: await takeBack(now, folder, save) };
+      } catch (err) {
+        // Docker can have been busy, or the port not free yet. It goes on where it was.
+        if (tries < 3 && !err.failed) {
+          await pause(retryMs);
+          continue;
+        }
+        // Kept, so that the next run goes on from here.
+        save({ unfinished: true });
+        return { failed: true, said: `Going back failed: ${err.message}\n${byHand(now, { restore: now.phase === 'open' && Boolean(now.backup) })}` };
+      }
     }
   }
 
+  // What a person can do when this can't. Each line can be copied as it is.
+  function byHand(now, { restore }) {
+    return [
+      `THE BOARD MAY BE DOWN. Run npm run update-board again: it goes on from here, and leaves a board alone that runs by then. Or by hand, in ${repo}:`,
+      ...(restore && now.main_before ? [`  git reset --keep ${now.main_before}`] : []),
+      ...(restore || now.phase !== 'open' ? [`  docker tag ${now.kept} ${place.tag}`] : []),
+      '  docker compose stop',
+      ...(restore ? [`  docker compose run --rm kanban node src/admin.js restore ${now.backup}`] : []),
+      '  docker compose up -d --no-build',
+      restore ? 'That brings back the version and the data from before. What was done on the new one is set aside then, next to it.' : 'That starts it with the data that is there.',
+    ].join('\n');
+  }
+
+  // Each step of it can be done twice, since it can be cut off anywhere.
   async function takeBack(now, folder, save) {
+    await moment('going back');
     await place.stop();
-    if (now.phase !== 'restored') {
-      if (now.phase === 'open') {
-        // Nobody can do anything on it any more. What they did is read from its file, and written down before that file is exchanged.
-        const { count, brief, long } = doneSince(await place.factsOf(now.image, { since: now.since }));
-        const stamp = new Date().toISOString().slice(0, 19).replaceAll(':', '-');
-        const lost = { count, brief: brief.slice(0, 40), more: Math.max(0, brief.length - 40), aside: `kanban.db.replaced-${stamp}`, file: path.join(files.data, 'updates', `${stamp}-taken-back.md`) };
-        if (count) {
-          fs.mkdirSync(path.dirname(lost.file), { recursive: true });
-          fs.writeFileSync(lost.file, `# What was done on the new version, from ${time(now.since.at)} until it was taken back\n\nIt isn't on the board any more. The database with all of it is ${lost.aside}, in the board's data volume.\n\n${long}\n`, { mode: 0o600 });
-        }
-        save({ lost });
-      }
-      if (now.backup) await place.putDataBack(now.old_image, now.backup, now.lost?.count ? now.lost.aside : null);
-      // From here on, what is there is the board's own data again, and people work with it.
-      save({ phase: 'restored' });
-    }
+    await moment('stopped again');
+    // Before that, nothing had touched the data.
+    if (now.phase === 'open') await dataBack(now, save);
+    await moment('data is back');
     // The folder before the start: docker-compose.yml is in there.
-    const stays = now.main_before && !(await folder.back(now.to, now.main_before));
+    const stay = now.main_before && (await folder.back(now.to, now.main_before));
+    await moment('folder is back');
     await place.open(now.old_image);
+    await moment('back');
     const other = now.before && !now.unfinished ? differences(now.before, await place.facts()) : [];
-    const { lost } = now;
+    const lost = now.lost ?? [];
     return [
       [
-        `The board is back on the version from before, with its data${now.backup ? '' : ', which nothing had touched'}.`,
-        stays && `${now.main} in ${folder.repo} stays at ${short(now.to)}, since somebody has worked there.`,
+        `The board is back on the version from before, ${lost.length ? 'with its data' : 'and nothing had touched its data'}.`,
+        stay && folderStays(now, folder, stay),
         other.length && `But not all is as it was: ${other.join('; ')}.`,
-        !lost && 'Nobody could reach the new one, so nothing is lost.',
-        lost?.count === 0 && 'Nobody had done anything on the new one.',
       ].filter(Boolean).join(' '),
-      ...(lost?.count
-        ? [`From ${time(now.since.at)} on, this was done on the new one, and isn't on the board any more:`, ...lost.brief.map((l) => `  ${l}`), ...(lost.more ? [`  and ${lost.more} more`] : []), `All that was written is in ${lost.file}, and the database as it was left is ${lost.aside}, next to the board's own.`]
-        : []),
+      ...lost.map(lostText),
     ].join('\n');
+  }
+
+  function folderStays(now, folder, why) {
+    return `${now.main} in ${folder.repo} stays at ${short(now.to)}, ${why}.`;
+  }
+
+  // The data from before comes back. What is there now is set aside, with all that somebody did on it, also what the board keeps no record of.
+  async function dataBack(now, save) {
+    const lost = now.lost ?? [];
+    let it = lost.at(-1);
+    // It was cut off right after this.
+    const done = it && !it.back && (await place.isBack(now.old_image, it.aside));
+    if (!done) {
+      if (!it || it.back) {
+        const stamp = new Date().toISOString().slice(0, 19).replaceAll(':', '-');
+        it = { aside: `kanban.db.replaced-${stamp}`, file: path.join(files.data, 'updates', `${stamp}-taken-back.md`), from: now.since.at };
+        lost.push(it);
+      }
+      // Nobody can do anything on it any more. What they did is read from its file, and written down before that file is exchanged.
+      const what = await place.factsOf(now.image, { since: now.since }).then((is) => doneSince(is, deletedBetween(now.before, is)), (err) => ({ count: null, brief: [], why: err.message.split('\n')[0] }));
+      Object.assign(it, { count: what.count, brief: what.brief.slice(0, 40), more: Math.max(0, what.brief.length - 40), why: what.why });
+      if (what.count) {
+        it.unwritten = !ifItCan(() => writeWhole(it.file, `# What was done on the new version, from ${time(it.from)} until it was taken back\n\nIt isn't on the board any more. The database with all of it is ${it.aside}, in the board's data volume.\n\n${what.long}\n`, { mode: 0o600, flush: true }));
+      }
+      save({ lost });
+      await moment('about to put data back');
+      await place.putDataBack(now.old_image, now.backup, it.aside);
+      await moment('data is put back');
+    }
+    it.back = true;
+    // From here on, what is there is the board's own data again, and people work with it.
+    save({ phase: 'restored', lost });
+  }
+
+  function lostText({ aside, file, unwritten, from: at, count, brief, more, why }) {
+    const kept = `The database as it was left is ${aside}, next to the board's own`;
+    if (count === null) return `What was done on the new one from ${time(at)} on isn't on the board any more, and couldn't be read: ${why}\n${kept}.`;
+    // Lessons and reports of usage, for example.
+    if (!count) return `The record of the new one shows nothing that anybody did there. ${kept}, also with what no record is kept of, such as a lesson.`;
+    return [`From ${time(at)} on, this was done on the new one, and isn't on the board any more:`, ...brief.map((l) => `  ${l}`), ...(more ? [`  and ${more} more`] : []), `${unwritten ? 'There was no room for a file with all that was written.' : `All that was written is in ${file}.`} ${kept}, also with what no record is kept of, such as a lesson.`].join('\n');
   }
 
   // Asks the leads that run from this folder to finish their turns, and waits for that. A lead of this version or a later one then waits for the
@@ -550,8 +795,9 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
     const mine = [];
     for (const l of leadsOf(files)) if (port(l.url) === port(place.url) && l.started && (await isStill(l))) mine.push(l);
     if (!mine.length) note('no lead runs from here');
+    // Before the first one hears of it, so that none is left waiting if this can't be written.
+    if (mine.length) save({ asked: mine.map((l) => l.pid) });
     for (const l of mine) {
-      save({ asked: [...now.asked, l.pid] });
       process.kill(l.pid, 'SIGINT');
       note(`the lead of ${l.key} finishes the turns that are running, and then makes room`);
     }
@@ -563,6 +809,7 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
           note(`the lead of ${l.key} still has turns that are running, after ${Math.round((Date.now() - at) / 60_000)} minutes`);
           said = Date.now();
         }
+        await moment('waiting for the leads');
         await pause(leadWait);
       }
     }
@@ -570,10 +817,13 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
   }
 
   // They go on where they were: by themselves, or, those of an older version, started from here.
-  async function goOnLeads(leads) {
+  async function goOnLeads(leads, now) {
     if (!leads.length) return;
+    // Before they start, since that is what makes it so.
+    const news = new Map();
+    for (const l of leads) news.set(l, await roundsOfLead(l));
     const waiting = new Set(leads.filter(outOfTheWay));
-    if (!readNote(files)?.unfinished) endNote(files);
+    if (!now.unfinished) endNote(files);
     for (const l of leads) {
       const by = `npm run lead -- ${l.repo}`;
       const there = await isStill(l);
@@ -581,6 +831,18 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
       else if (login.isOn(l.label)) note(`the lead of ${l.key} is started again by macOS within a minute`);
       else if (there) note(`the lead of ${l.key} still finishes its turns, and ends then. To start it again: ${by}`);
       else note(await startLead(l, { repo, files }).then((log) => `the lead of ${l.key} goes on in the background. What it says is in ${log}`, (err) => `the lead of ${l.key} couldn't be started again: ${err.message}. Start it with: ${by}`));
+      // The lead itself says it in its log, or in another window.
+      if (news.get(l)) note(`new from its next start on: ${news.get(l)}`);
+    }
+  }
+
+  // Where a lead brings its finished rounds from its next start on, if it didn't until now, or null. Not worth an update that fails.
+  async function roundsOfLead(l) {
+    try {
+      const { status, body } = await place.ask('GET', `/api/projects/${l.key}`, undefined, { role: 'director' });
+      return status === 200 ? await newRounds({ dir: l.repo, base: l.base }, body, hosts ?? saved.hosts) : null;
+    } catch {
+      return null;
     }
   }
 
@@ -600,12 +862,16 @@ export async function updateBoard(opts, { say = console.log, repo = HERE, files 
     try {
       const refs = [];
       const { bets } = await ask('GET', `/api/projects/${project.key}/bets?state=built&limit=200`);
-      for (const bet of bets.filter((b) => b.epic && !b.in_hands)) {
+      const waiting = bets.filter((b) => b.epic && !b.in_hands);
+      if (!waiting.length) return;
+      // A board from before KB-169, put there with --commit, doesn't say.
+      const { rounds } = await ask('GET', `/api/projects/${project.key}/rounds`).catch((err) => (/^No route/.test(err.message) ? {} : Promise.reject(err)));
+      const there = await cameWith(repo, commit, { rounds });
+      for (const bet of waiting) {
         const tasks = await ask('GET', `/api/tasks?project=${project.key}&epic=${bet.epic}&status=done`);
         const commits = [];
         for (const t of tasks) commits.push((await ask('GET', `/api/tasks/${t.key}`)).handoff?.merged?.sha);
-        const there = await Promise.all(commits.map((sha) => sha && isIn(repo, sha, commit)));
-        if (!there.length || !there.every(Boolean)) continue;
+        if (!commits.length || !commits.every((sha) => there.has(sha))) continue;
         await ask('POST', `/api/projects/${project.key}/bets/${bet.ref}/delivered`, {});
         refs.push(bet.ref);
       }
@@ -658,7 +924,7 @@ async function goOnWith(lead, { repo, files }) {
 
 export function parseUpdateArgs(argv = process.argv.slice(2), env = process.env) {
   // KANBAN_DELIVERY: the runner started it (deliver.js), for this project and commit.
-  const opts = { project: env.KANBAN_DELIVERY ? env.KANBAN_PROJECT || '' : '', commit: env.KANBAN_DELIVERY ? env.KANBAN_COMMIT || '' : '', quiet: Boolean(env.KANBAN_DELIVERY), from: '', allow: [], watch: WATCH_SECONDS, hold: HOLD_SECONDS, help: false };
+  const opts = { project: env.KANBAN_DELIVERY ? env.KANBAN_PROJECT || '' : '', commit: env.KANBAN_DELIVERY ? env.KANBAN_COMMIT || '' : '', quiet: Boolean(env.KANBAN_DELIVERY), from: '', allow: [], again: false, watch: WATCH_SECONDS, hold: HOLD_SECONDS, help: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const value = () => {
@@ -667,6 +933,7 @@ export function parseUpdateArgs(argv = process.argv.slice(2), env = process.env)
       return given;
     };
     if (['-h', '--help'].includes(arg)) opts.help = true;
+    else if (arg === '--again') opts.again = true;
     else if (arg === '--project') opts.project = value().toUpperCase();
     else if (arg === '--commit') opts.commit = value();
     else if (arg === '--from') opts.from = value();
@@ -677,14 +944,16 @@ export function parseUpdateArgs(argv = process.argv.slice(2), env = process.env)
   return opts;
 }
 
-const USAGE = `Brings what is on the main branch to your board, if that runs in Docker from this folder. IT ISN'T READY YET, and only says so for now.
+const USAGE = `Brings what is on the main branch to your board, if that runs in Docker from this folder.
 
   npm run update-board -- [options]
 
 It looks through what is new, tests it on Linux and here, builds it, tries the upgrade on a copy of your data without a network, lets the lead
 finish its turns, and exchanges the version. The first thing that is wrong ends it. If that is after the exchange, the board goes back to the
 version and the data from before, and this says what agents had done meanwhile. Ctrl-C stops it until the exchange begins, and not after that.
+If it is cut off, by a power cut for example, "docker compose up -d" starts the board, or run this again. It leaves a board alone that runs by then.
 
+  --again           Try a version once more that went wrong on this board. By itself, this doesn't
   --allow <word>    A name or a word that it found and that is fine. Repeat for more
   --commit <sha>    Not the newest commit of the main branch, but this one
   --from <commit>   What runs now, for a board that doesn't say
@@ -694,16 +963,10 @@ version and the data from before, and this says what agents had done meanwhile. 
 To have the lead do it after each reviewed merge into the main branch: in the project's settings, under "After a merge into the main branch,
 run", write npm run update-board. Only the Director can.`;
 
-// KB-181 takes this out.
-const NOT_YET = `This command isn't ready yet, and nothing was changed. If an update is cut off, for example by a power cut, it could lose what was done on the board
-since, or leave it down. Until that is put right, update by hand: README, "Upgrading, and going back".`;
-
 async function main() {
   outliveReader();
   const opts = parseUpdateArgs();
   if (opts.help) return console.log(USAGE), 0;
-  // Only the proof runs it for now (test/proof/update-board.js), on a board of its own. Later, so that a lead that starts it makes no bug of it.
-  if (process.env.KANBAN_UPDATE_PROOF !== '1') throw new Later(NOT_YET);
   const stop = new AbortController();
   onStop(['SIGINT', 'SIGTERM', 'SIGHUP'], () => {
     const note = readNote(filesOf(HERE));

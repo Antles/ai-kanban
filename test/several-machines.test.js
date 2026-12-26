@@ -641,6 +641,25 @@ test('without checks the work is pushed for review as well, and a commit once', 
   assert.equal(host.pushes().length, 1);
 });
 
+test('work that is moved out of review by hand and back is still pushed for its review, once', async (t) => {
+  const { s, host, run, take, task, get, ann, annMac, annBot } = await onHost(t, { verification: false });
+  const key = await task('One');
+  await take(annMac, annBot, 'ann-claude', WRITE('one.txt', 'first'));
+  const outAndBack = async () => {
+    for (const status of ['todo', 'review']) {
+      assert.equal((await ann('POST', `/api/tasks/${key}/move`, { status })).status, 200);
+      s.app.kanban.jobs.sweep();
+    }
+  };
+  await outAndBack();
+  assert.equal((await get(key)).sharing?.state, 'queued');
+  await run(annMac);
+  assert.equal(host.pushes().length, 1);
+  assert.ok((await get(key)).handoff.pushed);
+  await outAndBack();
+  assert.equal((await get(key)).sharing, undefined, 'it is there already');
+});
+
 test('the goal is audited on what is merged on the git host, though nobody has pulled', async (t) => {
   const { host, run, take, task, get, ann, annMac, bobLaptop, annBot, bobBot, overdue } = await onHost(t);
   const key = await task('One');

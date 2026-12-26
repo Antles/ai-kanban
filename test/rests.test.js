@@ -64,7 +64,7 @@ function timeGoesBy(key, hrs) {
     }
   }
   const out = JSON.parse(s.app.kanban.loopRow(idOf(key)).out_of_usage);
-  for (const o of Object.values(out)) o.until = back(o.until);
+  for (const o of Object.values(out)) for (const at of ['until', 'since']) if (o[at]) o[at] = back(o[at]);
   s.app.kanban.q('UPDATE project_loops SET out_of_usage = ? WHERE project_id = ?').run(JSON.stringify(out), idOf(key));
 }
 const report = (key, extra = {}) => ok(s.director('POST', `/api/projects/${key}/findings`, { title: `It stops halfway ${n++}`, claim: 'The export stops halfway with large files', affects: 'Everyone with large files', kind: 'report', command: 'npm run export', quote: 'stopped at 50%', ...extra }));
@@ -539,6 +539,35 @@ test('the next period starts without anybody doing anything', async () => {
   assert.equal((await ask(key, 'ann')).action, 'look');
 });
 
+test('what was read from a cache is told beside the tokens, and no budget counts it', async () => {
+  const key = await lead({ config: { look_turns: 1, budget_tokens: 1000 } });
+  const { rests } = s.app.kanban;
+  const config = () => s.app.kanban.loopConfig(s.app.kanban.loopRow(idOf(key)));
+  const spent = () => rests.spent(idOf(key), config());
+  const forBudget = () => s.app.kanban.tx(() => rests.forBudget(s.app.kanban.projectRow(key), config(), new Date().toISOString()));
+  const usage = (body) => ok(s.call('POST', `/api/projects/${key}/usage`, body, 'ann'));
+
+  assert.deepEqual(spent(), { period: 'day', ...periodOf('day'), minutes: 0, tokens: 0, cached_tokens: 0, cost_usd: 0 });
+  // Yesterday's cached reads aren't today's.
+  await usage({ input_tokens: 5, cached_tokens: 700 });
+  s.app.kanban.q('UPDATE usage_reports SET created_at = ? WHERE project_id = ?').run(new Date(Date.parse(periodOf('day').from) - 1000).toISOString(), idOf(key));
+  await usage({ input_tokens: 300, output_tokens: 100, cost_usd: 0.5 });
+  assert.equal(spent().cached_tokens, 0);
+
+  await usage({ input_tokens: 400, output_tokens: 199, cached_tokens: 40_000 });
+  await usage({ cached_tokens: 2_345 });
+  assert.deepEqual(spent(), { period: 'day', ...periodOf('day'), minutes: 0, tokens: 999, cached_tokens: 42_345, cost_usd: 0.5 });
+  assert.equal(forBudget(), null);
+  assert.deepEqual(restsOf(key), []);
+  assert.equal((await ask(key, 'ann')).action, 'look');
+
+  // One more token that isn't from a cache, and the budget is used up: by the tokens alone.
+  await usage({ output_tokens: 1 });
+  assert.ok(forBudget());
+  assert.deepEqual(restsOf(key).map((r) => r.why), ['budget']);
+  assert.match((await ask(key, 'bob')).reason, /The budget of this day is used up: 1000 of 1000 tokens \(budget_tokens\)/);
+});
+
 test('minutes count from handing out a turn until the same agent asks again, whoever it is and whatever it reports', async () => {
   const key = await lead({ config: { look_turns: 2, budget_minutes: 60 } });
   await ask(key, 'bob');
@@ -699,6 +728,16 @@ test('without a budget nothing is counted against it, and a loop with a goal has
 });
 
 // ------------------------------------------------------------------- usage limits
+
+test('a look for evidence names every agent that it waits for, and none that is away while another could take it', async () => {
+  const key = await lead({ participants: [{ agent: 'ann', roles: ['plan'] }, { agent: 'cat', roles: ['plan'] }, { agent: 'bob', roles: ['review'] }], config: { look_turns: 1 } });
+  await ask(key, 'bob');
+  assert.match((await leadOf(key)).now, /The next look for evidence waits for ann or cat\./);
+  await goesOut(key, 'ann', 3);
+  assert.match((await leadOf(key)).now, /The next look for evidence waits for cat\./);
+  await goesOut(key, 'cat', 3);
+  assert.match((await ask(key, 'bob')).reason, /The next look for evidence waits for ann or cat\./);
+});
 
 test('when every agent is out of usage the lead rests until the first is back, and goes on by itself', async () => {
   const key = await lead({ config: { look_turns: 1 } });
@@ -941,7 +980,7 @@ test('when somebody takes the limit away while the lead runs, an agent that pays
     await until(async () => (await out()) === 'zed: uncapped');
     // The bridge tells the board first, and writes its line once the board has answered.
     await until(() => log.some((l) => l.startsWith('zed: it may cost money')));
-    assert.match(log.join('\n'), /zed: it may cost money with each use, and the lead has no limit .*To put that right: start the lead again with a limit.* or as soon as that is over/);
+    assert.match(log.join('\n'), /zed: it may cost money with each use, and the lead has no limit from a person .*To put that right: start the lead again with a limit.* or as soon as that is over/);
     const last = asked().zed;
     await until(() => at > Date.now() + 9 * HOUR);
     assert.equal(asked().zed, last, 'also after its longest rest');

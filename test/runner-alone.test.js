@@ -8,7 +8,7 @@ import path from 'node:path';
 import { createScaler } from '../scripts/runner-scale.js';
 import { runnerClient } from '../scripts/runner.js';
 import { startServer } from './helpers.js';
-import { runnerKit, workDir } from './runner-helpers.js';
+import { borrows, runnerKit, workDir } from './runner-helpers.js';
 
 let s;
 const { project, run, get, comments, work, review } = runnerKit(() => s);
@@ -109,36 +109,6 @@ test('a check that wants one port for itself: no submission is rejected, no base
   assert.deepEqual(ran(), ['verify passed', 'verify passed', 'verify passed']);
 });
 
-// A check that asks a server which it has started itself. When another job's server has the port, it asks that one and doesn't notice. Here a
-// file stands for the port: good work puts it there while its check runs, and broken work passes only while it finds it.
-function borrows() {
-  const dir = fs.mkdtempSync(path.join(workDir, 'borrows-'));
-  const [up, asked, notes] = ['up', 'asked', 'ran'].map((f) => path.join(dir, f));
-  const script = path.join(dir, 'check.mjs');
-  fs.writeFileSync(notes, '');
-  fs.writeFileSync(
-    script,
-    `import fs from 'node:fs';
-import path from 'node:path';
-const [up, asked, notes] = ${JSON.stringify([up, asked, notes])};
-const kind = path.basename(process.cwd()).split('-')[0];
-const until = async (file, ms) => { for (const end = Date.now() + ms; Date.now() < end && !fs.existsSync(file); ) await new Promise((r) => setTimeout(r, 20)); return fs.existsSync(file); };
-const over = (how) => (fs.appendFileSync(notes, kind + ' ' + how + '\\n'), process.exit(how === 'failed' ? 1 : 0));
-if (fs.existsSync('broken.txt')) {
-  const found = await until(up, 2500);
-  if (found) fs.writeFileSync(asked, '');
-  over(found ? 'borrowed' : 'failed');
-}
-if (!fs.existsSync('good.txt')) over('passed');
-fs.rmSync(asked, { force: true });
-fs.writeFileSync(up, '');
-await until(asked, 5000);
-fs.rmSync(up);
-over('passed');`,
-  );
-  return { check: { name: 'smoke', command: `node ${script}`, required: true }, ran: () => fs.readFileSync(notes, 'utf8').split('\n').filter(Boolean) };
-}
-
 for (const [key, how, moved] of [
   ['RESTS', 'does not land by resting on that run', false],
   ['ASKS', 'does not land by finding the same again beside a submission', true],
@@ -167,6 +137,45 @@ for (const [key, how, moved] of [
     assert.deepEqual(jobsOf(broken.key).map((j) => [j.kind, JSON.parse(j.result).most_at_once]), [['verify', 2], ['merge', 1]]);
   });
 }
+
+test('broken work that passed only because of what another job had started does not land in a batch either, and the work beside it does', async () => {
+  const { check, ran } = borrows();
+  const repo = await project('ASKSB', { merge_queue: true, merge_batch_size: 3, checks: [check] });
+  const plain = await work(repo, 'ASKSB', { 'plain.txt': 'x\n' });
+  await run('ASKSB');
+  const broken = await work(repo, 'ASKSB', { 'broken.txt': 'x\n' });
+  await work(repo, 'ASKSB', { 'good.txt': '1\n' });
+  await run('ASKSB', s, { scaler: roomy() });
+  assert.deepEqual(ran().sort(), ['verify borrowed', 'verify passed', 'verify passed']);
+
+  // One more submission, whose check would help the broken work again if it ran beside the batch.
+  await work(repo, 'ASKSB', { 'good.txt': '2\n' });
+  const base = repo.git('rev-parse', 'main');
+  for (const t of [plain, broken]) assert.equal((await review(t.key, 'accept')).status, 200);
+  const log = (await run('ASKSB', s, { scaler: roomy() })).join('\n');
+  assert.match(log, /merging batch of 2/);
+  assert.deepEqual(ran().filter((l) => l.startsWith('merge')), ['merge failed', 'merge passed', 'merge failed'], log);
+  assert.deepEqual([(await get(plain.key)).status, (await get(broken.key)).status], ['done', 'todo'], log);
+  assert.equal(repo.git('rev-list', '--count', '--first-parent', `${base}..main`), '1');
+  assert.deepEqual((await eventsOf('ASKSB', 'merge_failed')).map((e) => [e.task, e.detail.failed]), [[broken.key, ['smoke']]]);
+  for (const t of [plain, broken]) assert.equal(JSON.parse(jobsOf(t.key).at(-1).result).most_at_once, 1);
+});
+
+test('work that failed only beside others when it was submitted is still merged together with the rest', async () => {
+  const { check, ran, clash } = await onePort();
+  const repo = await project('PORTS', { merge_queue: true, merge_batch_size: 3, checks: [check] });
+  const three = [];
+  for (const id of ['x', 'y', 'z']) three.push(await work(repo, 'PORTS', { [`${id}.txt`]: id }));
+  clash('any');
+  await run('PORTS', s, { scaler: roomy() });
+  assert.deepEqual(ran(), ['verify collided', 'verify passed', 'verify passed', 'verify passed']);
+  for (const { key } of three) assert.equal((await review(key, 'accept')).status, 200);
+  clash('');
+  const log = (await run('PORTS', s, { scaler: roomy() })).join('\n');
+  assert.match(log, /merging batch of 3/);
+  assert.deepEqual(ran(), ['merge passed'], log);
+  for (const { key } of three) assert.equal((await get(key)).status, 'done');
+});
 
 test('a check that wants one port for itself: the check of the base branch beside a submission finds nothing broken', async () => {
   const { check, ran, clash } = await onePort();
@@ -235,7 +244,7 @@ test('a check that fails alone too is reported as failed, and a merge with one d
   const clash = await get(y.key);
   assert.deepEqual([clash.status, clash.merge], ['todo', undefined], merged);
   assert.equal(repo.git('rev-parse', 'main'), base, 'nothing landed');
-  assert.ok((await comments(y.key)).includes('`test` failed on the merge with the base branch:'), await comments(y.key));
+  assert.ok((await comments(y.key)).includes('`test` failed on the merge with the base branch both times it was run:'), await comments(y.key));
   assert.equal((await tasksOf('REAL')).some((t) => /base branch/.test(t)), false);
 
   // A base branch that is really broken is still found, also while others run.

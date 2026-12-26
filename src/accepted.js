@@ -4,6 +4,9 @@
 // Whether this event is such a return: nothing else was wrong. action, detail: of an activity entry.
 export const isConflictBounce = (action, detail) => action === 'merge_failed' && Boolean(detail.conflicts?.length) && !detail.failed?.length && !detail.message;
 
+// Whether this commit has come back for conflicts alone before. Handing it in again can't solve them, so that return counts as a round.
+export const conflictedBefore = (events, commit) => events.some(({ action, detail }) => isConflictBounce(action, detail) && detail.commit === commit);
+
 // The acceptance stops saying anything once the work has landed, was given up on or planned anew, was rejected on the git host, or
 // the task now asks for something else.
 function endsAcceptance(action, detail) {
@@ -38,11 +41,12 @@ export const reworkNote = ({ commit, files }, merge) =>
 // Along the author's own line alone (--first-parent), a commit that a merge brought in from somewhere else wouldn't show.
 export function reviewNote({ commit, files, latest }, head, pulls, base) {
   const to = head ? short(head) : 'HEAD';
-  const from = baseName(pulls, base) ?? '<base branch>';
+  const from = baseName(pulls, base);
+  const log = `git log ${short(commit)}..${to}`;
   return (
     `\`${short(commit)}\` was accepted before, and came back only because of conflicts in ${inFiles(files)}. Don't review everything again: check what changed since then, ` +
     `${latest ? 'which should be the conflict resolution' : 'which is the conflict resolution and what was done about what was found after it'}. ` +
-    `\`git log ${short(commit)}..${to} --not ${from}\` lists every commit since then that isn't on the base branch, wherever it came from, and \`git show --remerge-diff <commit>\` shows each one ` +
+    `${from ? `\`${log} --not ${from}\` lists every commit since then that isn't on the base branch, wherever it came from` : `\`${log}\` lists every commit since then, wherever it came from, also those of the base branch (add \`--not\` and its name to leave them out)`}, and \`git show --remerge-diff <commit>\` shows each one ` +
     `(of a merge, only what was changed by hand, and nothing at all of one with more than two parents). ` +
     `See that the result keeps what both sides meant, and that what comments made since it came back ask for is done: that counts too. ` +
     `Ask for changes if nothing changed since ${short(commit)} or the base branch isn't merged in. ` +

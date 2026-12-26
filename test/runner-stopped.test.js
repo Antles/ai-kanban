@@ -290,3 +290,39 @@ test('a base branch that moves on while the checks run is no fault of the work',
   assert.match(repo.git('log', '--format=%s'), /^Mine$/m);
   assert.equal(fs.existsSync(old), false);
 });
+
+test('a runner that is stopped starts no further check', async () => {
+  const dir = fs.mkdtempSync(path.join(workDir, 'further-'));
+  const [on, first, second] = ['on', 'first', 'second'].map((f) => path.join(dir, f));
+  const checks = [
+    { name: 'test', command: `[ ! -f '${on}' ] || { touch '${first}'; sleep 60; }`, required: true },
+    { name: 'lint', command: `[ ! -f '${on}' ] || touch '${second}'`, required: true },
+  ];
+  const { task } = await accepted('FURTHER', { 'slow.txt': 'x\n' }, { checks });
+  fs.writeFileSync(on, '');
+  const stop = new AbortController();
+  const running = run('FURTHER', s, { signal: stop.signal, once: false, waitSeconds: 0 });
+  await until(() => fs.existsSync(first));
+  stop.abort();
+  await running;
+  assert.equal(fs.existsSync(second), false);
+  assert.deepEqual([(await get(task)).status, mergeJob(task).status, mergeJob(task).attempts], ['review', 'queued', 0]);
+});
+
+test('a runner that is stopped while a claim is being answered leaves no job marked as running', async () => {
+  const { task } = await accepted('GONE', { 'a.txt': 'new\n' });
+  const { jobs } = s.app.kanban;
+  const input = { projects: ['GONE'], kinds: ['merge'] };
+  // Either the request is seen to close, or the runner's word that it is leaving comes first.
+  for (const stopped of ['closed', 'said']) {
+    const gone = new AbortController();
+    const claim = jobs.claimWithQueue('runner', input, { signal: gone.signal });
+    assert.equal(mergeJob(task).status, 'running', 'taken, and the answer is being put together');
+    if (stopped === 'closed') gone.abort();
+    else jobs.gone('runner');
+    assert.equal((await claim).job, null, stopped);
+    assert.deepEqual([mergeJob(task).status, mergeJob(task).attempts], ['queued', 0], stopped);
+  }
+  await run('GONE');
+  assert.equal((await get(task)).status, 'done');
+});

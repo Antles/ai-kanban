@@ -121,9 +121,10 @@ const RULES = {
     ownKey: true,
     of: 'tasks on which the same check failed',
     find(h) {
-      const failed = h.events('verify_failed', 'merge_failed').flatMap((e) => (e.detail.failed ?? []).map((name) => ({ name, e })));
+      // failed_first: it failed on a merge that then landed, because it passed when it was run again there.
+      const failed = h.events('verify_failed', 'merge_failed', 'merged').flatMap((e) => (e.detail.failed ?? e.detail.failed_first ?? []).map((name) => ({ name, e })));
       return [...per(failed, (f) => f.name)].map(([name, list]) => {
-        const events = list.map(({ e }) => h.event(e, `"${line(name, 100)}" failed${e.detail.claimed_passed?.includes(name) ? ', and the agent had said that it passed' : ''}${e.action === 'merge_failed' && !e.detail.sharing ? ' when the work was merged' : ''}.`, e.task_key));
+        const events = list.map(({ e }) => h.event(e, `"${line(name, 100)}" failed${e.detail.claimed_passed?.includes(name) ? ', and the agent had said that it passed' : ''}${e.action === 'merged' ? ' when the work was merged, and then passed when it was run again' : e.action === 'merge_failed' && !e.detail.sharing ? ' when the work was merged' : ''}.`, e.task_key));
         return { key: name, title: `The check "${line(name, 100)}" keeps failing`, claim: `It failed ${plural(events.length, 'time')} on ${plural(tasksIn(events), 'task')}.`, events };
       });
     },

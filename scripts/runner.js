@@ -24,12 +24,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { GitReader } from '../src/git.js';
 import { withoutKeys } from '../src/keys.js';
 import { ReadRefused, answerRead } from '../src/repo-reads.js';
-import { gitHost } from '../src/pull-request.js';
+import { nameReader, OTHER_PROJECT, patchReader, privateFinder } from '../src/private.js';
+import { cleaned, forHost, gitHost, quiet, roundBody } from '../src/pull-request.js';
 import { signedHeaders } from '../src/runner-auth.js';
 import { afterAwake } from './awake.js';
 import { boardFetch, boardIsAway, rest } from './board-fetch.js';
+import { compareFailures, failedForGood, failedTests } from './failed-tests.js';
 import { readJson, readText } from './files.js';
-import { CERT_FIX, HOSTS, HostTrouble } from './git-hosts.js';
+import { CERT_FIX, HOSTS, HostTrouble, hostKind, parseRemote } from './git-hosts.js';
 import { sendUpdates } from './mailer.js';
 import { followMain } from './deliver.js';
 import { endGroup, isStill, newProcess, onStop, outliveReader, thisProcess } from './processes.js';
@@ -38,6 +40,9 @@ import { createPlaces, createScaler } from './runner-scale.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUTPUT_KEEP = 64 * 1024;
+const OUTPUT_SENT = 4000;
+// Names of failed tests that the board gets for one check.
+const NAMES_SENT = 20;
 const HEARTBEAT_MS = 20_000;
 const LOCK_STALE_MS = 10 * 60_000;
 // For what git does over the network: long, for a big repo on a slow line. The first question gets less, to notice a host that is gone.
@@ -163,18 +168,44 @@ export function identityOf(opts) {
 export class GitFailure extends Error {}
 
 // Runs git without hooks, signing or prompts, so nothing in the repo's config runs or waits for a person.
-export function git(cwd, args, { allowFail = false, env = {}, timeout = 0 } = {}) {
+const gitArgs = (cwd, args) => ['-C', cwd, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args];
+const gitEnv = (env) => ({ ...withoutKeys(), GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', ...env });
+
+export function git(cwd, args, { allowFail = false, env = {}, timeout = 0, input } = {}) {
   return new Promise((resolve, reject) => {
-    execFile(
-      'git',
-      ['-C', cwd, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args],
-      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout, env: { ...withoutKeys(), GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', ...env } },
-      (err, stdout, stderr) => {
-        const out = { ok: !err, code: err ? err.code : 0, stdout: stdout.trimEnd(), stderr: `${String(stderr).trim()}${err?.killed ? `\nIt took longer than ${timeout / 1000} seconds.` : ''}`.trim() };
-        if (err && !allowFail) reject(new GitFailure(`git ${args[0]} failed: ${out.stderr || out.stdout || err.message}`));
-        else resolve(out);
-      },
-    );
+    const child = execFile('git', gitArgs(cwd, args), { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout, env: gitEnv(env) }, (err, stdout, stderr) => {
+      const out = { ok: !err, code: err ? err.code : 0, stdout: stdout.trimEnd(), stderr: `${String(stderr).trim()}${err?.killed ? `\nIt took longer than ${timeout / 1000} seconds.` : ''}`.trim() };
+      if (err && !allowFail) reject(new GitFailure(`git ${args[0]} failed: ${out.stderr || out.stdout || err.message}`));
+      else resolve(out);
+    });
+    if (input !== undefined) child.stdin.end(input);
+  });
+}
+
+// The same for output of any size, handed on line by line. Only "\n" ends a line: a binary file holds lone "\r" too. none: the exit code that says
+// there was nothing to find.
+function gitLines(cwd, args, onLine, { none = 0 } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', gitArgs(cwd, args), { env: gitEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+    let parts = [];
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      const [first, ...more] = chunk.split('\n');
+      parts.push(first);
+      for (const next of more) {
+        onLine(parts.join(''));
+        parts = [next];
+      }
+    });
+    child.stderr.on('data', (chunk) => (stderr = `${stderr}${chunk}`.slice(-4000)));
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0 && code !== none) return reject(new GitFailure(`git failed: ${stderr.trim() || `exit ${code}`}`));
+      if (parts.join('')) onLine(parts.join(''));
+      resolve();
+    });
   });
 }
 
@@ -283,7 +314,8 @@ export function childEnv(env = process.env) {
 
 // Runs a command to its end, or ends it at the timeout or when `signal` says so. Either way it is over only once all that it had started is
 // gone. If that can't be done, the last line of the output says what is left.
-export function runCommand(command, cwd, { timeoutMs, signal } = {}) {
+// onOutput: gets all of the output as it comes, of which only the end is returned: (chunk, "out" or "err").
+export function runCommand(command, cwd, { timeoutMs, signal, onOutput } = {}) {
   return new Promise((resolve) => {
     const started = Date.now();
     let output = '';
@@ -305,6 +337,7 @@ export function runCommand(command, cwd, { timeoutMs, signal } = {}) {
     };
     child.stdout.on('data', keep);
     child.stderr.on('data', keep);
+    if (onOutput) for (const [name, stream] of [['out', child.stdout], ['err', child.stderr]]) stream.on('data', (chunk) => onOutput(chunk, name));
     let over = false;
     const done = async (code, error) => {
       if (over) return;
@@ -338,19 +371,30 @@ async function setUp(job, dir, opts, log) {
   return setup.passed ? null : setup;
 }
 
+// failed_tests: the tests it says have failed, where its output names them.
 async function runCheck({ name, command }, dir, opts, log) {
-  const result = await runCommand(command, dir, limits(opts));
+  const tests = failedTests(dir);
+  const result = await runCommand(command, dir, { ...limits(opts), onOutput: tests.read });
   log(`${name}: ${result.passed ? 'passed' : result.timed_out ? 'timed out' : 'FAILED'} (${(result.duration_ms / 1000).toFixed(1)} s)`);
-  return { name, ...result };
+  const failed = result.passed ? [] : tests.names();
+  return { name, ...result, ...(failed.length && { failed_tests: failed }) };
 }
 
 // Runs the setup and every check in a checkout. A broken setup fails every check that needed it, with not_run: the check itself never ran.
 async function runChecks(job, dir, opts, log) {
   const results = [];
   if (!job.checks.length) return results;
+  // Stopped, nothing more is started. It throws: checks that didn't all run must not count as passed.
+  const goOn = () => {
+    if (opts.signal?.aborted) throw new Error('The runner was stopped.');
+  };
+  goOn();
   const broken = await setUp(job, dir, opts, log);
   if (broken) return job.checks.map((c) => ({ ...broken, name: c.name, not_run: true, output_tail: `The setup command failed (${job.setup_command}), so this didn't run.\n${broken.output_tail}` }));
-  for (const check of job.checks) results.push(await runCheck(check, dir, opts, log));
+  for (const check of job.checks) {
+    goOn();
+    results.push(await runCheck(check, dir, opts, log));
+  }
   return results;
 }
 
@@ -376,16 +420,18 @@ async function judge(run, { company }, log) {
   return again;
 }
 
-// Runs the checks that failed on a submitted commit once more, in a new checkout, and notes on each how that went (`rerun`). They stay failed:
-// it only tells the agent and the board whether the same commit can also pass. One that timed out would take as long again, and one that failed
-// beside others before has run twice already. Whatever goes wrong in here says nothing about the work, so the first results stand as they are.
-async function runAgain(job, failed, opts, log) {
-  const again = failed.filter((c) => !c.timed_out && !c.not_run && !c.beside_others);
+// Runs the checks that failed on a commit once more, in a new checkout, and notes on each how that went (`rerun`). For a submission they stay
+// failed: it only tells the agent and the board whether the same commit can also pass. A merge, a lead's round and the base branch pass when all
+// of them pass now (stillFails), and the board says so. One that timed out would take as long again, and one that failed beside others before, or already has a second run, has run
+// twice. Whatever goes wrong in here says nothing about the work, so the first results stand as they are.
+// commit: what they failed on. label: of the new checkout.
+async function runAgain(job, failed, { commit, label }, opts, log) {
+  const again = failed.filter((c) => !c.timed_out && !c.not_run && !c.beside_others && !c.rerun);
   const stopped = () => Boolean(opts.signal?.aborted);
   if (!again.length || stopped()) return;
   log(`running again on the same commit: ${again.map((c) => c.name).join(', ')}`);
   try {
-    await withCheckout(job.repo_path, job.commit, opts.workDir, 'verify', async (dir) => {
+    await withCheckout(job.repo_path, commit, opts.workDir, label, async (dir) => {
       if (stopped()) return;
       if (await setUp(job, dir, opts, log)) throw new Error('the setup command failed this time');
       for (const result of again) {
@@ -400,6 +446,9 @@ async function runAgain(job, failed, opts, log) {
   }
 }
 
+// Whether a check of a merge, a round or the base branch failed for good: a second run on the same files that passes counts.
+const stillFails = (c) => !c.passed && !c.rerun?.passed;
+
 // Test files the change made smaller or deleted: a common way to make a check "pass".
 export async function testChanges(repo, from, to) {
   const out = await git(repo, ['diff', '--numstat', '--no-renames', `${from}..${to}`], { allowFail: true });
@@ -412,18 +461,52 @@ export async function testChanges(repo, from, to) {
     .map(([added, removed, file]) => ({ file, added: Number(added) || 0, removed: Number(removed) || 0, ...(deleted.has(file) && { deleted: true }) }));
 }
 
-// Which of the failed checks also fail on the base branch, so this work isn't to blame for them. Notes it on each, too (`fails_on_base`).
+// Runs the checks on what is about to land, a merge or a lead's round, once nothing of this runner runs beside them: a check can also pass on
+// what another job has started, such as its server. So no failure comes from what runs beside it either (see judge).
+async function checksAlone(job, dir, opts, log) {
+  if (job.checks.length && opts.company && !(await opts.company.leave())) throw new Error('The runner was stopped.');
+  return runChecks(job, dir, opts, log);
+}
+
+// Which of the failed checks also fail on the base branch, so the work waits until that is repaired. The same check is not enough: where the output
+// names the failed tests, one that fails with this work has to fail there too (compareFailures). What this work breaks itself shows once the base
+// branch is good again. One failure there may be chance, so it runs there once more. Notes on each check how it went there (`on_base`), and that it is the base's own failure (`fails_on_base`), or passed there when
+// run again (`base_failed_first`), or fails there on something else, with the tests that only fail with this work (`only_here`).
 async function brokenOnBase(job, baseSha, failed, opts, log) {
   if (!job.compare_base || !failed.length) return [];
   log(`checking whether ${job.base_branch} fails too`);
   const names = new Set(failed.map((c) => c.name));
-  const results = await withCheckout(job.repo_path, baseSha, opts.workDir, 'base', (dir) =>
-    runChecks({ ...job, checks: job.checks.filter((c) => names.has(c.name)) }, dir, opts, () => {}),
-  );
-  const broken = results.filter((r) => !r.passed).map((r) => r.name);
-  for (const c of failed) if (broken.includes(c.name)) c.fails_on_base = true;
+  const theirs = { ...job, checks: job.checks.filter((c) => names.has(c.name)) };
+  const results = await withCheckout(job.repo_path, baseSha, opts.workDir, 'base', (dir) => runChecks(theirs, dir, opts, () => {}));
+  await runAgain(theirs, results.filter(stillFails), { commit: baseSha, label: 'base' }, opts, log);
+  const broken = [];
+  for (const c of failed) {
+    const there = results.find((r) => r.name === c.name && !r.passed);
+    if (!there) continue;
+    const { name, not_run: _, ...ran } = there;
+    c.on_base = { ...ran, failed_tests: failedForGood(there).slice(0, NAMES_SENT) };
+    const { same, only_here: onlyHere } = compareFailures(c, there);
+    if (!stillFails(there)) c.base_failed_first = true;
+    else if (same) {
+      c.fails_on_base = true;
+      broken.push(name);
+    } else {
+      if (onlyHere.length) c.only_here = onlyHere.slice(0, NAMES_SENT);
+      log(`${job.base_branch} fails ${name} too, but not in the same way`);
+    }
+  }
   return broken;
 }
+
+// What the board gets of a check: not every failed test, which can be thousands, and no more output than it keeps. It refuses a result that is
+// too large, and then nobody would learn how the checks went.
+const forBoard = ({ failed_tests: _, ...run }) => ({
+  ...run,
+  ...(run.output_tail && { output_tail: run.output_tail.slice(-OUTPUT_SENT) }),
+  ...(run.rerun && { rerun: forBoard(run.rerun) }),
+  ...(run.beside_others && { beside_others: forBoard(run.beside_others) }),
+  ...(run.on_base && { on_base: { ...forBoard(run.on_base), failed_tests: run.on_base.failed_tests } }),
+});
 
 // ------------------------------------------------------------------ jobs
 
@@ -435,7 +518,7 @@ async function verify(job, opts, log) {
   const checks = await judge(() => withCheckout(repo, job.commit, opts.workDir, 'verify', (dir) => runChecks(job, dir, opts, log)), opts, log);
   const failed = checks.filter((c) => !c.passed);
   if (failed.length) {
-    await runAgain(job, failed, opts, log);
+    await runAgain(job, failed, { commit: job.commit, label: 'verify' }, opts, log);
     // What can pass on this commit doesn't come from a broken base branch.
     const canPass = failed.every((c) => c.rerun?.passed);
     const broken = baseSha && !canPass ? await brokenOnBase(job, baseSha, failed, opts, log) : [];
@@ -450,7 +533,9 @@ async function checkBase(job, opts, log) {
   const baseSha = await revParse(job.repo_path, job.base_branch);
   if (!baseSha) return { status: 'failed', checks: [], message: `The base branch ${job.base_branch} doesn't exist.` };
   const checks = await judge(() => withCheckout(job.repo_path, baseSha, opts.workDir, 'base', (dir) => runChecks(job, dir, opts, log)), opts, log);
-  return { status: checks.every((c) => c.passed) ? 'passed' : 'failed', checks, base_sha: baseSha };
+  // One failure by chance would make an urgent task that all other work waits for.
+  await runAgain(job, checks.filter(stillFails), { commit: baseSha, label: 'base' }, opts, log);
+  return { status: checks.some(stillFails) ? 'failed' : 'passed', checks, base_sha: baseSha };
 }
 
 // Whether this machine's base branch has what another machine merged last.
@@ -765,26 +850,288 @@ async function merge(job, opts, log) {
       // Files that are exactly the ones these checks passed on, when the work was submitted, don't have to pass them again.
       const proven = job.proven && (await treeOf(dir, mergedSha)) === (await treeOf(dir, job.proven.commit)) ? job.proven : null;
       if (proven) log(`the same files passed the checks already (job ${proven.job_id}, ${proven.commit.slice(0, 10)}): not run again`);
-      // What lands has passed with nothing of this runner beside it: a check can also pass on what another job has started, such as its server.
-      if (!proven && job.checks.length && opts.company && !(await opts.company.leave())) throw new Error('The runner was stopped.');
-      // The merge is in this folder. A second run gets a new one, without what the first has left in it.
-      let used = false;
-      const inFolder = (fn) => (used ? withCheckout(repo, mergedSha, opts.workDir, 'merge', fn) : ((used = true), fn(dir)));
-      const checks = proven ? [] : await judge(() => inFolder((folder) => runChecks(job, folder, opts, log)), opts, log);
-      const failed = checks.filter((c) => !c.passed);
+      const checks = proven ? [] : await checksAlone(job, dir, opts, log);
+      // Nothing runs beside the second run either: the place is this job's alone from checksAlone on.
+      await runAgain(job, checks.filter(stillFails), { commit: mergedSha, label: 'merge' }, opts, log);
+      const failed = checks.filter(stillFails);
       if (failed.length) {
         const broken = await brokenOnBase(job, baseSha, failed, opts, log);
         return { status: 'failed', checks, base_sha: baseSha, ...(broken.length === failed.length && { base_broken: broken }) };
       }
       if (!already) {
         const not = await land(job, baseSha, mergedSha, opts);
-        if (not) return { status: 'retry', checks: [], ...not };
+        // What failed first is said now: the next try may not see it.
+        if (not) return { status: 'retry', checks: checks.filter((c) => !c.passed), ...not };
         log(`landed on ${job.base_branch} as ${mergedSha.slice(0, 10)}`);
       }
       await tidy(job, mergedSha);
       return { status: 'passed', checks, base_sha: baseSha, merged_sha: mergedSha, ...(proven && { proven_by: proven.job_id }) };
     });
   });
+}
+
+// Tests several queued merges stacked on top of each other as separate merge commits. When the stack passes, all of
+// them land together in one fast-forward. When it fails, the group is split until the one at fault is found and sent
+// back with the output. Each member is reported individually so every task keeps its own base_sha and merged_sha.
+async function mergeBatch(job, opts, log) {
+  const repo = job.repo_path;
+  const reportMember = (member, result) => opts.reportMember(member, { ...result, ...(member.tree && { tree: member.tree }) });
+  const reportAll = async (list, result) => {
+    for (const member of list) await reportMember(member, result);
+  };
+  const baseBranch = job.base_branch;
+  const baseRef = `refs/heads/${baseBranch}`;
+  const baseTip = await revParse(repo, baseRef);
+  if (!(await hasLanded(job, baseTip))) {
+    await reportAll(job.batch, { status: 'not_here', lacks: 'base', checks: [], message: `${baseBranch} in ${repo} doesn't have ${job.landed}, which another machine merged last.` });
+    return;
+  }
+  let rest = [];
+  for (const member of job.batch) {
+    if (opts.isDropped(member.id)) continue;
+    const lackingMember = await lacking({ ...member, kind: 'merge', repo_path: repo, base_branch: baseBranch, landed: null }, opts, log);
+    if (lackingMember) await reportMember(member, lackingMember);
+    // With the files of its commit, as for any other check or merge (runJob).
+    else rest.push(Object.assign(member, { tree: await treeOf(repo, member.commit) }));
+  }
+  if (!rest.length) return;
+  const baseShaStart = await revParse(repo, baseRef);
+  if (!baseShaStart) {
+    await reportAll(rest, { status: 'failed', checks: [], message: `The merge queue needs a local branch to merge into, and ${baseBranch} isn't one. Set base_branch in the project settings.` });
+    return;
+  }
+  const locked = await withRepoLock(repo, async () => {
+    let baseSha = baseShaStart;
+    // The files that checks failed on in here -> those checks. The last part of a stack that was split can have the very files of the whole
+    // stack, and then its run is their second one.
+    const failedOn = new Map();
+    const tryPeelProven = async (member) =>
+      withCheckout(repo, baseSha, opts.workDir, 'merge', async (dir) => {
+        const already = await isAncestor(repo, member.commit, baseSha);
+        let mergedSha = baseSha;
+        if (!already) {
+          const out = await git(dir, ['merge', '--no-ff', '--no-edit', '-m', `Merge ${member.task.key}: ${member.task.title}`, member.commit], { allowFail: true, env: await committer(repo) });
+          if (!out.ok) return { done: false };
+          mergedSha = await revParse(dir, 'HEAD');
+        }
+        if ((await treeOf(dir, mergedSha)) !== (await treeOf(dir, member.proven.commit))) return { done: false };
+        if (!already) {
+          const theirs = await inTheWay({ ...member, repo_path: repo, base_branch: baseBranch }, baseSha, mergedSha);
+          if (theirs) {
+            await reportMember(member, { status: 'retry', held: true, checks: [], ...theirs });
+            return { done: true, baseSha };
+          }
+          log(`${member.task.key}: the same files passed the checks already (job ${member.proven.job_id}, ${member.proven.commit.slice(0, 10)}): not run again`);
+          const not = await land(
+            { ...member, repo_path: repo, base_branch: baseBranch },
+            baseSha,
+            mergedSha,
+            { confirm: () => opts.confirmStack([member]) },
+          );
+          if (not && opts.isDropped(member.id)) return { done: true, baseSha };
+          if (not) return { stop: { status: 'retry', checks: [], ...not } };
+          log(`${member.task.key}: landed on ${baseBranch} as ${mergedSha.slice(0, 10)}`);
+        } else {
+          log(`${member.task.key}: the same files passed the checks already (job ${member.proven.job_id}, ${member.proven.commit.slice(0, 10)}): not run again`);
+        }
+        await tidy({ ...member, repo_path: repo }, mergedSha);
+        await reportMember(member, { status: 'passed', checks: [], base_sha: baseSha, merged_sha: mergedSha, proven_by: member.proven.job_id });
+        return { done: true, baseSha: mergedSha };
+      });
+
+    const tryStack = async (fromSha, candidate) =>
+      withCheckout(repo, fromSha, opts.workDir, 'merge', async (dir) => {
+        const who = await committer(repo);
+        const stack = [];
+        const rejected = [];
+        const deferred = [];
+        let prevSha = fromSha;
+        for (let i = 0; i < candidate.length; i++) {
+          const member = candidate[i];
+          if (opts.isDropped(member.id)) continue;
+          const already = await isAncestor(repo, member.commit, prevSha);
+          if (already) {
+            stack.push({ member, baseSha: prevSha, mergedSha: prevSha, already: true });
+            continue;
+          }
+          const out = await git(dir, ['merge', '--no-ff', '--no-edit', '-m', `Merge ${member.task.key}: ${member.task.title}`, member.commit], { allowFail: true, env: who });
+          if (!out.ok) {
+            const conflicts = (await git(dir, ['diff', '--name-only', '--diff-filter=U'], { allowFail: true })).stdout.split('\n').filter(Boolean);
+            await git(dir, ['merge', '--abort'], { allowFail: true });
+            await git(dir, ['reset', '--hard', prevSha], { allowFail: true });
+            if (stack.length === 0) {
+              rejected.push({
+                member,
+                result: conflicts.length
+                  ? { status: 'failed', checks: [], conflicts, base_sha: fromSha }
+                  : { status: 'failed', checks: [], base_sha: fromSha, message: `git merge failed: ${out.stderr || out.stdout}` },
+              });
+            } else {
+              deferred.push(member);
+            }
+            continue;
+          }
+          const mergedSha = await revParse(dir, 'HEAD');
+          const theirs = await inTheWay({ ...member, repo_path: repo, base_branch: baseBranch }, prevSha, mergedSha);
+          if (theirs) {
+            await git(dir, ['reset', '--hard', prevSha], { allowFail: true });
+            if (stack.length === 0) {
+              return {
+                outcome: 'held',
+                held: { member, result: { status: 'retry', held: true, checks: [], ...theirs } },
+                rejected,
+                deferred: [...deferred, ...candidate.slice(i + 1)],
+              };
+            }
+            deferred.push(member);
+            continue;
+          }
+          stack.push({ member, baseSha: prevSha, mergedSha, already: false });
+          prevSha = mergedSha;
+        }
+        if (!stack.length) return { outcome: 'none', rejected, deferred };
+        if (stack.length > 1) log(`batch of ${stack.length}: ${stack.map((s) => s.member.task.key).join(', ')}`);
+        else log(`checking ${stack[0].member.task.key}`);
+        // Once a task of this stack is taken back, the stack can't land: its checks stop, and the others are tested without that task.
+        const signal = AbortSignal.any([opts.signal, ...stack.map((s) => opts.whenDropped(s.member.id))]);
+        // As with a single merge: what lands has passed with nothing of this runner beside it. So a failure is a verdict at once, too.
+        if (job.checks.length && !(await opts.company.leave())) throw new Error('The runner was stopped.');
+        const dropped = () => signal.aborted && !opts.signal.aborted;
+        if (dropped()) return { outcome: 'dropped', stack, rejected, deferred };
+        const onStack = { ...stack[0].member, repo_path: repo };
+        const ran = await runChecks(onStack, dir, { ...opts, signal }, log).catch((err) => {
+          if (dropped()) return [];
+          throw err;
+        });
+        // None of them may skip the checks after a failure, also not in a later try: these may be the very files that an earlier run passed on.
+        // A run that was cut off may have failed before that, so it counts as failed here, which costs a run at most.
+        if (stack.length > 1 && (signal.aborted || ran.some((c) => !c.passed))) {
+          for (const { member } of stack) Object.assign(member, { proven: null, failed_together: true });
+        }
+        const files = await treeOf(repo, prevSha);
+        const checks = ran.map((c) => {
+          const first = failedOn.get(files)?.find((f) => f.name === c.name);
+          const { name: _, output_tail: __, ...rerun } = c;
+          return first ? { ...first, rerun } : c;
+        });
+        if (!signal.aborted) failedOn.set(files, checks.filter((c) => !c.passed));
+        // A stack of several is split instead, which says more. One task that fails here would go back.
+        if (stack.length === 1) await runAgain(onStack, checks.filter(stillFails), { commit: prevSha, label: 'merge' }, { ...opts, signal }, log);
+        if (opts.signal.aborted) {
+          return { outcome: 'stop', stop: { status: 'retry', busy: true, checks: [], message: 'The runner was stopped.' }, stack, rejected, deferred };
+        }
+        if (dropped()) return { outcome: 'dropped', stack, rejected, deferred };
+        const failed = checks.filter(stillFails);
+        opts.onCheckResult?.({ status: failed.length ? 'failed' : 'passed', checks: ran });
+        return { outcome: failed.length ? 'failed' : 'passed', stack, rejected, deferred, checks, failed };
+      });
+
+    let size = rest.length;
+    while (rest.length) {
+      if (opts.signal?.aborted) {
+        await reportAll(rest, { status: 'retry', busy: true, checks: [], message: 'The runner was stopped.' });
+        return;
+      }
+      rest = rest.filter((m) => !opts.isDropped(m.id));
+      if (!rest.length) return;
+      if (rest[0].proven) {
+        const peeled = await tryPeelProven(rest[0]);
+        if (peeled.stop) {
+          await reportAll(rest, peeled.stop);
+          return;
+        }
+        if (peeled.done) {
+          baseSha = peeled.baseSha;
+          rest = rest.slice(1);
+          size = Math.min(size, rest.length);
+          continue;
+        }
+      }
+      const take = Math.min(size, rest.length);
+      const candidate = rest.slice(0, take);
+      const tail = rest.slice(take);
+      const out = await tryStack(baseSha, candidate);
+      for (const r of out.rejected ?? []) await reportMember(r.member, r.result);
+      if (out.outcome === 'stop') {
+        await reportAll([...(out.stack?.map((s) => s.member) ?? []), ...(out.deferred ?? []), ...tail], out.stop);
+        return;
+      }
+      if (out.outcome === 'held') {
+        await reportMember(out.held.member, out.held.result);
+        rest = [...(out.deferred ?? []), ...tail];
+        size = Math.min(size, rest.length);
+        continue;
+      }
+      if (out.outcome === 'none') {
+        rest = [...(out.deferred ?? []), ...tail];
+        size = Math.min(size, rest.length);
+        continue;
+      }
+      // One of them was taken back. It is left out above, and the others are stacked again.
+      if (out.outcome === 'dropped') {
+        rest = [...out.stack.map((s) => s.member), ...out.deferred, ...tail];
+        continue;
+      }
+      if (out.outcome === 'passed') {
+        const activeStack = out.stack;
+        const tip = activeStack.at(-1).mergedSha;
+        const not = await land(
+          { ...activeStack.at(-1).member, repo_path: repo, base_branch: baseBranch, task: { key: activeStack.map((s) => s.member.task.key).join(', ') } },
+          baseSha,
+          tip,
+          { confirm: () => opts.confirmStack(activeStack.map((s) => s.member)) },
+        );
+        // The same, said by the board when it was asked right before they would have landed.
+        if (not && activeStack.some((s) => opts.isDropped(s.member.id)) && (await revParse(repo, baseRef)) === baseSha) {
+          rest = [...activeStack.map((s) => s.member), ...out.deferred, ...tail];
+          continue;
+        }
+        if (not) {
+          await reportAll(activeStack.map((s) => s.member), { status: 'retry', checks: out.checks.filter((c) => !c.passed), ...not });
+          await reportAll([...(out.deferred ?? []), ...tail], { status: 'retry', checks: [], ...not });
+          return;
+        }
+        for (const s of activeStack) {
+          await tidy({ ...s.member, repo_path: repo }, s.mergedSha);
+          await reportMember(s.member, {
+            status: 'passed',
+            checks: out.checks,
+            base_sha: s.baseSha,
+            merged_sha: s.mergedSha,
+          });
+        }
+        log(`landed ${activeStack.map((s) => s.member.task.key).join(', ')} on ${baseBranch} (${activeStack.length} commit${activeStack.length === 1 ? '' : 's'})`);
+        baseSha = tip;
+        rest = [...(out.deferred ?? []), ...tail];
+        size = Math.max(1, Math.min(size, rest.length));
+        continue;
+      }
+      // failed
+      if (out.stack.length === 1) {
+        const single = out.stack[0];
+        const broken = await brokenOnBase({ ...single.member, repo_path: repo, base_branch: baseBranch }, baseSha, out.failed, opts, log);
+        const isBaseBroken = broken.length === out.failed.length;
+        await reportMember(single.member, {
+          status: 'failed',
+          checks: out.checks,
+          base_sha: baseSha,
+          ...(isBaseBroken && { base_broken: broken }),
+        });
+        rest = [...(out.deferred ?? []), ...tail];
+        if (isBaseBroken) {
+          await reportAll(rest, { status: 'retry', busy: true, checks: [], message: `${baseBranch} failed the same checks.` });
+          return;
+        }
+        size = rest.length;
+      } else {
+        const nextSize = Math.ceil(out.stack.length / 2);
+        log(`batch of ${out.stack.length} (${out.stack.map((s) => s.member.task.key).join(', ')}) failed: splitting to ${nextSize}`);
+        rest = [...out.stack.map((s) => s.member), ...(out.deferred ?? []), ...tail];
+        size = nextSize;
+      }
+    }
+  });
+  if (locked?.status === 'retry') await reportAll(rest, locked);
 }
 
 // ---------------------------------------------------------------- pull requests
@@ -1066,12 +1413,488 @@ async function followPulls(opts, client, log) {
   }
 }
 
+// ---------------------------------------------------------------- a lead's rounds (src/rounds.js)
+
+// The branch of the git host that a lead's branch is pushed to: the only other kind it ever pushes to.
+const ROUND_BRANCH = /^kanban\/[a-z][a-z0-9]*-lead$/;
+
+// Where finished rounds of a repo go: {main, mainSha, host, about}. host: null without a git host, and then the merge is made here. The
+// git host's main branch is fetched.
+export async function roundTarget(repo, { lead, main = null }, opts) {
+  const remote = await git(repo, ['remote', 'get-url', '--push', 'origin'], { allowFail: true });
+  const kind = remote.ok ? await hostKind(remote.stdout, opts.hosts) : null;
+  // A board from before KB-210 asks for one that nobody named. It isn't guessed: the person hasn't been told of it.
+  if (!main || main === lead) throw new HostTrouble(`Nobody has said which branch finished rounds go to from ${lead}`, 'Start the lead again (npm run lead), which says it first. Or set main_branch in the project settings.');
+  if (!kind) {
+    const mainSha = await revParse(repo, `refs/heads/${main}`);
+    if (!mainSha) throw new HostTrouble(`The repo has no branch ${main}`, 'Make it, or set main_branch in the project settings.');
+    return { main, mainSha, host: null };
+  }
+  const host = await hostOf(repo, kind, opts);
+  const net = overNetwork(repo, host);
+  await fetchBase(net, main);
+  return { main, mainSha: await revParse(repo, `refs/remotes/origin/${main}`), host, net, kind, about: await host.about() };
+}
+
+// How long until a round is tried again that the git host refused after the checks: they all run before it is asked again.
+const REFUSED_MS = 15 * 60_000;
+
+// What is asked of the git host once the checks have run. Whatever can be known earlier belongs before them (mayPush, openPull).
+async function afterChecks(ask) {
+  try {
+    return await ask();
+  } catch (err) {
+    throw Object.assign(err, { held: err.held ?? !err.wait, wait: Math.max(err.wait ?? 0, REFUSED_MS) });
+  }
+}
+
+function mayPush({ host, main, about }, { branch }) {
+  if (!about.canPush) throw new HostTrouble(`This login may read ${host.repo}, but not push to it`, `Give it write access on ${host.label}.`);
+  if (!ROUND_BRANCH.test(branch) || branch === main) throw new HostTrouble(`Refused to push to ${branch}`);
+}
+
+// Merges one commit into another in a folder of its own, runs the checks there, and hands both on: {sha, checks} or what to report.
+// into: the job of the local branch that the result goes to. Work of a person's that is in the way there holds it before the checks run.
+async function mergedAndChecked(job, { onto, commit, message, into }, opts, log) {
+  return withCheckout(job.repo_path, onto, opts.workDir, 'merge', async (dir) => {
+    if (commit) {
+      const out = await git(dir, ['merge', '--no-ff', '--no-edit', '-m', message, commit], { allowFail: true, env: await committer(job.repo_path) });
+      if (!out.ok) {
+        const conflicts = (await git(dir, ['diff', '--name-only', '--diff-filter=U'], { allowFail: true })).stdout.split('\n').filter(Boolean);
+        return { report: { status: 'failed', checks: [], ...(conflicts.length ? { conflicts } : { message: `git merge failed: ${out.stderr || out.stdout}` }) } };
+      }
+    }
+    const sha = await revParse(dir, 'HEAD');
+    const theirs = into && sha !== onto && (await inTheWay(into, onto, sha));
+    if (theirs) return { report: { status: 'retry', held: true, checks: [], ...theirs } };
+    const checks = await checksAlone(job, dir, opts, log);
+    await runAgain(job, checks.filter(stillFails), { commit: sha, label: 'merge' }, opts, log);
+    if (checks.some(stillFails)) return { report: { status: 'failed', checks } };
+    // What failed first is said, whatever still comes in the way of the round (bringRound).
+    opts.failedFirst.push(...checks.filter((c) => !c.passed));
+    return { sha, checks };
+  });
+}
+
+// The round's pull request if it is open, or null. One that somebody closed holds the round, and so does one that goes to another branch: merged
+// there, the round would be over, and the main branch had none of it. People may have opened others from this branch, which are theirs.
+async function openPull({ host, main }, { branch, pull: before }) {
+  const known = await host.find(branch);
+  const there = known.find((p) => p.state === 'open' && p.base === main);
+  const ours = !there && before && known.find((p) => p.number === before.number);
+  if (ours?.state === 'closed') throw new HostTrouble(`Somebody closed ${host.pull} ${ours.number} without merging it`, `Open it again there (${ours.url}) to go on, or switch merge_rounds off in the project settings.`);
+  if (ours?.state === 'open') {
+    throw new HostTrouble(`${host.pull} ${ours.number} goes to ${ours.base}, and finished rounds go to ${main}`.replace(/^./, (c) => c.toUpperCase()), `Point it at ${main} again there (${ours.url}), and the round goes on by itself. If rounds are to go to ${ours.base} from now on, set main_branch in the project settings.`);
+  }
+  return there ?? null;
+}
+
+// Somebody else pushed to the branch of the rounds. Nobody has reviewed that, so it isn't merged, and it isn't overwritten either. ours: what the
+// branch had from here.
+const pushedByOthers = ({ host }, { branch, pull }, ours) =>
+  new HostTrouble(
+    `Somebody pushed to ${branch} on ${host.label}, and nobody has reviewed that, so the round doesn't go on`,
+    `See what was pushed${pull ? ` (${pull.url})` : ''}, and keep what you want of it on a branch of its own, or as a task. Then ${
+      ours ? `put the branch back, in the repo's folder on the machine that runs the runner: \`git push --force origin ${ours}:refs/heads/${branch}\`` : `delete ${branch} there`
+    }. The round goes on by itself after that.`,
+  );
+
+// The last commit of the round's branch on the git host, or ''.
+const roundTip = async ({ net }, { branch }) => (await net(['ls-remote', 'origin', `refs/heads/${branch}`])).stdout.split(/\s/)[0];
+
+// Makes sure that the git host's branch still ends with what was reviewed.
+async function asReviewed(target, round, pushed) {
+  const tip = await roundTip(target, round);
+  if (tip && tip !== pushed) throw pushedByOthers(target, round, pushed);
+}
+
+// What the board wrote for the round's pull request, fit to be read by anybody. The board has taken out what it knows of, but only this machine knows
+// its home folder. The fixed words around it are the same everywhere, and name nobody. What stands for head on the git host (round.pushed) isn't head
+// itself when its history stays here (publishable).
+function roundText(round, tasks) {
+  const safe = (text) => forHost(text, { ...round.private, home: os.homedir() });
+  return roundBody(
+    {
+      intro: round.intro,
+      review: round.review && safe(round.review),
+      loose: (round.loose ?? []).map((c) => ({ ...c, subject: safe(c.subject) })),
+      held: Boolean(round.pushed && round.head && round.pushed !== round.head),
+    },
+    tasks.map((t) => ({ text: safe(t.text) })),
+  );
+}
+
+// Puts that on the round's pull request, opening it if there is none: {number, url, host}. tasks: those it is about.
+async function roundPull(target, round, tasks, { open = true } = {}) {
+  const { host, kind, main } = target;
+  const { branch, title } = round;
+  const body = roundText(round, tasks);
+  const there = await openPull(target, round);
+  if (there) {
+    const text = updatedBody(there.body, body);
+    if (text !== null && text !== there.body) await host.update(there.number, { body: text });
+    return { number: there.number, url: there.url, host: kind };
+  }
+  if (!open) return null;
+  const made = await host.create({ branch, base: main, title, body });
+  return { number: made.number, url: made.url, host: kind };
+}
+
+// A file that is larger than this isn't looked through, and so isn't pushed.
+const LOOK_BYTES = 32 * 1024 * 1024;
+
+// The files that `git diff` or `git log` with --raw -z puts in place: [{commit, sha, path}]. Those that are gone are left out. A patch
+// doesn't name a file that was renamed, is empty or is binary; this does.
+function rawEntries(out) {
+  const entries = [];
+  const tokens = out.split('\0');
+  let commit = null;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i].replace(/^\n+/, '');
+    if (token.startsWith('\x01')) commit = token.slice(1, 11);
+    else if (token.startsWith(':')) {
+      const parents = /^:+/.exec(token)[0].length;
+      const sha = token.slice(parents).split(' ')[2 * parents + 1];
+      const file = tokens[++i];
+      if (!/^0+$/.test(sha)) entries.push({ commit, sha, path: file });
+    }
+  }
+  return entries;
+}
+
+// The names and keys of other projects that a commit shows already, in its files or in their names. Files that git takes for binary aren't read:
+// a few letters by chance in one of them would say nothing.
+async function shownIn(repo, commit, about) {
+  const names = nameReader(about);
+  if (!names.starts.length) return [];
+  (await git(repo, ['ls-tree', '-r', '-z', '--name-only', commit])).stdout.split('\0').forEach(names.read);
+  const grep = ['grep', '-I', '-h', '-i', '-F', '--no-color', '--no-line-number', '--no-column', '--no-textconv', '--no-recurse-submodules'];
+  await gitLines(repo, [...grep, ...names.starts.flatMap((word) => ['-e', word]), commit, '--'], names.read, { none: 1 });
+  return names.found();
+}
+
+// What a push of head would publish that must not be: {files: in what it changes, history: only in commits on the way there}. from: the main branch
+// as the git host has it. Whoever can read that knows the names in it, so they are no finding.
+// held: heads whose history was held back before; that stays so, whatever is found in it now.
+async function unpublishable(repo, from, head, about, { held = [], lookBytes = LOOK_BYTES } = {}) {
+  const find = privateFinder({ ...about, ordinary: [...(about?.ordinary ?? []), ...(await shownIn(repo, from, about ?? {}))], home: os.homedir() });
+  const flags = ['--unified=0', '--no-color', '--no-ext-diff', '--no-textconv', '--text', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/'];
+  const raw = ['--raw', '-z', '--no-renames', '--no-abbrev'];
+  const range = `${from}..${head}`;
+  const look = async (listed, patch) => {
+    const entries = rawEntries((await git(repo, listed)).stdout);
+    const sizes = (await git(repo, ['cat-file', '--batch-check=%(objectsize)'], { input: entries.map((e) => `${e.sha}\n`).join('') })).stdout.split('\n');
+    const found = [];
+    let large = false;
+    for (const [i, { commit, path: file }] of entries.entries()) {
+      const where = commit ? ` in commit ${commit}` : '';
+      const named = find(file);
+      if (named) found.push(`${named} in the name of a file${where}`);
+      if (Number(sizes[i]) > lookBytes) {
+        large = true;
+        found.push(`what is too large to look through (over ${Math.round(lookBytes / 1024 / 1024)} MB) in ${named ? 'a file' : file}${where}`);
+      }
+    }
+    // With such a file, it isn't pushed whatever else is in there.
+    if (!large) {
+      const reader = patchReader(find);
+      await gitLines(repo, ['-c', 'core.quotePath=false', '-c', 'log.showroot=true', ...patch], reader.read);
+      found.push(...reader.found().map(({ what, at }) => `${what} in ${at}`));
+    }
+    return [...new Set(found.map((f) => f.slice(0, 300)))]; // What the board takes.
+  };
+  const files = await look(['diff', ...raw, from, head], ['diff', ...flags, from, head]);
+  const history = await look(['-c', 'log.showroot=true', 'log', '--format=%x01%H', ...raw, '--cc', range], ['log', '--format=%x01%H%n%B%n%x02', '-p', '--cc', ...flags, range]);
+  return { files, history: history.length ? history : await heldBack(repo, from, head, held) };
+}
+
+// Whether nothing of what was found before is gone: the same things in the same files. The lines can have moved.
+function noneGone(before, now) {
+  const place = (found) => found.replace(/:\d+$/, '');
+  const left = now.map(place);
+  return before.every((found) => {
+    const i = left.indexOf(place(found));
+    if (i !== -1) left.splice(i, 1);
+    return i !== -1;
+  });
+}
+
+const FOUND_MAX = 500;
+const listed = (places) => `${places.slice(0, 8).join('; ')}${places.length > 8 ? ` and ${places.length - 8} more` : ''}`;
+
+// The task that was made for these places is done, and they are as they were. The same task again would end the same way, so the round waits.
+// took: how long it took to look, in ms. A look that takes long isn't repeated every minute.
+function stillThere(places, main, took) {
+  const words = places.some((p) => p.startsWith(OTHER_PROJECT));
+  return {
+    status: 'retry',
+    held: true,
+    checks: [],
+    message: `It would still publish what must not be: ${listed(places)}. The task that was made for this is done, and nothing of it is gone, so the same task isn't made again`,
+    fix:
+      'Make a task that takes it out of the files. ' +
+      (words ? "Where the word doesn't mean the other project, hand in that task with it instead (ordinary_words in submit_for_review): once another agent has agreed, rounds leave it alone. A person can also add it in the project settings. " : '') +
+      'The round goes on by itself after that.',
+    wait_seconds: Math.min(3600, Math.round((20 * took) / 1000)),
+    round: { main },
+  };
+}
+
+// History that stays here although nothing is found in it now: it was held back before (held, which the board remembers), or it went to
+// the main branch as one commit by hand or by a runner: a merge then has the very files of a parent that is on the main branch and of one
+// that isn't. That merge never gets to the main branch itself, so this holds for every later round.
+async function heldBack(repo, from, head, held) {
+  for (const sha of held) {
+    if ((await revParse(repo, sha)) && (await isAncestor(repo, sha, head)) && !(await isAncestor(repo, sha, from))) return [`history that was held back before, up to ${sha.slice(0, 10)}`];
+  }
+  const { stdout } = await git(repo, ['log', '--merges', '--format=%H %T %P', `${from}..${head}`]);
+  for (const line of stdout.split('\n').filter(Boolean)) {
+    const [sha, tree, ...parents] = line.split(' ');
+    const there = [];
+    for (const parent of parents) if ((await treeOf(repo, parent)) === tree) there.push(await isAncestor(repo, parent, from));
+    if (there.includes(true) && there.includes(false)) return [`history that went to the main branch as one commit, before ${sha.slice(0, 10)}`];
+  }
+  return [];
+}
+
+// The commits on the way from the main branch to head that no task brought, the newest first: [{sha, subject}]. landed: the commits that
+// accepted work landed as. done: the heads of rounds that are over. A merge counts if somebody changed something in it.
+async function withoutTask(repo, from, head, { landed = [], done = [] }, about) {
+  const not = [from];
+  for (const sha of done) if (await revParse(repo, sha)) not.push(sha);
+  const range = [head, ...not.map((sha) => `^${sha}`)];
+  const commits = new Map(
+    (await git(repo, ['log', '--format=%H%x00%P%x00%s', ...range])).stdout
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => line.split('\0'))
+      .map(([sha, parents, subject]) => [sha, { parents: parents.split(' '), subject }]),
+  );
+  const reach = (start, stop = new Set()) => {
+    const seen = new Set();
+    const stack = [start];
+    while (stack.length) {
+      const sha = stack.pop();
+      if (seen.has(sha) || stop.has(sha) || !commits.has(sha)) continue;
+      seen.add(sha);
+      stack.push(...commits.get(sha).parents);
+    }
+    return seen;
+  };
+  const brought = new Set();
+  for (const sha of landed) {
+    if (!commits.has(sha)) continue;
+    brought.add(sha);
+    const [first, ...others] = commits.get(sha).parents;
+    if (!others.length) continue;
+    const before = reach(first);
+    for (const parent of others) for (const c of reach(parent, before)) brought.add(c);
+  }
+  const changed = new Set();
+  let merge = null;
+  await gitLines(repo, ['log', '--merges', '--format=%x01%H', '-p', '--cc', '--no-color', '--no-ext-diff', '--no-textconv', ...range], (line) => {
+    if (line.startsWith('\x01')) merge = line.slice(1);
+    else if (line.startsWith('@@@')) changed.add(merge);
+  });
+  const loose = [...commits].filter(([sha, c]) => !brought.has(sha) && (c.parents.length < 2 || changed.has(sha)));
+  const shown = loose.slice(0, 20).map(([sha, c]) => ({ sha: sha.slice(0, 10), subject: quiet(cleaned(c.subject, about).slice(0, 200)) }));
+  return loose.length > shown.length ? [...shown, { sha: '', subject: `and ${loose.length - shown.length} more` }] : shown;
+}
+
+// A commit with the files of `commit` and the given parents, and none of its history.
+async function commitOf(repo, commit, parents, message) {
+  return (await git(repo, ['commit-tree', await treeOf(repo, commit), ...parents.flatMap((p) => ['-p', p]), '-m', message], { env: await committer(repo) })).stdout;
+}
+
+// What to push for head. That is head itself, unless something private is in a commit on the way there, or in one of its messages: then it
+// is one commit with head's files, so that the lead's commits stay as they are and are never published. Its parents are what was pushed last
+// and the main branch, so that the push only adds to the branch on the git host.
+async function publishable(repo, { net, mainSha }, round, head, dirty) {
+  const there = (await net(['ls-remote', 'origin', `refs/heads/${round.branch}`])).stdout.split(/\s/)[0] || null;
+  // What somebody else put on that branch is left alone: the push is refused then. Ours is also what the board never heard of, because
+  // something went wrong right after the push: a commit of the lead's, or one that was made here.
+  const made = async () => /^Lead round \d+$/.test((await git(repo, ['log', '-1', '--format=%s', there])).stdout);
+  const ours = Boolean(there && (await revParse(repo, there)) && (there === round.pushed || (await isAncestor(repo, there, head)) || (await made())));
+  if (!dirty && !(ours && !(await isAncestor(repo, there, head)))) return head;
+  if (ours && (await treeOf(repo, there)) === (await treeOf(repo, head)) && (await isAncestor(repo, mainSha, there))) return there;
+  if (!ours || (await isAncestor(repo, there, mainSha))) return commitOf(repo, head, [mainSha], `Lead round ${round.number}`);
+  return commitOf(repo, head, [there, ...((await isAncestor(repo, mainSha, there)) ? [] : [mainSha])], `Lead round ${round.number}`);
+}
+
+// After a round went to the main branch as one commit (publishable): the lead's branch takes that commit in, with its own files, or the
+// next merge of the main branch would meet the same changes twice.
+async function takeIn(job, head, pushed, opts) {
+  const repo = job.repo_path;
+  const tip = await revParse(repo, `refs/heads/${job.base_branch}`);
+  if (await isAncestor(repo, pushed, tip)) return;
+  const message = 'Take in what went to the main branch';
+  const joined = await commitOf(repo, head, [head, pushed], message);
+  if (tip === head) return land(job, tip, joined, { ...opts, confirm: null });
+  const sha = await withCheckout(repo, tip, opts.workDir, 'merge', async (dir) => {
+    const out = await git(dir, ['merge', '--no-ff', '--no-edit', '-m', message, joined], { allowFail: true, env: await committer(repo) });
+    return out.ok ? revParse(dir, 'HEAD') : null;
+  });
+  if (sha) await land(job, tip, sha, { ...opts, confirm: null });
+}
+
+async function roundSteps(job, opts, log) {
+  const { round } = job;
+  const repo = job.repo_path;
+  const lead = job.base_branch;
+  const leadSha = await revParse(repo, `refs/heads/${lead}`);
+  if (!leadSha) throw new HostTrouble(`The repo has no branch ${lead}`, 'It is the branch that finished work is merged into (base_branch in the project settings).');
+  const target = await roundTarget(repo, { lead, main: round.main }, opts);
+  const { main, mainSha, host } = target;
+  const onLead = { ...job, base_branch: lead, task: { key: `round ${round.number}`, title: '' } };
+
+  if (round.action === 'note') {
+    if (host) await roundPull(target, round, round.tasks, { open: false });
+    return { status: 'passed', checks: [], round: { main } };
+  }
+
+  return withRepoLock(repo, async () => {
+    if (round.action === 'check') {
+      const away = [];
+      for (const t of round.tasks) if (t.elsewhere && !(await isAncestor(repo, t.sha, leadSha)) && !(await isAncestor(repo, t.sha, mainSha))) away.push(t.task);
+      if (away.length) {
+        const named = `${away.slice(0, 5).join(', ')}${away.length > 5 ? ` and ${away.length - 5} more` : ''}`;
+        return {
+          status: 'not_here',
+          lacks: 'base',
+          checks: [],
+          message: `${lead} on this machine doesn't have the finished work of ${named}, which another machine merged`,
+          fix: `Run the lead or the runner on the machine that merged it, or bring its branch ${lead} into the one here with \`git fetch\` and \`git merge\`. If that work is gone for good, move ${away.length > 1 ? 'those tasks' : 'the task'} out of Done.`,
+        };
+      }
+      if (await isIn(repo, leadSha, mainSha)) return { status: 'passed', checks: [], round: { nothing: true, main } };
+      if (!job.checks.length) throw new HostTrouble('The project has no check that has to pass, and nothing goes to the main branch without one', 'Add a required check in the project settings.');
+      if (host) {
+        mayPush(target, round);
+        await openPull(target, round);
+      }
+      // What others put on the main branch meanwhile comes onto the lead's branch first, so that what is reviewed is what gets merged.
+      const behind = !(await isAncestor(repo, mainSha, leadSha));
+      const look = async (sha) => {
+        const began = Date.now();
+        const found = await unpublishable(repo, mainSha, sha, round.private, { held: round.held, lookBytes: opts.lookBytes });
+        const same = Boolean(round.found?.length) && noneGone(round.found, found.files);
+        return { sha, ...found, hold: same ? stillThere(found.files, main, Date.now() - began) : null };
+      };
+      // What was found the last time is looked for before the checks: they would run in vain for as long as it is there.
+      const early = host && round.found?.length && !behind ? await look(leadSha) : null;
+      if (early?.hold) return early.hold;
+      const made = await mergedAndChecked(job, { onto: leadSha, commit: behind ? mainSha : null, message: `Merge ${main} into ${lead}`, into: onLead }, opts, log);
+      if (made.report) return { ...made.report, round: { main } };
+      const head = made.sha;
+      if (head !== leadSha) {
+        const not = await land(onLead, leadSha, head, opts);
+        if (not) return { status: 'retry', checks: [], ...not };
+      }
+      const tasks = [];
+      for (const t of round.tasks) if ((await revParse(repo, t.sha)) && (await isAncestor(repo, t.sha, head)) && !(await isAncestor(repo, t.sha, mainSha))) tasks.push(t);
+      const loose = await withoutTask(repo, mainSha, head, round, { ...round.private, home: os.homedir() });
+      const ready = { status: 'passed', checks: made.checks, round: { main, head, base: mainSha, tasks: tasks.map((t) => t.task), loose } };
+      if (!host) return ready;
+      return afterChecks(async () => {
+        const found = early?.sha === head ? early : await look(head);
+        if (found.hold) return { ...found.hold, checks: made.checks };
+        if (found.files.length) {
+          return { status: 'failed', checks: made.checks, message: `it would publish what must not be: ${listed(found.files)}. Take it out of the files`, round: { main, found: found.files.slice(0, FOUND_MAX) } };
+        }
+        const pushed = await publishable(repo, target, round, head, found.history.length > 0);
+        if (opts.confirm && !(await opts.confirm())) return { status: 'retry', busy: true, checks: [], message: "The board didn't say that this push is still wanted." };
+        if (opts.signal?.aborted) return { status: 'retry', busy: true, checks: [], message: 'The runner was stopped.' };
+        await pushLargeFiles(repo, pushed, target.net);
+        await target.net(['push', '--porcelain', '--no-verify', '--no-follow-tags', '--no-signed', '--recurse-submodules=no', 'origin', `${pushed}:refs/heads/${round.branch}`]).catch(async (err) => {
+          // What is pushed has everything of ours in it (publishable), and no force is used.
+          const tip = await roundTip(target, round).catch(() => '');
+          throw tip && !(await isAncestor(repo, tip, pushed)) ? pushedByOthers(target, round, round.pushed) : err;
+        });
+        const pull = await roundPull(target, { ...round, head, pushed, loose }, tasks);
+        log(`${host.pull} ${pull.number} is ready for its review`);
+        return { ...ready, round: { ...ready.round, pull, pushed, ...(found.history.length && { left_out: found.history.slice(0, 10) }) } };
+      });
+    }
+
+    // Merging. round.head is what was reviewed: nothing newer goes with it.
+    const { head } = round;
+    // What the git host has of it: head itself, or one commit with its files (publishable).
+    const pushed = (host && round.pushed) || head;
+    for (const [sha, what] of [[head, 'reviewed'], [pushed, 'pushed']]) {
+      if (!sha || !(await revParse(repo, sha))) return { status: 'not_here', lacks: 'commit', checks: [], message: `This machine doesn't have ${String(sha).slice(0, 10)}, which was ${what}`, fix: 'Run the lead or the runner on the machine that checked the round.' };
+    }
+    let merged = mainSha;
+    let checks = [];
+    const already = (await isIn(repo, head, mainSha)) || (pushed !== head && (await isIn(repo, pushed, mainSha)));
+    if (!already) {
+      // Checked again as it would be now: the main branch can have moved.
+      if (host) {
+        mayPush(target, round);
+        await openPull(target, round);
+        await asReviewed(target, round, pushed);
+      }
+      const pull = host ? await roundPull(target, round, round.tasks) : null;
+      const onMain = { ...onLead, base_branch: main };
+      const made = await mergedAndChecked(job, { onto: mainSha, commit: pushed, message: `Merge round ${round.number} of ${lead}`, into: host ? null : onMain }, opts, log);
+      if (made.report) return { ...made.report, round: { main } };
+      checks = made.checks;
+      if (host) {
+        const not = await afterChecks(async () => {
+          // The git host merges into whatever is there by now. Somebody may have changed that while the round waited for its turn and ran its checks.
+          await fetchBase(target.net, main);
+          if ((await revParse(repo, `refs/remotes/origin/${main}`)) !== mainSha) return { status: 'retry', busy: true, checks: [], message: `${main} moved while the round was being checked.` };
+          // So can they have changed where the pull request goes, which the git host doesn't look at.
+          await openPull(target, { ...round, pull });
+          if (opts.confirm && !(await opts.confirm())) return { status: 'retry', busy: true, checks: [], message: "The board didn't say that this merge is still wanted." };
+          try {
+            await host.merge(pull.number, pushed);
+          } catch (err) {
+            if (err.wait) throw err;
+            await asReviewed(target, { ...round, pull }, pushed);
+            const fix = `If ${main} is protected there, merge it yourself (${pull.url}) or let this login do it. ${err.fix ?? ''}`.trim();
+            throw new HostTrouble(`${host.label} didn't merge ${host.pull} ${pull.number}: ${err.message}`, fix);
+          }
+          return null;
+        });
+        if (not) return not;
+        // From here on it is merged, and the next try runs no checks.
+        await fetchBase(target.net, main);
+        merged = await revParse(repo, `refs/remotes/origin/${main}`);
+      } else {
+        const not = await land(onMain, mainSha, made.sha, opts);
+        if (not) return { status: 'retry', checks: [], ...not };
+        merged = made.sha;
+      }
+      log(`merged into ${main} as ${merged.slice(0, 10)}`);
+    }
+    // New work starts from what is on the main branch now. It waits if the lead's branch has moved on: the next round brings it.
+    const tip = await revParse(repo, `refs/heads/${lead}`);
+    if (tip !== merged && (await isAncestor(repo, tip, merged))) await land(onLead, tip, merged, { ...opts, confirm: null });
+    if (pushed !== head) await takeIn(onLead, head, pushed, opts);
+    return { status: 'passed', checks, round: { main, merged_sha: merged, ...(already && { already_merged: true }) } };
+  });
+}
+
+// Whatever keeps a round from going on by itself is said on the board until it is gone; the lead builds on meanwhile.
+async function bringRound(job, opts, log) {
+  if (!job.round) return { status: 'passed', checks: [] };
+  const failedFirst = [];
+  try {
+    const result = await roundSteps(job, { ...opts, failedFirst }, log);
+    // The next try may not see it.
+    return result.status === 'retry' && !result.checks.length ? { ...result, checks: failedFirst } : result;
+  } catch (err) {
+    throw Object.assign(err, { held: err.held ?? !err.wait, checks: failedFirst });
+  }
+}
+
 // Does one job and returns what to report. Trouble of the runner's own is a "retry", never a verdict on the work.
 export async function runJob(job, opts, log = () => {}) {
   const listed = opts.repos?.[job.project];
   opts = { ...opts, secrets: [] };
   // The board isn't told where a listed project is, nor any login: git can repeat one that is part of an address.
   const report = (result) => {
+    if (result.checks) result = { ...result, checks: result.checks.map(forBoard) };
     if (!result.message) return result;
     let message = listed ? result.message.replaceAll(listed, 'the repo') : result.message;
     for (const secret of opts.secrets) message = message.replaceAll(secret, '***');
@@ -1082,22 +1905,31 @@ export async function runJob(job, opts, log = () => {}) {
     else if (job.repo_source === 'runner') return { status: 'retry', checks: [], message: `This runner has no folder for ${job.project}.` };
     if (!job.repo_path || !fs.existsSync(job.repo_path)) return report({ status: 'retry', checks: [], message: `The runner can't see ${job.repo_path ?? 'a repo_path'}.` });
     if (job.git_host && !['pull_request', 'share'].includes(job.kind)) job = { ...job, base_branch: await hostBase(job, opts) };
+    if (job.batch?.length > 1) {
+      const reportMember = (member, result) => opts.reportMember(member, report(result));
+      await mergeBatch(job, { ...opts, reportMember }, log);
+      return { batched: true };
+    }
     const lacks = await lacking(job, opts, log);
     if (lacks) return report(lacks);
-    if (job.kind === 'verify') return report(await verify(job, opts, log));
-    if (job.kind === 'merge') return report(await merge(job, opts, log));
+    // With the files of the commit: the board can't tell that two commits have the same ones. Read before the checks run, which could
+    // take the commit away.
+    const tree = ['verify', 'merge'].includes(job.kind) ? await treeOf(job.repo_path, job.commit) : null;
+    if (job.kind === 'verify') return report({ ...(await verify(job, opts, log)), tree });
+    if (job.kind === 'merge') return report({ ...(await merge(job, opts, log)), tree });
     if (job.kind === 'pull_request') return report(await pullRequest(job, opts, log));
     if (job.kind === 'share') return report(await share(job, opts, log));
+    if (job.kind === 'round') return report(await bringRound(job, opts, log));
     return report(await checkBase(job, opts, log));
   } catch (err) {
-    return report({ status: 'retry', checks: [], message: err.message.slice(0, 2000), ...(err.fix && { fix: err.fix }), ...(err.held && { held: true }), ...(err.wait && { wait_seconds: Math.ceil(err.wait / 1000) }), ...(err.pushed && { pull_request: err.pushed }) });
+    return report({ status: 'retry', checks: err.checks ?? [], message: err.message.slice(0, 2000), ...(err.fix && { fix: err.fix }), ...(err.held && { held: true }), ...(err.wait && { wait_seconds: Math.ceil(err.wait / 1000) }), ...(err.pushed && { pull_request: err.pushed }) });
   }
 }
 
 // ---------------------------------------------------------------- client
 
 // The kinds of job it can do, which it tells the board.
-const DOING = { verify: 'verifying', merge: 'merging', base: 'checking', pull_request: 'opening a pull request for', share: 'pushing for review' };
+const DOING = { verify: 'verifying', merge: 'merging', base: 'checking', pull_request: 'opening a pull request for', share: 'pushing for review', round: 'bringing to the main branch:' };
 // Carries the queue count from runnerClient's claim without adding a second method that mocks miss.
 const WAITING = Symbol('waiting');
 
@@ -1133,7 +1965,7 @@ export function runnerClient(opts, fetchFn = fetch) {
     return here;
   };
   const claim = async (waitSeconds, scale) => {
-    const data = await call('POST', '/api/runner/claim', { kinds: Object.keys(DOING), projects: opts.projects, repos: (await look()).keys, identity, ...(timeoutMs !== null && { timeout_ms: timeoutMs }), wait_seconds: waitSeconds, ...(scale && { scale }) }, {}, opts.signal);
+    const data = await call('POST', '/api/runner/claim', { kinds: Object.keys(DOING), projects: opts.projects, repos: (await look()).keys, identity, ...(timeoutMs !== null && { timeout_ms: timeoutMs }), batch: true, wait_seconds: waitSeconds, ...(scale && { scale }) }, {}, opts.signal);
     claim[WAITING] = typeof data.waiting === 'number' ? data.waiting : null;
     return data.job ?? null;
   };
@@ -1241,14 +2073,14 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
   const startedAt = Date.now();
   await sweepCheckouts(opts.workDir).catch((err) => log(`(${err.message})`));
   const fixed = Number.isInteger(opts.concurrency) && opts.concurrency >= 1 ? opts.concurrency : null;
-  const scaler = opts.scaler ?? createScaler({ fixed });
+  const scaler = opts.scaler ?? createScaler({ fixed, ...(opts.workDir && { file: path.join(opts.workDir, 'checks-at-once.json') }) });
   const logScale = (change) => {
-    if (change) log(`checks at once: ${change.from} -> ${change.to} (${change.reason})`);
+    if (change) log(`checks at once: ${change.from === change.to ? `stays ${change.to}` : `${change.from} -> ${change.to}`} (${change.reason})`);
   };
   const places = createPlaces(scaler, { onChange: logScale });
   if (!opts.once) {
     if (fixed) log(`checks at once: fixed at ${fixed}`);
-    else log(`checks at once: automatic (starts at ${scaler.limit}, up to ${scaler.max})`);
+    else log(`checks at once: automatic (up to ${scaler.max}; ${scaler.reason})`);
   }
 
   const take = async (waitSeconds) => {
@@ -1258,14 +2090,14 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
     return { job: job ?? null, waiting };
   };
 
-  const finishJob = async (job, result, label, say) => {
+  const finishJob = async (job, result, heldAs, say) => {
     for (let attempt = 1; ; attempt++) {
       try {
         const out = await client.finish(job.id, { ...result, lease: job.lease });
         if (!result.held) say(`${result.status}${out.next ? ` (${out.next})` : ''}${['retry', 'not_here'].includes(result.status) ? `: ${result.message}` : ''}`);
-        else if (held.get(label) !== result.message) say(`waits: ${result.message}${result.fix ? `. ${result.fix}` : ''}`);
-        if (result.held) held.set(label, result.message);
-        else held.delete(label);
+        else if (held.get(heldAs) !== result.message) say(`waits: ${result.message}${result.fix ? `. ${result.fix}` : ''}`);
+        if (result.held) held.set(heldAs, result.message);
+        else held.delete(heldAs);
         break;
       } catch (err) {
         if (!boardIsAway(err) || attempt >= 5) {
@@ -1276,6 +2108,11 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
       }
     }
   };
+
+  // What a run of the checks was, so that a merge later knows whether it can rest on it.
+  const timeoutMs = timeoutMsOf(opts);
+  const ranAs = ({ kind, setup_command }, token) =>
+    ['verify', 'merge'].includes(kind) ? { identity: client.identity, setup_command, ...(timeoutMs !== null && { timeout_ms: timeoutMs }), ...(token && { most_at_once: token.peakActive }) } : {};
 
   const running = new Set();
   const claiming = new Set();
@@ -1296,7 +2133,9 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
   opts.signal?.addEventListener('abort', onStopMain, { once: true });
 
   const runOne = async (job, waiting) => {
-    const label = job.kind === 'base' ? job.project : job.task.key;
+    const members = job.batch?.length > 1 ? job.batch : null;
+    const label = members ? members.map((m) => m.task.key).join(', ') : (job.task?.key ?? job.project);
+    const heldAs = job.round ? `${label} round` : label; // Not with the check of the project's base branch.
     const say = (line) => log(`${label}: ${line}`);
     const stop = new AbortController();
     const onAbort = () => stop.abort();
@@ -1304,9 +2143,12 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
     // The board takes a job back when it's cancelled (the agent resubmitted) or handed to another machine, and refuses a token that was
     // revoked: stop working on it. Resolves with whether the board said that the job is still this runner's.
     let dropped = false;
-    const confirm = () => {
-      logScale(scaler.checkLoad());
-      return client.heartbeat(job.id, job.lease, scaler.state()).then(
+    const finishedIds = new Set();
+    // The same for each task of a batch. The others go on without it.
+    const gone = new Map((members ?? []).map((m) => [m.id, new AbortController()]));
+    const isDropped = (id) => gone.get(id).signal.aborted;
+    const pingMember = (member) =>
+      client.heartbeat(member.id, member.lease, scaler.state()).then(
         (res) => {
           logScale(scaler.onQueue(res?.waiting));
           if (scaler.canStartMore(claiming.size) || scaler.canScout(claiming.size)) wake();
@@ -1314,31 +2156,69 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
         },
         (err) => {
           if ([401, 403, 404, 409].includes(err.status)) {
-            dropped = true;
-            stop.abort();
+            if (members) {
+              if (finishedIds.has(member.id) || isDropped(member.id)) return false;
+              log(`${member.task.key}: dropped: the board no longer needs it`);
+              gone.get(member.id).abort();
+            } else {
+              dropped = true;
+              stop.abort();
+            }
           }
           return false;
         },
       );
+    const confirm = () => {
+      logScale(scaler.checkLoad());
+      if (!members) return pingMember(job);
+      const alive = members.filter((m) => !finishedIds.has(m.id) && !isDropped(m.id));
+      if (!alive.length) return Promise.resolve(false);
+      return Promise.all(alive.map(pingMember)).then((results) => {
+        if (members.every((m) => finishedIds.has(m.id) || isDropped(m.id))) {
+          dropped = true;
+          stop.abort();
+        }
+        return results.every(Boolean);
+      });
     };
-    const beat = setInterval(confirm, HEARTBEAT_MS);
+    const confirmStack = async (stackMembers) => {
+      logScale(scaler.checkLoad());
+      const results = await Promise.all(stackMembers.map(pingMember));
+      return results.every(Boolean);
+    };
+    const beat = setInterval(confirm, opts.heartbeatMs ?? HEARTBEAT_MS);
     const end = () => {
       clearInterval(beat);
       opts.signal?.removeEventListener('abort', onAbort);
     };
     // Every job takes a place before it does anything, also a merge that may rest on an earlier run: whether it can is known only once it has
     // merged, and the place it needs then would be taken. With once, nobody comes back for a job that was handed back, so all of them wait.
-    // A merge runs its checks alone. Where it can't rest on an earlier run that is known now, so nothing gets in before it.
-    const alone = job.kind === 'merge' && !job.proven && job.checks.length > 0;
+    // What lands runs its checks alone (checksAlone, and mergeBatch): a merge that can't rest on an earlier run, and a lead's round. That is known
+    // now, so nothing gets in before it. One that waited for a person the last time may not get as far as its checks: nobody makes room for it until
+    // it does. A batch is one job here: it runs the checks as often as it has to in the same place, one run after the other.
+    const lands = job.kind === 'merge' ? (members ?? [job]).some((m) => !m.proven) : job.kind === 'round' && job.round?.action !== 'note';
+    const waited = members ? members.every((m) => held.has(m.task.key)) : held.has(heldAs);
+    const alone = lands && job.checks.length > 0 && !waited;
     let { token = null, why } = await places.take(job, { signal: stop.signal, wait: Boolean(opts.once), alone });
     const stopped = { status: 'retry', busy: true, checks: [], message: 'The runner was stopped.' };
+    // What is on the base branch or the git host by now, the board has to hear of, also when it has taken the job back meanwhile.
+    const stays = (res) => Boolean(res.merged_sha || res.pull_request);
+    const reportMember = async (member, res) => {
+      if (finishedIds.has(member.id) || (isDropped(member.id) && !stays(res))) return;
+      finishedIds.add(member.id);
+      if (opts.signal?.aborted && !res.merged_sha && !res.pull_request) res = stopped;
+      await finishJob(member, { ...res, ...ranAs(member, token), ...(member.failed_together && { failed_together: true }) }, member.task.key, (line) => log(`${member.task.key}: ${line}`));
+    };
+    // The first run of the checks in a batch: what the scaler learns from.
+    let firstRun = null;
     let result = stopped;
     if (why) result = { status: 'retry', busy: true, checks: [], message: `No room for another check beside those that run (${why}).` };
     if (token) {
       logScale(scaler.onQueue(waiting));
       // It may have waited, and nobody was asked for more work meanwhile.
       wake();
-      if (!held.has(label)) say(`${DOING[job.kind]} ${job.commit?.slice(0, 10) ?? `the base branch${job.base_branch ? `, ${job.base_branch}` : ''}`}`);
+      if (members && !waited) say(`merging batch of ${members.length}: ${label}`);
+      else if (!waited) say(`${DOING[job.kind]} ${job.round ? `round ${job.round.number}` : (job.commit?.slice(0, 10) ?? `the base branch${job.base_branch ? `, ${job.base_branch}` : ''}`)}`);
       // What runs beside this job, for judge(): a failure only counts with nothing beside it.
       const company = {
         most: () => token.peakActive,
@@ -1357,20 +2237,30 @@ export async function runRunner(opts, { client = runnerClient(opts), log = (line
           logScale(change);
         },
       };
-      result = await runJob(job, { ...opts, signal: stop.signal, confirm, company }, say);
-      if (token) logScale(scaler.onFinish(token, result));
+      const ofBatch = {
+        reportMember,
+        confirmStack,
+        isDropped,
+        whenDropped: (id) => gone.get(id).signal,
+        onCheckResult: (res) => {
+          firstRun ??= res;
+        },
+      };
+      result = await runJob(job, { ...opts, signal: stop.signal, confirm, company, ...(members && ofBatch) }, say);
+      if (token) logScale(scaler.onFinish(token, members ? (firstRun ?? stopped) : result));
     }
     end();
-    if (dropped) {
+    if (members) {
+      if (!result.batched) for (const m of members) await reportMember(m, result);
+      return;
+    }
+    if (dropped && !stays(result)) {
       say('dropped: the board no longer needs it');
       return;
     }
     // A run cut short by a shutdown says nothing about the work, unless it had already landed.
     if (opts.signal?.aborted && !result.merged_sha && !result.pull_request) result = stopped;
-    // What this run of the checks was, so that a merge later knows whether it can rest on it.
-    const timeoutMs = timeoutMsOf(opts);
-    const ran = ['verify', 'merge'].includes(job.kind) ? { identity: client.identity, setup_command: job.setup_command, ...(timeoutMs !== null && { timeout_ms: timeoutMs }), ...(token && { most_at_once: token.peakActive }) } : {};
-    await finishJob(job, { ...result, ...ran }, label, say);
+    await finishJob(job, { ...result, ...ranAs(job, token) }, heldAs, say);
   };
 
   const startClaim = ({ scout = false } = {}) => {

@@ -536,7 +536,8 @@ describe('what becomes of a pull request', { concurrency: 4 }, () => {
     await s.call('POST', `/api/tasks/${made.key}/submit`, { summary: 's', commit: commitOn(repo, 'slow', { 'b.txt': '1\n' }) }, 'ann');
     host.merge(11, 'octo');
     const stop = new AbortController();
-    const running = runRunner({ url: s.base, projects: ['STAY'], name: 'runner', workDir, checkTimeoutMinutes: 1, waitSeconds: 1, hosts: host.hosts, signal: stop.signal }, { log: () => {} });
+    // A name of its own: when it stops, the board takes back what it is handing to a runner of that name, also to one of the tests beside this.
+    const running = runRunner({ url: s.base, projects: ['STAY'], name: 'stays', workDir, checkTimeoutMinutes: 1, waitSeconds: 1, hosts: host.hosts, signal: stop.signal }, { log: () => {} });
     const until = async (what) => {
       for (const end = Date.now() + 15_000; Date.now() < end; await new Promise((r) => setTimeout(r, 50))) if (await what()) return;
       assert.fail('it took too long');

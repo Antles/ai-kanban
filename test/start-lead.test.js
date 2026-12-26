@@ -13,6 +13,7 @@ import { chooseAgents, ensureBoard, leadStatus, lookAtRepo, lookForAgents, parse
 import { saveMail } from '../scripts/mailer.js';
 import { newProcess } from '../scripts/processes.js';
 import { installFakes } from './fake-agent-cli.js';
+import { fakeGitHub, TOKEN } from './fake-git-host.js';
 import { tempRepo } from './helpers.js';
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'start-lead-')));
@@ -97,7 +98,10 @@ test('on a repo that the board has never seen, one command gets to the first loo
   assert.notEqual(draft.name, check.name, 'another agent checks the brief');
   assert.match(first.said, /Agents {3}Claude Code and Codex\. What one builds, another checks/);
   assert.match(first.said, /what you haven't committed \(3 changes now\), stay as they are/);
-  assert.match(first.said, /merged into main here, once the tests pass and a second agent has accepted it\. Nothing is pushed or released/);
+  assert.match(first.said, /Each finished task is merged into lead here, once the tests pass and a second agent has accepted it\./);
+  // Before the start: where finished rounds go, and how to turn that off.
+  assert.match(first.said, /Finished rounds go to the branch main here \(nothing is pushed, so nobody else sees it\), after a final review by another agent\. To turn that off: npm run lead -- \S+ --rounds off/);
+  assert.ok(first.said.indexOf('Finished rounds go to') < first.said.indexOf('has started'));
   assert.match(first.said, /uses whatever AI usage it can get.*--budget-minutes 240 --per day/);
   assert.match(first.said, /without showing your code to the turns that do.*you can allow that in Project settings/);
   assert.match(first.said, /Tests: npm test passes/);
@@ -114,6 +118,7 @@ test('on a repo that the board has never seen, one command gets to the first loo
   assert.equal(fs.statSync(files.env).mode & 0o077, 0, 'nobody else on this machine can read it');
   assert.equal((await fetch(`http://localhost:${/KANBAN_PORT=(\d+)/.exec(fs.readFileSync(files.env, 'utf8'))[1]}/api/projects`)).status, 401);
 
+  assert.deepEqual((await board(`/api/projects/${first.key}/loop`)).participants.map((p) => [p.agent, p.cli, p.model, p.roles.length]), [['claude', 'claude', undefined, 3], ['codex', 'codex', undefined, 3], ['final-review', 'claude', undefined, 1], ['final-review-2', 'codex', undefined, 1]], 'the team that it chose is on the board, with those for the final review of its rounds');
   const turns = (await board(`/api/projects/${first.key}/lead`)).turns.length;
   const already = fakes.calls().length;
   const again = await start(repo.dir, { files, fakes, until: (calls) => calls.length > already });
@@ -134,6 +139,153 @@ test('on a repo that the board has never seen, one command gets to the first loo
 
 });
 
+for (const base of ['develop', 'main']) {
+  test(`a lead on ${base} from before there were rounds says where they go now, and gives time to stop it, before it brings any there`, { timeout: 120_000 }, async () => {
+    const files = await home();
+    const fakes = withClis({ claude: {}, codex: {} });
+    const repo = repoWith(NODE);
+    repo.git('branch', '-M', 'main');
+    repo.git('branch', 'develop');
+    const { key } = await start(repo.dir, { files, fakes });
+    const saved = Object.fromEntries(fs.readFileSync(files.env, 'utf8').split('\n').filter(Boolean).map((l) => l.split('=')));
+    const project = async (patch) => (await fetch(`http://localhost:${saved.KANBAN_PORT}/api/projects/${key}`, { method: patch ? 'PATCH' : 'GET', headers: { authorization: `Bearer ${saved.KANBAN_API_KEY}`, 'content-type': 'application/json', 'x-role': 'director' }, ...(patch && { body: JSON.stringify(patch) }) })).json();
+    // As such a lead left it.
+    await project({ base_branch: base, main_branch: null });
+    repo.git('branch', '-D', 'lead');
+    const [record] = fs.readdirSync(path.join(files.data, 'leads')).map((f) => path.join(files.data, 'leads', f));
+    fs.writeFileSync(record, JSON.stringify({ ...JSON.parse(fs.readFileSync(record, 'utf8')), base }));
+
+    const lines = [];
+    const stop = new AbortController();
+    const say = (line) => {
+      lines.push(line);
+      if (/Starting in/.test(line)) stop.abort();
+    };
+    await assert.rejects(start(repo.dir, { files, fakes, say, pause: 60, signal: stop.signal, until: () => false }), /Stopped before it began/);
+    const said = lines.join('\n');
+    const places = [/Finished rounds go to the branch main here .*To turn that off: npm run lead -- \S+ --rounds off/, /New from this start on: the lead brings finished rounds to main by itself/, /Starting in 60 seconds\. Ctrl-C to stop\./].map((r) => said.search(r));
+    assert.ok(places[0] > -1 && places[0] < places[1] && places[1] < places[2], said);
+    const left = await project();
+    assert.deepEqual([left.base_branch, left.main_branch, repo.git('branch', '--list', 'lead')], [base, null, ''], 'stopped in time, it has changed nothing');
+
+    const goesOn = (calls, all) => all.some((l) => /goes on\. Watch it/.test(l));
+    const next = await start(repo.dir, { files, fakes, pause: 0.1, until: goesOn });
+    assert.match(next.said, /New from this start on[\s\S]*Starting in/, 'it says it again, since nothing was begun');
+    const now = await project();
+    assert.deepEqual([now.base_branch, now.main_branch], [base === 'main' ? 'lead' : base, 'main']);
+    const last = await start(repo.dir, { files, fakes, pause: 60, until: goesOn });
+    assert.match(last.said, /Finished rounds go to the branch main here/);
+    assert.doesNotMatch(last.said, /New from this start on|Starting in/, 'that is no news any more');
+  });
+}
+
+test('what the person never pushed is named before the first round takes it along, and stays here when nobody sees the start', { timeout: 120_000 }, async (t) => {
+  const host = await fakeGitHub();
+  t.after(() => host.close());
+  const files = await home();
+  fs.appendFileSync(files.env, `KANBAN_GITHUB_URL=${host.url}\nKANBAN_GITHUB_TOKEN=${TOKEN}\n`);
+  const fakes = withClis({ claude: {}, codex: {} });
+  const repo = repoWith(NODE);
+  repo.git('branch', '-M', 'main');
+  repo.git('remote', 'add', 'origin', host.origin);
+  repo.git('push', '-q', '-f', host.dir, 'main');
+  repo.git('update-ref', 'refs/remotes/origin/main', 'main');
+  repo.commit({ 'notes.txt': 'mine\n' }, 'WIP: my own notes');
+  const pushed = host.git('rev-parse', 'main');
+  const project = async (key) => boardOf(files)(`/api/projects/${key}`);
+  const goesOn = (calls, all) => all.some((l) => /(goes on|has started)\. Watch it|goes on with/.test(l));
+
+  // As the command that updates the board starts a lead: no terminal, so nobody could stop it.
+  const unseen = await start(repo.dir, { files, fakes, watched: false, until: goesOn });
+  assert.match(unseen.said, /Finished rounds can go to 127\.0\.0\.1:\d+\/acme\/app, branch main \(not public\), as a pull request\. The first one would take along 1 commit that 127\.0\.0\.1:\d+ doesn't have yet \("WIP: my own notes"\), so none goes there before you have pushed those, or start the lead yourself in a terminal: npm run lead -- --stop \S+, and then npm run lead -- \S+ \(with --keep-running/);
+  assert.doesNotMatch(unseen.said, /New from this start on|Finished rounds go to/);
+  const left = await project(unseen.key);
+  assert.deepEqual([left.base_branch, left.main_branch, repo.git('branch', '--list', 'lead')], ['main', null, ''], 'it works as before, and no round starts');
+
+  // One that was led before hears no other story.
+  const again = await start(repo.dir, { files, fakes, watched: false, until: goesOn });
+  assert.match(again.said, /The first one would take along 1 commit/);
+  assert.doesNotMatch(again.said, /New from this start on|Finished rounds go to/);
+  assert.equal((await project(unseen.key)).main_branch, null);
+
+  // The person starts it, and hears it in time.
+  repo.commit({ 'more.txt': 'more\n' }, `More of my own \x1b[31m${'and more '.repeat(20)}`);
+  const lines = [];
+  const stop = new AbortController();
+  const say = (line) => {
+    lines.push(line);
+    if (/Starting in/.test(line)) stop.abort();
+  };
+  await assert.rejects(start(repo.dir, { files, fakes, say, pause: 60, signal: stop.signal, until: () => false }), /Stopped before it began/);
+  const said = lines.join('\n');
+  assert.match(said, /Finished rounds go to 127\.0\.0\.1:\d+\/acme\/app, branch main .*The first one takes along 2 commits that 127\.0\.0\.1:\d+ doesn't have yet \(the newest: "More of my own (and more )+a?n?d?…"\)\. To turn that off:/);
+  assert.ok(said.indexOf('takes along 2 commits') < said.indexOf('Starting in'));
+  assert.equal((await project(unseen.key)).main_branch, null);
+
+  const seen = await start(repo.dir, { files, fakes, pause: 0.1, until: goesOn });
+  assert.match(seen.said, /takes along 2 commits/);
+  assert.deepEqual([(await project(unseen.key)).base_branch, (await project(unseen.key)).main_branch], ['lead', 'main']);
+  // Once that is said, a start that nobody sees changes nothing, and says it no more.
+  const after = await start(repo.dir, { files, fakes, watched: false, until: goesOn });
+  assert.match(after.said, /Finished rounds go to/);
+  assert.doesNotMatch(after.said, /takes? along/);
+  assert.equal((await project(unseen.key)).main_branch, 'main');
+  assert.equal(host.git('rev-parse', 'main'), pushed);
+});
+
+test('with rounds off, a start says what the first one would take along, since the page that can switch them on does not know', { timeout: 120_000 }, async (t) => {
+  const host = await fakeGitHub();
+  t.after(() => host.close());
+  const files = await home();
+  fs.appendFileSync(files.env, `KANBAN_GITHUB_URL=${host.url}\nKANBAN_GITHUB_TOKEN=${TOKEN}\n`);
+  const repo = repoWith(NODE);
+  repo.git('branch', '-M', 'main');
+  repo.git('remote', 'add', 'origin', host.origin);
+  repo.git('push', '-q', '-f', host.dir, 'main');
+  repo.commit({ 'notes.txt': 'mine\n' }, 'WIP: my own notes');
+  const { key, said } = await start(repo.dir, { files, fakes: withClis({ claude: {}, codex: {} }), args: ['--rounds', 'off'], watched: false, until: (calls, all) => all.some((l) => /has started/.test(l)) });
+  assert.match(said, /Finished rounds stay on lead: .*--rounds on\. The first one would then take along 1 commit that 127\.0\.0\.1:\d+ doesn't have yet \("WIP: my own notes"\)\./);
+  const made = await boardOf(files)(`/api/projects/${key}`);
+  assert.deepEqual([made.merge_rounds, made.base_branch, made.main_branch], [false, 'lead', 'main']);
+});
+
+test('with everything pushed, a start that nobody sees brings rounds to the host as any other', { timeout: 120_000 }, async (t) => {
+  const host = await fakeGitHub();
+  t.after(() => host.close());
+  const files = await home();
+  fs.appendFileSync(files.env, `KANBAN_GITHUB_URL=${host.url}\nKANBAN_GITHUB_TOKEN=${TOKEN}\n`);
+  const fakes = withClis({ claude: {}, codex: {} });
+  const repo = repoWith(NODE);
+  repo.git('branch', '-M', 'main');
+  repo.git('remote', 'add', 'origin', host.origin);
+  repo.git('push', '-q', '-f', host.dir, 'main');
+  repo.git('update-ref', 'refs/remotes/origin/main', 'main');
+  const { key, said } = await start(repo.dir, { files, fakes, watched: false, until: (calls, all) => all.some((l) => /has started/.test(l)) });
+  assert.match(said, /Finished rounds go to 127\.0\.0\.1:\d+\/acme\/app/);
+  assert.doesNotMatch(said, /takes? along/);
+  assert.equal((await boardOf(files)(`/api/projects/${key}`)).main_branch, 'main');
+});
+
+test('a team that was changed on the board stays when the same command is given again, until somebody names the agents', { timeout: 120_000 }, async () => {
+  const files = await home();
+  const fakes = withClis({ claude: {}, codex: {} });
+  const repo = repoWith(NODE);
+  const { key } = await start(repo.dir, { files, fakes });
+  const saved = Object.fromEntries(fs.readFileSync(files.env, 'utf8').split('\n').filter(Boolean).map((l) => l.split('=')));
+  const changed = [{ agent: 'claude', roles: ['plan', 'review'] }, { agent: 'second', cli: 'claude', model: 'haiku' }];
+  const res = await fetch(`http://localhost:${saved.KANBAN_PORT}/api/projects/${key}/loop`, { method: 'PATCH', headers: { authorization: `Bearer ${saved.KANBAN_API_KEY}`, 'content-type': 'application/json' }, body: JSON.stringify({ participants: changed }) });
+  assert.equal(res.status, 200, await res.clone().text());
+  // Without the final reviewers, which nobody names.
+  const team = async () => (await boardOf(files)(`/api/projects/${key}/loop`)).participants.filter((p) => p.roles.join() !== 'final').map((p) => [p.agent, p.cli, p.model, p.roles.join('+')]);
+
+  const again = await start(repo.dir, { files, fakes, until: (calls, lines) => lines.some((l) => /goes on\. Watch it/.test(l)) });
+  assert.match(again.said, /Agents {3}claude=claude\(plan\+review\), second=claude:haiku, as the team was changed on the board/);
+  assert.deepEqual(await team(), [['claude', 'claude', undefined, 'plan+review'], ['second', 'claude', 'haiku', 'plan+implement+review']]);
+
+  await start(repo.dir, { files, fakes, args: ['--agents', 'claude,codex'], until: (calls, lines) => lines.some((l) => /goes on\. Watch it/.test(l)) });
+  assert.deepEqual(await team(), [['claude', 'claude', undefined, 'plan+implement+review'], ['codex', 'codex', undefined, 'plan+implement+review']]);
+});
+
 test('a repo without tests gets a first check, made by one agent and accepted by another, before the lead looks for anything to build', { timeout: 120_000 }, async () => {
   const files = await home();
   const fakes = withClis({ codex: {} });
@@ -144,7 +296,7 @@ test('a repo without tests gets a first check, made by one agent and accepted by
   const out = await start(repo.dir, { files, fakes, env: { ...env, KANBAN_MAIL_FILE: mailFile } });
   fs.rmSync(mailFile);
   assert.match(out.said, /Codex, with two models: what m-2-astra builds, m-2-sol checks, and the other way round/);
-  assert.match(out.said, /npm test fails in a clean copy of main[^\n]*The end of what it printed:\n(?: {4}[^\n]*\n)+ {2}If a clean copy only needs something first, .*--setup "<command>" or --test "<command>"/);
+  assert.match(out.said, /npm test fails in a clean copy of lead[^\n]*The end of what it printed:\n(?: {4}[^\n]*\n)+ {2}If a clean copy only needs something first, .*--setup "<command>" or --test "<command>"/);
   assert.match(out.said, /\n {4}Error: Cannot find module '[^\n]*not-here\.js'\n/, 'what is wrong is in those few lines');
   assert.doesNotMatch(out.said, /\n {5,}at /);
   assert.match(out.said, /So the first thing that gets built is a check, and nothing else is accepted before it is in/);
@@ -161,7 +313,8 @@ test('a repo without tests gets a first check, made by one agent and accepted by
   assert.deepEqual((await board(`/api/projects/${out.key}`)).checks.map((c) => c.command), ['sh check.sh']);
   const [task] = [await board(`/api/tasks?project=${out.key}`)].flat().flatMap((b) => b.tasks ?? b);
   assert.match((await board(`/api/tasks/${task.key}`)).comments[0].body, /`npm test` fails:/, 'whoever makes it sees what was tried');
-  assert.equal(repo.git('show', 'main:check.sh'), 'grep -q "hello" app.txt');
+  // On the lead's branch. It reaches main with its round, after the final review (rounds.test.js).
+  assert.equal(repo.git('show', 'lead:check.sh'), 'grep -q "hello" app.txt');
 });
 
 test('an agent that plans works in a copy, never in the folder where a person works', { timeout: 60_000 }, async () => {
@@ -281,7 +434,7 @@ test('a CLI that was installed since joins the next time, and the branch that wa
   assert.match(second.said, /Agents   Claude Code and Codex\. What one builds, another checks/);
   assert.equal(recordOf(files).chosen, 'claude,codex');
   const loop = await boardOf(files)(`/api/projects/${first.key}/loop`);
-  assert.deepEqual(loop.participants.map((p) => p.agent), ['claude', 'codex']);
+  assert.deepEqual(loop.participants.map((p) => p.agent), ['claude', 'codex', 'final-review', 'final-review-2']);
 
   // A third one joins those two. One that is signed out for now keeps its place.
   fakes = withClis({ claude: { signed_in: false }, codex: {}, agy: {} });
@@ -315,6 +468,15 @@ test('limits and options that are given to a lead in the background reach it, or
   const more = await start(dir, { files, fakes, login: launchd(jobs), quick: [], args: ['--budget-minutes', '50'] });
   assert.deepEqual([more.already, more.undone, (await config()).budget_minutes], [true, false, 50]);
   assert.match(more.said, /starts at login and runs in the background[\s\S]*It keeps to the new limits from now on/);
+  // As one that runs since before there were rounds: only its next start says where they go.
+  const saved = Object.fromEntries(fs.readFileSync(files.env, 'utf8').split('\n').filter(Boolean).map((l) => l.split('=')));
+  const rounds = async (main_branch) => {
+    const res = await fetch(`http://localhost:${saved.KANBAN_PORT}/api/projects/${key}`, { method: 'PATCH', headers: { authorization: `Bearer ${saved.KANBAN_API_KEY}`, 'content-type': 'application/json', 'x-role': 'director' }, body: JSON.stringify({ main_branch }) });
+    assert.equal(res.status, 200);
+    return (await start(dir, { files, fakes, login: launchd(jobs), quick: [], args: ['--rounds', 'on'] })).said;
+  };
+  assert.match(await rounds(null), /Finished rounds of \S+ are brought to the main branch by the lead once it is started again: npm run lead -- --stop '/);
+  assert.match(await rounds('main'), /are brought to the main branch by the lead from now on\./);
   const left = await start(dir, { files, fakes, login: launchd(jobs), quick: [], args: ['--agents', 'codex,claude', '--turn-timeout', '5'] });
   assert.equal(left.undone, true);
   assert.match(left.said, /Not done: --agents and --turn-timeout\. That needs a new start: npm run lead -- --stop '/);

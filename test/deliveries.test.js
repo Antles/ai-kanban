@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { followMain, runDelivery, startCommand } from '../scripts/deliver.js';
+import { cameWith, followMain, runDelivery, startCommand } from '../scripts/deliver.js';
 import { runnerClient } from '../scripts/runner.js';
 import { leadHtml } from '../public/lead.js';
 import { startServer, tempRepo } from './helpers.js';
@@ -80,6 +80,26 @@ test('it is time once accepted work is on the main branch that users don\'t have
   assert.deepEqual([delivery.state, delivery.tasks, delivery.commit, delivery.reason], ['done', 1, one, undefined]);
   assert.equal((await runner(`${id}/report`, { state: 'failed' })).status, 409, 'it is over');
   assert.deepEqual((await claim(key)).works, [two], 'what came meanwhile is next');
+});
+
+test('work that was not accepted starts nothing, also when it was on the main branch once', async () => {
+  const key = await led();
+  const [base, one, two] = [hex(), hex(), hex()];
+  await ok(runner('start', { project: key, commit: base }));
+  const task = await done(key, one);
+  assert.deepEqual((await claim(key)).works, [one]);
+  // Opened again: its handoff still has the merge. Nothing is there for users until somebody accepts it.
+  for (const status of ['review', 'todo', 'backlog']) {
+    await ok(s.director('POST', `/api/tasks/${task}/move`, { status }));
+    assert.equal((await ok(s.call('GET', `/api/tasks/${task}`))).handoff.merged.sha, one);
+    assert.equal(await claim(key), undefined, status);
+    assert.equal((await runner('start', { project: key, commit: one, covers: [one] })).status, 400, status);
+  }
+  // Beside accepted work it isn't counted as part of what goes out.
+  await done(key, two);
+  assert.deepEqual((await claim(key)).works, [two]);
+  await ok(runner('start', { project: key, commit: two, covers: [one, two] }));
+  assert.deepEqual(JSON.parse(kanban().deliveries.last(idOf(key)).covers), [two]);
 });
 
 test('only the Director allows it, only on a personal board, and only a lead that runs does it', async () => {
@@ -287,6 +307,62 @@ test('where the repo has "origin", what counts is what is there, and a failure w
   assert.deepEqual(JSON.parse(kanban().deliveries.last(idOf(key)).covers).sort(), [work, fix].sort());
   stop.abort();
   await following;
+});
+
+test('a round that got to the main branch as one commit without its history counts, and one that failed waits for the next', { timeout: 60_000 }, async () => {
+  const repo = tempRepo();
+  repos.push(repo);
+  const base = repo.commit({ 'a.txt': '1' }, 'Start');
+  const key = await led({ repo, command: 'true' });
+  // The files of `head` as one commit on the main branch, and what the board knows of that.
+  const goes = (number, head, { state = 'merged' } = {}) => {
+    const commit = repo.git('commit-tree', `${head}^{tree}`, '-p', 'main', '-m', `Lead round ${number}`);
+    sql('INSERT INTO rounds (project_id, number, state, head_sha, pushed_sha, merged_sha, upto, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', idOf(key), number, state, head, commit, state === 'merged' ? commit : null, '2026', '2026', '2026');
+    return commit;
+  };
+  const arrives = (commit) => repo.git('update-ref', 'refs/heads/main', commit);
+  const stop = new AbortController();
+  stops.push(stop);
+  const opts = { url: s.base, name: 'runner', projects: [key], repos: {}, signal: stop.signal };
+  const starts = [];
+  const following = followMain(opts, runnerClient(opts), () => {}, { every: 50, start: async (what) => starts.push(what) });
+  await until('where it begins', () => kanban().deliveries.last(idOf(key))?.sha === base);
+  const covers = () => JSON.parse(kanban().deliveries.last(idOf(key)).covers).sort();
+  const settles = () => new Promise((r) => setTimeout(r, 400));
+
+  repo.git('checkout', '-q', '-b', 'lead');
+  const one = repo.commit({ 'b.txt': '1' }, 'One');
+  const head = repo.commit({ 'b.txt': '2' }, 'By nobody on the board');
+  await done(key, one);
+  // The board can hear of the merge later than the runner sees it.
+  const first = goes(1, head, { state: 'merging' });
+  await settles();
+  assert.equal(starts.length, 0, 'the round is ready, and not on the main branch');
+  arrives(first);
+  await until('the first', () => starts.length === 1);
+  assert.deepEqual([starts[0].commit, covers()], [first, [one]]);
+  await ok(runner(`${starts[0].id}/report`, { state: 'failed', said: 'No' }));
+
+  // Something of a person's comes to the main branch, and accepted work to the lead's.
+  const theirs = repo.git('commit-tree', 'main^{tree}', '-p', 'main', '-m', 'By a person');
+  arrives(theirs);
+  const two = repo.commit({ 'c.txt': '1' }, 'Two');
+  await done(key, two);
+  await settles();
+  assert.equal(starts.length, 1, 'the same work would fail again');
+  const second = goes(2, two);
+  arrives(second);
+  await until('the second', () => starts.length === 2);
+  assert.deepEqual([starts[1].commit, covers()], [second, [one, two].sort()]);
+  stop.abort();
+  await following;
+
+  const rounds = [{ head: two, commit: second }, { head, commit: first }];
+  const came = async (commit, more) => [...(await cameWith(repo.dir, commit, { rounds, ...more }))].sort();
+  assert.deepEqual(await came(first, { from: base }), [one, head, first].sort());
+  assert.deepEqual(await came(base), [base]);
+  assert.deepEqual(await came(second, { from: base, rounds: [{ head: hex(), commit: second }] }), [first, theirs, second].sort(), 'a head that is not in this clone');
+  assert.equal(await cameWith(repo.dir, second, { from: hex(), rounds }), null, 'somebody rewrote the branch');
 });
 
 test('what a command ends with says how it went, also when the board is away at that moment', async () => {

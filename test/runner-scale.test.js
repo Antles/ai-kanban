@@ -51,7 +51,7 @@ test('scaler grows when jobs wait and load has room, and shrinks on load, slowdo
   // Room + waiting -> scales up
   const up1 = sc.onQueue(2);
   assert.deepEqual([up1.from, up1.to], [1, 2]);
-  assert.equal(up1.reason, 'raised when 2 were waiting and the load was 10.0 on 10 CPUs');
+  assert.equal(up1.reason, 'raised when 2 were waiting and the load was 10.0 on 10 CPUs; not yet measured whether that gets more done');
 
   // Load above DOWN_LOAD_PER_CPU -> scales down and cools down
   load = (DOWN_LOAD_PER_CPU + 0.5) * 10;
@@ -66,22 +66,22 @@ test('scaler grows when jobs wait and load has room, and shrinks on load, slowdo
   const up2 = sc.onQueue(2);
   assert.deepEqual([up2.from, up2.to], [1, 2]);
 
-  // Solo baseline, then side-by-side slowdown > MAX_SLOWDOWN -> scales down
+  // Solo baseline, then two at once that get less than MIN_GAIN times as much done -> scales down
   const soloJob = { kind: 'verify', project: 'APP' };
-  const t0 = sc.onStart(soloJob);
-  assert.equal(sc.onFinish(t0, { status: 'passed', checks: [{ name: 'test', passed: true, duration_ms: 1000 }] }), null);
+  for (let i = 0; i < 3; i++) assert.equal(sc.onFinish(sc.onStart(soloJob), took(1000)), null);
 
   const t1 = sc.onStart(soloJob);
   const t2 = sc.onStart(soloJob); // overlaps t1 -> both get peakActive === 2
   const slow = sc.onFinish(t1, { status: 'passed', checks: [{ name: 'test', passed: true, duration_ms: 2100 }] });
   assert.deepEqual([slow.from, slow.to], [2, 1]);
-  assert.equal(slow.reason, 'lowered when test took 2.1 times as long side by side as alone');
+  assert.equal(slow.reason, 'lowered when 2 at once got 1.0 times as many checks done per minute as 1 (test: 2.1 s each, 1.0 s with 1); 2 not tried again for 20 min');
   sc.onFinish(t2, { status: 'passed', checks: [{ name: 'test', passed: true, duration_ms: 2100 }] });
 
   // Recover after cooldown. Checks that fail side by side say nothing by themselves.
-  now += 61_000;
+  now += 20 * 60_000;
   assert.equal(sc.onQueue(2)?.to, 2);
-  assert.deepEqual(round(sc, [took(900, { passed: false }), took(900)]), [null, null]);
+  const [failed, passed] = round(sc, [took(900, { passed: false }), took(900)]);
+  assert.deepEqual([failed, passed.from, passed.to], [null, 2, 2]);
   assert.equal(sc.limit, 2);
 
   // One that passes alone after that: down to 1, and nothing beside this project's checks for an hour, then two, up to a day.
@@ -135,44 +135,90 @@ test('only a check that passed says how long it takes, also one of a merge, and 
   let now = 1_000;
   const at2 = () => {
     const sc = createScaler({ cpus: 10, max: 3, loadavg: () => 10, now: () => now });
-    return { sc, up: () => ((now += 61_000), sc.limit === 1 && assert.equal(sc.onQueue(2)?.to, 2)) };
+    // Three runs alone first, so that it can tell what two get done.
+    const measure = (ms, kind, more) => {
+      for (let i = 0; i < 3; i++) round(sc, [took(ms, more)], kind);
+    };
+    // Long enough for the wait after no gain.
+    return { sc, measure, up: () => ((now += 25 * 60_000), sc.limit === 1 && assert.equal(sc.onQueue(2)?.to, 2)) };
   };
+  const changes = (sc, results, kind) => round(sc, results, kind).map((c) => c && [c.from, c.to]);
 
-  // Failed after 3 s, or was cut off: no baseline, so checks that take their usual time side by side aren't slow.
+  // Failed after 3 s, or was cut off: not how long it takes, so checks that take their usual time side by side aren't slow.
   for (const cut of [{ passed: false }, { passed: false, timed_out: true }]) {
-    const { sc, up } = at2();
-    round(sc, [took(3_000, cut)]);
+    const { sc, measure, up } = at2();
+    measure(210_000);
+    for (let i = 0; i < 8; i++) round(sc, [took(3_000, cut)]);
     for (let i = 0; i < 4; i++) {
       up();
-      assert.deepEqual(round(sc, [took(210_000), took(210_000)]), [null, null]);
+      round(sc, [took(210_000), took(210_000)]);
     }
     assert.equal(sc.limit, 2);
   }
   // Nor is one that failed late slow.
   const late = at2();
-  round(late.sc, [took(210_000)]);
+  late.measure(210_000);
   late.up();
-  assert.deepEqual(round(late.sc, [took(900_000, { passed: false }), took(210_000)]), [null, null]);
+  assert.deepEqual(changes(late.sc, [took(900_000, { passed: false }), took(210_000)]), [null, [2, 2]]);
 
-  // Two really slow rounds lower it each time, and two at normal speed after them don't.
-  const { sc, up } = at2();
-  round(sc, [took(210_000)]);
-  for (let i = 0; i < 2; i++) {
-    up();
-    const [first, second] = round(sc, [took(420_000), took(420_000)]);
-    assert.deepEqual([first.from, first.to, second], [2, 1, null]);
-    assert.equal(sc.onQueue(2), null, 'not up again within the cooldown');
-  }
-  for (let i = 0; i < 2; i++) {
-    up();
-    assert.deepEqual(round(sc, [took(210_000), took(210_000)]), [null, null]);
-  }
+  // A really slow round lowers it, and one at normal speed after it doesn't.
+  const { sc, measure, up } = at2();
+  measure(210_000);
+  up();
+  assert.deepEqual(changes(sc, [took(420_000), took(420_000)]), [[2, 1], null]);
+  assert.equal(sc.onQueue(2), null, 'not up again within the wait');
+  up();
+  round(sc, [took(210_000), took(210_000)]);
+  assert.equal(sc.limit, 2);
 
   // The checks of a merge are the same commands: they count alone and side by side.
   const merges = at2();
-  round(merges.sc, [took(210_000)], 'merge');
+  merges.measure(210_000, 'merge');
   merges.up();
-  assert.match(round(merges.sc, [took(420_000), took(210_000)], 'merge')[0].reason, /test took 2\.0 times as long/);
+  assert.match(round(merges.sc, [took(420_000), took(210_000)], 'merge')[0].reason, /got 1\.0 times as many/);
+});
+
+test("the checks of a merge or of a lead's round, which run alone, are what one at a time is measured by", () => {
+  for (const kind of ['merge', 'round']) {
+    const sc = createScaler({ cpus: 10, max: 3, loadavg: () => 10 });
+    assert.equal(sc.onQueue(2)?.to, 2);
+    for (let i = 0; i < 3; i++) sc.onFinish(sc.onStart({ kind, project: 'APP' }, true), took(210_000));
+    const [kept] = round(sc, [took(210_000), took(210_000)]);
+    assert.equal(kept.reason, 'kept: 2 at once got 2.0 times as many checks done per minute as 1 (test: 210 s each, 210 s with 1)', kind);
+  }
+});
+
+test('a merge that ran no check, or had to run alone, does not use up the runs that a measurement waits for', () => {
+  let now = 1_000;
+  const sc = createScaler({ cpus: 10, max: 3, loadavg: () => 10, now: () => now });
+  const merge = (result) => sc.onFinish(sc.onStart({ kind: 'merge', project: 'APP' }, true), result);
+  // As many as may run, long enough for one more.
+  const step = () => {
+    const tokens = Array.from({ length: sc.limit }, () => sc.onStart({ kind: 'verify', project: 'APP' }));
+    now += 61_000;
+    const change = sc.onQueue(5);
+    for (const t of tokens) sc.onFinish(t, { status: 'passed', checks: [] });
+    return change;
+  };
+
+  // Nothing is known about one at a time: it goes down to measure that. Proven merges say nothing about it.
+  assert.equal(sc.onQueue(2)?.to, 2);
+  assert.match(round(sc, [took(210_000), took(210_000)])[0].reason, /^lowered to measure how long test takes with 1 at a time/);
+  for (let i = 0; i < 8; i++) merge({ status: 'passed', checks: [] });
+  // Past the wait after a step down, so only the measurement holds it back.
+  now += 61_000;
+  assert.equal(sc.onQueue(2), null, 'still measuring');
+
+  // Up to 3, and then what two get done is too old to go by.
+  for (let i = 0; i < 3; i++) merge(took(210_000));
+  now += 61_000;
+  assert.equal(sc.onQueue(2)?.to, 2);
+  round(sc, [took(210_000), took(210_000)]);
+  now += 5 * 3_600_000;
+  assert.equal(step()?.to, 3);
+  assert.match(round(sc, [took(220_000), took(220_000), took(220_000)])[0].reason, /^lowered to measure how long test takes with 2 at a time/);
+  for (let i = 0; i < 8; i++) merge(took(210_000));
+  assert.equal(step(), null, 'still measuring');
 });
 
 test('the next step up waits until the load can show the checks that run', () => {
@@ -214,13 +260,13 @@ test('the next step up waits until the load can show the checks that run', () =>
   const other = quiet.onStart(job);
   now += 50_000;
   // One check ends and the next takes its place: that is no break.
-  quiet.onFinish(other, took(50_000));
+  quiet.onFinish(other, { status: 'passed', checks: [] });
   now += 1_000;
   const third = quiet.onStart(job);
   now += 9_000;
   assert.equal(quiet.canScout(), true);
-  quiet.onFinish(token, took(60_000));
-  quiet.onFinish(third, took(9_000));
+  quiet.onFinish(token, { status: 'passed', checks: [] });
+  quiet.onFinish(third, { status: 'passed', checks: [] });
   now += 3_600_000;
   quiet.onStart(job);
   assert.equal(quiet.onQueue(3), null);
@@ -367,7 +413,7 @@ test('without any option, runRunner runs checks in parallel when jobs wait and r
   assert.equal(linesUp.filter((l) => l.startsWith('start ')).length, 2);
   // Overlap: both starts happen before either end.
   assert.ok(linesUp.findIndex((l) => l.startsWith('end ')) >= 2, `expected overlap, got:\n${linesUp.join('\n')}`);
-  assert.match(logUp.join('\n'), /checks at once: 1 -> 2 \(raised when 1 was waiting and the load was 5\.0 on 10 CPUs\)/);
+  assert.match(logUp.join('\n'), /checks at once: 1 -> 2 \(raised when 1 was waiting and the load was 5\.0 on 10 CPUs; not yet measured whether/);
   assert.equal((await get(a.key)).verification.state, 'passed');
   assert.equal((await get(b.key)).verification.state, 'passed');
 
@@ -585,6 +631,108 @@ test('the board shows a lower limit at once, and a claim that waits since before
   assert.equal(heard.join('').match(/"type":"runner\.scale"/g)?.length, 1, 'an open page hears of it once');
   const changes = (await s.call('GET', '/api/activity?project=SHOWN')).body.filter((a) => a.action === 'runner_scale');
   assert.deepEqual(changes.map((a) => [a.detail.from, a.detail.to]), [[2, 1]]);
+});
+
+// A computer on which each check takes `took[n]` when n run at once, with jobs that always wait. Runs it for `hours`, round by round.
+function computer(took, { file, scaler } = {}) {
+  let now = 0;
+  const sc = scaler?.(() => now) ?? createScaler({ cpus: 10, max: 3, loadavg: () => 10, now: () => now, file });
+  const rounds = [];
+  const changes = [];
+  const note = (change) => change && changes.push(change);
+  const run = (hours) => {
+    for (const end = now + hours * 3_600_000; now < end; ) {
+      const n = sc.limit;
+      const tokens = Array.from({ length: n }, () => sc.onStart({ kind: 'verify', project: 'APP' }));
+      // As a heartbeat does it, while they run.
+      note(sc.onQueue(5));
+      const ms = typeof took === 'function' ? took(n, rounds.length) : took[n];
+      now += ms;
+      rounds.push({ at: now, n });
+      for (const t of tokens) note(sc.onFinish(t, { status: 'passed', checks: [{ name: 'test', passed: true, duration_ms: ms }] }));
+    }
+    return rounds;
+  };
+  // When it went up to n, in minutes.
+  const tries = (n) => rounds.filter((r, i) => r.n === n && rounds[i - 1]?.n !== n).map((r) => Math.round(r.at / 60_000));
+  // How much of the time of the last `hours` n ran at once.
+  const share = (n, hours) => {
+    const last = rounds.filter((r) => r.at > now - hours * 3_600_000);
+    return last.filter((r) => r.n === n).length / last.length;
+  };
+  return { sc, run, tries, share, rounds, changes, sleep: (ms) => (now += ms) };
+}
+// The project's own suite on the computer of KB-174: 180 s alone, 325 s each with two.
+const SUITE = { 1: 180_000, 2: 325_000, 3: 530_000 };
+
+test('a higher number that does not get more checks done per minute is left, for longer each time', () => {
+  const c = computer(SUITE);
+  c.run(30);
+  const waits = c.tries(2).map((at, i, all) => at - all[i - 1]).slice(1);
+  assert.ok(c.tries(2).length >= 3 && c.tries(2).length <= 12, `tries of 2 in 30 hours: ${c.tries(2)}`);
+  for (let i = 1; i < 5; i++) assert.ok(waits[i] > waits[i - 1], `waits grow: ${waits}`);
+  assert.ok(c.share(1, 10) > 0.9, `mostly 1: ${c.share(1, 10)}`);
+  assert.deepEqual(c.tries(3), []);
+  assert.ok(c.changes.some((x) => x.reason.startsWith('lowered when 2 at once got 1.1 times as many checks done per minute as 1 (test: 325 s each, 180 s with 1)')), c.changes[2]?.reason);
+});
+
+test('it goes up and stays up where more gets done', () => {
+  // As measured on a 10-CPU Mac (scripts/runner-scale.js).
+  const c = computer({ 1: 216_000, 2: 210_000, 3: 228_000 });
+  c.run(12);
+  assert.equal(c.sc.limit, 3);
+  assert.ok(c.share(3, 8) > 0.8, `mostly 3: ${c.share(3, 8)}`);
+  assert.match(c.sc.reason, /^kept: 3 at once got 1\.4 times as many checks done per minute as 2 \(test: 228 s each, 210 s with 2\)$/);
+});
+
+test('one wrong first measurement is corrected while jobs keep waiting', () => {
+  // The first one alone was far too slow: 2 would look good for ever.
+  const slow = computer((n, round) => (round === 0 ? 900_000 : SUITE[n]));
+  // It starts at 1 here: nothing waits for the first one.
+  const first = slow.sc.onStart({ kind: 'verify', project: 'APP' });
+  slow.sc.onFinish(first, took(900_000));
+  slow.run(10);
+  assert.ok(slow.share(1, 6) > 0.8, `down to 1 after all: ${slow.share(1, 6)}`);
+
+  // Far too fast: 2 would look bad for ever.
+  const fast = computer({ 1: 216_000, 2: 210_000, 3: 228_000 });
+  fast.sc.onFinish(fast.sc.onStart({ kind: 'verify', project: 'APP' }), took(30_000));
+  fast.run(10);
+  assert.ok(fast.share(1, 6) < 0.1, `up again: ${fast.share(1, 6)}`);
+});
+
+test('a restart of the runner keeps what was measured, and what it waits for', () => {
+  const file = path.join(fs.mkdtempSync(path.join(workDir, 'kept-')), 'checks-at-once.json');
+  const before = computer(SUITE, { file });
+  before.run(2);
+  assert.equal(before.sc.limit, 1);
+  const ended = before.rounds.at(-1).at;
+
+  let now = ended;
+  const after = createScaler({ cpus: 10, max: 3, loadavg: () => 10, now: () => now, file });
+  assert.match(after.reason, /^starting at 1; measured before: 2 at once got 1\.1 times as many checks done per minute as 1/);
+  assert.equal(after.onQueue(5), null, 'still waiting to try 2 again');
+  now += 9 * 3_600_000;
+  assert.match(after.onQueue(5).reason, /; last time, 2 at once got 1\.1 times/);
+
+  // A broken file says nothing, and a fixed number neither reads nor writes one.
+  fs.writeFileSync(file, '{"samples":');
+  assert.equal(createScaler({ cpus: 10, file }).reason, 'starting at 1');
+  const fixed = createScaler({ fixed: 2, file: `${file}.fixed` });
+  fixed.onFinish(fixed.onStart({ kind: 'verify', project: 'APP' }), took(1000));
+  assert.equal(fs.existsSync(`${file}.fixed`), false);
+});
+
+test('a load that comes back after each step down is waited out for longer each time', () => {
+  let now = 0;
+  const sc = createScaler({ cpus: 10, max: 2, loadavg: () => (sc?.limit === 2 ? 60 : 10), now: () => now });
+  const ups = [];
+  for (; now < 4 * 3_600_000; now += 10_000) {
+    if (sc.limit === 1 && sc.onQueue(3)) ups.push(now / 60_000);
+    else sc.checkLoad();
+  }
+  const waits = ups.slice(1).map((at, i) => Math.round(at - ups[i]));
+  assert.deepEqual(waits.slice(0, 7), [1, 2, 4, 8, 16, 32, 60]);
 });
 
 // A function of the page, with what it uses from the rest of it.

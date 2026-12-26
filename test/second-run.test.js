@@ -174,7 +174,7 @@ test('the base branch is only compared when a check failed both times, and then 
   repo.commit({ 'ok.txt': 'someone broke main\n' }, 'break it');
   const { key } = await work(repo, 'BASE', { 'c.txt': 'c\n' });
   await run('BASE');
-  assert.deepEqual(kinds('test').slice(4), ['verify', 'verify', 'base']);
+  assert.deepEqual(kinds('test').slice(4), ['verify', 'verify', 'base', 'base']);
   const waiting = await get(key);
   assert.equal(waiting.status, 'review');
   const [event] = await eventsOf(key, 'waiting_on_base');
@@ -182,7 +182,7 @@ test('the base branch is only compared when a check failed both times, and then 
   assert.deepEqual(event.failed_checks.map(({ name, duration_ms, rerun }) => [name, Number.isInteger(duration_ms), rerun.passed, rerun.exit_code]), [['test', true, false, 1]]);
 });
 
-test('a merge and a check of the base branch run a failing check once, as before', async () => {
+test('a merge runs a failing check twice, and so does a check of the base branch', async () => {
   const { ran, kinds } = notes();
   const repo = await project('MONCE', { merge_queue: true, checks: [check('test', `${ran('test')}; test ! -f one.txt || test ! -f two.txt`)] });
   const one = await work(repo, 'MONCE', { 'one.txt': '1\n' });
@@ -191,14 +191,14 @@ test('a merge and a check of the base branch run a failing check once, as before
   for (const { key } of [one, two]) await review(key, 'accept');
   await run('MONCE');
   assert.deepEqual([(await get(one.key)).status, (await get(two.key)).status], ['done', 'todo']);
-  assert.deepEqual(kinds('test'), ['verify', 'verify', 'merge', 'merge', 'base']);
-  assert.match(await comments(two.key), /`test` failed on the merge with the base branch:/);
+  assert.deepEqual(kinds('test'), ['verify', 'verify', 'merge', 'merge', 'merge', 'base']);
+  assert.match(await comments(two.key), /`test` failed on the merge with the base branch both times it was run:/);
   const [event] = await eventsOf(two.key, 'merge_failed');
-  assert.deepEqual([event.failed, 'failed_checks' in event], [['test'], false]);
+  assert.deepEqual([event.failed, event.failed_checks.map((c) => c.rerun.passed)], [['test'], [false]]);
 
   commitOn(repo, 'both', { 'one.txt': '1\n', 'two.txt': '2\n' });
   const out = await runJob({ kind: 'base', project: 'MONCE', repo_path: repo.dir, base_branch: 'both', checks: [{ name: 'test', command: `${ran('alone')}; exit 1` }] }, { workDir, checkTimeoutMinutes: 1 });
-  assert.deepEqual([out.status, out.checks[0].rerun, kinds('alone')], ['failed', undefined, ['base']]);
+  assert.deepEqual([out.status, out.checks[0].rerun.passed, kinds('alone')], ['failed', false, ['base', 'base']]);
 });
 
 test('a result without a second run, as an older runner sends it, is taken as before', async () => {
@@ -228,6 +228,10 @@ test('the activity feed says which checks passed when they ran again', () => {
   const passed = (...checks) => describe({ action: 'verified', task: 'APP-1', detail: { commit: '0123456789', checks } });
   assert.equal(passed({ name: 'a<b', passed: true, failed_beside_others: true }, { name: 'c', passed: true }), 'ran the checks on 01234567 for APP-1: all passed (a&lt;b only when run alone)');
   assert.equal(passed({ name: 'c', passed: true }), 'ran the checks on 01234567 for APP-1: all passed');
+  const merge = (action, detail) => describe({ action, task: 'APP-1', detail });
+  assert.equal(merge('merge_failed', { failed: ['a<b', 'c'], failed_checks: [{ name: 'a<b', ...rerun(true) }, { name: 'c', ...rerun(false) }] }), 'could not merge APP-1: a&lt;b, c failed (a&lt;b passed when run again)');
+  assert.equal(merge('merged', { sha: '0123456789', failed_first: ['a<b', 'c'] }), 'merged APP-1 as 01234567 <span class="warn">(a&lt;b, c failed first, and passed when run again)</span>');
+  assert.equal(merge('merged', { sha: '0123456789' }), 'merged APP-1 as 01234567');
 });
 
 test('the API says what a runner may send', async () => {

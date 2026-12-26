@@ -40,6 +40,22 @@ test('this version can be released: the changelog has it and says what upgrading
   assert.deepEqual(releaseProblems({ version: VERSION, changelog: read('CHANGELOG.md'), tag: `v${VERSION}` }), []);
 });
 
+test('GitHub runs all that npm test runs, on each system and Node version, and cuts off a test that hangs', () => {
+  const [, job] = /^  test:\n([\s\S]*?)(?=^  \w+:$)/m.exec(read('.github/workflows/ci.yml'));
+  const [, command] = /^      - run: (node .*--test .*)$/m.exec(job);
+  assert.equal(command.replace('--test-shard=${{ matrix.where.part }} ', ''), JSON.parse(read('package.json')).scripts.test);
+  assert.ok(command.indexOf('--test-shard=') < command.indexOf('test/*'), 'Node ignores what comes after the files');
+  // Each part once: with 1/2 alone, half of the files would never run and everything would be green.
+  const parts = {};
+  for (const [, os, part, of] of job.matchAll(/\{ os: (\S+), part: (\d+)\/(\d+) \}/g)) (parts[os] ??= []).push([Number(part), Number(of)]);
+  assert.deepEqual(Object.keys(parts), ['ubuntu-latest', 'macos-latest']);
+  for (const [os, all] of Object.entries(parts)) assert.deepEqual(all, all.map((_, i) => [i + 1, all.length]), os);
+  assert.match(job, /^        node: \['22\.13', '24'\]$/m);
+  assert.doesNotMatch(job, /exclude:|^ +if:/m);
+  const limit = Number(/^    timeout-minutes: (\d+)$/m.exec(job)?.[1]);
+  assert.ok(limit > 0 && limit <= 30, `${limit} minutes`);
+});
+
 test('a tag that doesn’t match, or a changelog that says too little, stops a release', () => {
   const changelog = '# Changelog\n\n## 2.0.0\n\nBig.\n\n### Upgrading\n\nNothing to do.\n\n## 1.0.0\n\nFirst.\n';
   assert.deepEqual(releaseProblems({ version: '2.0.0', changelog, tag: 'v2.0.0' }), []);

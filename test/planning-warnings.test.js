@@ -76,6 +76,26 @@ test('a protected file name warns only for a scope that can name that file', asy
   assert.deepEqual(await warnings('lib/**'), [warning('lib/**', 'AGENTS.md'), warning('lib/**', 'KICKOFF*.md')]);
 });
 
+test('a scope warns only for the protected globs that share a path with it', async () => {
+  const [rubric, phase1, phase2] = ['tools/review/rubric-*.json', 'docs/review/phase1-*.md', 'docs/review/phase2-blind.md'];
+  await s.director('POST', '/api/projects', {
+    key: 'PG',
+    repo_path: repo.dir,
+    protected_paths: [rubric, phase1, phase2].map((glob) => ({ glob, unlock_label: 'rubric-change' })),
+  });
+  const warned = async (scope, globs) => {
+    const { warnings } = (await s.call('POST', '/api/tasks', { project: 'PG', title: scope, scope: [scope] })).body;
+    const expected = globs.map((glob) => `Scope ${scope} is protected (${glob}); only the Director can add "rubric-change". Ask when you start.`);
+    assert.deepEqual(warnings ?? [], expected, scope);
+  };
+  for (const scope of ['LOG.md', '.gitignore', 'lib/**', 'tests/**', '*.py', 'tools/**/*.py', 'docs/*.md', 'docs/review/phase3-*.md']) await warned(scope, []);
+  await warned('docs/**', [phase1, phase2]);
+  await warned('docs/review/*.md', [phase1, phase2]);
+  await warned('docs/review/phase?-b*.md', [phase1, phase2]);
+  await warned('*.json', [rubric]);
+  await warned('tools/**/rubric-v2*', [rubric]);
+});
+
 test('briefings list missing_context; a file created later clears it', async () => {
   const key = (await s.director('POST', '/api/tasks', { project: 'PW', title: 'store', status: 'todo', context: ['src/store.py', 'docs/spec.md'] })).body.key;
   const briefing = (await s.call('POST', `/api/tasks/${key}/claim`, {}, 'agent')).body;

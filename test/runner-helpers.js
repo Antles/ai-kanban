@@ -12,6 +12,36 @@ export const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kanban-runner-'));
 // Passes while ok.txt says ok; prints it, so the output tail can be checked.
 export const CHECK = { name: 'test', command: 'cat ok.txt && grep -qx ok ok.txt', required: true };
 
+// A check that asks a server which it has started itself. When another job's server has the port, it asks that one and doesn't notice. Here a
+// file stands for the port: good work puts it there while its check runs, and broken work passes only while it finds it.
+export function borrows() {
+  const dir = fs.mkdtempSync(path.join(workDir, 'borrows-'));
+  const [up, asked, notes] = ['up', 'asked', 'ran'].map((f) => path.join(dir, f));
+  const script = path.join(dir, 'check.mjs');
+  fs.writeFileSync(notes, '');
+  fs.writeFileSync(
+    script,
+    `import fs from 'node:fs';
+import path from 'node:path';
+const [up, asked, notes] = ${JSON.stringify([up, asked, notes])};
+const kind = path.basename(process.cwd()).split('-')[0];
+const until = async (file, ms) => { for (const end = Date.now() + ms; Date.now() < end && !fs.existsSync(file); ) await new Promise((r) => setTimeout(r, 20)); return fs.existsSync(file); };
+const over = (how) => (fs.appendFileSync(notes, kind + ' ' + how + '\\n'), process.exit(how === 'failed' ? 1 : 0));
+if (fs.existsSync('broken.txt')) {
+  const found = await until(up, 2500);
+  if (found) fs.writeFileSync(asked, '');
+  over(found ? 'borrowed' : 'failed');
+}
+if (!fs.existsSync('good.txt')) over('passed');
+fs.rmSync(asked, { force: true });
+fs.writeFileSync(up, '');
+await until(asked, 5000);
+fs.rmSync(up);
+over('passed');`,
+  );
+  return { check: { name: 'smoke', command: `node ${script}`, required: true }, ran: () => fs.readFileSync(notes, 'utf8').split('\n').filter(Boolean) };
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export function runnerKit(getServer) {
@@ -33,8 +63,8 @@ export function runnerKit(getServer) {
   const comments = async (key) => (await get(key)).comments.map((c) => c.body).join('\n---\n');
 
   // Claims a task and commits files for it on its own branch, without touching the main checkout. A file is its text, null (gone) or {link}.
-  async function work(repo, project, files, { agent = 'ann', title = 'Work', server = getServer(), ...extra } = {}) {
-    const made = (await server.call('POST', '/api/tasks', { project, title, status: 'todo', criteria: [] }, agent)).body;
+  async function work(repo, project, files, { agent = 'ann', title = 'Work', priority = 'medium', server = getServer(), ...extra } = {}) {
+    const made = (await server.call('POST', '/api/tasks', { project, title, priority, status: 'todo', criteria: [] }, agent)).body;
     const { key } = made;
     await server.call('POST', `/api/tasks/${key}/claim`, {}, agent);
     const commit = commitOn(repo, `kanban/${key.toLowerCase()}`, files);
@@ -109,7 +139,7 @@ say('end');`,
       start,
       letGo,
       forget: () => fs.writeFileSync(events, ''),
-      submit: (id) => work(repo, key, { 'id.txt': `${id}\n` }),
+      submit: (id, extra) => work(repo, key, { 'id.txt': `${id}\n` }, extra),
       waits: () => until('a waiting claim', async () => open === 1 && (await sleep(100), open === 1)),
       started: (id) => until(`the start of ${id}`, () => said().includes(`start ${id}`)),
       // The job came: it was started or handed back.

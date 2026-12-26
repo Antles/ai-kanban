@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { loadAgents } from '../scripts/agents.js';
 import { parseBridgeArgs } from '../scripts/loop-bridge.js';
+import { withFolder } from '../scripts/lead-folder.js';
 import { createWorker } from '../scripts/loop-worker.js';
 import { buildTextPrompt } from '../scripts/text-protocol.js';
 import { leadHtml } from '../public/lead.js';
@@ -195,6 +196,57 @@ test('users of a project that tags its versions have a bet once a tag contains a
   assert.ok(turn.instructions.includes(`after/ from ${three}, which must contain ${one}, ${two} (git merge-base --is-ancestor)`), 'an open session has to look itself');
   assert.deepEqual((await answerRead(repo.dir, { op: 'tagsWith', args: [one] })).map((t) => t.name), ['v1.1', 'v1.2'], 'a runner answers it too');
   await assert.rejects(answerRead(repo.dir, { op: 'tagsWith', args: ['--format=x'] }), /doesn't answer/);
+  fs.rmSync(repo.dir, { recursive: true, force: true });
+});
+
+test('a tag has a bet whose rounds went to the main branch as clean commits once it contains those, and the check accepts it', async () => {
+  const repo = tempRepo();
+  const { kanban } = s.app;
+  const base = repo.commit({ 'a.js': '1' });
+  const { key, epic } = await accepted({ brief: { in_hands_when: 'tagged' }, settings: { repo_path: repo.dir } });
+  const main = repo.git('rev-parse', '--abbrev-ref', 'HEAD');
+  const tagged = (name, at) => (repo.git('tag', name, at), kanban.results.tagsLookedAt.clear());
+  // As the runner does it: one commit on the main branch with the files of the lead's branch, which then takes that commit in.
+  const goes = (number, head, mergedAs = (sha) => sha) => {
+    const as = repo.git('commit-tree', `${head}^{tree}`, '-p', main, '-m', `Lead round ${number}`);
+    repo.git('checkout', '-q', main);
+    repo.git('merge', '-q', '--ff-only', as);
+    sql("INSERT INTO rounds (project_id, number, state, head_sha, pushed_sha, merged_sha, upto, created_at, updated_at) VALUES (?, ?, 'merged', ?, ?, ?, '', '', '')", idOf(key), number, head, as, mergedAs(as));
+    repo.git('checkout', '-q', 'lead');
+    repo.git('merge', '-q', '-s', 'ours', '--no-edit', as);
+    return as;
+  };
+  repo.git('checkout', '-q', '-b', 'lead');
+  const one = repo.commit({ 'b.js': 'something private' });
+  const two = repo.commit({ 'b.js': '2' });
+  const first = goes(1, two);
+  const three = repo.commit({ 'c.js': '3' });
+  // A person merged this round and went on before the runner looked.
+  const second = goes(2, three, () => repo.commit({ 'd.js': 'by hand' }));
+  for (const [sha, before] of [[one, base], [two, one], [three, two]]) await built(key, epic, 'ann', { handoff: { merged: { sha, base_sha: before } } });
+
+  tagged('v1.0', base);
+  assert.notEqual((await next(key, 'bob')).action, 'check_result', 'a tag from before the rounds');
+  tagged('v1.1', first);
+  assert.notEqual((await next(key, 'bob')).action, 'check_result', 'v1.1 has only the first round');
+  assert.match((await betOf(key)).now, /It waits for a tag that contains it/);
+  tagged('v1.2', second);
+  tagged('v1.3', main);
+  for (const sha of [one, two, three]) assert.ok(!repo.git('rev-list', main).includes(sha), 'the main branch has none of their commits');
+  const turn = await next(key, 'bob');
+  assert.equal(turn.action, 'check_result');
+  const hands = (await betOf(key)).in_hands;
+  assert.deepEqual([hands.how, hands.tag, hands.commit, hands.as], ['tagged', 'v1.2', second, { [one]: first, [two]: first, [three]: second }]);
+  const { versions } = turn.lead_turn;
+  assert.deepEqual(versions, [{ folder: 'before', commit: base }, { folder: 'after', commit: second, has: [first, second] }]);
+  assert.ok(turn.instructions.includes(`which must contain ${first}, ${second} (git merge-base --is-ancestor)`));
+  const files = (its) => withFolder({ lead_turn: { ...turn.lead_turn, versions: its } }, { repo: repo.dir, base: main, spec: { limits: {} } }, (dir) => ['before', 'after'].map((v) => fs.readdirSync(path.join(dir, v)).filter((f) => f !== '.git').sort()));
+  assert.deepEqual(await files(versions), [['a.js'], ['a.js', 'b.js', 'c.js']]);
+  await assert.rejects(files([versions[0], { ...versions[1], has: [one] }]), /which was built for this, isn't in it/, 'asked for the commit of the task, it would have refused this version');
+
+  const runner = new Proxy({}, { get: (_, op) => (...args) => answerRead(repo.dir, { op, args }) });
+  assert.equal((await kanban.results.tagWith(runner, [one, two, three], kanban.rounds.stands(idOf(key)))).name, 'v1.2', 'a runner can answer all of it');
+  assert.equal(await kanban.results.tagWith(runner, [one, two, three]), null, 'only the rounds say so');
   fs.rmSync(repo.dir, { recursive: true, force: true });
 });
 
@@ -812,6 +864,71 @@ test('a part that lands on the result of its submission is recorded with the sam
   it.repo.remove();
 });
 
+test('parts that land together in a merge batch keep their own landings and the version before them', async () => {
+  // Case A: three parts of the bet land together in one batch.
+  const it = await queued();
+  assert.equal((await s.director('PATCH', `/api/projects/${it.key}`, { merge_batch_size: 4 })).status, 200);
+  const submitAndAccept = async (epic, files) => {
+    const key = (await post('/api/tasks', { project: it.key, title: `Part ${n++}`, ...(epic && { epic }), status: 'todo' }, 'ann')).body.key;
+    assert.equal((await post(`/api/tasks/${key}/claim`, {}, 'ann')).status, 200);
+    const commit = kit.commitOn(it.repo, `kanban/${key.toLowerCase()}`, files);
+    assert.equal((await post(`/api/tasks/${key}/submit`, { summary: 'Done', commit }, 'ann')).status, 200);
+    await kit.run(it.key, s);
+    assert.equal((await kit.review(key, 'accept')).status, 200);
+    return key;
+  };
+  const keys = [
+    await submitAndAccept(it.epic, { 'app.js': 'new\n' }),
+    await submitAndAccept(it.epic, { 'b.txt': 'b\n' }),
+    await submitAndAccept(it.epic, { 'c.txt': 'c\n' }),
+  ];
+  await kit.run(it.key, s);
+  const chain = it.repo.git('rev-list', '--reverse', '--first-parent', `${it.base}..main`).split('\n').filter(Boolean);
+  assert.equal(chain.length, 3, 'three parts landed as three separate commits');
+  let prev = it.base;
+  for (let i = 0; i < 3; i++) {
+    const task = await get(`/api/tasks/${keys[i]}`);
+    assert.equal(task.status, 'done');
+    const { merged } = JSON.parse(s.app.kanban.q('SELECT handoff FROM landings WHERE task_id = ?').get(s.app.kanban.taskRow(keys[i]).id).handoff);
+    assert.deepEqual([merged.sha, merged.base_sha], [chain[i], prev]);
+    prev = chain[i];
+  }
+  const { turn, before, after } = await it.versions();
+  assert.equal(before.commit, it.base);
+  assert.deepEqual(chain.filter((sha) => after.has.includes(sha)), chain);
+  assert.equal((await post(`/api/lead/turns/${turn.lead_turn.id}/answer`, { answer: NO_HELP }, 'bob')).status, 200);
+  const { undo } = await betOf(it.key);
+  const { description } = await get(`/api/tasks/${undo.key}`);
+  for (let i = 0; i < 3; i++) assert.match(description, new RegExp(`- ${keys[i]} \\(.*${chain[i].slice(0, 10)}`));
+  it.repo.remove();
+
+  // Case B: an unrelated task lands first in the same batch as two bet parts.
+  const mix = await queued();
+  assert.equal((await s.director('PATCH', `/api/projects/${mix.key}`, { merge_batch_size: 4 })).status, 200);
+  const queueMix = async (epic, files) => {
+    const key = (await post('/api/tasks', { project: mix.key, title: `Mix ${n++}`, ...(epic && { epic }), status: 'todo' }, 'ann')).body.key;
+    assert.equal((await post(`/api/tasks/${key}/claim`, {}, 'ann')).status, 200);
+    const commit = kit.commitOn(mix.repo, `kanban/${key.toLowerCase()}`, files);
+    assert.equal((await post(`/api/tasks/${key}/submit`, { summary: 'Done', commit }, 'ann')).status, 200);
+    await kit.run(mix.key, s);
+    assert.equal((await kit.review(key, 'accept')).status, 200);
+    return key;
+  };
+  const unrelated = await queueMix(null, { 'other.txt': 'other\n' });
+  const part1 = await queueMix(mix.epic, { 'p1.txt': '1\n' });
+  const part2 = await queueMix(mix.epic, { 'p2.txt': '2\n' });
+  await kit.run(mix.key, s);
+  const mixChain = mix.repo.git('rev-list', '--reverse', '--first-parent', `${mix.base}..main`).split('\n').filter(Boolean);
+  assert.equal(mixChain.length, 3);
+  assert.equal((await get(`/api/tasks/${unrelated}`)).merge.sha, mixChain[0]);
+  assert.equal((await get(`/api/tasks/${part1}`)).merge.base_sha, mixChain[0]);
+  assert.equal((await get(`/api/tasks/${part2}`)).merge.base_sha, mixChain[1]);
+  const mixVersions = await mix.versions();
+  assert.equal(mixVersions.before.commit, mixChain[0], 'version before the bet includes the unrelated task that landed ahead of it in the batch');
+  assert.deepEqual([mixChain[1], mixChain[2]].filter((sha) => mixVersions.after.has.includes(sha)), [mixChain[1], mixChain[2]]);
+  mix.repo.remove();
+});
+
 test('what takes a bet back names only its own work, also when a part was accepted once more without anything new', async () => {
   const it = await queued();
   const one = await it.lands({ 'app.js': 'new\n' });
@@ -1063,4 +1180,47 @@ test('a result that is due is checked during a rest, and a person can stop a bet
   await s.director('POST', `/api/projects/${key}/bets/B-001/stop`, { reason: 'Enough' });
   assert.equal((await send(turn, 'bob', RESULT)).status, 409);
   assert.equal((await betOf(key)).state, 'stopped');
+});
+
+test('rework doesn\'t take the last agent that could check a bet without having built a part of it, while its author is only busy', async () => {
+  const WORKER = { isolated: ['web', 'read', 'run'] };
+  // ann and cat build a part each, and ann's is sent back. ann works on something else by then.
+  const start = async (participants) => {
+    const { key, epic } = await accepted({ participants, by: ['ann', 'cat'] });
+    const task = async (title, more) => (await s.director('POST', '/api/tasks', { project: key, title, status: 'todo', ...more })).body.key;
+    const [mine, theirs, other] = [await task('Part 1', { epic }), await task('Part 2', { epic }), await task('Something else')];
+    for (const [k, agent] of [[mine, 'ann'], [theirs, 'cat']]) {
+      assert.equal((await post(`/api/tasks/${k}/claim`, {}, agent)).status, 200);
+      assert.equal((await post(`/api/tasks/${k}/submit`, { summary: 'Built', no_code: true }, agent)).status, 200);
+    }
+    assert.equal((await post(`/api/tasks/${mine}/review`, { verdict: 'changes', feedback: 'Not yet' }, 'bob')).status, 200);
+    assert.equal((await post(`/api/tasks/${other}/claim`, {}, 'ann')).status, 200);
+    // cat's part waits for a person, so that nobody has a review to do.
+    sql('UPDATE tasks SET needs_review = 1 WHERE project_id = ? AND number = ?', idOf(key), Number(theirs.split('-')[1]));
+    for (const { agent } of participants) s.app.kanban.looks.heard(idOf(key), agent, WORKER.isolated);
+    return { key, mine };
+  };
+  const reworkOf = async (key, agent) => {
+    const turn = await next(key, agent, WORKER);
+    return turn.rework_from ? [turn.task.key, turn.rework_from.why] : [turn.action, turn.reason];
+  };
+
+  const { key, mine } = await start(THREE);
+  const [action, reason] = await reworkOf(key, 'bob');
+  assert.equal(action, 'wait', reason);
+  assert.match(reason, new RegExp(`${mine} is kept for ann, who is only busy: bob is the last agent here that could check what came of B-001 without having built a part of it\\.`));
+  assert.equal((await get(`/api/tasks/${mine}`)).assignee, 'ann');
+  // cat has built a part already, so nothing is lost with it.
+  assert.deepEqual(await reworkOf(key, 'cat'), [mine, 'busy with other work']);
+
+  // An author that can't work at all would hold up the bet.
+  const out = await start(THREE);
+  await post(`/api/projects/${out.key}/loop/resting`, { agent: 'ann', until: new Date(Date.now() + DAY / 4).toISOString() }, 'ann');
+  assert.deepEqual(await reworkOf(out.key, 'bob'), [out.mine, 'out of usage']);
+
+  // With a fourth agent that has built nothing of it, one can go and one is left. One that hasn't been here lately doesn't count.
+  const four = await start([...THREE, { agent: 'dan', roles: ALL }]);
+  assert.match((await reworkOf(four.key, 'bob'))[1], /bob is the last agent here/);
+  sql("UPDATE project_loops SET seen = json_set(seen, '$.dan', ?) WHERE project_id = ?", new Date().toISOString(), idOf(four.key));
+  assert.deepEqual(await reworkOf(four.key, 'bob'), [four.mine, 'busy with other work']);
 });
