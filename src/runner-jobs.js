@@ -23,6 +23,8 @@ export const JOB_KINDS = ['verify', 'merge', 'base', 'pull_request', 'share', 'r
 // The ones that push to the git host. Trouble there says nothing about the work, so they are tried until it is over.
 const ON_HOST = ['pull_request', 'share'];
 const ON_HOST_SQL = "('pull_request', 'share')";
+// Work that is accepted already, or a lead's finished round: before all submissions (KB-172).
+const FIRST = ['merge', 'pull_request', 'share', 'round'];
 // The ones that move the lead's branch, one at a time per project: each is tested on top of the one before, and a round reads that branch too.
 const LANDS = ['merge', 'round'];
 // The loop of a project whose lead is at work, neither paused nor stopped. project: its id, in SQL.
@@ -44,6 +46,8 @@ const PASS_MS = 5 * 60_000;
 const HELD_MS = 60_000;
 // How long a job waits for the machines of its agent's owner when they are busy, before others are asked.
 const HEAD_START_MS = 60_000;
+// What each priority counts for in the queue, as time waited (inTurn): an hour a level.
+const AHEAD_MS = { urgent: 3 * 3_600_000, high: 2 * 3_600_000, medium: 3_600_000, low: 0 };
 // A running job whose runner hasn't been heard from for this long goes back in the queue.
 const LEASE_MS = 120_000;
 // A runner counts as online while it has been heard from this recently (it polls every 25 s at most).
@@ -58,6 +62,9 @@ const RETRY_MAX_MS = 10 * 60_000;
 // External id of the task that fixes a base branch whose checks fail, one per broken commit.
 const FIX_PREFIX = 'runner:base-broken:';
 const OUTPUT_TAIL = 4000;
+// Names of failed tests that are kept for one check, and that are shown in a sentence.
+const TESTS_KEPT = 20;
+const TESTS_SHOWN = 5;
 // A required check that takes no longer than this is worth running before the work is handed in (quickOnes): coming back costs far more.
 const QUICK_MS = 10_000;
 const QUICK_RUNS = 5; // go by this many of its last runs
@@ -127,16 +134,33 @@ function normRun(r, field) {
   };
 }
 
+const outputTail = (r) => String(r.output_tail ?? '').slice(-OUTPUT_TAIL);
+const testNames = (value, field) => list(value, field, 1000).slice(0, TESTS_KEPT).map((name) => String(name).replace(/\s+/g, ' ').slice(0, 300));
+// How a check that failed on the work did on the base branch, in one or two runs.
+function normOnBase(value, field) {
+  const r = obj(value, field);
+  const tests = testNames(r.failed_tests, `${field}.failed_tests`);
+  return {
+    ...normRun(r, field),
+    ...(r.rerun && { rerun: normRun(obj(r.rerun, `${field}.rerun`), `${field}.rerun`) }),
+    ...(tests.length && { failed_tests: tests }),
+    output_tail: outputTail(r),
+  };
+}
+
 // rerun: how a check that failed did when it ran once more on the same commit. Older runners don't, and it isn't always possible. On a
 // submission it still counts as failed. A merge, a lead's round and a check of the base branch pass when it passed then (passedAgain), and the
 // board says that it failed first.
 // base_failed_first: it failed on the base branch once as well, when this work was compared with it, and passed there when run again.
 // beside_others: the check failed first beside other checks, which is no verdict. What it says itself is how it did alone after that.
 // fails_on_base: it fails on the base branch too, without this work. Older runners only say so when every failed check does (base_broken).
+// on_base: how it failed on the base branch, with what it printed there and the tests that failed. Older runners don't say.
+// only_here: the tests that failed with this work, but not on the base branch, where the check fails on something else.
 function normResults(value) {
   return list(value, 'checks', 60).map((raw, i) => {
     const field = `checks[${i}]`;
     const r = obj(raw, field);
+    const onlyHere = testNames(r.only_here, `${field}.only_here`);
     return {
       name: text(r.name, `${field}.name`, { max: 100, required: true }),
       ...normRun(r, field),
@@ -144,7 +168,9 @@ function normResults(value) {
       ...(r.beside_others && { beside_others: normRun(obj(r.beside_others, `${field}.beside_others`), `${field}.beside_others`) }),
       ...(r.fails_on_base === true && { fails_on_base: true }),
       ...(r.base_failed_first === true && { base_failed_first: true }),
-      output_tail: String(r.output_tail ?? '').slice(-OUTPUT_TAIL),
+      ...(r.on_base && { on_base: normOnBase(r.on_base, `${field}.on_base`) }),
+      ...(onlyHere.length && { only_here: onlyHere }),
+      output_tail: outputTail(r),
     };
   });
 }
@@ -168,12 +194,18 @@ export const asProof = (c) => ({
 });
 
 // What a check that failed printed, for a comment.
-const outputOf = (c) => `\`\`\`\n${c.output_tail.slice(-2500).replaceAll('```', "'''") || '(no output)'}\n\`\`\``;
+const outputOf = ({ output_tail: said }, most = 2500) => `\`\`\`\n${said.slice(-most).replaceAll('```', "'''") || '(no output)'}\n\`\`\``;
+const inWords = (tests) => `${tests.slice(0, TESTS_SHOWN).map((t) => `\`${t.replaceAll('`', "'")}\``).join(', ')}${tests.length > TESTS_SHOWN ? ' and more' : ''}`;
 
 // What an agent reads above the output of a check that failed. where: what it ran on.
-export function failedLine({ base_failed_first: onBase, ...check }, where) {
+export function failedLine({ base_failed_first: chance, fails_on_base: same, on_base: there, only_here: own = [], ...check }, where) {
   const line = workLine(check, where);
-  return onBase ? `${line.slice(0, -1)}. It failed on the base branch once too, and passed there when it was run again:` : line;
+  const start = line.slice(0, -1);
+  if (chance) return `${start}. It failed on the base branch once too, and passed there when it was run again:`;
+  if (!there || same) return line;
+  const other = (there.failed_tests ?? []).filter((t) => !own.includes(t));
+  const only = own.length ? ` Only with this work it fails ${inWords(own)}.` : '';
+  return `${start}.${only} The base branch fails this check at the moment too, but not in the same way${other.length ? `: there it fails ${inWords(other)}` : ''}. So this failure is the work's own:`;
 }
 
 function workLine({ name, timed_out: late, rerun, beside_others: before }, where) {
@@ -612,6 +644,16 @@ export class RunnerJobs {
     return !this.runnersOf(this.projectOf(job)).some((r) => r.owner && same(r.owner, owner) && isOnline(r) && !lately(passed[keyOfRunner(r)]));
   }
 
+  // Queued jobs, given by id and with the priority of their task, in the order in which they are handed out. Accepted work goes first, as it
+  // came. Then the submission that has waited longest, where a more urgent task counts as having waited longer. So a submission lets those pass
+  // that come in the next hours, and never all that ever come. A check of the base branch, which has no task, counts as medium.
+  inTurn(jobs) {
+    const { awake } = this.kanban;
+    const at = awake.look();
+    const weight = new Map(jobs.map((j) => [j.id, FIRST.includes(j.kind) ? Number.MAX_VALUE : awake.between(Date.parse(j.created_at), at) + AHEAD_MS[j.priority ?? 'medium']]));
+    return [...jobs].sort((a, b) => weight.get(b.id) - weight.get(a.id));
+  }
+
   // A runner that is stopped says so, and isn't online from then on: what starts right after it brings its own. Its row stays, as last heard
   // from too long ago. One that is killed says nothing, and counts until ONLINE_MS is over.
   gone(runner, token = null) {
@@ -631,7 +673,7 @@ export class RunnerJobs {
   }
 
   // Hands the next job to a runner, waiting up to wait_seconds for one. Merges go first (they free
-  // dependent tasks) and one at a time per project (LANDS), so each is tested on top of the one before.
+  // dependent tasks) and one at a time per project (LANDS), so each is tested on top of the one before. Then submissions, by priority (inTurn).
   async claim(runnerName, input = {}, opts = {}) {
     return (await this.claimWithQueue(runnerName, input, opts)).job;
   }
@@ -668,7 +710,8 @@ export class RunnerJobs {
         moved.push(...detached(() => this.reapExpired())); // Of every team, so not as this runner.
         this.sweep();
         const available = none ? [] : this.q(
-          `SELECT j.* FROM runner_jobs j JOIN projects p ON p.id = j.project_id LEFT JOIN tasks w ON w.id = j.waits_for_id
+          `SELECT j.*, t.priority FROM runner_jobs j JOIN projects p ON p.id = j.project_id LEFT JOIN tasks t ON t.id = j.task_id
+             LEFT JOIN tasks w ON w.id = j.waits_for_id
            WHERE j.status = 'queued' AND (j.not_before IS NULL OR j.not_before <= ?)
              AND ${MAY_RUN_SQL}
              ${lists ? '' : "AND COALESCE(json_extract(p.settings, '$.repo_source'), 'disk') <> 'runner'"}
@@ -676,9 +719,9 @@ export class RunnerJobs {
              AND (j.kind NOT IN ${ON_HOST_SQL} OR json_extract(p.settings, '$.pull_requests') IS NOT NULL)
              AND ${this.kanban.access.within('p.team_id')}
              ${ids.length ? `AND j.project_id IN (${ids.map(() => '?').join(', ')})` : ''}
-           ORDER BY (j.kind IN ('merge', 'pull_request', 'share', 'round')) DESC, j.id`,
+           ORDER BY j.id`,
         ).all(now(), JSON.stringify(kinds), ...ids);
-        const offered = available.filter((j) => this.offered(j, me));
+        const offered = this.inTurn(available.filter((j) => this.offered(j, me)));
         const job = offered[0] ?? null;
         if (!job) return null;
         const batchSize = wantsBatch && job.kind === 'merge' ? this.kanban.settingsFor(job.project_id).merge_batch_size : 1;
@@ -1147,7 +1190,7 @@ export class RunnerJobs {
     // The base branch fails the same checks, and used to pass them: this work isn't to blame, so it waits
     // for the fix. (The task that fixes the base always gets its own failures back.)
     if (result.base_broken?.length && this.baseWasGood(job.project_id) && !String(row.external_id ?? '').startsWith(FIX_PREFIX)) {
-      const fix = this.baseFixTask(row.project_id, result);
+      const fix = this.baseFixTask(row.project_id, result, key);
       this.insert(row.project_id, row.id, job.kind, { commit: job.commit_sha, checks: JSON.parse(job.checks), by: job.requested_by, waitsFor: fix.id });
       this.kanban.log(row.project_id, row.id, key, 'runner', 'waiting_on_base', { fix: fix.key, checks: result.base_broken, failed_checks: failedChecks(result.checks) });
       return { status, task: key, next: `waits for ${fix.key}` };
@@ -1211,8 +1254,9 @@ export class RunnerJobs {
     for (const c of theirs) this.kanban.lessons.sawCheckFail(row, c.name);
   }
 
-  // The open task that repairs a base branch whose checks fail, created the first time it's seen. In a tx.
-  baseFixTask(projectId, result) {
+  // The open task that repairs a base branch whose checks fail, created the first time it's seen. work: the task whose failure led there, or
+  // null when it was a check of the base branch itself. In a tx.
+  baseFixTask(projectId, result, work = null) {
     const open = this.q("SELECT id FROM tasks WHERE project_id = ? AND external_id LIKE ? AND status <> 'done' AND shelved = 0 ORDER BY id DESC LIMIT 1").get(
       projectId,
       `${FIX_PREFIX}%`,
@@ -1224,7 +1268,12 @@ export class RunnerJobs {
     if (open) return format(open.id);
     const project = this.q('SELECT key FROM projects WHERE id = ?').get(projectId).key;
     const names = result.base_broken?.length ? result.base_broken : result.checks.filter((c) => !c.passed).map((c) => c.name);
-    const tails = result.checks.filter((c) => !c.passed && names.includes(c.name)).map((c) => `\`${c.name}\`:\n\`\`\`\n${c.output_tail.slice(-1500).replaceAll('```', "'''")}\n\`\`\``);
+    // What the check printed on the base branch. An older runner only tells what it printed on the work.
+    const tails = result.checks.filter((c) => !c.passed && names.includes(c.name)).map((c) => {
+      const there = c.on_base ?? (work ? null : c);
+      if (!there) return `\`${c.name}\` on the work of ${work}. The runner is older than the board, so what it printed on the base branch isn't known:\n${outputOf(c, 1500)}`;
+      return `\`${c.name}\` on the base branch${there.failed_tests ? `, where it fails ${inWords(there.failed_tests)}` : ''}:\n${outputOf(there, 1500)}`;
+    });
     const externalId = `${FIX_PREFIX}${short(result.base_sha) || Date.now()}`;
     const taken = this.q('SELECT 1 FROM tasks WHERE project_id = ? AND external_id = ?').get(projectId, externalId);
     const id = this.kanban.insertTask(
@@ -1234,7 +1283,7 @@ export class RunnerJobs {
         type: 'bug',
         priority: 'urgent',
         status: 'todo',
-        description: `The runner found the base branch${result.base_sha ? ` at \`${short(result.base_sha)}\`` : ''} failing checks it used to pass. Other work waits for this.\n\n${tails.join('\n\n')}`.trim(),
+        description: `The runner found the base branch${result.base_sha ? ` at \`${short(result.base_sha)}\`` : ''} failing checks it used to pass${work ? ` (it looked there because of ${work})` : ''}. Other work waits for this.\n\n${tails.join('\n\n')}`.trim(),
         criteria: names.map((n) => `${n} passes on the base branch`),
         external_id: taken ? `${externalId}:${Date.now()}` : externalId,
       },

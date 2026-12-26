@@ -290,6 +290,8 @@ pre-assigned to that agent. The board marks that card **Next up**, so what you s
 
 Steer by changing priorities or dragging. Dragging a card above a higher-priority card raises it to that
 priority; dragging it below lower ones lowers it. A reprioritized card joins the bottom of its new level.
+Priority also decides whose finished work the runner checks first, after merges. There, each level counts as an hour of waiting,
+so that nothing waits for ever.
 
 **Epics** are large features or themes. An epic is a task with its own key (`APP-40`), description and comments,
 but it never shows as a board card and can't be claimed; tasks belong to it through their Epic field. Cards show
@@ -442,7 +444,8 @@ finished goal. The run stops when a *different* agent than the one proposing it 
   base branch are run once more in the same way, so that one failure by chance makes no task. When the merged files are
   exactly the ones that passed on submission, they aren't tested twice: the task names the run it rests on. That takes the
   same checks, setup command, time limit, runner and machine, with no failure on record for that commit or for another one of the task with the same files, or everything runs again. If the base branch
-  itself breaks, the runner files an urgent fix and holds the rest until it's in.
+  itself breaks, the runner files an urgent fix, with what the check printed there, and holds the rest until it's in. Where the output names the
+  failed tests, work is only held for tests that fail on the base branch too: a test that only fails with the work sends it back.
 - **Failures change something.** Work that keeps being sent back goes to a planner, who rewrites or splits it, and then to
   an agent that hasn't failed it. After two new plans it's shelved and the loop carries on.
 - **Limits.** `--max-cost`, `--max-tokens` and `--max-minutes` pause the run; `--task-max-cost` and `--task-max-tokens`

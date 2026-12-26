@@ -63,8 +63,8 @@ export function runnerKit(getServer) {
   const comments = async (key) => (await get(key)).comments.map((c) => c.body).join('\n---\n');
 
   // Claims a task and commits files for it on its own branch, without touching the main checkout. A file is its text, null (gone) or {link}.
-  async function work(repo, project, files, { agent = 'ann', title = 'Work', server = getServer(), ...extra } = {}) {
-    const made = (await server.call('POST', '/api/tasks', { project, title, status: 'todo', criteria: [] }, agent)).body;
+  async function work(repo, project, files, { agent = 'ann', title = 'Work', priority = 'medium', server = getServer(), ...extra } = {}) {
+    const made = (await server.call('POST', '/api/tasks', { project, title, priority, status: 'todo', criteria: [] }, agent)).body;
     const { key } = made;
     await server.call('POST', `/api/tasks/${key}/claim`, {}, agent);
     const commit = commitOn(repo, `kanban/${key.toLowerCase()}`, files);
@@ -139,7 +139,7 @@ say('end');`,
       start,
       letGo,
       forget: () => fs.writeFileSync(events, ''),
-      submit: (id) => work(repo, key, { 'id.txt': `${id}\n` }),
+      submit: (id, extra) => work(repo, key, { 'id.txt': `${id}\n` }, extra),
       waits: () => until('a waiting claim', async () => open === 1 && (await sleep(100), open === 1)),
       started: (id) => until(`the start of ${id}`, () => said().includes(`start ${id}`)),
       // The job came: it was started or handed back.

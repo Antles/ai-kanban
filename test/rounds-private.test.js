@@ -283,6 +283,36 @@ test('the task that takes a finding out, and why the round went back for it, say
   assert.doesNotMatch(textOf(host), quiet);
 });
 
+test('a task that the final review sent back and that is deleted then does not stop the round, and what it was about stays as public as it was', async (t) => {
+  const { key, repo, host, opts } = await publicRound(t);
+  const [plain, old] = [await build(key, repo, { 'one.txt': '1\n' }, { opts }), await build(key, repo, { 'two.txt': '2\n' }, { opts })];
+  const secret = await build(key, repo, { 'three.txt': 'for Quiet Harbour\n' }, { opts });
+  assert.equal((await prepare(key, opts)).state, 'changes');
+  const fix = await openFix(key);
+  await build(key, repo, { 'three.txt': 'clean\n' }, { task: fix.key, opts });
+  assert.equal((await prepare(key, opts)).state, 'review');
+  const tasks = [[plain, 'The one is wrong.'], [old, 'The two is wrong.'], [fix.key, 'It is still in three.txt.']].map(([task, reason]) => ({ task, reason }));
+  await answer(await next(key, 'bob'), 'bob', { verdict: 'changes', reason: 'No.', tasks });
+  await run(key, s, opts);
+  assert.match(textOf(host), new RegExp(`- \\*\\*${fix.key}\\*\\*: it is not done yet`));
+
+  // A review from before KB-222 doesn't say of a task whether its reason is for the public.
+  const { id, reviews } = s.app.kanban.q('SELECT id, reviews FROM rounds WHERE number = 1 AND project_id = ?').get(s.app.kanban.projectRow(key).id);
+  const said = JSON.parse(reviews);
+  delete said.at(-1).tasks[1].look_through;
+  s.app.kanban.q('UPDATE rounds SET reviews = ? WHERE id = ?').run(JSON.stringify(said), id);
+  for (const { task } of tasks) assert.equal((await s.director('DELETE', `/api/tasks/${task}`)).status, 200);
+
+  await build(key, repo, { 'four.txt': '4\n' }, { opts });
+  const now = await prepare(key, opts);
+  assert.equal(now.state, 'review', JSON.stringify(now));
+  assert.ok(now.tasks.includes(secret));
+  const text = textOf(host);
+  assert.match(text, new RegExp(`Earlier review: changes needed\\n\\nNo\\.\\n- \\*\\*${plain}\\*\\*: The one is wrong\\.\\n- \\*\\*${old}\\*\\*: it is not done yet\\n- \\*\\*${fix.key}\\*\\*: it is not done yet`));
+  assert.doesNotMatch(text, /three\.txt|The two/);
+  await passed(key, opts);
+});
+
 // ---------------------------------------------------------------- the parts by themselves
 
 test('names are found whatever makes text harmless on a git host does to them, and text can go through it twice', () => {

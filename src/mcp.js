@@ -37,7 +37,7 @@ const taskFields = {
   priority: {
     type: 'string',
     enum: [...PRIORITIES].reverse(),
-    description: 'Columns sort highest first and claim_next_task hands out work in that order.',
+    description: "Columns, claim_next_task and the runner's checks go highest first.",
   },
   type: { type: 'string', enum: TYPES.filter((t) => t !== 'epic'), description: 'Use create_epic for epics' },
   assignee: { type: ['string', 'null'], description: 'Agent or person name; null to unassign. Only on your own or unassigned tasks (403 otherwise).' },
@@ -527,9 +527,9 @@ const TOOLS = [
       'Moves it to review, with a handoff. Only when move_task to done is refused or a criterion can\'t be met. Tick criteria with check_criteria (with evidence) first. ' +
       'The result lists unchecked_criteria (yours), awaiting_director (the human\'s) and warnings: a required check missing or failed, files that don\'t match the diff, page files and no picture from you, a protected path touched, a file outside the scope; each says what to do. ' +
       'With verification, verification.state says where the runner\'s checks are. ' +
-      'Only the holder may submit (409 unclaimed, 403 names holder and when; reclaims your own expired claim). ' +
-      '409 once if others changed the task and you weren\'t told: check changed_by_others, then submit again. ' +
-      'With repo_path, a commit (or, without one, a branch) the repo lacks is a 409.',
+      'Only the holder may submit (409 unclaimed, 403 names holder and when; reclaims your expired claim). ' +
+      '409 once if others changed the task and you weren\'t told: check changed_by_others, then resubmit. ' +
+      'With repo_path, a commit (or else a branch) the repo lacks is a 409.',
     inputSchema: schema(
       {
         task,

@@ -12,11 +12,13 @@ import { Login, labelOf, nodePath, plistOf } from '../scripts/at-login.js';
 import { ensureBoard, parseLeadArgs, startLead } from '../scripts/lead.js';
 import { thisProcess } from '../scripts/processes.js';
 import { installFakes } from './fake-agent-cli.js';
+import { fakeGitHub, TOKEN } from './fake-git-host.js';
 import { installLaunchd, readJob } from './fake-launchctl.js';
 import { tempRepo } from './helpers.js';
 
 const HERE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const mac = process.platform === 'darwin';
+const SCRIPT = process.env.PATH.split(':').map((d) => path.join(d, 'script')).find((f) => fs.existsSync(f));
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'keep-running-')));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ends = [];
@@ -134,6 +136,11 @@ async function machine({ url } = {}) {
   const windows = [];
   const open = (...args) => inWindow(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(kanban, 'scripts', 'lead.js'), ...args], home);
   const openWithNpm = (...args) => inWindow('npm', ['run', '--silent', 'lead', '--', ...args], kanban);
+  // The same in a terminal, which a pipe is not: script(1) makes one.
+  const openInTerminal = (...args) => {
+    const command = [process.execPath, '--disable-warning=ExperimentalWarning', path.join(kanban, 'scripts', 'lead.js'), ...args];
+    return inWindow(SCRIPT, mac ? ['-q', '/dev/null', ...command] : ['-qec', command.map((a) => `'${a}'`).join(' '), '/dev/null'], home);
+  };
   const inWindow = (bin, args, cwd) => {
     const child = spawn(bin, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     windows.push(child);
@@ -170,7 +177,7 @@ async function machine({ url } = {}) {
     const res = await fetch(`${url ?? `http://localhost:${saved.KANBAN_PORT}`}${at}`, { ...options, headers: { 'content-type': 'application/json', 'x-role': 'director', authorization: `Bearer ${saved.KANBAN_API_KEY ?? ''}` } });
     return res.json();
   };
-  return { home, repo, fakes, launchd, lead, open, openWithNpm, plist, entry, log, crash, login, board, boardPid, data };
+  return { home, repo, fakes, launchd, lead, open, openWithNpm, openInTerminal, plist, entry, log, crash, login, board, boardPid, data };
 }
 const looks = (m) => m.fakes.calls().filter((c) => c.kind === 'look').length;
 
@@ -220,8 +227,8 @@ test('it goes on without a window, after a crash and after a restart, and one co
 
   // The other agent goes on without the one that is signed out, and the status says what to do.
   assert.equal(m.fakes.calls().filter((c) => c.kind === 'look').at(-1).name, 'codex');
-  const out = await until('the agent that is signed out', async () => { const s = await m.lead('--status'); return /signed out/.test(s.out) && s; });
-  assert.match(out.out, /claude: is signed out\. .*claude/i);
+  const out = await until('the agent that is signed out', async () => { const s = await m.lead('--status'); return /^ *claude: is signed out/m.test(s.out) && s; }); // The final review's agent can say it first.
+  assert.match(out.out, /^ *claude: is signed out\. .*claude/im);
 
   // Paused on the board stays paused, also for the program in the background. Resumed there, it goes on.
   const key = m.entry().key;
@@ -340,6 +347,56 @@ test('a lead in a window makes room for an update of the board, and goes on ther
   assert.match(w.out(), /Stopping after the turns that are running/);
   assert.equal(m.entry().pid, undefined);
   assert.equal(there(versions[0]), false);
+});
+
+// What startLead does with watched is in start-lead.test.js. This is about who counts as watching.
+test('only a start in a terminal, and not one after an update there, sends along what the person never pushed (KB-234)', { skip: !SCRIPT && 'there is no script(1) to make a terminal with', timeout: 120_000 }, async (t) => {
+  const host = await fakeGitHub();
+  t.after(() => host.close());
+  const m = await machine();
+  fs.appendFileSync(path.join(m.home, 'ai-kanban', '.env'), `KANBAN_GITHUB_URL=${host.url}\nKANBAN_GITHUB_TOKEN=${TOKEN}\n`);
+  m.repo.git('branch', '-M', 'main');
+  m.repo.git('remote', 'add', 'origin', host.origin);
+  m.repo.git('push', '-q', '-f', host.dir, 'main');
+  m.repo.commit({ 'notes.txt': 'mine\n' }, 'WIP: my own notes');
+  const begun = () => m.fakes.calls().filter((c) => c.kind).length;
+  const project = async () => (await m.board('/api/projects'))[0];
+  const stays = /Finished rounds can go to .*The first one would take along 1 commit .*"WIP: my own notes".*start the lead yourself in a terminal/;
+  const stop = async (w) => {
+    assert.equal((await m.lead('--stop', m.repo.dir)).code, 0);
+    await w.done;
+  };
+
+  // As the command that updates the board starts it (goOnWith in update-board.js).
+  const piped = m.open(m.repo.dir, ...QUICK);
+  await until('a turn', () => begun() > 0);
+  assert.match(piped.out(), stays);
+  assert.equal((await project()).main_branch, null);
+  await stop(piped);
+
+  const w = m.openInTerminal(m.repo.dir, ...QUICK);
+  await until('that it says when it starts', () => /Starting in 5 seconds/.test(w.out()));
+  assert.match(w.out(), /Finished rounds go to .*The first one takes along 1 commit .*"WIP: my own notes"[\s\S]*Starting in/);
+  assert.equal((await project()).main_branch, null, 'there is time to stop it');
+  await until('that it goes on', async () => (await project()).main_branch === 'main' && /goes on\. Watch it|has started/.test(w.out()));
+
+  // As a lead from before there were rounds has it, when the board gets a new version. Nobody sits there then.
+  const { key } = await project();
+  await m.board(`/api/projects/${key}`, { method: 'PATCH', body: JSON.stringify({ main_branch: null }) });
+  const { pid } = m.entry();
+  const before = w.out().length;
+  const note = path.join(m.data, 'update.json');
+  fs.writeFileSync(note, JSON.stringify({ ...thisProcess(), phase: 'leads', asked: [pid] }));
+  process.kill(pid, 'SIGINT');
+  await until('that it is out of the way', () => m.entry().waits_for_update === pid);
+  const turns = begun();
+  fs.rmSync(note);
+  await until('that the new version goes on', () => m.entry().pid && m.entry().pid !== pid && begun() > turns);
+  assert.match(w.out().slice(before), stays);
+  assert.doesNotMatch(w.out().slice(before), /Starting in|Finished rounds go to/);
+  assert.equal((await project()).main_branch, null);
+  await stop(w);
+  assert.equal(host.pushes().length, 1, 'nothing went there but what this test pushed at the start');
 });
 
 test('after a restart it waits until the board is there, as with Docker, and starts none of its own', { skip: !mac && 'launchd is only on a Mac', timeout: 240_000 }, async () => {

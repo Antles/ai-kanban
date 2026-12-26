@@ -1,12 +1,12 @@
 // Who gets the next place among the checks that run at once (KB-172): accepted work goes before what is submitted after it, and a fixed number
-// is never exceeded.
+// is never exceeded. Among submissions the more urgent task goes first, and none waits for ever (KB-224).
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadAgents } from '../scripts/agents.js';
 import { parseBridgeArgs, runAgents } from '../scripts/loop-bridge.js';
-import { parseRunnerArgs } from '../scripts/runner.js';
+import { parseRunnerArgs, runnerClient } from '../scripts/runner.js';
 import { createPlaces, createScaler } from '../scripts/runner-scale.js';
 import { startServer } from './helpers.js';
 import { runnerKit, workDir } from './runner-helpers.js';
@@ -434,3 +434,105 @@ for (const [name, key, fixed] of [
     }
   });
 }
+
+// The order in which submissions are checked. later: so much time goes by for what waits. next: what the runner gets now; it passes.
+async function queueOf(key, settings = {}) {
+  const repo = await project(key, settings);
+  const sha = repo.git('rev-parse', 'main');
+  const client = runnerClient({ url: s.base, projects: [key], name: 'runner' });
+  const names = new Map();
+  let n = 0;
+  return {
+    submit: async (name, priority) => {
+      const t = await work(repo, key, { [`f${++n}.txt`]: name }, { priority });
+      names.set(t.key, name);
+      return t;
+    },
+    later: (minutes) => {
+      const waits = s.app.kanban.q("SELECT j.id, j.created_at FROM runner_jobs j JOIN projects p ON p.id = j.project_id WHERE p.key = ? AND j.status = 'queued'").all(key);
+      for (const j of waits) s.app.kanban.q('UPDATE runner_jobs SET created_at = ? WHERE id = ?').run(new Date(Date.parse(j.created_at) - minutes * 60_000).toISOString(), j.id);
+    },
+    next: async () => {
+      const job = await client.claim(0);
+      if (!job) return null;
+      await client.finish(job.id, { status: 'passed', lease: job.lease, ...(job.kind === 'merge' && { merged_sha: sha }), checks: job.checks.map((c) => ({ name: c.name, passed: true, exit_code: 0, duration_ms: 5, output_tail: '' })) });
+      return `${job.kind === 'verify' ? '' : `${job.kind} `}${names.get(job.task?.key) ?? ''}`.trim();
+    },
+  };
+}
+
+test('of the submissions that wait, the one of the most urgent task is checked first, and the older one among equals', async () => {
+  const r = await keepsGoing('URGENT', createScaler({ fixed: 1 }));
+  for (const [id, priority] of [['a', 'low'], ['b', 'medium'], ['c', 'high'], ['d', 'urgent'], ['e', 'medium'], ['f', 'urgent']]) await r.submit(id, { priority });
+  r.letGo('all');
+  r.start();
+  try {
+    await r.until('all six checks', () => r.said().length === 12);
+    assert.deepEqual(r.said().filter((l) => l.startsWith('start')), ['d', 'f', 'c', 'b', 'e', 'a'].map((id) => `start ${id}`));
+  } finally {
+    await r.end();
+  }
+});
+
+test('the priority that counts is the one the task has now, and a check of the base branch goes as a task of medium priority', async () => {
+  const q = await queueOf('NOWPRIO');
+  await q.submit('d', 'low');
+  const { kanban } = s.app;
+  kanban.tx(() => kanban.jobs.requestBase(kanban.projectRow('NOWPRIO').id, 'ann'));
+  await q.submit('c', 'medium');
+  await q.submit('b', 'high');
+  const a = await q.submit('a', 'low');
+  assert.equal((await s.director('PATCH', `/api/tasks/${a.key}`, { priority: 'urgent' })).status, 200);
+  const order = [];
+  for (let i = 0; i < 5; i++) order.push(await q.next());
+  assert.deepEqual(order, ['a', 'b', 'base', 'c', 'd']);
+});
+
+test('a submission of low priority gets its turn although more urgent ones keep coming', async () => {
+  const q = await queueOf('KEEPSON');
+  await q.submit('low', 'low');
+  const order = [];
+  // Each hour brings two urgent ones, and the runner gets through one.
+  for (let hour = 0; !order.includes('low') && hour < 12; hour++) {
+    for (const id of ['a', 'b']) await q.submit(`${id}${hour}`, 'urgent');
+    order.push(await q.next());
+    await q.later(60);
+  }
+  // Those of the first three hours go before it, and no later one does.
+  assert.deepEqual(order, ['a0', 'b0', 'a1', 'b1', 'a2', 'b2', 'low']);
+});
+
+test('one level of priority is worth an hour of waiting, and the time in which the computer slept does not count', async () => {
+  const { kanban } = s.app;
+  const q = await queueOf('ANHOUR');
+  await q.submit('old', 'medium');
+  await q.later(55);
+  await q.submit('new', 'high');
+  assert.deepEqual([await q.next(), await q.next()], ['new', 'old']);
+
+  await q.submit('old', 'medium');
+  await q.later(65);
+  await q.submit('new', 'high');
+  assert.deepEqual([await q.next(), await q.next()], ['old', 'new']);
+
+  await q.submit('evening', 'medium');
+  await q.later(600);
+  const nap = { from: Date.now() - 599 * 60_000, to: Date.now() - 60_000 };
+  kanban.awake.naps.push(nap);
+  try {
+    await q.submit('morning', 'high');
+    assert.deepEqual([await q.next(), await q.next()], ['morning', 'evening']);
+  } finally {
+    kanban.awake.naps.splice(kanban.awake.naps.indexOf(nap), 1);
+  }
+});
+
+test('accepted work goes before an urgent submission, whatever its own priority, and in the order in which it was accepted', async () => {
+  const q = await queueOf('ACCEPT', { merge_queue: true });
+  const [a, b] = [await q.submit('a', 'low'), await q.submit('b', 'urgent')];
+  assert.deepEqual([await q.next(), await q.next()], ['b', 'a']);
+  await q.submit('c', 'urgent');
+  await q.later(600);
+  for (const t of [a, b]) assert.equal((await review(t.key, 'accept')).status, 200);
+  assert.deepEqual([await q.next(), await q.next(), await q.next()], ['merge a', 'merge b', 'c']);
+});

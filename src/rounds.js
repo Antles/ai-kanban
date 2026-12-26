@@ -251,7 +251,13 @@ export class Rounds {
     const short = (value, max) => quiet(line(cleaned(value, others), max));
     const landed = round.state === 'preparing' ? this.landed(projectId) : read(round.tasks, []).map((key) => ({ row: this.kanban.taskRow(key) }));
     const last = read(round.reviews, []).at(-1);
-    const why = (t) => (aboutPrivate(this.kanban.taskRow(t.task)) ? 'it is not done yet' : forHost(t.reason, others));
+    // The review says it of each task (sendBack), since a task can be deleted. One from before KB-222 doesn't, and without the task nobody can tell any more.
+    const hidden = ({ task, look_through: said }) => {
+      if (said !== undefined) return said;
+      const row = this.q('SELECT title, external_id FROM tasks WHERE project_id = ? AND number = ?').get(projectId, Number(task.split('-').at(-1)));
+      return !row || aboutPrivate(row);
+    };
+    const why = (t) => (hidden(t) ? 'it is not done yet' : forHost(t.reason, others));
     const reason = last && (last.look_through || last.reason.startsWith(WOULD_PUBLISH) ? 'Something in it has to change before it can go on.' : forHost(last.reason, others));
     const said = last && [reason, ...(last.tasks ?? []).map((t) => `- **${t.task}**: ${why(t)}`)].join('\n');
     return {
@@ -369,14 +375,15 @@ export class Rounds {
     );
   }
 
-  // In a tx. tasks: [{task, reason, row}] that are done and go back; fixes: ids of new ones. lookThrough: the reason isn't for the public.
+  // In a tx. tasks: [{task, reason, row}] that are done and go back; fixes: ids of new ones. lookThrough: the reason isn't for the public. The review
+  // keeps the same of each task, as look_through.
   sendBack(project, round, { by, reason, tasks, fixes, lookThrough = false }, fields = {}) {
     for (const t of tasks) {
       if (t.row.status !== 'done') continue;
       const { changes } = this.kanban.sendBack(t.row, { actor: by, heading: `Sent back by the review of round ${round.number}`, feedback: t.reason });
       this.kanban.log(project.id, t.row.id, t.task, by, 'round_sent_back', { round: round.number, changes });
     }
-    const reviews = [...read(round.reviews, []), { by, at: now(), head: round.head_sha, verdict: 'changes', reason, tasks: tasks.map(({ task, reason: why }) => ({ task, reason: why })), ...(lookThrough && { look_through: true }) }];
+    const reviews = [...read(round.reviews, []), { by, at: now(), head: round.head_sha, verdict: 'changes', reason, tasks: tasks.map(({ task, reason: why, row }) => ({ task, reason: why, look_through: aboutPrivate(row) })), ...(lookThrough && { look_through: true }) }];
     this.update(round.id, { ...fields, state: 'changes', reviews, waits: [...tasks.map((t) => t.row.id), ...fixes] });
     this.kanban.log(project.id, null, null, by, 'round_changes', { round: round.number, reason });
     // The reasons go on the pull request too.

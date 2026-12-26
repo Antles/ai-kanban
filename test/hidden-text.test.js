@@ -96,11 +96,13 @@ test('of the line that opens a block of code, only the language stays', () => {
 
 test('no text makes it fail or takes it long', () => {
   const shapes = ['`', '` `` ', '[^x]', '[^x\n', '[^x]: a\n', '[^x]: ', '[a](b "\\"', '[a](', '![', '![a](/u)', '<? ', '<!A ', '<![CDATA[ ', '<a b="', '<!-->', '<div><!--\n\n', '<b x\n\n', 'www.', 'https://a.b/ ', '|a|b|c|\n', '- <!-->a<?\n  b\n', '- ', '1. ', '> ', '* * a ', '[', '[a]: ', '[a]: /u "\n', '[a]: /u (\n', '\\', '[a]: ((((', '|', '|a|\n|-|\n', 'a |     ', '<a b ', '<a b=c d=', '<!-- ', '- \n', '```\n', ' ', '\t'];
-  const started = performance.now();
+  // The processor time it takes and not the time that passes: beside the whole suite on a busy machine this waits several times as long as it works.
+  const started = process.cpuUsage();
   for (const shape of shapes) {
     const text = shape.repeat(65_536 / shape.length);
     for (const all of [`[x]: /u\n\n${text}`, `[x]: /u "${text}`, `[x]: <${text}`]) assert.equal(typeof withoutHidden(all), 'string');
   }
-  const took = performance.now() - started;
-  assert.ok(took < 15_000, `${Math.round(took)} ms`);
+  const { user, system } = process.cpuUsage(started);
+  const took = (user + system) / 1000;
+  assert.ok(took < 15_000, `${Math.round(took)} ms of processor time`);
 });

@@ -29,6 +29,7 @@ import { cleaned, forHost, gitHost, quiet, roundBody } from '../src/pull-request
 import { signedHeaders } from '../src/runner-auth.js';
 import { afterAwake } from './awake.js';
 import { boardFetch, boardIsAway, rest } from './board-fetch.js';
+import { compareFailures, failedForGood, failedTests } from './failed-tests.js';
 import { readJson, readText } from './files.js';
 import { CERT_FIX, HOSTS, HostTrouble, hostKind, parseRemote } from './git-hosts.js';
 import { sendUpdates } from './mailer.js';
@@ -39,6 +40,8 @@ import { createPlaces, createScaler } from './runner-scale.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUTPUT_KEEP = 64 * 1024;
+// Names of failed tests that the board gets for one check.
+const NAMES_SENT = 20;
 const HEARTBEAT_MS = 20_000;
 const LOCK_STALE_MS = 10 * 60_000;
 // For what git does over the network: long, for a big repo on a slow line. The first question gets less, to notice a host that is gone.
@@ -310,7 +313,8 @@ export function childEnv(env = process.env) {
 
 // Runs a command to its end, or ends it at the timeout or when `signal` says so. Either way it is over only once all that it had started is
 // gone. If that can't be done, the last line of the output says what is left.
-export function runCommand(command, cwd, { timeoutMs, signal } = {}) {
+// onOutput: gets all of the output as it comes, of which only the end is returned: (chunk, "out" or "err").
+export function runCommand(command, cwd, { timeoutMs, signal, onOutput } = {}) {
   return new Promise((resolve) => {
     const started = Date.now();
     let output = '';
@@ -332,6 +336,7 @@ export function runCommand(command, cwd, { timeoutMs, signal } = {}) {
     };
     child.stdout.on('data', keep);
     child.stderr.on('data', keep);
+    if (onOutput) for (const [name, stream] of [['out', child.stdout], ['err', child.stderr]]) stream.on('data', (chunk) => onOutput(chunk, name));
     let over = false;
     const done = async (code, error) => {
       if (over) return;
@@ -365,10 +370,13 @@ async function setUp(job, dir, opts, log) {
   return setup.passed ? null : setup;
 }
 
+// failed_tests: the tests it says have failed, where its output names them.
 async function runCheck({ name, command }, dir, opts, log) {
-  const result = await runCommand(command, dir, limits(opts));
+  const tests = failedTests(dir);
+  const result = await runCommand(command, dir, { ...limits(opts), onOutput: tests.read });
   log(`${name}: ${result.passed ? 'passed' : result.timed_out ? 'timed out' : 'FAILED'} (${(result.duration_ms / 1000).toFixed(1)} s)`);
-  return { name, ...result };
+  const failed = result.passed ? [] : tests.names();
+  return { name, ...result, ...(failed.length && { failed_tests: failed }) };
 }
 
 // Runs the setup and every check in a checkout. A broken setup fails every check that needed it, with not_run: the check itself never ran.
@@ -459,8 +467,10 @@ async function checksAlone(job, dir, opts, log) {
   return runChecks(job, dir, opts, log);
 }
 
-// Which of the failed checks also fail on the base branch, so this work isn't to blame for them. Notes it on each, too (`fails_on_base`). One
-// failure there may be chance, so it runs there once more; if it passes then, that is noted (`base_failed_first`).
+// Which of the failed checks also fail on the base branch, so this work isn't to blame for them. The same check is not enough: where the output
+// names the failed tests, all that fail with this work have to fail there too (compareFailures). One failure there may be chance, so it runs
+// there once more. Notes on each check how it went there (`on_base`), and that it is the base's own failure (`fails_on_base`), or passed there when
+// run again (`base_failed_first`), or fails there on something else, with the tests that only fail with this work (`only_here`).
 async function brokenOnBase(job, baseSha, failed, opts, log) {
   if (!job.compare_base || !failed.length) return [];
   log(`checking whether ${job.base_branch} fails too`);
@@ -468,13 +478,32 @@ async function brokenOnBase(job, baseSha, failed, opts, log) {
   const theirs = { ...job, checks: job.checks.filter((c) => names.has(c.name)) };
   const results = await withCheckout(job.repo_path, baseSha, opts.workDir, 'base', (dir) => runChecks(theirs, dir, opts, () => {}));
   await runAgain(theirs, results.filter(stillFails), { commit: baseSha, label: 'base' }, opts, log);
-  const broken = results.filter(stillFails).map((r) => r.name);
+  const broken = [];
   for (const c of failed) {
-    if (broken.includes(c.name)) c.fails_on_base = true;
-    else if (results.some((r) => r.name === c.name && !r.passed)) c.base_failed_first = true;
+    const there = results.find((r) => r.name === c.name && !r.passed);
+    if (!there) continue;
+    const { name, not_run: _, ...ran } = there;
+    c.on_base = { ...ran, failed_tests: failedForGood(there).slice(0, NAMES_SENT) };
+    const { same, only_here: onlyHere } = compareFailures(c, there);
+    if (!stillFails(there)) c.base_failed_first = true;
+    else if (same) {
+      c.fails_on_base = true;
+      broken.push(name);
+    } else {
+      if (onlyHere.length) c.only_here = onlyHere.slice(0, NAMES_SENT);
+      log(`${job.base_branch} fails ${name} too, but not in the same way`);
+    }
   }
   return broken;
 }
+
+// What the board gets of a check: not every failed test, which can be thousands.
+const forBoard = ({ failed_tests: _, ...run }) => ({
+  ...run,
+  ...(run.rerun && { rerun: forBoard(run.rerun) }),
+  ...(run.beside_others && { beside_others: forBoard(run.beside_others) }),
+  ...(run.on_base?.rerun && { on_base: { ...run.on_base, rerun: forBoard(run.on_base.rerun) } }),
+});
 
 // ------------------------------------------------------------------ jobs
 
@@ -1862,6 +1891,7 @@ export async function runJob(job, opts, log = () => {}) {
   opts = { ...opts, secrets: [] };
   // The board isn't told where a listed project is, nor any login: git can repeat one that is part of an address.
   const report = (result) => {
+    if (result.checks) result = { ...result, checks: result.checks.map(forBoard) };
     if (!result.message) return result;
     let message = listed ? result.message.replaceAll(listed, 'the repo') : result.message;
     for (const secret of opts.secrets) message = message.replaceAll(secret, '***');

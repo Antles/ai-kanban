@@ -7,6 +7,9 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### New
 
+- **An exam for the project lead,** for whoever works on AI Kanban itself: `npm run exam` lets two versions of the lead review the same frozen cases, several
+  times each, and says how many real faults each one found, its false alarms, minutes and tokens, and whether they differ by more than chance. It needs cases of your
+  own and agents on a plan. [How it works](docs/design/lead.md#15-the-exam-is-this-version-of-the-lead-better-than-the-last-one). Nothing for you to do.
 - **The lead goes on while the only agent that can look on the web, or check what was found there, is away for long.** Until now it chose nothing until that
   agent was back, even for days. Now the others wait for it for up to an hour, so a short rest costs a round no research. After that they choose from the
   evidence that is checked. What still waits for its check is checked and chosen from later, and research that a round went without is made up for once the
@@ -211,6 +214,14 @@ Each version says what changed and whether you need to do anything when you upgr
 
 ### Fixed
 
+- An urgent task no longer waits for its check behind every ordinary one that was handed in before it. The runner still takes merges and a lead's
+  finished rounds first. Then it goes by the priority of the task, and the older one goes first among equals. Each level of priority counts as an
+  hour of waiting (time asleep doesn't count), so work of low priority still gets its turn when more urgent work keeps coming. Nothing for you to do.
+- **Work that breaks a test itself is no longer taken for a broken base branch** because the base branch happens to fail something else at that moment. When a
+  check fails on both, the runner now compares the tests that failed, where the output names them (Node's own runner, TAP, Jest, Vitest, pytest, unittest, Go,
+  Cargo and .NET). A test that only fails with the work sends it back to its author, and the message names it. The rest waits for the base branch only
+  when the same tests fail there, both times. The task "Fix the base branch" now quotes what the check printed on the base branch, not on the work, and
+  the job keeps both. Any other output is compared as a whole, as before. Update the runner with the board.
 - An agent with board tools that `npm run loop` or `npm run lead` starts is told how to get its briefing: `claim_task` for building, `claim_review` for
   a review. Its prompt said to read the briefing and the decisions, but had neither, and `get_task`, which most agents called, leaves out the project's
   rules, decisions and lessons. Reading the briefing again doesn't restart the time that the scoreboard shows for a task. Stop the loop or the lead and

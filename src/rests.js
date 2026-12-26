@@ -208,11 +208,12 @@ export class Rests {
 
   // ------------------------------------------------------------- budgets
 
-  // What the lead has used of its day or week: {period, from, until, minutes, tokens, cost_usd}. Minutes are those of the agents' turns.
+  // What the lead has used of its day or week: {period, from, until, minutes, tokens, cached_tokens, cost_usd}. Minutes are those of the
+  // agents' turns. cached_tokens, which cost a fraction, are only told: no budget counts them.
   spent(projectId, config) {
     const { from, until } = periodOf(config.budget_period, new Date(), config.time_zone);
-    const { tokens, cost_usd: cost } = this.kanban.scores.spent('project_id = ? AND created_at >= ?', projectId, from);
-    return { period: config.budget_period, from, until, minutes: Math.round(this.minutesOfTurns(projectId, from) * 10) / 10, tokens, cost_usd: cost };
+    const { tokens, cached_tokens, cost_usd } = this.kanban.scores.spent('project_id = ? AND created_at >= ?', projectId, from);
+    return { period: config.budget_period, from, until, minutes: Math.round(this.minutesOfTurns(projectId, from) * 10) / 10, tokens, cached_tokens, cost_usd };
   }
 
   // Minutes that the agents' turns took from one moment on, up to another one or now. agents: only the turns of these.

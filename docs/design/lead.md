@@ -671,3 +671,78 @@ This uses findings that are really on the board or in the trial. The question is
 - **Changing its own method** (KB-110).
 - **Knowing how much usage is left** on a subscription.
 - **Starting at login on Linux and Windows.**
+
+## 15. The exam: is this version of the lead better than the last one?
+
+Bets and team changes are judged one by one, and nothing in them says whether the lead as a whole got better. The exam (KB-239, `scripts/lead-exam.js`) says that: versions of the lead take the same frozen cases, and what each of them finds is compared with what is known. The first kind of turn it has is the **review**, because the trial by hand found the lead weakest there: reviewers named both planted faults and none of the five real ones.
+
+### How to run it
+
+```sh
+npm run exam -- --cases <folder> --versions main,lead --agents claude:opus --scorer codex
+```
+
+| Option | What it does |
+|---|---|
+| `--versions` | Two or more commits, branches or tags of this repo. The others are compared with the first |
+| `--agents` | Who takes the exam. Each of them does every case with every version. Name the model, so that it stays the same |
+| `--scorer` | Who compares the reviews with the known faults. Better not one that takes the exam |
+| `--runs` | How often each version does all cases: 3 unless you say otherwise, and at least 2 |
+| `--max-minutes` | Minutes of agents for the whole exam, those of earlier starts included. 120 unless you say otherwise. A turn that would go over it is ended |
+| `--turn-minutes` | Minutes for one turn (30). It is in the question that the reviewer gets, so another number makes another exam |
+| `--out` | Where the scores are saved. `~/.cache/ai-kanban/exam` unless you say otherwise |
+
+- **The same command goes on** where an exam stopped: when the computer was switched off, an agent ran out of usage, or the limit was reached. What is done isn't done again. It ends with 0 when everything is scored, and with 3 when something is left.
+- **More runs later:** the same command with a higher `--runs`.
+- **`--cases <folder> --check`** says how many cases there are, whether they are whole, and their hash. It starts no agent.
+- **`--compare a.json b.json`** puts two saved results next to each other.
+- **How long it takes:** cases × versions × runs × agents reviews, one after the other. 12 cases, 2 versions and 3 runs are 72 reviews and 72 scorings, so at 5 minutes for a review and 1 for its score that is about 7 hours.
+
+### What happens in it
+
+1. Each version is copied from its commit, without git's history. For every single review it gets a new, empty board of its own, on a free port.
+2. The case is put on that board through its HTTP API: a project with the repo of the case, and a task that a builder has handed in. Then the version's own `npm run loop` does one turn. So the briefing, the question and the rules are those of that version, and the exam writes none of them.
+3. What the reviewer left for the builder (its verdict, its feedback, its comments, tasks that it made) goes to the scorer, with the known faults and the code. The scorer isn't told which version it reads, or that there are several.
+4. The versions take turns within each case, so that a computer or a plan that gets slower meets all of them.
+
+### A case
+
+A folder of its own in the folder of cases:
+
+| File | What is in it |
+|---|---|
+| `repo.bundle` | A git bundle that ends at the commit under review. Whatever is in it beyond that commit is left out before the reviewer gets the repo |
+| `case.json` | `{base, commit, title, description, criteria, summary}`, as a builder would hand it in. `base` and `commit` are whole commit ids, `criteria` is a list of texts |
+| `answers.json` | `[{fault, where, how_to_see_it}]`, the faults that the work really has. `[]` for work without one: a reviewer that always finds something shows itself there |
+
+### What it measures
+
+For each version the mean of its complete runs, with the lowest and the highest:
+
+- **Real faults found and missed.** Found means that the review describes this fault, whether or not it accepted the work.
+- **False alarms:** what the review calls wrong and isn't.
+- **Other remarks that hold:** real faults that the answers don't have. They are counted apart, and don't make up for a missed one. Remarks that the scorer couldn't settle are shown as such.
+- **Sent back:** how much of the work got another round.
+- **Turns without a verdict,** if there are any. Such a turn is tried once more. Then it counts as having found nothing, since a builder would have learned nothing from it.
+- **Minutes and tokens** of the reviews. Those of the scorer are only in the total. Tokens are counted as on the board, without what came from a cache, and are missing for a CLI that doesn't report them.
+
+**A difference counts only when it is larger than the spread,** which is how far apart the runs of one and the same version are (the larger one of the two). Otherwise the exam says that it names no winner.
+
+### What it doesn't measure
+
+- **Anything but the review turn.** Looking, choosing, planning and building aren't in it yet. Such a turn is a file next to `scripts/exam-review.js` and an entry in `TURNS`.
+- **Reviews after the runner's checks.** The exam has no runner, so the question says "run the project checks" and not "the runner already passed them". The lessons, decisions and brief of a real project are missing too, and so is a second round after rework.
+- **How well versions work with other agents** than those that took it. A CLI or a model can also change between two exams without any sign of it. So compare versions within one exam where you can, and use `--compare` for a rough look.
+- **Small differences.** With few cases and three runs, only a big one is larger than the spread.
+- **The scorer.** It is an agent and can be wrong. It is the same for all versions.
+
+### What keeps it honest
+
+- **Scores only.** What it prints and saves has numbers, the versions, the names of the agents and two hashes, and never a word of a case, an answer or a review. An error names the number of the case and the field, or only the place in the code. A review that still waits for its scorer has to be kept somewhere: in `.waiting` in the folder of cases, until it is scored.
+- **The reviewer gets nothing that leads to the answers.** They are in no prompt, no environment, no command line, and not on its board. While an agent works, the folder of cases is closed (its permissions are taken away) and opened again afterwards. If the exam was killed, the next start opens it, or `chmod 700` does.
+- **Not in a git checkout.** The exam refuses such a folder, as whoever works in that repo would come upon it.
+- **Results from another exam aren't compared.** Each result has a hash of the cases and one of the scoring (the text of `exam-review.js` and `exam-board.js`). `--compare` refuses results that differ in one of them, in the scorer, the agents or the minutes for a turn.
+- **Only agents on a plan.** One that pays for each use is refused. So is a reviewer that reaches the board through its own settings, as Antigravity does: that would be your real board. It can score.
+- **One exam at a time** for each folder of cases, and one agent at a time in it.
+
+**What this doesn't protect against:** all agents run as the same user on one computer, so one that wants to can open the folder again (and for root it is never closed), look through the disk, or call a board that lets everybody in on `localhost`. Nothing it is given points there. The CLI of the reviewer also keeps its own record of the session, with the case in it (Claude Code in `~/.claude/projects`). Whoever builds the lead shouldn't look there for it.

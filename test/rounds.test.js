@@ -442,7 +442,7 @@ for (const [was, base] of [['on develop', 'develop'], ['on main, on a board that
     assert.equal(repo.git('rev-parse', 'main'), main);
     // The Lead view says why.
     const page = leadHtml(await lead(key), { participants: '', ago: () => '', fullDate: () => '', taskLink: () => '', findings: null });
-    assert.match(page, /They stay on this project’s own machine until it is said where they go: start the lead again/);
+    assert.match(page, /They stay on this project’s own machine until it is said where they go: stop the lead \(<code>npm run lead -- --stop<\/code>\) and start it again in a terminal/);
     assert.doesNotMatch(page, /Switched off/);
 
     // What the next start does, once it has said where they go.
